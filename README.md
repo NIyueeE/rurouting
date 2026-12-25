@@ -24,9 +24,10 @@ pre-commit, pre-push and CI.
   scopes, including net classes, vias, keepouts and existing copper.
 - Supplemental input: Specctra `.rules`, `KiCad` `.kicad_dru`/`.kicad_pro`/
   `.kicad_pcb`, and primary `KiCad` JSON boards.
-- Deterministic grid maze router: per-net-class obstacle maps, A* search,
-  layer changes through vias, `fromto` and MST connection planning,
-  rip-up/reroute passes and path straightening.
+- Deterministic grid maze router: per-net-class obstacle maps, monotone
+  radix-heap A* search, corridor obstacle rasterization, map reuse and
+  rayon-backed parallel workers, layer changes through vias, `fromto` and MST
+  connection planning, rip-up/reroute passes and path straightening.
 - Design-rule checking with a JSON report, and a Specctra SES writer.
 - Latest stable toolchain: `rust-toolchain.toml` declares
   `channel = "stable"`, so rustup resolves the newest stable release on each
@@ -119,11 +120,13 @@ current limitations.
 
 Implemented: DSN structure/placement/library/network/wiring parsing, net
 classes and the clearance matrix (typed item classes and class pairs), pad and
-via geometry, existing-wiring and plane connectivity, grid A*
-routing, via transitions, `fromto` and MST connection planning, rip-up and
-reroute, negotiated-congestion history rounds, priority net classes,
-deterministic search step limits, the post-route optimizer and deterministic
-speculative multithreading, DRC and SES output, Specctra `.rules` and `KiCad`
+via geometry, existing-wiring and plane connectivity, grid A* routing with a
+monotone radix heap, corridor obstacle rasterization, map reuse and
+rayon-backed parallel map/search workers, via transitions, `fromto` and MST
+connection planning, rip-up and reroute, negotiated-congestion history rounds,
+priority net classes, deterministic search step limits, the post-route
+optimizer and deterministic speculative multithreading, DRC and SES output,
+Specctra `.rules` and `KiCad`
 `.kicad_dru`/`.kicad_pro`/`.kicad_pcb`/JSON input, opt-in fanout and teardrop
 stages.
 

@@ -7,23 +7,38 @@
 //! and rerouted in later passes.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Mutex;
 
 use crate::connectivity::analyze_net;
 use crate::drc;
 use crate::geom::{BBox, Point, Shape, point_segment_within};
 use crate::grid::{
-    EDGE_BLOCK, HARD_BLOCK, MapOptions, MapSet, ObstacleMap, build_grid, build_mapset, net_value,
-    value_net,
+    EDGE_BLOCK, HARD_BLOCK, MapOptions, MapSet, ObstacleMap, build_grid, build_mapset,
+    build_mapset_parallel, net_value, value_net,
 };
 use crate::model::{Board, PinKey, Trace, Via};
+use radix_heap::RadixHeapMap;
+use rayon::ThreadPool;
+use rayon::prelude::*;
 
 const VIA_COST: u32 = 80;
 const FOREIGN_PENALTY: u32 = 200;
 const MAX_RIPUPS: u32 = 200;
 const HISTORY_STEP: u32 = 10;
 const HISTORY_BAND_PITCHES: i64 = 8;
-const DIRECTIONS: [(i64, i64, u32); 8] = [
+
+type SearchKey = Reverse<u64>;
+type SearchHeap = RadixHeapMap<SearchKey, usize>;
+
+#[derive(Debug, Clone)]
+struct ViaLink {
+    definition: usize,
+    other_layers: Vec<usize>,
+}
+
+type ViaLinks = Vec<Vec<ViaLink>>;
+const DIRECTIONS: [(i8, i8, u32); 8] = [
     (1, 0, 10),
     (-1, 0, 10),
     (0, 1, 10),
@@ -131,6 +146,56 @@ pub struct Unrouted {
     pub to: String,
 }
 
+struct ParallelWorkers {
+    pool: ThreadPool,
+    buffers: Mutex<Vec<Searcher>>,
+    threads: usize,
+}
+
+impl ParallelWorkers {
+    fn new(threads: usize) -> Option<Self> {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .ok()?;
+        let threads = pool.current_num_threads();
+        Some(Self {
+            pool,
+            buffers: Mutex::new(Vec::new()),
+            threads,
+        })
+    }
+
+    fn take_searcher(&self, grid: crate::grid::Grid, layers: usize, max_steps: u64) -> Searcher {
+        let mut buffers = match self.buffers.lock() {
+            Ok(buffers) => buffers,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut searcher = buffers
+            .pop()
+            .unwrap_or_else(|| Searcher::new(grid, layers.max(1)));
+        searcher.max_steps = max_steps;
+        searcher.nodes = 0;
+        searcher
+    }
+
+    fn return_searcher(&self, searcher: Searcher) {
+        let mut buffers = match self.buffers.lock() {
+            Ok(buffers) => buffers,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        buffers.push(searcher);
+    }
+}
+
+fn build_maps(board: &Board, options: &MapOptions, workers: Option<&ParallelWorkers>) -> MapSet {
+    if let Some(workers) = workers {
+        build_mapset_parallel(board, options, &workers.pool)
+    } else {
+        build_mapset(board, options)
+    }
+}
+
 /// Result of one autorouter run.
 #[derive(Debug, Clone)]
 pub struct RoutingResult {
@@ -156,13 +221,23 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
     let direct_lengths = direct_lengths(board, &pin_pads, &connections);
     let via_links = build_via_links(board);
     let planes_by_net = plane_indices_by_net(board);
-    let (grid, fanout_traces, fanout_vias) = if options.fanout {
-        let mut maps = build_mapset(board, &options.map);
+    let threads = effective_threads(options).min(connections.len().max(1));
+    let workers = (threads > 1)
+        .then(|| ParallelWorkers::new(threads))
+        .flatten();
+    let (grid, initial_maps, fanout_traces, fanout_vias) = if options.fanout {
+        let mut maps = build_maps(board, &options.map, workers.as_ref());
         let (traces, vias) = create_fanout(board, &mut maps, options);
-        (maps.grid, traces, vias)
+        (maps.grid, Some(maps), traces, vias)
     } else {
-        (build_grid(board, &options.map), Vec::new(), Vec::new())
+        (
+            build_grid(board, &options.map),
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
     };
+    let mut pending_maps = initial_maps;
     let mut searcher = Searcher::new(grid, board.layers.len().max(1));
     searcher.max_steps = options.max_steps;
     let mut pin_states: HashMap<PinKey, Vec<usize>> = HashMap::new();
@@ -196,8 +271,10 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
         planes_by_net: &planes_by_net,
         fanout_traces: &fanout_traces,
         fanout_vias: &fanout_vias,
+        workers: workers.as_ref(),
     };
     let mut best_routes: Option<Vec<Option<RouteCopper>>> = None;
+    let mut best_maps: Option<MapSet> = None;
     let mut best_routed_count = 0_usize;
     let mut total_passes = 0_u32;
     let mut rounds_used = 0_u32;
@@ -205,7 +282,8 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
     for round in 0..rounds {
         rounds_used = round.saturating_add(1);
         let history_slice: &[u32] = if round == 0 { &[] } else { &history };
-        let outcome = context.route_round(&order, history_slice, &mut searcher);
+        let outcome =
+            context.route_round(&order, history_slice, &mut searcher, pending_maps.take());
         total_passes = total_passes.saturating_add(outcome.passes);
         let routed = outcome
             .routes
@@ -221,6 +299,7 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
         if best_routes.is_none() || routed > best_routed_count {
             best_routed_count = routed;
             best_routes = Some(outcome.routes);
+            best_maps = Some(outcome.maps);
             stagnant_rounds = 0;
         } else {
             stagnant_rounds = stagnant_rounds.saturating_add(1);
@@ -267,8 +346,9 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
             pitch: grid.pitch,
             extra_traces: &fanout_traces,
             extra_vias: &fanout_vias,
+            workers: workers.as_ref(),
         };
-        context.optimize(&mut routes, &mut searcher)
+        context.optimize(&mut routes, &mut searcher, best_maps)
     } else {
         OptimizerSummary::default()
     };
@@ -329,17 +409,19 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
 struct RoundOutcome {
     routes: Vec<Option<RouteCopper>>,
     passes: u32,
+    maps: MapSet,
 }
 
 struct RoundContext<'a> {
     board: &'a Board,
     options: &'a RouterOptions,
     connections: &'a [Connection],
-    via_links: &'a [Vec<(usize, usize)>],
+    via_links: &'a [Vec<ViaLink>],
     pin_states: &'a HashMap<PinKey, Vec<usize>>,
     planes_by_net: &'a HashMap<usize, Vec<usize>>,
     fanout_traces: &'a [Trace],
     fanout_vias: &'a [Via],
+    workers: Option<&'a ParallelWorkers>,
 }
 
 impl RoundContext<'_> {
@@ -352,6 +434,7 @@ impl RoundContext<'_> {
         order: &[usize],
         history: &[u32],
         searcher: &mut Searcher,
+        initial_maps: Option<MapSet>,
     ) -> RoundOutcome {
         let board = self.board;
         let options = self.options;
@@ -359,13 +442,18 @@ impl RoundContext<'_> {
         let via_links = self.via_links;
         let pin_states = self.pin_states;
         let planes_by_net = self.planes_by_net;
-        let mut maps = build_mapset(board, &options.map);
-        maps.add_copper(board, self.fanout_traces, self.fanout_vias);
+        let mut maps = if let Some(maps) = initial_maps {
+            maps
+        } else {
+            let mut maps = build_maps(board, &options.map, self.workers);
+            maps.add_copper(board, self.fanout_traces, self.fanout_vias);
+            maps
+        };
         let mut routes: Vec<Option<RouteCopper>> = vec![None; connections.len()];
         let mut pending: Vec<usize> = order.to_vec();
         let mut passes = 0_u32;
         let mut ripups = 0_u32;
-        let threads = effective_threads(options);
+        let threads = self.workers.map_or(1, |workers| workers.threads);
         let ripup_args = RipupArgs {
             board,
             options,
@@ -376,12 +464,16 @@ impl RoundContext<'_> {
             extra_traces: self.fanout_traces,
             extra_vias: self.fanout_vias,
             history,
+            workers: self.workers,
         };
         while !pending.is_empty() && passes < options.max_passes.max(1) {
             passes += 1;
             let mut next_pending = Vec::new();
             let mut progress = false;
-            if threads > 1 && pending.len() > 1 {
+            if let Some(workers) = self.workers
+                && threads > 1
+                && pending.len() > 1
+            {
                 let mut retry = Vec::new();
                 let mut remaining = pending;
                 while !remaining.is_empty() {
@@ -428,7 +520,8 @@ impl RoundContext<'_> {
                         history,
                         max_steps: options.max_steps,
                     };
-                    let results = parallel_candidates(&env, connections, &batch, options.optimizer);
+                    let results =
+                        parallel_candidates(&env, connections, &batch, options.optimizer, workers);
                     for BatchResult {
                         index: connection_index,
                         copper: candidate,
@@ -514,7 +607,11 @@ impl RoundContext<'_> {
             }
             pending = next_pending;
         }
-        RoundOutcome { routes, passes }
+        RoundOutcome {
+            routes,
+            passes,
+            maps,
+        }
     }
 }
 
@@ -586,7 +683,7 @@ enum ConnectionTarget {
 struct RouteEnv<'a> {
     board: &'a Board,
     maps: &'a MapSet,
-    via_links: &'a [Vec<(usize, usize)>],
+    via_links: &'a [Vec<ViaLink>],
     pin_states: &'a HashMap<PinKey, Vec<usize>>,
     planes_by_net: &'a HashMap<usize, Vec<usize>>,
     history: &'a [u32],
@@ -597,12 +694,13 @@ struct RipupArgs<'a> {
     board: &'a Board,
     options: &'a RouterOptions,
     connections: &'a [Connection],
-    via_links: &'a [Vec<(usize, usize)>],
+    via_links: &'a [Vec<ViaLink>],
     pin_states: &'a HashMap<PinKey, Vec<usize>>,
     planes_by_net: &'a HashMap<usize, Vec<usize>>,
     extra_traces: &'a [Trace],
     extra_vias: &'a [Via],
     history: &'a [u32],
+    workers: Option<&'a ParallelWorkers>,
 }
 
 struct BatchResult {
@@ -646,6 +744,7 @@ fn parallel_candidates(
     connections: &[Connection],
     batch: &[usize],
     optimizer: bool,
+    workers: &ParallelWorkers,
 ) -> Vec<BatchResult> {
     let board = env.board;
     let maps = env.maps;
@@ -656,49 +755,32 @@ fn parallel_candidates(
     let max_steps = env.max_steps;
     let grid = maps.grid;
     let layers = board.layers.len().max(1);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = batch
-            .iter()
+    workers.pool.install(|| {
+        let mut results: Vec<BatchResult> = batch
+            .par_iter()
             .copied()
             .map(|index| {
-                let handle = scope.spawn(move || {
-                    let mut searcher = Searcher::new(grid, layers);
-                    searcher.max_steps = max_steps;
-                    let thread_env = RouteEnv {
-                        board,
-                        maps,
-                        via_links,
-                        pin_states,
-                        planes_by_net,
-                        history,
-                        max_steps,
-                    };
-                    let copper = route_connection(
-                        &thread_env,
-                        &mut searcher,
-                        &connections[index],
-                        optimizer,
-                    );
-                    (index, copper, searcher.nodes)
-                });
-                (index, handle)
-            })
-            .collect();
-        let mut results = Vec::with_capacity(handles.len());
-        for (index, handle) in handles {
-            match handle.join() {
-                Ok((result_index, copper, nodes)) => results.push(BatchResult {
-                    index: result_index,
+                let mut searcher = workers.take_searcher(grid, layers, max_steps);
+                let thread_env = RouteEnv {
+                    board,
+                    maps,
+                    via_links,
+                    pin_states,
+                    planes_by_net,
+                    history,
+                    max_steps,
+                };
+                let copper =
+                    route_connection(&thread_env, &mut searcher, &connections[index], optimizer);
+                let nodes = searcher.nodes;
+                workers.return_searcher(searcher);
+                BatchResult {
+                    index,
                     copper,
                     nodes,
-                }),
-                Err(_) => results.push(BatchResult {
-                    index,
-                    copper: None,
-                    nodes: 0,
-                }),
-            }
-        }
+                }
+            })
+            .collect();
         results.sort_by_key(|result| result.index);
         results
     })
@@ -779,6 +861,7 @@ fn soft_retry(
         routes,
         args.extra_traces,
         args.extra_vias,
+        args.workers,
     );
     for (index, connection) in args.connections.iter().enumerate() {
         if foreign.contains(&connection.net) && routes[index].is_none() {
@@ -842,10 +925,11 @@ struct OptimizerContext<'a> {
     direct_lengths: &'a [Option<i64>],
     pin_states: &'a HashMap<PinKey, Vec<usize>>,
     planes_by_net: &'a HashMap<usize, Vec<usize>>,
-    via_links: &'a [Vec<(usize, usize)>],
+    via_links: &'a [Vec<ViaLink>],
     pitch: i64,
     extra_traces: &'a [Trace],
     extra_vias: &'a [Via],
+    workers: Option<&'a ParallelWorkers>,
 }
 
 impl OptimizerContext<'_> {
@@ -853,16 +937,22 @@ impl OptimizerContext<'_> {
         &self,
         routes: &mut [Option<RouteCopper>],
         searcher: &mut Searcher,
+        mut initial_maps: Option<MapSet>,
     ) -> OptimizerSummary {
         let via_penalty = self.pitch.saturating_mul(10);
         let mut summary = OptimizerSummary::default();
         for _ in 0..self.options.optimizer_passes.max(1) {
             let before = total_route_cost(routes, via_penalty);
-            let mut maps = build_mapset(self.board, &self.options.map);
-            maps.add_copper(self.board, self.extra_traces, self.extra_vias);
-            for route in routes.iter().flatten() {
-                maps.add_copper(self.board, &route.traces, &route.vias);
-            }
+            let mut maps = if let Some(maps) = initial_maps.take() {
+                maps
+            } else {
+                let mut maps = build_maps(self.board, &self.options.map, self.workers);
+                maps.add_copper(self.board, self.extra_traces, self.extra_vias);
+                for route in routes.iter().flatten() {
+                    maps.add_copper(self.board, &route.traces, &route.vias);
+                }
+                maps
+            };
             let mut pass_improved = 0_usize;
             for index in 0..routes.len() {
                 let Some(current) = routes.get(index).and_then(Option::as_ref).cloned() else {
@@ -890,7 +980,7 @@ impl OptimizerContext<'_> {
                 };
                 let mut best = route_connection(&normal_env, searcher, connection, true);
                 if has_vias {
-                    let no_via: [Vec<(usize, usize)>; 0] = [];
+                    let no_via: [Vec<ViaLink>; 0] = [];
                     let no_via_env = RouteEnv {
                         board: self.board,
                         maps: &maps,
@@ -1194,16 +1284,26 @@ fn pin_cells(
     states
 }
 
-fn build_via_links(board: &Board) -> Vec<Vec<(usize, usize)>> {
+fn build_via_links(board: &Board) -> ViaLinks {
     let layers = board.layers.len();
-    let mut links = vec![Vec::new(); layers];
+    let mut links: Vec<Vec<ViaLink>> = vec![Vec::new(); layers];
     for (first, links_for_layer) in links.iter_mut().enumerate() {
         for second in 0..layers {
             if first == second {
                 continue;
             }
-            if let Some(definition) = board.vias_between(first, second).first() {
-                links_for_layer.push((second, *definition));
+            if let Some(definition) = board.vias_between(first, second).first().copied() {
+                if let Some(link) = links_for_layer
+                    .iter_mut()
+                    .find(|link| link.definition == definition)
+                {
+                    link.other_layers.push(second);
+                } else {
+                    links_for_layer.push(ViaLink {
+                        definition,
+                        other_layers: vec![second],
+                    });
+                }
             }
         }
     }
@@ -1529,8 +1629,9 @@ fn rebuild_maps(
     routes: &[Option<RouteCopper>],
     extra_traces: &[Trace],
     extra_vias: &[Via],
+    workers: Option<&ParallelWorkers>,
 ) -> MapSet {
-    let mut maps = build_mapset(board, options);
+    let mut maps = build_maps(board, options, workers);
     maps.add_copper(board, extra_traces, extra_vias);
     for route in routes.iter().flatten() {
         maps.add_copper(board, &route.traces, &route.vias);
@@ -1729,9 +1830,9 @@ fn cell_at(grid: &crate::grid::Grid, x: i64, y: i64) -> Option<usize> {
 struct Searcher {
     grid: crate::grid::Grid,
     cells: usize,
-    g: Vec<u32>,
+    data: Vec<u64>,
     parent: Vec<usize>,
-    stamp: Vec<u32>,
+    heap: SearchHeap,
     generation: u32,
     nodes: u64,
     max_steps: u64,
@@ -1744,9 +1845,9 @@ impl Searcher {
         Self {
             grid,
             cells: grid.cells(),
-            g: vec![0; size],
-            parent: vec![usize::MAX; size],
-            stamp: vec![0; size],
+            data: vec![0; size],
+            parent: vec![0; size],
+            heap: RadixHeapMap::new(),
             generation: 0,
             nodes: 0,
             max_steps: 0,
@@ -1757,14 +1858,13 @@ impl Searcher {
     fn begin(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
-            self.stamp.fill(0);
+            self.data.fill(0);
             self.generation = 1;
         }
     }
 
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "the search needs the board, maps, pins and via topology"
     )]
     fn find_path(
@@ -1777,11 +1877,47 @@ impl Searcher {
         target_planes: &[usize],
         history: &[u32],
         soft: bool,
-        via_links: &[Vec<(usize, usize)>],
+        via_links: &[Vec<ViaLink>],
     ) -> Option<Vec<usize>> {
         if sources.is_empty() || (targets.is_empty() && target_planes.is_empty()) {
             return None;
         }
+        let mut heap = std::mem::take(&mut self.heap);
+        heap.clear();
+        let result = self.search(
+            map,
+            board,
+            net,
+            sources,
+            targets,
+            target_planes,
+            history,
+            soft,
+            via_links,
+            &mut heap,
+        );
+        self.heap = heap;
+        result
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "the search needs the board, maps, pins and via topology"
+    )]
+    fn search(
+        &mut self,
+        map: &ObstacleMap,
+        board: &Board,
+        net: usize,
+        sources: &[usize],
+        targets: &[usize],
+        target_planes: &[usize],
+        history: &[u32],
+        soft: bool,
+        via_links: &[Vec<ViaLink>],
+        heap: &mut SearchHeap,
+    ) -> Option<Vec<usize>> {
         let plane_targets: Vec<(usize, &Shape)> = target_planes
             .iter()
             .filter_map(|index| {
@@ -1798,18 +1934,19 @@ impl Searcher {
         self.search_steps = 0;
         let own = net_value(net);
         let history_active = !history.is_empty();
-        let mut heap: BinaryHeap<Reverse<(u32, u32, usize)>> = BinaryHeap::new();
+        let generation_bits = u64::from(self.generation) << 32;
         for &source in sources {
             let cell = source % self.cells;
             let (x, y) = self.grid.cell_xy(cell);
             let heuristic = heuristic(x, y, &target_boxes);
-            self.stamp[source] = self.generation;
-            self.g[source] = 0;
+            self.data[source] = generation_bits;
             self.parent[source] = usize::MAX;
-            heap.push(Reverse((heuristic, 0, source)));
+            heap.push(Reverse(u64::from(heuristic) << 32), source);
         }
-        while let Some(Reverse((_, g_cost, state))) = heap.pop() {
-            if self.stamp[state] != self.generation || self.g[state] < g_cost {
+        while let Some((Reverse(key), state)) = heap.pop() {
+            let g_cost = low_u32(key);
+            let data = self.data[state];
+            if data >> 32 != u64::from(self.generation) || low_u32(data) < g_cost {
                 continue;
             }
             self.nodes += 1;
@@ -1826,48 +1963,63 @@ impl Searcher {
             }
             let (cell_x, cell_y) = self.grid.cell_xy(cell);
             let layer_base = layer * self.cells;
+            let width = self.grid.width;
+            let height = self.grid.height;
+            let row_base = cell_y * width;
             let routable_layer = board.layers.get(layer).is_none_or(|entry| entry.signal);
             if routable_layer {
                 for &(step_x, step_y, step_cost) in &DIRECTIONS {
-                    let Some(next_x) = add_step(cell_x, step_x) else {
-                        continue;
+                    let next_x = match step_x {
+                        -1 => {
+                            if cell_x == 0 {
+                                continue;
+                            }
+                            cell_x - 1
+                        }
+                        1 => {
+                            let value = cell_x + 1;
+                            if value >= width {
+                                continue;
+                            }
+                            value
+                        }
+                        _ => cell_x,
                     };
-                    let Some(next_y) = add_step(cell_y, step_y) else {
-                        continue;
+                    let next_y = match step_y {
+                        -1 => {
+                            if cell_y == 0 {
+                                continue;
+                            }
+                            cell_y - 1
+                        }
+                        1 => {
+                            let value = cell_y + 1;
+                            if value >= height {
+                                continue;
+                            }
+                            value
+                        }
+                        _ => cell_y,
                     };
-                    if next_x >= self.grid.width || next_y >= self.grid.height {
-                        continue;
-                    }
-                    let next_cell = next_y * self.grid.width + next_x;
-                    let value = map
-                        .blocked
-                        .get(layer_base + next_cell)
-                        .copied()
-                        .unwrap_or(HARD_BLOCK);
+                    let next_row = next_y * width;
+                    let next_cell = next_row + next_x;
+                    let value = map.blocked[layer_base + next_cell];
                     let foreign = value != 0 && value != own;
                     if foreign && (!soft || value == HARD_BLOCK || value == EDGE_BLOCK) {
                         continue;
                     }
                     if step_x != 0 && step_y != 0 {
-                        let side_x = cell_y * self.grid.width + next_x;
-                        let side_y = next_y * self.grid.width + cell_x;
-                        let value_x = map
-                            .blocked
-                            .get(layer_base + side_x)
-                            .copied()
-                            .unwrap_or(HARD_BLOCK);
-                        let value_y = map
-                            .blocked
-                            .get(layer_base + side_y)
-                            .copied()
-                            .unwrap_or(HARD_BLOCK);
+                        let side_x = row_base + next_x;
+                        let side_y = next_row + cell_x;
+                        let value_x = map.blocked[layer_base + side_x];
+                        let value_y = map.blocked[layer_base + side_y];
                         if !passable(value_x, own, soft) || !passable(value_y, own, soft) {
                             continue;
                         }
                     }
                     let extra = if foreign { FOREIGN_PENALTY } else { 0 };
                     let history_cost = if history_active {
-                        history.get(next_cell).copied().unwrap_or(0)
+                        history[next_cell]
                     } else {
                         0
                     };
@@ -1875,32 +2027,30 @@ impl Searcher {
                         .saturating_add(step_cost)
                         .saturating_add(extra)
                         .saturating_add(history_cost);
-                    let next_state = layer * self.cells + next_cell;
+                    let next_state = layer_base + next_cell;
                     let heuristic = heuristic(next_x, next_y, &target_boxes);
-                    self.relax(&mut heap, next_state, next_g, heuristic, state);
+                    self.relax(heap, next_state, next_g, heuristic, state);
                 }
             }
             let layer_vias = via_links.get(layer).map_or(&[][..], Vec::as_slice);
-            for &(other_layer, definition) in layer_vias {
-                let Some(definition) = board.vias.get(definition) else {
-                    continue;
-                };
-                if !definition
-                    .shapes
-                    .iter()
-                    .all(|(via_layer, _)| map.via_passable(*via_layer, cell, net))
-                {
-                    continue;
+            if !layer_vias.is_empty() {
+                let history_cost = if history_active { history[cell] } else { 0 };
+                let via_g = g_cost.saturating_add(VIA_COST).saturating_add(history_cost);
+                let via_heuristic = heuristic(cell_x, cell_y, &target_boxes);
+                for link in layer_vias {
+                    let Some(definition) = board.vias.get(link.definition) else {
+                        continue;
+                    };
+                    if !definition.shapes.iter().all(|(via_layer, _)| {
+                        via_passable_at(map, self.cells, *via_layer, cell, own)
+                    }) {
+                        continue;
+                    }
+                    for &other_layer in &link.other_layers {
+                        let next_state = other_layer * self.cells + cell;
+                        self.relax(heap, next_state, via_g, via_heuristic, state);
+                    }
                 }
-                let history_cost = if history_active {
-                    history.get(cell).copied().unwrap_or(0)
-                } else {
-                    0
-                };
-                let next_g = g_cost.saturating_add(VIA_COST).saturating_add(history_cost);
-                let next_state = other_layer * self.cells + cell;
-                let heuristic = heuristic(cell_x, cell_y, &target_boxes);
-                self.relax(&mut heap, next_state, next_g, heuristic, state);
             }
         }
         None
@@ -1908,18 +2058,19 @@ impl Searcher {
 
     fn relax(
         &mut self,
-        heap: &mut BinaryHeap<Reverse<(u32, u32, usize)>>,
+        heap: &mut SearchHeap,
         state: usize,
         cost: u32,
         heuristic: u32,
         parent: usize,
     ) {
-        let known = self.stamp[state] == self.generation;
-        if !known || cost < self.g[state] {
-            self.stamp[state] = self.generation;
-            self.g[state] = cost;
+        let data = self.data[state];
+        let known = data >> 32 == u64::from(self.generation);
+        if !known || cost < low_u32(data) {
+            self.data[state] = (u64::from(self.generation) << 32) | u64::from(cost);
             self.parent[state] = parent;
-            heap.push(Reverse((cost.saturating_add(heuristic), cost, state)));
+            let key = (u64::from(cost.saturating_add(heuristic)) << 32) | u64::from(cost);
+            heap.push(Reverse(key), state);
         }
     }
 
@@ -1937,6 +2088,12 @@ impl Searcher {
 
 fn passable(value: u32, own: u32, soft: bool) -> bool {
     value == 0 || value == own || (soft && value != HARD_BLOCK && value != EDGE_BLOCK)
+}
+
+fn via_passable_at(map: &ObstacleMap, cells: usize, layer: usize, cell: usize, own: u32) -> bool {
+    let index = layer.saturating_mul(cells).saturating_add(cell);
+    let value = map.via_blocked.get(index).copied().unwrap_or(HARD_BLOCK);
+    value == 0 || value == own
 }
 
 fn target_boxes(
@@ -2001,27 +2158,36 @@ fn plane_target_hit(
 }
 
 fn heuristic(cell_x: usize, cell_y: usize, boxes: &[(usize, usize, usize, usize)]) -> u32 {
-    let mut best = u32::MAX;
-    for &(min_x, min_y, max_x, max_y) in boxes {
-        let dx = if cell_x < min_x {
-            min_x - cell_x
-        } else {
-            cell_x.saturating_sub(max_x)
-        };
-        let dy = if cell_y < min_y {
-            min_y - cell_y
-        } else {
-            cell_y.saturating_sub(max_y)
-        };
-        let value = u32::try_from(dx.max(dy) * 10 + dx.min(dy) * 4).unwrap_or(u32::MAX);
-        best = best.min(value);
+    let Some(&first) = boxes.first() else {
+        return 0;
+    };
+    let mut best = box_heuristic(cell_x, cell_y, first);
+    for &(min_x, min_y, max_x, max_y) in boxes.iter().skip(1) {
+        best = best.min(box_heuristic(cell_x, cell_y, (min_x, min_y, max_x, max_y)));
     }
-    if boxes.is_empty() { 0 } else { best }
+    best
 }
 
-fn add_step(value: usize, step: i64) -> Option<usize> {
-    let value = i64::try_from(value).ok()?;
-    usize::try_from(value.checked_add(step)?).ok()
+fn box_heuristic(
+    cell_x: usize,
+    cell_y: usize,
+    (min_x, min_y, max_x, max_y): (usize, usize, usize, usize),
+) -> u32 {
+    let dx = if cell_x < min_x {
+        min_x - cell_x
+    } else {
+        cell_x.saturating_sub(max_x)
+    };
+    let dy = if cell_y < min_y {
+        min_y - cell_y
+    } else {
+        cell_y.saturating_sub(max_y)
+    };
+    u32::try_from(dx.max(dy) * 10 + dx.min(dy) * 4).unwrap_or(u32::MAX)
+}
+
+fn low_u32(value: u64) -> u32 {
+    u32::try_from(value & 0xffff_ffff).unwrap_or(0)
 }
 
 #[expect(

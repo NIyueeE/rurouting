@@ -72,6 +72,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the first negotiation round; `Shape::violates` rejects disjoint
   bounding boxes first, target lookups use binary search, and the initial grid
   is planned without rasterizing obstacles when fanout is disabled.
+- A* now uses a reusable monotone `radix-heap` queue with packed 64-bit
+  `(f, g)` keys, packed generation/g state, fast boundary checks, compact
+  single-target heuristics and via links grouped by definition; equal-key pop
+  order is deterministic insertion order.
+- Path obstacle rasterization scans a row-wise corridor around each segment
+  instead of the full bounding box, per-class maps are built in parallel with
+  `rayon`, worker search buffers are reused, and the optimizer first pass plus
+  fanout reuse routing obstacle maps. On the benchmark suite this cuts dense
+  board time by roughly 28-79% while preserving routed/DRC counts; runtime
+  dependencies are now `radix-heap`, `rayon` and `serde_json`.
 - MCP HTTP is stateless JSON-only (no SSE streams or sessions; `GET`/`DELETE`
   on the endpoint return 405) and uses `/mcp` as the primary endpoint. The
   server advertises only the `tools` capability, so unsupported

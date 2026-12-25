@@ -24,17 +24,21 @@ something the next session needs to know.
   reader, `KiCad` JSON board reader, supplemental `.rules`/`.kicad_dru`/
   `.kicad_pro`/`.kicad_pcb` readers, integer geometry, board/net-class/via/
   keepout model, per-net clearance matrix (typed item classes and class pairs).
-- Routing: per-class clearance-aware maps, plane connectivity via a per-net
-  union-find, plane target routing, plane-as-obstacle mode, deterministic A*
-  grid router with via transitions, `fromto`/MST connection planning,
-  rip-up/reroute with soft searches, negotiated-congestion rounds (per-cell
-  corridor history cost, failed-first reordering, best-round retention and a
-  two-round stagnation guard), priority net classes, deterministic per-search
-  step limit, post-route optimizer (per-pass map rebuild, reroute/no-via
+- Routing: per-class clearance-aware maps with corridor rasterization and
+  parallel per-class building on a `rayon` pool, plane connectivity via a
+  per-net union-find, plane target routing, plane-as-obstacle mode,
+  deterministic A* grid router using a reusable monotone `radix-heap` with
+  packed 64-bit `(f, g)` keys, packed generation/g state and grouped via links,
+  `fromto`/MST connection planning, rip-up/reroute with soft searches,
+  negotiated-congestion rounds (per-cell corridor history cost, failed-first
+  reordering, best-round retention and a two-round stagnation guard), priority
+  net classes, deterministic per-search step limit, post-route optimizer
+  (reusing the winning round's maps on its first pass, per-pass reroutes/no-via
   candidates, weighted cost and improvement threshold), optional fanout vias
   for high-pin-count components, optional teardrop stubs, and deterministic
-  speculative multithreading (distinct-net batches, immutable map snapshots,
-  ordered merge and conflict validation).
+  speculative multithreading with a reusable `rayon` worker pool and Searcher
+  buffers (distinct-net batches, immutable map snapshots, ordered merge and
+  conflict validation).
 - Output/checks: DRC JSON report, Specctra SES writer, shared engine
   configuration layer.
 - MCP server: stdio newline-delimited JSON-RPC 2.0 and stateless, JSON-only
@@ -51,27 +55,29 @@ something the next session needs to know.
   points to `rurouting mcp`.
 - `just check` is green: fmt, docs alignment, clippy with all/pedantic denied,
   cargo audit, cargo deny and tests. Unit tests cover parsing, geometry, DSN,
-  clearance matrix, planes, grid, router, negotiation/stagnation, priority
-  classes, step limits, optimizer, fanout, teardrops, DRC, SES, MCP
+  clearance matrix, planes, grid, corridor-rasterization equivalence,
+  parallel-map equivalence, router, negotiation/stagnation, priority classes,
+  step limits, optimizer, fanout, teardrops, DRC, SES, MCP
   JSON-RPC/schema/HTTP/stdio handlers, `KiCad` files and rules; CLI tests cover
-  routing, DRC, negotiated flags, MCP stdio and HTTP bearer auth, KiCad JSON
-  and combined supplemental inputs.
+  routing, DRC, negotiated flags, MCP stdio/HTTP and combined supplemental
+  inputs.
 - Real-fixture validation: `Issue026-J2_reference.dsn` (2 layers, 24 nets,
-  65 pads, 33 connections) routes 33/33 with 0 DRC violations in about 300 ms
-  with the release build and one worker thread (about 725,000 A* nodes,
-  942 x 511 grid at 50 um pitch); eight workers are comparable on this small
-  board. In a 167-fixture DSN baseline run with 15 s timeout per fixture
-  (single-thread), 55 fixtures exited 0 and 18 left connections unrouted.
-  Re-running all 55 passing fixtures with the new build gave identical exit
-  status, routed count and DRC count (three spot-checked fixtures produced
-  byte-identical SES); the other 11 unrouted fixtures kept their routed count.
-  Among the 18, two rounds fully route all four `DAC2020_bm07` fixtures
-  (29/30 -> 30/30), `SMDBreakouts-smd-breakout-quad` (58/64 -> 64/64) and
-  `Issue035-ReadPlaceScope` (218/225 -> 225/225, DRC still reports 28
-  pre-existing violations), and improve `Issue508-SMD-routing-issue-demo`
-  (3/6 -> 4/6). Boards that do not improve pay the extra round: for example
-  `DAC2020_bm06` went from about 4.8 s to 9.1 s and `Issue558-dev-board` from
-  4.1 s to 9.4 s (single-thread); SMDBreakouts improved from 10.2 s to 9.9 s.
+  65 pads, 33 connections) routes 33/33 with 0 DRC violations. In the release
+  build on this 20-logical-CPU container, optimized wall time is about 0.18 s
+  single-thread and 0.20 s with the default pool (baseline 0.29 s / 0.34 s);
+  dense benchmarks improve as follows: `DAC2020_bm09` 6.03 s -> 2.43 s
+  single and 6.38 s -> 1.80 s default; `Issue027-zMRETestFixture` 9.00 s ->
+  3.65 s single and 10.10 s -> 2.15 s default; `PCBench-SMDBreakouts` 9.85 s
+  -> 7.08 s single and 7.46 s -> 5.13 s default. Repeated fixed-thread runs
+  produce identical SES output. In the 167-fixture baseline run (15 s timeout
+  per fixture, single-thread), 55 fixtures exited 0 and 18 left connections
+  unrouted. On the optimized build all 55 kept identical exit status, routed
+  count and DRC count, and the 18 fixture results matched the prior
+  negotiated-congestion outcomes: two rounds fully route all four
+  `DAC2020_bm07` variants (29/30 -> 30/30), `SMDBreakouts` (58/64 -> 64/64)
+  and `Issue035-ReadPlaceScope` (218/225 -> 225/225, DRC still reports 28
+  pre-existing violations), improve `Issue508-SMD-routing-issue-demo` (3/6 ->
+  4/6), and leave the other 11 unchanged.
 - `reference/freerouting/` is a local, git-ignored checkout used for
   validation. No Freerouting source code or fixtures are committed. A local
   `reference/` survey covered Freerouting upstream PRs (#1325, #1328, #1335,
@@ -184,9 +190,29 @@ something the next session needs to know.
   specifications and the official Rust SDK `rmcp` README (plus TypeScript SDK
   conventions) informed the stateless JSON-only transport, JSON Schema
   2020-12, structured results, Origin validation and optional bearer auth.
-  Adopting `rmcp` was rejected to keep the synchronous single-dependency
-  design; SDK-heavy features (tasks, elicitation, sampling, resources,
-  prompts) are not needed for this CLI.
+  Adopting `rmcp` was rejected to keep the synchronous lightweight design;
+  SDK-heavy features (tasks, elicitation, sampling, resources, prompts) are
+  not needed for this CLI.
+- Performance: added only two runtime crates, `radix-heap` for the monotone
+  A* open set and `rayon` for the work-stealing worker pool and parallel
+  per-class map builds (`serde_json` remains). The A* key packs `(f, g)` into
+  a 64-bit word (pop order is deterministic insertion order for equal keys);
+  state stores generation+g in one `u64` plus parent, and buffers are reused
+  per worker. Via links are grouped by via definition, per-search target
+  heuristics have a single-box fast path, and neighbor coordinates use direct
+  bounds checks instead of i64 conversions. `smallvec`/`arrayvec`,
+  `rustc-hash`/`foldhash`/`ahash`, indexed priority queues and
+  `mimalloc`/jemalloc were evaluated but not added because per-search small
+  allocations and hash lookups are not hot after buffer/map reuse and C
+  allocators complicate static musl/cross-platform builds. Obstacle rasterizer
+  scans row-wise corridors for path segments (with an equivalence unit test
+  against the old bbox scan), the optimizer reuses the winning round's maps
+  on its first pass, fanout reuses initial maps on round 0, and `build_mapset`
+  parallelizes independent per-class maps only when workers/classes > 1.
+  These changes preserve fixture routed/DRC counts while cutting wall time by
+  roughly 28-79% on the dense benchmark set; output differs from pre-optimization
+  SES in some boards because equal-key pop ordering now uses insertion order
+  instead of state index, but remains deterministic for a fixed thread count.
 - Freerouting is a GPLv3 reference for requirements and algorithms; this
   implementation is independent and does not vendor its code or fixtures.
 
@@ -211,6 +237,11 @@ something the next session needs to know.
   proxy and set `RURUTING_MCP_TOKEN` for remote access. Only protocol
   2025-06-18 is implemented; `resources`/`prompts`, tasks, elicitation and the
   2026-07-28 server/discover era are not.
+- Further routing performance work could use a cell-major search array layout
+  for many-layer boards, reduce Searcher parent storage to u32 (guarded for
+  state counts), avoid optimizer map rebuilds across passes, or parallelize
+  optimizer/soft-retry trials; the current bottlenecks are single-thread soft
+  retries on dense boards and serial optimizer passes.
 
 ## Validation commands
 

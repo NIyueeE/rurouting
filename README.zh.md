@@ -23,7 +23,8 @@
   包括网类、过孔、禁布区和已有铜。
 - 补充输入:Specctra `.rules`、`KiCad` `.kicad_dru`/`.kicad_pro`/
   `.kicad_pcb`,以及作为主输入的 `KiCad` JSON 板。
-- 确定性网格迷宫布线:按网类构建障碍图,A* 搜索,通过过孔换层,`fromto`
+- 确定性网格迷宫布线:按网类构建障碍图,单调 radix-heap A* 搜索、走廊式障碍
+  栅格化、障碍图复用与 rayon 并行工作线程,通过过孔换层,`fromto`
   与 MST 连接规划,拆线重布,以及路径拉直。
 - 设计规则检查(JSON 报告)与 Specctra SES 写出。
 - 最新 stable 工具链:`rust-toolchain.toml` 声明 `channel = "stable"`,
@@ -111,11 +112,12 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 ## 实现状态
 
 已实现:DSN structure/placement/library/network/wiring 解析、网类与间距矩阵
-(按项类型与类对)、焊盘与过孔几何、已有走线与平面连通、网格 A* 布线、过孔换层、
-`fromto` 与 MST 连接规划、拆线重布、协商拥塞历史轮、优先网类、确定性搜索
-步数上限、布线后优化器、确定性推测式多线程、DRC 与 SES 输出、Specctra
-`.rules` 与 `KiCad` `.kicad_dru`/`.kicad_pro`/`.kicad_pcb`/JSON 输入、可选的
-fanout 与 teardrop 阶段。
+(按项类型与类对)、焊盘与过孔几何、已有走线与平面连通、带单调 radix-heap、
+走廊式障碍栅格化、障碍图复用和 rayon 并行建图/搜索工作线程的网格 A* 布线、
+过孔换层、`fromto` 与 MST 连接规划、拆线重布、协商拥塞历史轮、优先网类、
+确定性搜索步数上限、布线后优化器、确定性推测式多线程、DRC 与 SES 输出、
+Specctra `.rules` 与 `KiCad` `.kicad_dru`/`.kicad_pro`/`.kicad_pcb`/JSON
+输入、可选的 fanout 与 teardrop 阶段。
 
 已实现:MCP 2025-06-18 服务(stdio 与无状态 Streamable HTTP、经过校验的
 JSON-RPC、带 JSON Schema 契约和结构化结果的 `route`/`drc`/`inspect` 工具、

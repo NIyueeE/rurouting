@@ -71,15 +71,23 @@ for free space, `1 + net` for copper of a known net, and a hard marker for
 blocked space. A board-edge clearance cell can be overridden by a pad, so pins
 placed near the outline remain reachable; a real copper conflict cannot be
 overridden. Obstacle inflation is `clearance + trace_width / 2` and adds one
-grid pitch to account for the segment between two cell centers.
+grid pitch to account for the segment between two cell centers. Path shapes
+are rasterized by scanning a row-wise corridor around each segment instead of
+its full bounding box, and per-class maps are built in parallel on the worker
+pool when multiple classes and workers are available.
 
 The A* search uses eight grid directions (45-degree routing), a via transition
-for every pair of layers covered by a via definition, an octile heuristic and
-a via cost. Each search counts popped states and stops at
+for every layer reachable through a via definition, an octile heuristic and a
+via cost. Its open set is a reusable monotone radix heap with packed 64-bit
+`(f, g)` keys; the consistent octile heuristic and non-negative edge/history
+costs keep keys monotone. Search state packs generation and g into one `u64`
+per state plus a parent array, and those buffers are reused between
+connections. Via links are grouped by via definition so passability is checked
+once per definition at each cell, and equal-key heap entries pop in insertion
+order. Each search counts popped states and stops at
 `--router.autorouter.max_steps` (default 10,000,000; `0` disables the limit).
-Search buffers (`g`, parent and generation stamps) are reused between
-connections. The router is deterministic: nets and pins are sorted and heap
-ties break on the state index.
+The router is deterministic: nets and pins are sorted and parallel batches
+merge in connection-index order.
 
 A failed connection falls back to a soft search that may cross foreign nets at
 a high cost. The crossed nets are ripped up, the maps are rebuilt, and the
@@ -107,13 +115,17 @@ current route has vias. A weighted cost (Manhattan route length plus ten grid
 pitches per via) decides whether to accept the candidate. The optimizer stops
 when a pass improves the total cost by less than
 `--router.optimizer.improvement_threshold` percent or after
-`--router.optimizer.max_passes`.
+`--router.optimizer.max_passes`. The optimizer reuses the winning round's
+final obstacle maps for its first pass and rebuilds maps only when a later pass
+needs clean copper.
 
-With `--router.max_threads` above one, the router builds batches of pending
-connections with distinct nets and evaluates the speculative routes against an
-immutable map snapshot in parallel. Results merge in connection-index order;
-a candidate that conflicts with copper accepted earlier in the batch is
-deferred. For a fixed thread count and input the output is deterministic.
+With `--router.max_threads` above one (or `0`, the default, for all available
+cores), a `rayon` worker pool sized to the worker count evaluates batches of
+pending connections with distinct nets against an immutable map snapshot.
+Results merge in connection-index order; a candidate that conflicts with copper
+accepted earlier in the batch is deferred. Worker search buffers are reused
+across batches and rounds, and the same pool builds per-class obstacle maps in
+parallel. For a fixed thread count and input the output is deterministic.
 
 With `--router.fanout.enabled`, SMD pads of components with at least
 `--router.fanout.min_pins` unique pins receive a short stub to a via on the
@@ -210,19 +222,35 @@ results.
 
 ## Performance
 
-The implementation uses integer geometry, precomputed per-class obstacle
-maps, reused A* buffers, a sweep-line DRC and the release profile from the
-template (thin LTO, one codegen unit, abort on panic, stripped symbols). Each
-negotiation round builds fresh obstacle maps; when fanout is disabled the
-initial grid alone is planned without rasterizing obstacles, avoiding a
-duplicate map build, and the initial round skips history-cost lookups.
+The implementation uses integer geometry, precomputed per-class obstacle maps,
+reused A* buffers, a sweep-line DRC and the release profile from the template
+(thin LTO, one codegen unit, abort on panic, stripped symbols). Obstacle maps
+are rasterized with row-wise segment corridors, reused by the optimizer and
+fanout stage, and built per class on the `rayon` worker pool. A* uses a
+reusable monotone `radix-heap` queue with packed 64-bit keys, packed search
+state and grouped via links. The initial round skips history-cost lookups.
+The only added runtime dependencies are `radix-heap` and `rayon`; `serde_json`
+remains for JSON parsing. `smallvec`/`arrayvec`, `rustc-hash`/`foldhash`/
+`ahash`, indexed priority-queue crates and `mimalloc`/jemalloc were evaluated
+but not added: after buffer and map reuse, per-search small allocations and
+hash lookups are not hot, and C allocators complicate static musl and
+cross-platform builds.
 
-On the reference fixture `Issue026-J2_reference.dsn` (2 layers, 24 nets,
-65 pads, 33 connections) the release build routes 33/33 connections, reports
-0 DRC violations and takes about 300 ms in this container with one worker
-thread (about 725,000 A* nodes, 942 x 511 grid at a 50 um pitch). On this
-small board eight workers are comparable; the parallel batches are aimed at
-larger boards. This is a single measurement, not a benchmark suite;
+Representative release-build wall-clock results on this 20-logical-CPU
+container (default uses available parallelism; single-thread uses
+`--router.max_threads=1`):
+
+| Fixture | Baseline 1 thread | Optimized 1 thread | Baseline default | Optimized default |
+|---------|-------------------|--------------------|------------------|-------------------|
+| `Issue026-J2_reference.dsn` | 0.29 s | 0.18 s | 0.34 s | 0.20 s |
+| `Issue508-DAC2020_bm09.dsn` | 6.03 s | 2.43 s | 6.38 s | 1.80 s |
+| `Issue027-zMRETestFixture.dsn` | 9.00 s | 3.65 s | 10.10 s | 2.15 s |
+| `PCBench-SMDBreakouts-smd-breakout-quad.dsn` | 9.85 s | 7.08 s | 7.46 s | 5.13 s |
+
+`Issue026-J2_reference.dsn` (2 layers, 24 nets, 65 pads, 33 connections)
+routes 33/33 connections with 0 DRC violations in about 180 ms with one worker
+and about 200 ms with the default pool (about 727,000 A* nodes, 942 x 511 grid
+at a 50 um pitch). These are spot measurements, not a formal benchmark suite;
 `just check` keeps the correctness gates green.
 
 In a local single-threaded corpus run over 167 DSN fixtures (15 s timeout),
@@ -234,7 +262,10 @@ and `Issue035-ReadPlaceScope` (218/225 -> 225/225; its DRC report still has
 the same 28 pre-existing violations), and improve
 `Issue508-SMD-routing-issue-demo` (3/6 -> 4/6). Boards that cannot improve pay
 for the extra round: `DAC2020_bm06` goes from about 4.8 s to 9.1 s and
-`Issue558-dev-board` from 4.1 s to 9.4 s in the same container.
+`Issue558-dev-board` from 4.1 s to 9.4 s in the same container. The optimized
+build was rechecked against those 55 and 18 fixtures with identical exit
+status, routed count and DRC count; repeated runs with fixed thread count
+produce identical SES output.
 
 ## Prior art
 

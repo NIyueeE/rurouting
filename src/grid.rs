@@ -5,7 +5,10 @@
 //! store `0` for free space, `1 + net` for copper of a known net and
 //! `HARD_BLOCK` for board edges, keepouts and unconnected copper.
 
-use crate::geom::{BBox, Point, Shape, polygon_edges};
+use rayon::ThreadPool;
+use rayon::prelude::*;
+
+use crate::geom::{BBox, Point, Shape, point_segment_within, polygon_edges};
 use crate::model::{Board, ClearanceItem, Trace, Via};
 
 /// Marker for a cell that no net may enter.
@@ -405,13 +408,22 @@ pub fn build_grid(board: &Board, options: &MapOptions) -> Grid {
 /// Builds the obstacle maps for a board.
 #[must_use]
 pub fn build_mapset(board: &Board, options: &MapOptions) -> MapSet {
+    build_mapset_inner(board, options, None)
+}
+
+/// Builds the obstacle maps for a board, rasterizing classes on a rayon pool.
+#[must_use]
+pub fn build_mapset_parallel(board: &Board, options: &MapOptions, pool: &ThreadPool) -> MapSet {
+    build_mapset_inner(board, options, Some(pool))
+}
+
+fn build_mapset_inner(board: &Board, options: &MapOptions, pool: Option<&ThreadPool>) -> MapSet {
     let grid = GridBuilder::build(board, options);
     let layers = board.layers.len().max(1);
     let classes = board.classes.len().max(1);
     let inside = inside_mask(&grid, &board.outlines);
     let via_radius = board.vias.iter().map(|via| via.radius).max().unwrap_or(0);
-    let mut maps = Vec::with_capacity(classes);
-    for class in 0..classes {
+    let build = |class: usize| {
         let mut map = ObstacleMap::new(grid, layers);
         initialize_outline(&mut map, &inside);
         add_outline_clearance(&mut map, board, class, options, via_radius);
@@ -421,8 +433,13 @@ pub fn build_mapset(board: &Board, options: &MapOptions) -> MapSet {
         if options.plane_as_obstacle {
             add_planes(&mut map, board, class, via_radius);
         }
-        maps.push(map);
-    }
+        map
+    };
+    let maps = if let Some(pool) = pool.filter(|_| classes > 1) {
+        pool.install(|| (0..classes).into_par_iter().map(build).collect())
+    } else {
+        (0..classes).map(build).collect()
+    };
     MapSet {
         grid,
         maps,
@@ -656,23 +673,14 @@ fn mark_buffer(
     value: u32,
     force: bool,
 ) {
-    let Some((x0, x1, y0, y1)) = grid.bbox_cells(shape.bbox().expanded(inflate)) else {
-        return;
-    };
-    let cells = grid.cells();
-    let base = layer.saturating_mul(cells);
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            let cell = y * grid.width + x;
-            let center = grid.center(cell);
-            if shape.contains_inflated(center, inflate) {
-                let index = base.saturating_add(cell);
-                if let Some(slot) = buffer.get_mut(index) {
-                    *slot = next_value(*slot, value, force);
-                }
-            }
+    let base = layer.saturating_mul(grid.cells());
+    let mut visit = |cell: usize| {
+        let index = base.saturating_add(cell);
+        if let Some(slot) = buffer.get_mut(index) {
+            *slot = next_value(*slot, value, force);
         }
-    }
+    };
+    visit_shape_cells(grid, shape, inflate, &mut visit);
 }
 
 fn mark_buffer_preserve(
@@ -683,25 +691,161 @@ fn mark_buffer_preserve(
     inflate: i64,
     value: u32,
 ) {
-    let Some((x0, x1, y0, y1)) = grid.bbox_cells(shape.bbox().expanded(inflate)) else {
+    let base = layer.saturating_mul(grid.cells());
+    let mut visit = |cell: usize| {
+        let index = base.saturating_add(cell);
+        if let Some(slot) = buffer.get_mut(index)
+            && (*slot == 0 || *slot == value)
+        {
+            *slot = value;
+        }
+    };
+    visit_shape_cells(grid, shape, inflate, &mut visit);
+}
+
+fn visit_shape_cells<F: FnMut(usize)>(grid: &Grid, shape: &Shape, inflate: i64, visit: &mut F) {
+    if let Shape::Path { points, radius } = shape {
+        let reach = radius.saturating_add(inflate);
+        if reach < 0 {
+            return;
+        }
+        for pair in points.windows(2) {
+            let (Some(&start), Some(&end)) = (pair.first(), pair.get(1)) else {
+                continue;
+            };
+            visit_segment_cells(grid, start, end, reach, visit);
+        }
+    } else {
+        let Some((x0, x1, y0, y1)) = grid.bbox_cells(shape.bbox().expanded(inflate)) else {
+            return;
+        };
+        visit_bbox_cells(grid, x0, x1, y0, y1, |cell, center| {
+            if shape.contains_inflated(center, inflate) {
+                visit(cell);
+            }
+        });
+    }
+}
+
+fn visit_bbox_cells<F: FnMut(usize, Point)>(
+    grid: &Grid,
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+    mut visit: F,
+) {
+    let pitch = grid.pitch;
+    let half = pitch / 2;
+    let mut center_y = grid
+        .origin
+        .y
+        .saturating_add(i64::try_from(y0).unwrap_or(0).saturating_mul(pitch))
+        .saturating_add(half);
+    let start_x = grid
+        .origin
+        .x
+        .saturating_add(i64::try_from(x0).unwrap_or(0).saturating_mul(pitch))
+        .saturating_add(half);
+    for y in y0..=y1 {
+        let row_base = y.saturating_mul(grid.width);
+        let mut center_x = start_x;
+        for x in x0..=x1 {
+            visit(row_base + x, Point::new(center_x, center_y));
+            center_x = center_x.saturating_add(pitch);
+        }
+        center_y = center_y.saturating_add(pitch);
+    }
+}
+
+fn visit_segment_cells<F: FnMut(usize)>(
+    grid: &Grid,
+    start: Point,
+    end: Point,
+    reach: i64,
+    visit: &mut F,
+) {
+    if reach < 0 {
+        return;
+    }
+    let Some((_, _, y0, y1)) = grid.bbox_cells(BBox::new(start, end).expanded(reach)) else {
         return;
     };
-    let cells = grid.cells();
-    let base = layer.saturating_mul(cells);
+    let mut sx = i128::from(start.x);
+    let mut sy = i128::from(start.y);
+    let mut ex = i128::from(end.x);
+    let mut ey = i128::from(end.y);
+    if sy > ey {
+        std::mem::swap(&mut sx, &mut ex);
+        std::mem::swap(&mut sy, &mut ey);
+    }
+    let pitch = grid.pitch;
+    let pitch_i = i128::from(pitch);
+    let half = i128::from(pitch / 2);
+    let origin_x = i128::from(grid.origin.x);
+    let reach_i = i128::from(reach);
+    let width_i = i128::try_from(grid.width).unwrap_or(i128::MAX);
+    let mut center_y = grid
+        .origin
+        .y
+        .saturating_add(i64::try_from(y0).unwrap_or(0).saturating_mul(pitch))
+        .saturating_add(pitch / 2);
     for y in y0..=y1 {
-        for x in x0..=x1 {
-            let cell = y * grid.width + x;
-            let center = grid.center(cell);
-            if shape.contains_inflated(center, inflate) {
-                let index = base.saturating_add(cell);
-                if let Some(slot) = buffer.get_mut(index)
-                    && (*slot == 0 || *slot == value)
-                {
-                    *slot = value;
+        let cy = i128::from(center_y);
+        let (min_x, max_x) = if sy == ey {
+            if (cy - sy).abs() > reach_i {
+                center_y = center_y.saturating_add(pitch);
+                continue;
+            }
+            (sx.min(ex), sx.max(ex))
+        } else {
+            if cy + reach_i < sy || cy - reach_i > ey {
+                center_y = center_y.saturating_add(pitch);
+                continue;
+            }
+            let low = (cy - reach_i).max(sy);
+            let high = (cy + reach_i).min(ey);
+            let dy = ey - sy;
+            let dx = ex - sx;
+            let low_num = sx * dy + dx * (low - sy);
+            let high_num = sx * dy + dx * (high - sy);
+            let low_floor = low_num.div_euclid(dy);
+            let high_floor = high_num.div_euclid(dy);
+            let low_ceil = -((-low_num).div_euclid(dy));
+            let high_ceil = -((-high_num).div_euclid(dy));
+            (low_floor.min(high_floor), low_ceil.max(high_ceil))
+        };
+        let lower_world = min_x - reach_i - origin_x - half - pitch_i;
+        let upper_world = max_x + reach_i - origin_x - half + pitch_i;
+        let left_i = lower_world.div_euclid(pitch_i);
+        let right_i = upper_world.div_euclid(pitch_i);
+        if right_i >= 0 && left_i < width_i {
+            let left = clamp_cell_i128(left_i, grid.width);
+            let right = clamp_cell_i128(right_i, grid.width);
+            let row_base = y.saturating_mul(grid.width);
+            let mut center_x = grid
+                .origin
+                .x
+                .saturating_add(i64::try_from(left).unwrap_or(0).saturating_mul(pitch))
+                .saturating_add(pitch / 2);
+            for x in left..=right {
+                if point_segment_within(Point::new(center_x, center_y), start, end, reach) {
+                    visit(row_base + x);
                 }
+                center_x = center_x.saturating_add(pitch);
             }
         }
+        center_y = center_y.saturating_add(pitch);
     }
+}
+
+fn clamp_cell_i128(value: i128, width: usize) -> usize {
+    let width_i = i128::try_from(width).unwrap_or(i128::MAX);
+    if width_i <= 0 {
+        return 0;
+    }
+    let clamped = value.max(0).min(width_i - 1);
+    usize::try_from(clamped).unwrap_or(0)
 }
 
 fn next_value(current: u32, value: u32, force: bool) -> u32 {
@@ -796,6 +940,103 @@ mod tests {
             components: Vec::new(),
             default_width: 100,
             default_clearance: 100,
+        }
+    }
+
+    #[test]
+    fn parallel_map_build_matches_sequential() -> Result<(), String> {
+        let mut board = empty_board();
+        for index in 0..2 {
+            board.classes.push(crate::model::NetClass {
+                name: format!("C{index}"),
+                width: 100,
+                clearance: 100,
+                nets: Vec::new(),
+                explicit_clearance: false,
+            });
+        }
+        let options = MapOptions {
+            pitch: Some(200),
+            copper_to_edge: 0,
+            plane_as_obstacle: false,
+        };
+        let sequential = build_mapset(&board, &options);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .map_err(|error| error.to_string())?;
+        let parallel = super::build_mapset_parallel(&board, &options, &pool);
+        assert_eq!(sequential.grid, parallel.grid);
+        assert_eq!(sequential.via_radius, parallel.via_radius);
+        assert_eq!(sequential.maps.len(), parallel.maps.len());
+        for (left, right) in sequential.maps.iter().zip(&parallel.maps) {
+            assert_eq!(left.blocked, right.blocked);
+            assert_eq!(left.via_blocked, right.via_blocked);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn corridor_marking_matches_bbox_marking() {
+        let grid = super::Grid {
+            origin: Point::new(-200, -150),
+            pitch: 50,
+            width: 80,
+            height: 60,
+        };
+        let shapes = [
+            Shape::Path {
+                points: vec![Point::new(0, 0), Point::new(3_000, 0)],
+                radius: 80,
+            },
+            Shape::Path {
+                points: vec![Point::new(0, 0), Point::new(0, 2_500)],
+                radius: 60,
+            },
+            Shape::Path {
+                points: vec![Point::new(0, 0), Point::new(3_200, 2_100)],
+                radius: 70,
+            },
+            Shape::Path {
+                points: vec![Point::new(0, 2_500), Point::new(3_000, 100)],
+                radius: 90,
+            },
+            Shape::Path {
+                points: vec![
+                    Point::new(100, 100),
+                    Point::new(1_500, 100),
+                    Point::new(2_100, 2_000),
+                    Point::new(3_500, 2_000),
+                ],
+                radius: 50,
+            },
+        ];
+        let cells = grid.cells();
+        for shape in shapes {
+            for inflate in [0_i64, 40, 120] {
+                for force in [false, true] {
+                    let mut expected = vec![0_u32; cells];
+                    let mut actual = vec![0_u32; cells];
+                    if let Some((x0, x1, y0, y1)) = grid.bbox_cells(shape.bbox().expanded(inflate))
+                    {
+                        for y in y0..=y1 {
+                            for x in x0..=x1 {
+                                let cell = y * grid.width + x;
+                                let center = grid.center(cell);
+                                if shape.contains_inflated(center, inflate) {
+                                    expected[cell] =
+                                        super::next_value(expected[cell], net_value(3), force);
+                                }
+                            }
+                        }
+                    }
+                    super::mark_buffer(&mut actual, &grid, 0, &shape, inflate, net_value(3), force);
+                    assert_eq!(
+                        actual, expected,
+                        "shape={shape:?} inflate={inflate} force={force}"
+                    );
+                }
+            }
         }
     }
 
