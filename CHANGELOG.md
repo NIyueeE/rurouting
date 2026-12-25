@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Deterministic A* maze router with 45-degree directions, via transitions,
   `fromto` and MST connection planning, rip-up/reroute passes and path
   straightening.
+- Negotiated-congestion routing rounds: an incomplete round deposits grid
+  history cost along each failed connection's Manhattan corridor and reorders
+  failed connections first for the next round; the best round is kept and two
+  stagnant rounds end the loop early.
+- Priority net-class routing (`--router.autorouter.priority_net_classes`) and a
+  deterministic per-search A* step limit
+  (`--router.autorouter.max_steps`, default 10,000,000).
 - Design-rule checker with a JSON report and a Specctra SES writer.
 - Clearance matrix over trace, SMD, pin, via, area and boundary classes, with
   DSN typed rules and `class_class` scope support.
@@ -42,9 +49,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional fanout stage for high-pin-count components and optional widened
   teardrop stubs at pad-to-trace junctions, both validated against foreign
   copper.
-- Reserved `rurouting mcp` entry point; the protocol is not implemented yet.
-- Self-authored DSN fixtures and end-to-end CLI tests for one- and two-layer
-  routing, DRC, SES output and the `mcp` exit code.
+- Self-authored DSN/KiCad fixtures and end-to-end CLI tests for one- and
+  two-layer routing, DRC, SES output, supplemental inputs, negotiated routing
+  and MCP stdio.
 
 ### Changed
 
@@ -52,6 +59,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   smoke test calls the `rurouting hello` subcommand.
 - The grid pitch adapts to the smallest clearance (quarter clearance, clamped
   to 25-100 um) and is coarsened when a layer would exceed four million cells.
+- `-mp`/`--router.autorouter.max_passes` bounds passes per negotiation round;
+  the default pipeline negotiates up to two rounds before keeping the best
+  result.
+- A* neighbor checks decode obstacle values once and skip history lookups
+  before the first negotiation round; `Shape::violates` rejects disjoint
+  bounding boxes first, target lookups use binary search, and the initial grid
+  is planned without rasterizing obstacles when fanout is disabled.
 - The README pair, project structure table and new router architecture pages
   describe the implemented pipeline and its current limitations.
 

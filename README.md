@@ -76,7 +76,14 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `-do <file>`: output Specctra SES.
 - `-drc <file>`: write a JSON clearance report. If `-do` is given the report
   includes the newly routed copper; otherwise it checks the input board.
-- `-mp`, `--router.autorouter.max_passes <n>`: routing passes (default 10).
+- `-mp`, `--router.autorouter.max_passes <n>`: routing passes per negotiation
+  round (default 10).
+- `--router.autorouter.negotiation_rounds <n>`: negotiated-congestion rounds;
+  1 disables negotiation (default 2).
+- `--router.autorouter.max_steps <n>`: deterministic per-search A* step limit
+  (default 10000000; 0 disables the limit).
+- `--router.autorouter.priority_net_classes <a,b>`: comma-separated net class
+  names routed before other classes.
 - `--router.optimizer.enabled <true|false>`: post-route optimizer (path
   straightening, via reduction and length improvement).
 - `--router.optimizer.max_passes <n>`: optimizer passes (default 2).
@@ -110,9 +117,11 @@ Implemented: DSN structure/placement/library/network/wiring parsing, net
 classes and the clearance matrix (typed item classes and class pairs), pad and
 via geometry, existing-wiring and plane connectivity, grid A*
 routing, via transitions, `fromto` and MST connection planning, rip-up and
-reroute, the post-route optimizer and deterministic speculative multithreading,
-DRC and SES output, Specctra `.rules` and `KiCad` `.kicad_dru`/`.kicad_pro`/
-`.kicad_pcb`/JSON input, opt-in fanout and teardrop stages.
+reroute, negotiated-congestion history rounds, priority net classes,
+deterministic search step limits, the post-route optimizer and deterministic
+speculative multithreading, DRC and SES output, Specctra `.rules` and `KiCad`
+`.kicad_dru`/`.kicad_pro`/`.kicad_pcb`/JSON input, opt-in fanout and teardrop
+stages.
 
 Implemented: the MCP server (stdio and HTTP JSON-RPC with `route`, `drc` and
 `inspect` tools).

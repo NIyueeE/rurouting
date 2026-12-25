@@ -75,15 +75,30 @@ grid pitch to account for the segment between two cell centers.
 
 The A* search uses eight grid directions (45-degree routing), a via transition
 for every pair of layers covered by a via definition, an octile heuristic and
-a via cost. Search buffers (`g`, parent and generation stamps) are reused
-between connections. The router is deterministic: nets and pins are sorted and
-heap ties break on the state index.
+a via cost. Each search counts popped states and stops at
+`--router.autorouter.max_steps` (default 10,000,000; `0` disables the limit).
+Search buffers (`g`, parent and generation stamps) are reused between
+connections. The router is deterministic: nets and pins are sorted and heap
+ties break on the state index.
 
 A failed connection falls back to a soft search that may cross foreign nets at
 a high cost. The crossed nets are ripped up, the maps are rebuilt, and the
-pass loop retries them. `--router.autorouter.max_passes` bounds the loop.
-Routed paths are straightened with a line-of-sight pass over the obstacle map,
-then collinear points are removed.
+pass loop retries them. `--router.autorouter.max_passes` bounds the passes in
+one negotiation round. Routed paths are straightened with a line-of-sight pass
+over the obstacle map, then collinear points are removed.
+
+After a round leaves connections unrouted, the router deposits an integer
+history cost on the grid cells along the Manhattan corridor between each failed
+connection's pins and starts another round from a fresh obstacle map. The next
+round orders failed connections first, keeping priority net classes ahead of
+other classes and then sorting by failure count, direct pin distance and
+index. The A* step cost includes the history cost of the entered cell, so
+later routes prefer to avoid repeatedly contested corridors. The router keeps
+the round with the most routed connections; two consecutive rounds without an
+improvement stop the loop early. `--router.autorouter.negotiation_rounds` sets
+the round cap (default 2; `1` disables negotiation).
+`--router.autorouter.priority_net_classes` lists net class names, matched
+case-insensitively, that are routed before other classes in every round.
 
 The post-route optimizer runs after the routing passes. A connection with vias
 or a route more than 50% longer than its pin-to-pin Manhattan distance is
@@ -165,7 +180,10 @@ The server exposes three tools:
 
 The implementation uses integer geometry, precomputed per-class obstacle
 maps, reused A* buffers, a sweep-line DRC and the release profile from the
-template (thin LTO, one codegen unit, abort on panic, stripped symbols).
+template (thin LTO, one codegen unit, abort on panic, stripped symbols). Each
+negotiation round builds fresh obstacle maps; when fanout is disabled the
+initial grid alone is planned without rasterizing obstacles, avoiding a
+duplicate map build, and the initial round skips history-cost lookups.
 
 On the reference fixture `Issue026-J2_reference.dsn` (2 layers, 24 nets,
 65 pads, 33 connections) the release build routes 33/33 connections, reports
@@ -174,6 +192,30 @@ thread (about 725,000 A* nodes, 942 x 511 grid at a 50 um pitch). On this
 small board eight workers are comparable; the parallel batches are aimed at
 larger boards. This is a single measurement, not a benchmark suite;
 `just check` keeps the correctness gates green.
+
+In a local single-threaded corpus run over 167 DSN fixtures (15 s timeout),
+all 55 baseline exit-0 fixtures kept the same exit status, routed count and
+DRC count. Among the 18 fixtures that left connections unrouted in the
+one-round baseline, two negotiated rounds fully route the four `DAC2020_bm07`
+variants (29/30 -> 30/30), `SMDBreakouts-smd-breakout-quad` (58/64 -> 64/64)
+and `Issue035-ReadPlaceScope` (218/225 -> 225/225; its DRC report still has
+the same 28 pre-existing violations), and improve
+`Issue508-SMD-routing-issue-demo` (3/6 -> 4/6). Boards that cannot improve pay
+for the extra round: `DAC2020_bm06` goes from about 4.8 s to 9.1 s and
+`Issue558-dev-board` from 4.1 s to 9.4 s in the same container.
+
+## Prior art
+
+The batch pipeline follows Freerouting. The negotiated-congestion loop with
+per-cell history cost and failed-first ordering adapts the PathFinder-style
+loop from [ecto/vcad#357](https://github.com/ecto/vcad/pull/357);
+deterministic search step caps and stagnation guards follow Freerouting's
+upstream work
+([#1340](https://github.com/freerouting/freerouting/pull/1340),
+[#1352](https://github.com/freerouting/freerouting/pull/1352),
+[#1335](https://github.com/freerouting/freerouting/pull/1335)). Gridless
+topological routers such as Topor and pcb-rnd use different search structures
+and were reviewed but not ported.
 
 ## Limitations
 
@@ -190,14 +232,19 @@ larger boards. This is a single measurement, not a benchmark suite;
   pre-existing traces.
 - Keepout clearances are simplified to the keepout shape plus half a trace
   width.
+- Negotiated congestion is a coarse grid-cell history heuristic, not a full
+  PathFinder per-resource occupancy negotiation, so dense boards can still
+  leave connections unrouted. A per-search `max_steps` limit can also make a
+  large search give up early.
 
 ## Validation
 
 `just check` runs the strict lint, docs-alignment, dependency and test gates.
 The repository tests cover S-expression parsing, geometry, DSN parsing, the
-grid, routing on one and two layers, DRC, SES output, the CLI, the MCP
-stdio/HTTP handlers, `KiCad` JSON boards, supplemental `.rules`/`.kicad_dru`/
-`.kicad_pro`/`.kicad_pcb` files, fanout and teardrops. The reference fixtures
+grid, routing on one and two layers, negotiated rounds, priority classes and
+step limits, DRC, SES output, the CLI, the MCP stdio/HTTP handlers, `KiCad`
+JSON boards, supplemental `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb`
+files, fanout and teardrops. The reference fixtures
 are used only for local validation and are not committed.
 
 ## Licensing and reference

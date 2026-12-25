@@ -66,13 +66,23 @@ DRC 按项类别查询。平面参与连通(接触平面的焊盘或过孔视为
 两个单元中心之间的线段。
 
 A* 搜索使用八个网格方向(45 度布线),对每个过孔定义覆盖的层对做换层,
-使用八方向启发式与过孔代价。搜索缓冲区(`g`、父指针和 generation 标记)
-在连接之间复用。布线器是确定性的:网络和引脚排序,堆的平局按状态序号
-打破。
+使用八方向启发式与过孔代价。每次搜索统计出堆状态数,并在达到
+`--router.autorouter.max_steps` 时停止(默认 10,000,000;`0` 表示不限)。
+搜索缓冲区(`g`、父指针和 generation 标记)在连接之间复用。布线器是
+确定性的:网络和引脚排序,堆的平局按状态序号打破。
 
 连接失败时会退回“软搜索”:允许以高代价穿过其他网络。被穿过的网络会被
 拆线,重建障碍图,并在后续轮次重试。`--router.autorouter.max_passes` 限制
-轮数。布出的路径会在障碍图上做视线拉直,然后移除共线点。
+单个协商轮内的轮数。布出的路径会在障碍图上做视线拉直,然后移除共线点。
+
+一轮结束后仍有未布通连接时,布线器会沿每个失败连接两引脚之间的曼哈顿
+走廊向网格单元累加整数历史代价,并用全新的障碍图开始下一轮。下一轮会把
+失败连接排在前面,优先网类仍排在普通网类之前,其后按失败次数、两引脚
+直接距离和序号排序。A* 步进代价包含进入单元的历史代价,因此后续布线会
+尽量避开反复争用的走廊。布线器保留布通连接数最多的一轮;连续两轮没有
+提升时会提前停止。`--router.autorouter.negotiation_rounds` 设置轮数上限
+(默认 2;`1` 表示关闭)。`--router.autorouter.priority_net_classes` 给出
+网类名列表(逗号分隔,大小写不敏感),这些网类在每一轮都先于其他网类布线。
 
 布线后优化器在布线轮次结束后运行。带过孔、或路径比引脚间曼哈顿距离长
 50% 以上的连接,会在完整障碍图上重新布线;当前路径带过孔时还会再尝试
@@ -140,13 +150,35 @@ rurouting -de design.dsn+board.kicad_pro -do design.ses [-drc report.json] [opti
 
 实现使用整数几何、按网类预计算的障碍图、复用的 A* 缓冲区、扫描线 DRC,
 以及模板的 release profile(thin LTO、单 codegen unit、panic 时中止、
-剥离符号)。
+剥离符号)。每个协商轮都会重建障碍图;未启用 fanout 时,初始阶段只规划
+网格而不栅格化障碍,避免重复建图;首轮也会跳过历史代价查询。
 
 在参考夹具 `Issue026-J2_reference.dsn`(2 层、24 网络、65 焊盘、33 个连接)
 上,release 构建布通 33/33,DRC 0 违规;单线程在本容器中耗时约 300 ms
 (约 725,000 个 A* 节点,942 x 511 网格、50 um 间距)。在这个小板上八线程
 耗时接近;并行批次主要面向更大的板。这只是单次测量,不是基准测试套件;
 `just check` 负责保持正确性门禁为绿。
+
+在本地对 167 个 DSN 夹具做单线程对照(每个 15 s 超时):55 个基线退出码为 0
+的夹具在退出状态、布通数和 DRC 数上完全一致。基线的 18 个存在未布通连接的
+夹具中,两个协商轮让四个 `DAC2020_bm07` 变体(29/30 -> 30/30)、
+`SMDBreakouts-smd-breakout-quad`(58/64 -> 64/64)与
+`Issue035-ReadPlaceScope`(218/225 -> 225/225,DRC 仍报告同样的 28 个既有
+违规)全部布通,并把
+`Issue508-SMD-routing-issue-demo` 从 3/6 提升到 4/6。无法获益的板会承担
+额外一轮的开销:同一容器内 `DAC2020_bm06` 从约 4.8 s 增至 9.1 s,
+`Issue558-dev-board` 从 4.1 s 增至 9.4 s。
+
+## 先前工作
+
+批量流水线沿用 Freerouting。带单元历史代价和失败连接优先排序的协商拥塞轮
+改编自 [ecto/vcad#357](https://github.com/ecto/vcad/pull/357) 中的
+PathFinder 风格循环;确定性的搜索步数上限和停滞保护机制参考了 Freerouting
+上游工作
+([#1340](https://github.com/freerouting/freerouting/pull/1340)、
+[#1352](https://github.com/freerouting/freerouting/pull/1352)、
+[#1335](https://github.com/freerouting/freerouting/pull/1335))。Topor 与
+pcb-rnd 等无网格拓扑布线器使用了不同的搜索结构,经过调研但未移植。
 
 ## 限制
 
@@ -159,13 +191,17 @@ rurouting -de design.dsn+board.kicad_pro -do design.ses [-drc report.json] [opti
   模式,不是把 `.kicad_pcb` 改名为 `.json`。
 - 已有走线被视为固定铜;布线器不会优化已有走线。
 - 禁布区间距被简化为禁布形状加半个走线宽度。
+- 协商拥塞是基于网格单元历史代价的粗粒度启发式,不是完整的 PathFinder
+  按资源占用协商,因此高密度板仍可能留下未布通连接。单次搜索的
+  `max_steps` 上限也可能让大规模搜索提前放弃。
 
 ## 验证
 
 `just check` 运行严格 lint、文档对齐、依赖和测试门禁。仓库测试覆盖
-S-expression 解析、几何、DSN 解析、网格、单层与双层布线、DRC、SES 输出、
-CLI、MCP 的 stdio/HTTP 处理、`KiCad` JSON 板、补充 `.rules`/`.kicad_dru`/
-`.kicad_pro`/`.kicad_pcb` 文件、fanout 与 teardrop。参考夹具只用于本地验证,
+S-expression 解析、几何、DSN 解析、网格、单层与双层布线、协商轮、优先网类
+与步数上限、DRC、SES 输出、CLI、MCP 的 stdio/HTTP 处理、`KiCad` JSON 板、
+补充 `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` 文件、fanout 与
+teardrop。参考夹具只用于本地验证,
 不会提交。
 
 ## 许可与参考

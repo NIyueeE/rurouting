@@ -191,3 +191,39 @@ fn routes_kicad_json_board() -> Result<(), Box<dyn Error>> {
     let _ = std::fs::remove_file(&ses_path);
     Ok(())
 }
+
+#[test]
+fn negotiated_routing_flags_are_parsed() -> Result<(), Box<dyn Error>> {
+    let ses_path = temp_path("negotiated", "ses");
+    let output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("-do")
+        .arg(&ses_path)
+        .arg("--router.max_threads=1")
+        .arg("--router.autorouter.negotiation_rounds=2")
+        .arg("--router.autorouter.max_steps=1000000")
+        .arg("--router.autorouter.priority_net_classes=default")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("routing: 1/1"));
+    let _ = std::fs::remove_file(&ses_path);
+
+    let limited_ses = temp_path("limited", "ses");
+    let limited = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("-do")
+        .arg(&limited_ses)
+        .arg("--router.max_threads=1")
+        .arg("--router.autorouter.max_steps=1")
+        .output()?;
+    assert!(!limited.status.success());
+    assert!(String::from_utf8_lossy(&limited.stdout).contains("routing: 0/1"));
+    let _ = std::fs::remove_file(&limited_ses);
+    Ok(())
+}

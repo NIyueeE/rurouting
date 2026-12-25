@@ -27,11 +27,14 @@ something the next session needs to know.
 - Routing: per-class clearance-aware maps, plane connectivity via a per-net
   union-find, plane target routing, plane-as-obstacle mode, deterministic A*
   grid router with via transitions, `fromto`/MST connection planning,
-  rip-up/reroute with soft searches, post-route optimizer (per-pass map rebuild,
-  reroute/no-via candidates, weighted cost and improvement threshold), optional
-  fanout vias for high-pin-count components, optional teardrop stubs, and
-  deterministic speculative multithreading (distinct-net batches, immutable map
-  snapshots, ordered merge and conflict validation).
+  rip-up/reroute with soft searches, negotiated-congestion rounds (per-cell
+  corridor history cost, failed-first reordering, best-round retention and a
+  two-round stagnation guard), priority net classes, deterministic per-search
+  step limit, post-route optimizer (per-pass map rebuild, reroute/no-via
+  candidates, weighted cost and improvement threshold), optional fanout vias
+  for high-pin-count components, optional teardrop stubs, and deterministic
+  speculative multithreading (distinct-net batches, immutable map snapshots,
+  ordered merge and conflict validation).
 - Output/checks: DRC JSON report, Specctra SES writer, shared engine
   configuration layer.
 - MCP server: stdio newline-delimited JSON-RPC and HTTP JSON-RPC (`POST
@@ -39,23 +42,40 @@ something the next session needs to know.
   and `inspect` tools.
 - CLI: `-de` accepts a `+`-separated primary `.dsn`/`.json` plus supplemental
   files; `-do`, `-drc`, `-mp`, `-mt`, `-inc` and the long `--router.*` flags
-  (passes, grid pitch, edge clearance, plane obstacle, optimizer, threads,
-  fanout, teardrops). GUI and REST API remain unsupported; `-mcp_server.enabled`
+  (passes, negotiation rounds, per-search step limit, priority net classes,
+  grid pitch, edge clearance, plane obstacle, optimizer, threads, fanout,
+  teardrops). GUI and REST API remain unsupported; `-mcp_server.enabled`
   points to `rurouting mcp`.
 - `just check` is green: fmt, docs alignment, clippy with all/pedantic denied,
   cargo audit, cargo deny and tests. Unit tests cover parsing, geometry, DSN,
-  clearance matrix, planes, grid, router, optimizer, fanout, teardrops, DRC,
-  SES, MCP handlers, `KiCad` files and rules; CLI tests cover routing, DRC,
-  MCP stdio, KiCad JSON and combined supplemental inputs.
+  clearance matrix, planes, grid, router, negotiation/stagnation, priority
+  classes, step limits, optimizer, fanout, teardrops, DRC, SES, MCP handlers,
+  `KiCad` files and rules; CLI tests cover routing, DRC, negotiated flags, MCP
+  stdio, KiCad JSON and combined supplemental inputs.
 - Real-fixture validation: `Issue026-J2_reference.dsn` (2 layers, 24 nets,
   65 pads, 33 connections) routes 33/33 with 0 DRC violations in about 300 ms
   with the release build and one worker thread (about 725,000 A* nodes,
   942 x 511 grid at 50 um pitch); eight workers are comparable on this small
-  board. A batch of
-  40 small reference fixtures all parsed; remaining non-zero exits are mostly
-  pad-to-edge DRC reports and geometry/feature parity cases.
+  board. In a 167-fixture DSN baseline run with 15 s timeout per fixture
+  (single-thread), 55 fixtures exited 0 and 18 left connections unrouted.
+  Re-running all 55 passing fixtures with the new build gave identical exit
+  status, routed count and DRC count (three spot-checked fixtures produced
+  byte-identical SES); the other 11 unrouted fixtures kept their routed count.
+  Among the 18, two rounds fully route all four `DAC2020_bm07` fixtures
+  (29/30 -> 30/30), `SMDBreakouts-smd-breakout-quad` (58/64 -> 64/64) and
+  `Issue035-ReadPlaceScope` (218/225 -> 225/225, DRC still reports 28
+  pre-existing violations), and improve `Issue508-SMD-routing-issue-demo`
+  (3/6 -> 4/6). Boards that do not improve pay the extra round: for example
+  `DAC2020_bm06` went from about 4.8 s to 9.1 s and `Issue558-dev-board` from
+  4.1 s to 9.4 s (single-thread); SMDBreakouts improved from 10.2 s to 9.9 s.
 - `reference/freerouting/` is a local, git-ignored checkout used for
-  validation. No Freerouting source code or fixtures are committed.
+  validation. No Freerouting source code or fixtures are committed. A local
+  `reference/` survey covered Freerouting upstream PRs (#1325, #1328, #1335,
+  #1340, #1343-#1346, #1348, #1352, #1354, #1308, #1294), `ecto/vcad` PR #357
+  (PathFinder negotiation), `janekm/gridroute` PR #1/#2 (topological router
+  speed, blocker report, remembered soft searches), `ranzbak/ranz-topor` and
+  `pcb-rnd`; only the applicable ideas were ported and cited in
+  `docs/router.md`.
 - The repository is local-only: `main` has the commits and no remote has been
   created.
 
@@ -97,6 +117,37 @@ something the next session needs to know.
   Freerouting stages.
 - DRC reports pads near the board outline as edge-clearance violations;
   `--router.copper_to_edge_clearance_um=0` disables that check.
+- Negotiation: a fresh obstacle map is built per round. After an incomplete
+  round, each failed connection adds `HISTORY_STEP = 10` to cells in a band of
+  `class_width/2 + 8 * pitch` around its pin-to-pin Manhattan corridor; A*
+  adds the entered cell's history cost to the step cost, and failed
+  connections are reordered first (priority classes still first, then failure
+  count, direct length and index). The best round by routed count is kept.
+  Two consecutive non-improving rounds stop the loop. Default
+  `negotiation_rounds = 2` (1 disables) was chosen from A/B runs: fully routed
+  boards stop after round 0 and dense boards gain most of the benefit by round
+  2. A soft-search-based early stop was tried and rejected: boards such as
+  `DAC2020_bm07` and the SMD demo can improve in round 2 through reordering
+  and history even when the soft search found no removable foreign copper.
+- Correlation with upstream research: negotiation follows the PathFinder
+  history-cost loop in
+  [ecto/vcad#357](https://github.com/ecto/vcad/pull/357); the deterministic
+  step budget and stagnation guard follow Freerouting
+  [#1340](https://github.com/freerouting/freerouting/pull/1340),
+  [#1352](https://github.com/freerouting/freerouting/pull/1352) and
+  [#1335](https://github.com/freerouting/freerouting/pull/1335); priority
+  ordering follows Freerouting's `priority_net_classes`. `max_steps` defaults
+  to 10,000,000 popped states per search (0 = unlimited); priority net class
+  names match case-insensitively. Freerouting's shape-tree allocation and
+  layer-skipping PRs (#1325, #1328, #1343, #1344, #1345, #1354) target a
+  different search structure and were not ported; the applicable parts are
+  covered by the micro-optimizations below.
+- Performance: A* decodes each neighbor value once, skips history lookups in
+  round 0, uses bounding-box prechecks in `Shape::violates` and binary search
+  for target cells; when fanout is disabled the initial grid is planned
+  without rasterizing obstacle maps, avoiding a duplicate map build. On
+  `Issue026-J2_reference.dsn` this brings user CPU back to slightly below the
+  committed baseline (roughly 3-4% lower) despite negotiation support.
 - Freerouting is a GPLv3 reference for requirements and algorithms; this
   implementation is independent and does not vendor its code or fixtures.
 
@@ -109,7 +160,11 @@ something the next session needs to know.
   condition expressions (geometry functions, type filters) are not modeled.
 - Full BGA escape/fanout routing; current fanout is a heuristic ring search.
 - Teardrops are widened straight stubs, not tapered polygons.
-- Dense boards may still need a finer `--router.grid_pitch_um`.
+- Dense boards may still need a finer `--router.grid_pitch_um` or more
+  negotiation rounds; negotiation is coarse per-cell history, not a full
+  PathFinder resource negotiation.
+- Large searches can stop early at the default per-search `max_steps`
+  (10,000,000); pass `0` to remove the limit.
 - Pins placed on the outline can produce edge-clearance DRC reports; decide
   whether to model Freerouting's pin-near-edge exception.
 - MCP HTTP has no SSE/WebSocket event streams; only JSON-RPC POST and the

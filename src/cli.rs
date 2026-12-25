@@ -27,6 +27,9 @@ struct Cli {
     fanout: Option<bool>,
     fanout_min_pins: Option<usize>,
     teardrops: Option<bool>,
+    negotiation_rounds: Option<u32>,
+    max_steps: Option<u64>,
+    priority_net_classes: Vec<String>,
     help: bool,
     version: bool,
 }
@@ -99,6 +102,9 @@ pub fn run(args: &[String]) -> ExitCode {
         fanout: cli.fanout.unwrap_or(false),
         fanout_min_pins: cli.fanout_min_pins.unwrap_or(12),
         teardrops: cli.teardrops.unwrap_or(false),
+        negotiation_rounds: cli.negotiation_rounds.unwrap_or(2),
+        max_steps: cli.max_steps.unwrap_or(10_000_000),
+        priority_net_classes: cli.priority_net_classes.clone(),
     };
     let router_options = config.to_router_options(&board);
     let copper_to_edge = router_options.map.copper_to_edge;
@@ -137,6 +143,9 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         if stats.teardrops > 0 {
             println!("teardrops: {} stub(s) added", stats.teardrops);
+        }
+        if stats.negotiation_rounds > 1 {
+            println!("negotiation: {} round(s) used", stats.negotiation_rounds);
         }
         for unrouted in result.unrouted.iter().take(20) {
             eprintln!(
@@ -264,6 +273,17 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 "router.teardrops.enabled" => {
                     cli.teardrops = Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "router.autorouter.negotiation_rounds" => {
+                    cli.negotiation_rounds =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.max_steps" => {
+                    cli.max_steps = Some(parse_u64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.priority_net_classes" => {
+                    cli.priority_net_classes =
+                        split_list(&take_value(args, &mut index, inline, name)?);
+                }
                 "gui.enabled" => {
                     if parse_bool(&take_value(args, &mut index, inline, name)?)? {
                         return Err(
@@ -380,6 +400,12 @@ fn parse_u32(value: &str) -> Result<u32, String> {
         .map_err(|_| format!("invalid unsigned integer '{value}'"))
 }
 
+fn parse_u64(value: &str) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .map_err(|_| format!("invalid unsigned integer '{value}'"))
+}
+
 fn parse_usize(value: &str) -> Result<usize, String> {
     value
         .parse::<usize>()
@@ -426,6 +452,10 @@ OPTIONS:
   --router.fanout.enabled <true|false>      fanout vias for high-pin-count parts (default false)
   --router.fanout.min_pins <n>              minimum pins for fanout (default 12)
   --router.teardrops.enabled <true|false>   add teardrop stubs at pad junctions (default false)
+  --router.autorouter.negotiation_rounds <n> negotiated congestion rounds (default 2; 1 = off)
+  --router.autorouter.max_steps <n>         deterministic per-search step limit (default 10000000; 0 = unlimited)
+  --router.autorouter.priority_net_classes <a,b>
+                                            net classes routed first
   --gui.enabled=false         accepted; the GUI is not supported
   --api_server.enabled=false  accepted; the API server is not supported
   --mcp_server.enabled=false  accepted; start the server with 'rurouting mcp'

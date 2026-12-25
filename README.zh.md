@@ -72,7 +72,14 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `-do <file>`:输出 Specctra SES。
 - `-drc <file>`:写出 JSON 间距报告。给出 `-do` 时报告包含新布的铜;
   否则检查输入板。
-- `-mp`、`--router.autorouter.max_passes <n>`:布线轮数(默认 10)。
+- `-mp`、`--router.autorouter.max_passes <n>`:每个协商轮内的布线轮数
+  (默认 10)。
+- `--router.autorouter.negotiation_rounds <n>`:协商拥塞轮数;1 表示关闭
+  (默认 2)。
+- `--router.autorouter.max_steps <n>`:每次 A* 搜索的确定性步数上限
+  (默认 10000000;0 表示不限)。
+- `--router.autorouter.priority_net_classes <a,b>`:优先布线的网类名,
+  用逗号分隔。
 - `--router.optimizer.enabled <true|false>`:布线后优化器(路径拉直、减少
   过孔、缩短路径)。
 - `--router.optimizer.max_passes <n>`:优化轮数(默认 2)。
@@ -102,9 +109,10 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 
 已实现:DSN structure/placement/library/network/wiring 解析、网类与间距矩阵
 (按项类型与类对)、焊盘与过孔几何、已有走线与平面连通、网格 A* 布线、过孔换层、
-`fromto` 与 MST 连接规划、拆线重布、布线后优化器、确定性推测式多线程、
-DRC 与 SES 输出、Specctra `.rules` 与 `KiCad` `.kicad_dru`/`.kicad_pro`/
-`.kicad_pcb`/JSON 输入、可选的 fanout 与 teardrop 阶段。
+`fromto` 与 MST 连接规划、拆线重布、协商拥塞历史轮、优先网类、确定性搜索
+步数上限、布线后优化器、确定性推测式多线程、DRC 与 SES 输出、Specctra
+`.rules` 与 `KiCad` `.kicad_dru`/`.kicad_pro`/`.kicad_pcb`/JSON 输入、可选的
+fanout 与 teardrop 阶段。
 
 已实现:MCP 服务(stdio 与 HTTP JSON-RPC,提供 `route`、`drc`、`inspect`
 工具)。

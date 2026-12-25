@@ -396,6 +396,12 @@ impl MapSet {
     }
 }
 
+/// Builds the routing grid without rasterizing obstacles.
+#[must_use]
+pub fn build_grid(board: &Board, options: &MapOptions) -> Grid {
+    GridBuilder::build(board, options)
+}
+
 /// Builds the obstacle maps for a board.
 #[must_use]
 pub fn build_mapset(board: &Board, options: &MapOptions) -> MapSet {

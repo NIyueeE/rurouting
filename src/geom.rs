@@ -63,6 +63,15 @@ impl BBox {
         }
     }
 
+    /// Returns true when two boxes overlap or touch.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        self.min.x <= other.max.x
+            && self.max.x >= other.min.x
+            && self.min.y <= other.max.y
+            && self.max.y >= other.min.y
+    }
+
     /// Returns the smallest box containing both inputs.
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
@@ -201,6 +210,9 @@ impl Shape {
     /// Returns true when two shapes overlap or are closer than `clearance`.
     #[must_use]
     pub fn violates(&self, other: &Self, clearance: i64) -> bool {
+        if clearance >= 0 && !self.bbox().expanded(clearance).intersects(other.bbox()) {
+            return false;
+        }
         match (self, other) {
             (
                 Self::Circle {
@@ -596,5 +608,7 @@ mod tests {
         assert_eq!(union.min, Point::new(0, 0));
         assert_eq!(union.max, Point::new(3, 3));
         assert_eq!(union.expanded(1).min, Point::new(-1, -1));
+        assert!(union.intersects(BBox::new(Point::new(2, 2), Point::new(4, 4))));
+        assert!(!union.intersects(BBox::new(Point::new(4, 4), Point::new(5, 5))));
     }
 }

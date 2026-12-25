@@ -338,6 +338,12 @@ fn tool_definitions() -> Vec<Value> {
                     "fanout_enabled": {"type": "boolean"},
                     "fanout_min_pins": {"type": "integer", "minimum": 2},
                     "teardrops_enabled": {"type": "boolean"},
+                    "negotiation_rounds": {"type": "integer", "minimum": 1},
+                    "max_steps": {"type": "integer", "minimum": 0},
+                    "priority_net_classes": {
+                        "type": "array",
+                        "items": {"type": "string"}
+                    },
                     "ignore_net_classes": {
                         "type": "array",
                         "items": {"type": "string"}
@@ -448,6 +454,19 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_bool(args, "teardrops_enabled")? {
         config.teardrops = value;
     }
+    if let Some(value) = arg_u32(args, "negotiation_rounds")? {
+        config.negotiation_rounds = value;
+    }
+    if let Some(value) = args.get("max_steps")
+        && !value.is_null()
+    {
+        config.max_steps = value
+            .as_u64()
+            .ok_or_else(|| "'max_steps' must be a non-negative integer".to_string())?;
+    }
+    if let Some(value) = arg_string_list(args, "priority_net_classes")? {
+        config.priority_net_classes = value;
+    }
     if let Some(value) = arg_string_list(args, "ignore_net_classes")? {
         config.ignore_net_classes = value;
     }
@@ -515,6 +534,7 @@ fn run_route_tool(args: &Value) -> Result<String, String> {
             "optimizer_vias_saved": stats.optimizer_vias_saved,
             "fanout_vias": stats.fanout_vias,
             "teardrops": stats.teardrops,
+            "negotiation_rounds": stats.negotiation_rounds,
             "grid_pitch": stats.grid_pitch,
             "grid_width": stats.grid_width,
             "grid_height": stats.grid_height,
