@@ -12,7 +12,8 @@
    `string_quote` 设置。
 2. `src/dsn.rs` 把解析出的作用域转成 `src/model.rs` 中的板级模型:层、
    板框、焊盘、网络、网类、过孔、禁布区、平面和已有布线。
-3. `src/grid.rs` 为每个网类构建一张带间距的障碍图。
+3. `src/grid.rs` 为每个网类构建一张带间距的障碍图;启用 `gpu` feature 时
+   可由 `src/gpu.rs`/`src/gpu.wgsl` 在 GPU 上栅格化。
 4. `src/router.rs` 把网络拆成两引脚连接,用 A* 布线,并支持过孔、拆线重布
    和路径拉直。
 5. `src/drc.rs` 在每一层上用扫描线检查间距。
@@ -111,6 +112,41 @@ generation 与 g 打包进一个 `u64`,另加父指针数组,这些缓冲区在�
 网格间距是自适应的:默认取最小间距的四分之一,限制在 25-100 um。每层
 超过四百万个单元的网格会自动变粗。
 
+## GPU 障碍图栅格化
+
+`gpu` Cargo feature(默认关闭)为带间距的障碍图增加可选的 `wgpu` 31 + WGSL
+compute 路径。用 `cargo build --release --features gpu` 构建,并在每次运行时用
+`--router.gpu.enabled=true`(MCP 为 `gpu_enabled`)启用。默认构建不包含 GPU
+依赖,继续使用 CPU/rayon 路径。
+
+GPU 路径会枚举 Vulkan 与 DX12 适配器,忽略 CPU/软件适配器,要求
+`SHADER_INT64` 与足够的存储缓冲容量,优先独立 GPU;同等设备类型下优先 Vulkan。因此
+Linux 需要 NVIDIA 驱动与 Vulkan ICD,以及 Vulkan loader(`libvulkan1`);精简
+容器还需要 GLVND 运行时(`libegl1`)才能加载 NVIDIA ICD。Windows 使用 NVIDIA
+Vulkan 驱动;只有适配器暴露 `SHADER_INT64` 时才会选择 DX12 后端(否则回退 CPU)。
+
+CPU 编码器与 GPU kernel 共用相同的膨胀量与阶段语义。CPU 把每条板框边、
+圆、多边形、路径线段及逐层操作编码为 8x8 单元 tile;`src/gpu.wgsl` 使用精确
+有符号 64 位整数谓词测试单元中心(点线段距离包含 128 位乘积比较),并按照
+原始阶段顺序用原子操作归并板边、硬障碍、焊盘和已有铜标记。全过程不使用浮点
+几何。具有保留语义的平面在下载后由 CPU 应用,最终 blocked 与 via_blocked
+值与 CPU 栅格化逐单元一致。带 feature 的单元测试会构建包含圆、多边形、路径、
+禁布区、焊盘、走线、过孔和平面的多网类多层合成板,并在两种
+`plane_as_obstacle` 模式下逐单元比较。
+
+在以下情况 GPU 路径会回退 CPU:未编译 feature、找不到支持 `SHADER_INT64`
+的硬件适配器、超出限制、坐标超出 ±2^29 板级单位安全范围、单个映射目标超过
+40M 层单元或 400 万 tile、膨胀量为负,或预计设备启动开销无法摊销。设备已
+初始化后启动阈值会降低,并按 `sqrt(min(网类数, CPU 工作线程数))` 缩放,
+因此小板和高核心数运行会保留更快的 CPU/rayon 路径。请求 GPU 但没有实际
+栅格化时 CLI 会输出提示并报告 0 张 GPU 障碍图。CLI 输出新增
+`gpu: N obstacle map(s) rasterized`;MCP route 结果包含 `gpu_maps`。
+
+只有基础障碍图栅格化在 GPU 上执行;A*、拆线重布、优化器、DRC 和 SES 写出仍为
+精确 CPU 代码。该 feature 不依赖 CUDA toolkit,也不支持多 GPU。已对
+`x86_64-pc-windows-msvc` 与 `x86_64-unknown-linux-musl` 做交叉编译检查;
+运行时验证使用 RTX 2060 宿主机上的 Linux Vulkan。
+
 ## 设计规则检查
 
 `src/drc.rs` 对每一层上不同网络的焊盘、走线和过孔做精确形状距离检查。
@@ -134,8 +170,9 @@ CLI 对齐无头 Freerouting 中与批量布线相关的入口:
 rurouting -de design.dsn+board.kicad_pro -do design.ses [-drc report.json] [options]
 ```
 
-完整选项见 [README](../README.zh.md#cli)。GUI 与 REST API 开关只接受
-`false`;启用它们会报错。
+完整选项见 [README](../README.zh.md#cli)。二进制以 `gpu` feature 构建时,
+`--router.gpu.enabled <true|false>` 可启用可选 GPU 栅格化(默认 false)。
+GUI 与 REST API 开关只接受 `false`;启用它们会报错。
 
 ## MCP 服务
 
@@ -183,10 +220,11 @@ POST 请求必须使用 `Content-Type: application/json`;若提供 `Accept`,它�
 以及模板的 release profile(thin LTO、单 codegen unit、panic 时中止、
 剥离符号)。障碍图用按行线段走廊栅格化,在优化器和 fanout 阶段复用,并在
 `rayon` 线程池上按网类并行构建。A* 使用复用的单调 `radix-heap` 队列、打包的
-64 位键、打包搜索状态与分组过孔链接;首轮跳过历史代价查询。新增的运行时依赖
-只有 `radix-heap` 与 `rayon`;JSON 解析仍使用 `serde_json`。`smallvec`/
-`arrayvec`、`rustc-hash`/`foldhash`/`ahash`、索引优先队列 crate 以及
-`mimalloc`/jemalloc 都做过评估但未引入:缓冲区和障碍图复用后,单次搜索的
+64 位键、打包搜索状态与分组过孔链接;首轮跳过历史代价查询。默认构建新增的运行时依赖
+只有 `radix-heap` 与 `rayon`;JSON 解析仍使用 `serde_json`。可选 `gpu`
+feature 另外引入 `wgpu` 31.0.1 与 `pollster` 1.0.3,不依赖 CUDA toolkit。
+`smallvec`/`arrayvec`、`rustc-hash`/`foldhash`/`ahash`、索引优先队列 crate
+以及 `mimalloc`/jemalloc 都做过评估但未引入:缓冲区和障碍图复用后,单次搜索的
 小型分配与哈希查找已不是热点,而 C 分配器会增加静态 musl 和跨平台构建复杂度。
 
 本容器(20 个逻辑 CPU)上的代表性 release 构建墙钟结果(默认使用可用并行度;
@@ -203,6 +241,18 @@ POST 请求必须使用 `Content-Type: application/json`;若提供 `Accept`,它�
 下布通 33/33、0 个 DRC 违规,耗时约 180 ms;默认线程池约 200 ms(约 727,000
 个 A* 节点,942 x 511 网格、50 um 间距)。这些是单次抽测,不是正式基准套件;
 `just check` 负责保持正确性门禁为绿。
+
+在本容器的 NVIDIA GeForce RTX 2060(驱动 620.70.06、Vulkan 1.4.357)上,启用
+可选 `gpu` feature 并带 `--router.gpu.enabled=true --router.max_threads=1`
+时,`Issue027-zMRETestFixture.dsn` 的总墙钟时间从约 3.4-3.6 s 降到
+2.4-2.6 s(约降低 25%;10 张障碍图由 GPU 栅格化),SES 输出逐字节一致。
+其建图时间从单 CPU 线程约 1.55 s 降到预热后约 0.30 s,另有一次性的
+0.18-0.31 s 设备与 pipeline 初始化。该冷启动开销无法超过 20 核 CPU 路径,
+小板也没有收益,因此内置冷/热阈值会让 `Issue508-DAC2020_bm09.dsn`、
+`PCBench-SMDBreakouts-smd-breakout-quad.dsn` 以及默认 20 线程的 `Issue027`
+继续走 CPU 路径,时间保持不变。GPU 路径面向 CPU 受限/单线程建图、网类与形状
+特别密集的大板,以及完成初始化后的长驻进程(例如 MCP);A* 与 DRC 仍在 CPU
+上执行。
 
 在本地对 167 个 DSN 夹具做单线程对照(每个 15 s 超时):55 个基线退出码为 0
 的夹具在退出状态、布通数和 DRC 数上完全一致。基线的 18 个存在未布通连接的
@@ -249,18 +299,25 @@ JSON Schema 2020-12 工具契约、带文本回退的结构化结果、本地回
 - 协商拥塞是基于网格单元历史代价的粗粒度启发式,不是完整的 PathFinder
   按资源占用协商,因此高密度板仍可能留下未布通连接。单次搜索的
   `max_steps` 上限也可能让大规模搜索提前放弃。
+- GPU 加速是可选 `gpu` feature,不在默认构建或默认发布命令中,且需要支持
+  `SHADER_INT64` 的 Vulkan/DX12 适配器;GPU 栅格化只覆盖障碍图。A*、拆线
+  重布、优化器、DRC 与 SES 仍为 CPU 代码,平面在 GPU 栅格化之后由 CPU 应用;
+  小板或高核心数冷启动会因设备初始化开销大于收益而主动留在 CPU。当前不支持
+  CUDA/OpenCL 后端或多 GPU 拆分。
 - MCP HTTP 是无状态且仅返回 JSON:没有 SSE 流、会话/断点续传、服务端发起请求、
   OAuth/OIDC 或内置 TLS。远程暴露应使用 TLS 反向代理并设置
   `RURUTING_MCP_TOKEN`;协议仅支持 2025-06-18(请求其他版本时会协商到该版本)。
 
 ## 验证
 
-`just check` 运行严格 lint、文档对齐、依赖和测试门禁。仓库测试覆盖
-S-expression 解析、几何、DSN 解析、网格、单层与双层布线、协商轮、优先网类
-与步数上限、DRC、SES 输出、CLI、MCP JSON-RPC 校验、工具 schema 与结构化结果、
-stdio 与 HTTP 行为、`KiCad` JSON 板、补充
-`.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` 文件、fanout 与 teardrop。参考夹具只用于本地验证,
-不会提交。
+`just check` 在默认 CPU 构建上运行严格 lint、文档对齐、依赖和测试门禁。仓库
+测试覆盖 S-expression 解析、几何、DSN 解析、网格、单层与双层布线、协商轮、
+优先网类与步数上限、DRC、SES 输出、CLI、MCP JSON-RPC 校验、工具 schema 与
+结构化结果、stdio 与 HTTP 行为、`KiCad` JSON 板、补充
+`.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` 文件、fanout 与 teardrop。
+`cargo test --features gpu` 会在存在合适适配器时额外运行 GPU 与 CPU 障碍图
+等价测试,CLI 测试在两种 feature 配置下都接受 `--router.gpu.enabled`。参考夹具
+只用于本地验证,不会提交。
 
 ## 许可与参考
 

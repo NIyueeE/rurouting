@@ -30,6 +30,7 @@ struct Cli {
     negotiation_rounds: Option<u32>,
     max_steps: Option<u64>,
     priority_net_classes: Vec<String>,
+    gpu: Option<bool>,
     help: bool,
     version: bool,
 }
@@ -105,6 +106,7 @@ pub fn run(args: &[String]) -> ExitCode {
         negotiation_rounds: cli.negotiation_rounds.unwrap_or(2),
         max_steps: cli.max_steps.unwrap_or(10_000_000),
         priority_net_classes: cli.priority_net_classes.clone(),
+        gpu: cli.gpu.unwrap_or(false),
     };
     let router_options = config.to_router_options(&board);
     let copper_to_edge = router_options.map.copper_to_edge;
@@ -146,6 +148,13 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         if stats.negotiation_rounds > 1 {
             println!("negotiation: {} round(s) used", stats.negotiation_rounds);
+        }
+        if stats.gpu_maps > 0 {
+            println!("gpu: {} obstacle map(s) rasterized", stats.gpu_maps);
+        } else if cli.gpu.unwrap_or(false) {
+            eprintln!(
+                "note: GPU rasterization was not used (feature/adapter unavailable or below the startup threshold); used CPU"
+            );
         }
         for unrouted in result.unrouted.iter().take(20) {
             eprintln!(
@@ -283,6 +292,9 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 "router.autorouter.priority_net_classes" => {
                     cli.priority_net_classes =
                         split_list(&take_value(args, &mut index, inline, name)?);
+                }
+                "router.gpu.enabled" => {
+                    cli.gpu = Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
                 }
                 "gui.enabled" => {
                     if parse_bool(&take_value(args, &mut index, inline, name)?)? {
@@ -456,6 +468,7 @@ OPTIONS:
   --router.autorouter.max_steps <n>         deterministic per-search step limit (default 10000000; 0 = unlimited)
   --router.autorouter.priority_net_classes <a,b>
                                             net classes routed first
+  --router.gpu.enabled <true|false>         GPU obstacle-map rasterization when built with the gpu feature (default false)
   --gui.enabled=false         accepted; the GUI is not supported
   --api_server.enabled=false  accepted; the API server is not supported
   --mcp_server.enabled=false  accepted; start the server with 'rurouting mcp'

@@ -11,6 +11,8 @@ mod drc;
 mod dsn;
 mod engine;
 mod geom;
+#[cfg(feature = "gpu")]
+mod gpu;
 mod grid;
 mod kicad;
 mod mcp;

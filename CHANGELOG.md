@@ -56,8 +56,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   teardrop stubs at pad-to-trace junctions, both validated against foreign
   copper.
 - Self-authored DSN/KiCad fixtures and end-to-end CLI tests for one- and
-  two-layer routing, DRC, SES output, supplemental inputs, negotiated routing
-  and MCP stdio/HTTP.
+  two-layer routing, DRC, SES output, supplemental inputs, negotiated routing,
+  GPU-option fallback and MCP stdio/HTTP.
+- Optional GPU obstacle-map rasterization behind the `gpu` Cargo feature:
+  `wgpu` 31.0.1 + pollster 1.0.3 with exact signed 64-bit WGSL compute on
+  Vulkan/DX12 (Windows/Linux), CPU/rayon fallback, CLI
+  `--router.gpu.enabled`, MCP `gpu_enabled`, and `gpu_maps` statistics.
 
 ### Changed
 
@@ -80,8 +84,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of the full bounding box, per-class maps are built in parallel with
   `rayon`, worker search buffers are reused, and the optimizer first pass plus
   fanout reuse routing obstacle maps. On the benchmark suite this cuts dense
-  board time by roughly 28-79% while preserving routed/DRC counts; runtime
-  dependencies are now `radix-heap`, `rayon` and `serde_json`.
+  board time by roughly 28-79% while preserving routed/DRC counts; default
+  runtime dependencies are now `radix-heap`, `rayon` and `serde_json`, plus
+  optional `wgpu`/`pollster` behind the `gpu` feature.
+- The optional GPU rasterizer reproduces the CPU obstacle-map values bit for
+  bit (planes still applied on the CPU), falls back on unsupported adapters,
+  limits or out-of-range coordinates, and scales its cold/warm startup
+  threshold by CPU workers. On the RTX 2060 validation host,
+  `Issue027-zMRETestFixture.dsn` single-thread wall time dropped from about
+  3.4-3.6 s to 2.4-2.6 s with identical SES output; small boards and default
+  high-core-count runs remain on CPU.
 - MCP HTTP is stateless JSON-only (no SSE streams or sessions; `GET`/`DELETE`
   on the endpoint return 405) and uses `/mcp` as the primary endpoint. The
   server advertises only the `tools` capability, so unsupported

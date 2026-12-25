@@ -88,6 +88,7 @@ impl Default for RouterOptions {
                 pitch: None,
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
+                gpu: false,
             },
             optimizer: true,
             optimizer_passes: 2,
@@ -133,6 +134,8 @@ pub struct RouteStats {
     pub grid_width: usize,
     /// Grid height in cells.
     pub grid_height: usize,
+    /// Net-class obstacle maps rasterized on the GPU.
+    pub gpu_maps: usize,
 }
 
 /// A connection that could not be routed.
@@ -279,12 +282,14 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
     let mut total_passes = 0_u32;
     let mut rounds_used = 0_u32;
     let mut stagnant_rounds = 0_u32;
+    let mut gpu_maps = 0_usize;
     for round in 0..rounds {
         rounds_used = round.saturating_add(1);
         let history_slice: &[u32] = if round == 0 { &[] } else { &history };
         let outcome =
             context.route_round(&order, history_slice, &mut searcher, pending_maps.take());
         total_passes = total_passes.saturating_add(outcome.passes);
+        gpu_maps = gpu_maps.saturating_add(outcome.maps.gpu_maps);
         let routed = outcome
             .routes
             .iter()
@@ -348,7 +353,9 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
             extra_vias: &fanout_vias,
             workers: workers.as_ref(),
         };
-        context.optimize(&mut routes, &mut searcher, best_maps)
+        let summary = context.optimize(&mut routes, &mut searcher, best_maps);
+        gpu_maps = gpu_maps.saturating_add(summary.gpu_maps);
+        summary
     } else {
         OptimizerSummary::default()
     };
@@ -397,6 +404,7 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
         grid_pitch: grid.pitch,
         grid_width: grid.width,
         grid_height: grid.height,
+        gpu_maps,
     };
     RoutingResult {
         traces,
@@ -898,6 +906,7 @@ fn soft_retry(
 struct OptimizerSummary {
     improved: usize,
     vias_saved: usize,
+    gpu_maps: usize,
 }
 
 fn direct_lengths(
@@ -947,6 +956,7 @@ impl OptimizerContext<'_> {
                 maps
             } else {
                 let mut maps = build_maps(self.board, &self.options.map, self.workers);
+                summary.gpu_maps = summary.gpu_maps.saturating_add(maps.gpu_maps);
                 maps.add_copper(self.board, self.extra_traces, self.extra_vias);
                 for route in routes.iter().flatten() {
                     maps.add_copper(self.board, &route.traces, &route.vias);
@@ -2286,6 +2296,7 @@ mod tests {
             &board,
             &RouterOptions {
                 map: crate::grid::MapOptions {
+                    gpu: false,
                     pitch: Some(100),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
@@ -2317,6 +2328,7 @@ mod tests {
             &board,
             &RouterOptions {
                 map: crate::grid::MapOptions {
+                    gpu: false,
                     pitch: Some(100),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
@@ -2342,6 +2354,7 @@ mod tests {
             &board,
             &RouterOptions {
                 map: crate::grid::MapOptions {
+                    gpu: false,
                     pitch: Some(100),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
@@ -2397,6 +2410,7 @@ mod tests {
         board.classes[0].nets = vec![0, 1, 2];
         let options = RouterOptions {
             map: crate::grid::MapOptions {
+                gpu: false,
                 pitch: Some(100),
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
@@ -2478,6 +2492,7 @@ mod tests {
             &board,
             &RouterOptions {
                 map: crate::grid::MapOptions {
+                    gpu: false,
                     pitch: Some(500),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
@@ -2491,6 +2506,7 @@ mod tests {
             &board,
             &RouterOptions {
                 map: crate::grid::MapOptions {
+                    gpu: false,
                     pitch: Some(500),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
@@ -2512,6 +2528,7 @@ mod tests {
             &board,
             &RouterOptions {
                 map: crate::grid::MapOptions {
+                    gpu: false,
                     pitch: Some(100),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
@@ -2534,6 +2551,7 @@ mod tests {
             &board,
             &RouterOptions {
                 map: crate::grid::MapOptions {
+                    gpu: false,
                     pitch: Some(100),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
@@ -2552,6 +2570,7 @@ mod tests {
         let board = two_pin_board();
         let base = RouterOptions {
             map: crate::grid::MapOptions {
+                gpu: false,
                 pitch: Some(100),
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
@@ -2579,6 +2598,7 @@ mod tests {
             &board,
             &RouterOptions {
                 map: crate::grid::MapOptions {
+                    gpu: false,
                     pitch: Some(100),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,

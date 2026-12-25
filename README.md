@@ -29,6 +29,11 @@ pre-commit, pre-push and CI.
   rayon-backed parallel workers, layer changes through vias, `fromto` and MST
   connection planning, rip-up/reroute passes and path straightening.
 - Design-rule checking with a JSON report, and a Specctra SES writer.
+- Optional GPU obstacle-map rasterization behind the `gpu` Cargo feature
+  (`cargo build --release --features gpu`): `wgpu` 31 + exact 64-bit WGSL
+  compute on Vulkan/DX12 for Windows and Linux, with automatic CPU/rayon
+  fallback when no suitable adapter is present (see
+  [GPU rasterization](docs/router.md#gpu-obstacle-rasterization)).
 - Latest stable toolchain: `rust-toolchain.toml` declares
   `channel = "stable"`, so rustup resolves the newest stable release on each
   machine; `clippy` and `rustfmt` are required components.
@@ -56,6 +61,9 @@ just setup   # (or manually: git config core.hooksPath githooks)
 # route a fixture and write a session plus a DRC report
 cargo run -- -de tests/fixtures/two_pin.dsn \
   -do /tmp/two_pin.ses -drc /tmp/two_pin.drc.json
+
+# optional: build with GPU obstacle-map rasterization
+cargo build --release --features gpu
 
 # run the full local check chain (pre-commit + pre-push) any time
 just check
@@ -102,6 +110,8 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   with at least `--router.fanout.min_pins` pins (default false, 12).
 - `--router.teardrops.enabled <true|false>`: add widened teardrop stubs at
   pad-to-trace junctions (default false).
+- `--router.gpu.enabled <true|false>`: try GPU obstacle-map rasterization
+  when built with `--features gpu` (default false; CPU fallback otherwise).
 - `--gui.enabled=false`, `--api_server.enabled=false` and
   `--mcp_server.enabled=false` are accepted for compatibility.
 - `rurouting mcp`: newline-delimited JSON-RPC 2.0 over stdio;
@@ -132,7 +142,8 @@ stages.
 
 Implemented: the MCP 2025-06-18 server (stdio and stateless Streamable HTTP,
 validated JSON-RPC, schema-constrained `route`/`drc`/`inspect` tools with
-structured results, Origin/CORS checks and optional Bearer auth).
+structured results, Origin/CORS checks and optional Bearer auth), plus optional
+feature-gated `wgpu`/WGSL GPU obstacle-map rasterization with CPU fallback.
 
 Not implemented yet: GUI and REST API, geometric push-and-shove, initial `.ses`
 session input, and full `KiCad` thermal/antipad/topology modeling.

@@ -28,6 +28,8 @@ pub struct MapOptions {
     pub copper_to_edge: i64,
     /// Treat planes as obstacles for foreign nets.
     pub plane_as_obstacle: bool,
+    /// Try GPU obstacle-map rasterization when the `gpu` feature is enabled.
+    pub gpu: bool,
 }
 
 /// A regular grid covering the board.
@@ -308,6 +310,8 @@ pub struct MapSet {
     pub maps: Vec<ObstacleMap>,
     /// Largest via radius in the board.
     pub via_radius: i64,
+    /// Number of net-class maps rasterized on the GPU.
+    pub gpu_maps: usize,
 }
 
 impl MapSet {
@@ -423,6 +427,33 @@ fn build_mapset_inner(board: &Board, options: &MapOptions, pool: Option<&ThreadP
     let classes = board.classes.len().max(1);
     let inside = inside_mask(&grid, &board.outlines);
     let via_radius = board.vias.iter().map(|via| via.radius).max().unwrap_or(0);
+    #[cfg(feature = "gpu")]
+    if options.gpu
+        && let Some(mut maps) = crate::gpu::build_maps(
+            board,
+            options,
+            grid,
+            layers,
+            classes,
+            &inside,
+            via_radius,
+            pool.map_or(1, ThreadPool::current_num_threads),
+        )
+    {
+        if options.plane_as_obstacle {
+            for (class, map) in maps.iter_mut().enumerate() {
+                add_planes(map, board, class, via_radius);
+            }
+        }
+        return MapSet {
+            grid,
+            maps,
+            via_radius,
+            gpu_maps: classes,
+        };
+    }
+    #[cfg(not(feature = "gpu"))]
+    let _ = options.gpu;
     let build = |class: usize| {
         let mut map = ObstacleMap::new(grid, layers);
         initialize_outline(&mut map, &inside);
@@ -444,6 +475,7 @@ fn build_mapset_inner(board: &Board, options: &MapOptions, pool: Option<&ThreadP
         grid,
         maps,
         via_radius,
+        gpu_maps: 0,
     }
 }
 
@@ -959,6 +991,7 @@ mod tests {
             pitch: Some(200),
             copper_to_edge: 0,
             plane_as_obstacle: false,
+            gpu: false,
         };
         let sequential = build_mapset(&board, &options);
         let pool = rayon::ThreadPoolBuilder::new()
@@ -1049,6 +1082,7 @@ mod tests {
                 pitch: Some(100),
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
+                gpu: false,
             },
         );
         let grid = maps.grid;
@@ -1098,6 +1132,7 @@ mod tests {
                 pitch: Some(100),
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
+                gpu: false,
             },
         );
         let cell = maps
@@ -1111,5 +1146,286 @@ mod tests {
             .ok_or("nearby cell missing")?;
         assert_ne!(maps.maps[0].value(0, nearby), 0);
         Ok(())
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one synthetic board exercises every rasterizer shape and phase"
+    )]
+    fn gpu_map_build_matches_cpu_rasterizer() {
+        use crate::geom::Point;
+        use crate::model::{
+            ClearanceMatrix, Keepout, Layer, Net, NetClass, Pad, PinKey, Plane, Trace, Via, ViaDef,
+        };
+
+        fn pin(component: &str, pin: &str) -> PinKey {
+            PinKey {
+                component: component.to_string(),
+                pin: pin.to_string(),
+            }
+        }
+        fn circle(x: i64, y: i64, radius: i64) -> Shape {
+            Shape::Circle {
+                center: Point::new(x, y),
+                radius,
+            }
+        }
+        fn rect(x: i64, y: i64, width: i64, height: i64) -> Shape {
+            Shape::Polygon {
+                points: vec![
+                    Point::new(x, y),
+                    Point::new(x + width, y),
+                    Point::new(x + width, y + height),
+                    Point::new(x, y + height),
+                ],
+            }
+        }
+
+        let mut board = empty_board();
+        board.layers = vec![
+            Layer {
+                name: "F.Cu".to_string(),
+                signal: true,
+            },
+            Layer {
+                name: "B.Cu".to_string(),
+                signal: true,
+            },
+        ];
+        board.outlines = vec![vec![
+            Point::new(0, 0),
+            Point::new(48_000, 0),
+            Point::new(48_000, 36_000),
+            Point::new(0, 36_000),
+        ]];
+        board.classes = vec![
+            NetClass {
+                name: "default".to_string(),
+                width: 200,
+                clearance: 200,
+                nets: vec![0, 1],
+                explicit_clearance: false,
+            },
+            NetClass {
+                name: "power".to_string(),
+                width: 600,
+                clearance: 500,
+                nets: vec![2],
+                explicit_clearance: true,
+            },
+            NetClass {
+                name: "fine".to_string(),
+                width: 120,
+                clearance: 150,
+                nets: vec![3],
+                explicit_clearance: true,
+            },
+        ];
+        board.clearance_matrix = ClearanceMatrix::default();
+        board.nets = vec![
+            Net {
+                name: "N0".to_string(),
+                class: 0,
+                pins: Vec::new(),
+                fromto: Vec::new(),
+            },
+            Net {
+                name: "N1".to_string(),
+                class: 2,
+                pins: Vec::new(),
+                fromto: Vec::new(),
+            },
+            Net {
+                name: "N2".to_string(),
+                class: 1,
+                pins: Vec::new(),
+                fromto: Vec::new(),
+            },
+            Net {
+                name: "N3".to_string(),
+                class: 2,
+                pins: Vec::new(),
+                fromto: Vec::new(),
+            },
+        ];
+        board.vias = vec![ViaDef {
+            name: "via0".to_string(),
+            shapes: vec![(0, circle(0, 0, 300)), (1, circle(0, 0, 300))],
+            radius: 300,
+        }];
+        board.pads = vec![
+            Pad {
+                net: Some(0),
+                pin: pin("U1", "1"),
+                layer: 0,
+                is_smd: true,
+                shape: circle(1_500, 1_500, 650),
+            },
+            Pad {
+                net: Some(1),
+                pin: pin("U1", "2"),
+                layer: 0,
+                is_smd: true,
+                shape: rect(9_500, 6_500, 1_800, 900),
+            },
+            Pad {
+                net: Some(0),
+                pin: pin("U1", "3"),
+                layer: 0,
+                is_smd: true,
+                shape: Shape::Polygon {
+                    points: vec![
+                        Point::new(18_000, 6_000),
+                        Point::new(21_000, 6_200),
+                        Point::new(20_400, 9_500),
+                        Point::new(17_600, 8_300),
+                    ],
+                },
+            },
+            Pad {
+                net: Some(2),
+                pin: pin("U1", "4"),
+                layer: 0,
+                is_smd: true,
+                shape: circle(20_500, 7_000, 900),
+            },
+            Pad {
+                net: None,
+                pin: pin("U1", "5"),
+                layer: 1,
+                is_smd: true,
+                shape: rect(30_000, 8_000, 1_400, 1_000),
+            },
+            Pad {
+                net: Some(3),
+                pin: pin("U1", "6"),
+                layer: 1,
+                is_smd: true,
+                shape: Shape::Path {
+                    points: vec![Point::new(6_000, 25_000), Point::new(10_000, 25_000)],
+                    radius: 350,
+                },
+            },
+        ];
+        board.keepouts = vec![
+            Keepout {
+                layers: vec![0, 1],
+                shape: rect(26_000, 17_000, 4_000, 2_500),
+            },
+            Keepout {
+                layers: vec![0],
+                shape: Shape::Polygon {
+                    points: vec![
+                        Point::new(33_000, 22_000),
+                        Point::new(37_500, 23_500),
+                        Point::new(35_000, 27_500),
+                        Point::new(32_000, 26_000),
+                    ],
+                },
+            },
+        ];
+        board.traces = vec![
+            Trace {
+                net: 0,
+                layer: 0,
+                width: 400,
+                points: vec![
+                    Point::new(3_000, 4_500),
+                    Point::new(14_000, 4_500),
+                    Point::new(15_000, 7_000),
+                    Point::new(15_000, 12_000),
+                ],
+            },
+            Trace {
+                net: 1,
+                layer: 0,
+                width: 240,
+                points: vec![Point::new(11_000, 7_500), Point::new(17_000, 10_500)],
+            },
+            Trace {
+                net: 3,
+                layer: 1,
+                width: 180,
+                points: vec![Point::new(4_000, 30_000), Point::new(20_000, 30_000)],
+            },
+        ];
+        board.placed_vias = vec![
+            Via {
+                net: 0,
+                def: 0,
+                center: Point::new(24_000, 4_500),
+            },
+            Via {
+                net: 2,
+                def: 0,
+                center: Point::new(24_500, 4_500),
+            },
+        ];
+        board.planes = vec![Plane {
+            net: 2,
+            layer: 1,
+            shape: Shape::Polygon {
+                points: vec![
+                    Point::new(2_000, 2_000),
+                    Point::new(44_000, 2_000),
+                    Point::new(44_000, 15_000),
+                    Point::new(2_000, 15_000),
+                ],
+            },
+        }];
+
+        for plane_as_obstacle in [false, true] {
+            let options = MapOptions {
+                pitch: Some(400),
+                copper_to_edge: 800,
+                plane_as_obstacle,
+                gpu: false,
+            };
+            let grid = super::build_grid(&board, &options);
+            let layers = board.layers.len().max(1);
+            let classes = board.classes.len().max(1);
+            let inside = super::inside_mask(&grid, &board.outlines);
+            let via_radius = board.vias.iter().map(|via| via.radius).max().unwrap_or(0);
+            let expected = build_mapset(&board, &options);
+            let Some(mut actual) = crate::gpu::build_maps_for_test(
+                &board, &options, grid, layers, classes, &inside, via_radius,
+            ) else {
+                eprintln!("GPU adapter unavailable; skipping equivalence check");
+                return;
+            };
+            if plane_as_obstacle {
+                for (class, map) in actual.iter_mut().enumerate() {
+                    super::add_planes(map, &board, class, via_radius);
+                }
+            }
+            assert_eq!(expected.maps.len(), actual.len());
+            for (class, (cpu, gpu)) in expected.maps.iter().zip(&actual).enumerate() {
+                for (layer, cell) in
+                    (0..layers).flat_map(|layer| (0..grid.cells()).map(move |cell| (layer, cell)))
+                {
+                    let cpu_value = cpu.value(layer, cell);
+                    let gpu_value = gpu.value(layer, cell);
+                    assert_eq!(
+                        gpu_value,
+                        cpu_value,
+                        "blocked mismatch class={class} layer={layer} cell={cell} at {}",
+                        grid.center(cell).x
+                    );
+                    let cpu_via = cpu.via_passable(layer, cell, usize::MAX);
+                    let gpu_via = gpu.via_passable(layer, cell, usize::MAX);
+                    assert_eq!(
+                        gpu_via, cpu_via,
+                        "via mismatch class={class} layer={layer} cell={cell}"
+                    );
+                    let index = layer * grid.cells() + cell;
+                    assert_eq!(
+                        gpu.via_blocked[index], cpu.via_blocked[index],
+                        "raw via mismatch class={class} layer={layer} cell={cell}"
+                    );
+                }
+            }
+        }
     }
 }

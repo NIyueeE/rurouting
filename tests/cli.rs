@@ -274,6 +274,45 @@ fn negotiated_routing_flags_are_parsed() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[test]
+fn gpu_flag_is_accepted_and_keeps_cpu_output() -> Result<(), Box<dyn Error>> {
+    let cpu_ses = temp_path("gpu-off", "ses");
+    let gpu_ses = temp_path("gpu-on", "ses");
+    let cpu = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("-do")
+        .arg(&cpu_ses)
+        .arg("--router.max_threads=1")
+        .arg("--router.gpu.enabled=false")
+        .output()?;
+    assert!(
+        cpu.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cpu.stderr)
+    );
+    let gpu = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("-do")
+        .arg(&gpu_ses)
+        .arg("--router.max_threads=1")
+        .arg("--router.gpu.enabled=true")
+        .output()?;
+    assert!(
+        gpu.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&gpu.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cpu_ses)?,
+        std::fs::read_to_string(&gpu_ses)?
+    );
+    let _ = std::fs::remove_file(&cpu_ses);
+    let _ = std::fs::remove_file(&gpu_ses);
+    Ok(())
+}
+
 fn mcp_http_post(
     authority: &str,
     body: &str,

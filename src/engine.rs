@@ -51,6 +51,8 @@ pub struct RouteConfig {
     pub max_steps: u64,
     /// Net class names routed before other connections.
     pub priority_net_classes: Vec<String>,
+    /// Try GPU obstacle-map rasterization when built with the `gpu` feature.
+    pub gpu: bool,
 }
 
 impl Default for RouteConfig {
@@ -71,6 +73,7 @@ impl Default for RouteConfig {
             negotiation_rounds: 2,
             max_steps: 10_000_000,
             priority_net_classes: Vec::new(),
+            gpu: false,
         }
     }
 }
@@ -90,6 +93,7 @@ impl RouteConfig {
                 pitch,
                 copper_to_edge,
                 plane_as_obstacle: self.plane_as_obstacle,
+                gpu: self.gpu,
             },
             optimizer: self.optimizer,
             optimizer_passes: self.optimizer_passes,

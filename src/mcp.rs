@@ -1116,6 +1116,10 @@ fn routing_options_schema() -> Value {
             "minimum": 0,
             "description": "Deterministic per-search A* step limit; 0 disables the limit (default 10000000)."
         },
+        "gpu_enabled": {
+            "type": "boolean",
+            "description": "Use GPU obstacle-map rasterization when the build has the gpu feature (default false)."
+        },
     })
 }
 
@@ -1244,7 +1248,7 @@ fn route_output_schema() -> Value {
                     "connections", "routed", "unrouted", "passes", "nodes",
                     "optimizer_improved", "optimizer_vias_saved", "fanout_vias",
                     "teardrops", "negotiation_rounds", "grid_pitch", "grid_width",
-                    "grid_height"
+                    "grid_height", "gpu_maps"
                 ],
                 "properties": {
                     "connections": {"type": "integer"},
@@ -1260,6 +1264,7 @@ fn route_output_schema() -> Value {
                     "grid_pitch": {"type": "integer"},
                     "grid_width": {"type": "integer"},
                     "grid_height": {"type": "integer"},
+                    "gpu_maps": {"type": "integer"},
                 },
             },
             "unrouted": {
@@ -1593,6 +1598,9 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_string_list(args, "priority_net_classes")? {
         config.priority_net_classes = value;
     }
+    if let Some(value) = arg_bool(args, "gpu_enabled")? {
+        config.gpu = value;
+    }
     if let Some(value) = arg_string_list(args, "ignore_net_classes")? {
         config.ignore_net_classes = value;
     }
@@ -1665,6 +1673,7 @@ fn run_route_tool(args: &Value) -> Result<Value, String> {
             "grid_pitch": stats.grid_pitch,
             "grid_width": stats.grid_width,
             "grid_height": stats.grid_height,
+            "gpu_maps": stats.gpu_maps,
         },
         "unrouted": unrouted,
         "drc": drc_json,
@@ -2119,6 +2128,29 @@ mod tests {
                 .and_then(Value::as_bool),
             Some(true)
         );
+        let route = tool_definition("route")?;
+        assert_eq!(
+            route
+                .pointer("/inputSchema/properties/gpu_enabled/type")
+                .and_then(Value::as_str),
+            Some("boolean")
+        );
+        let required = route
+            .pointer("/outputSchema/properties/routing/required")
+            .and_then(Value::as_array)
+            .ok_or("route output schema missing routing required fields")?;
+        assert!(
+            required.iter().any(|value| value == "gpu_maps"),
+            "route output schema missing gpu_maps"
+        );
+        assert_eq!(
+            route
+                .pointer("/outputSchema/properties/routing/properties/gpu_maps/type")
+                .and_then(Value::as_str),
+            Some("integer")
+        );
+        let config = super::config_from_args(&json!({"gpu_enabled": true}))?;
+        assert!(config.gpu);
         Ok(())
     }
 

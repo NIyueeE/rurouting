@@ -14,7 +14,9 @@ code.
 2. `src/dsn.rs` turns the parsed scopes into the board model in
    `src/model.rs`: layers, outline, pads, nets, net classes, vias, keepouts,
    planes and existing wiring.
-3. `src/grid.rs` builds one clearance-aware obstacle map per net class.
+3. `src/grid.rs` builds one clearance-aware obstacle map per net class,
+   optionally rasterized on the GPU by `src/gpu.rs`/`src/gpu.wgsl` when the
+   `gpu` feature is enabled.
 4. `src/router.rs` decomposes nets into two-pin connections and routes them
    with A*, including vias, rip-up and path straightening.
 5. `src/drc.rs` checks clearances with a sweep line over each layer.
@@ -139,6 +141,51 @@ The grid pitch is adaptive: by default it is one quarter of the smallest
 clearance, clamped to 25-100 um. A grid with more than four million cells per
 layer is coarsened automatically.
 
+## GPU obstacle rasterization
+
+The `gpu` Cargo feature (off by default) adds an optional `wgpu` 31 + WGSL
+compute path for clearance-aware obstacle maps. Build it with
+`cargo build --release --features gpu` and opt in per run with
+`--router.gpu.enabled=true` (or MCP `gpu_enabled`). Default builds have no GPU
+dependencies and keep the CPU/rayon path.
+
+The GPU path enumerates Vulkan and DX12 adapters, ignores CPU/software
+adapters, requires `SHADER_INT64` and enough storage-buffer capacity, prefers
+discrete GPUs and prefers Vulkan among equally ranked devices. Linux therefore
+needs the NVIDIA driver and Vulkan ICD plus the Vulkan loader (`libvulkan1`);
+slim containers also need
+the GLVND runtime (`libegl1`) for the NVIDIA ICD to load. Windows uses the
+NVIDIA Vulkan driver; the DX12 backend is selected only when that adapter
+exposes `SHADER_INT64` (otherwise execution falls back to CPU).
+
+The CPU encoder and GPU kernels share the same inflation and phase semantics.
+The CPU turns each outline edge, circle, polygon, path segment and per-layer
+operation into 8x8-cell tiles; `src/gpu.wgsl` tests cell centers with exact
+signed 64-bit integer predicates, including a 128-bit product comparison for
+point-to-segment distances, and merges edge, hard-block, pad and existing-copper
+marks with atomics in the original phase order. No floating-point geometry is
+used. Planes with preserve semantics are applied on the CPU after download, and
+the resulting blocked and via-blocked values match the CPU rasterizer cell for
+cell. A feature-gated unit test builds a synthetic multi-layer, multi-class
+board with circles, polygons, paths, keepouts, pads, traces, vias and planes
+and compares every cell for both `plane_as_obstacle` modes.
+
+The GPU path falls back to CPU when the feature is absent, no hardware adapter
+with `SHADER_INT64` is found, limits are exceeded, coordinates leave the
+±2^29 board-unit safe range, a map target exceeds 40M layer-cells or 4M tiles,
+an inflation is negative, or device startup is not expected to amortize. The
+startup threshold is lower once a device is initialized and scales with
+`sqrt(min(classes, CPU workers))`, so small boards and high-core-count runs
+stay on the faster CPU/rayon path. Requesting the GPU path without rasterization
+prints a CLI note and reports zero GPU maps. CLI output adds
+`gpu: N obstacle map(s) rasterized`; MCP route results include `gpu_maps`.
+
+Only base map rasterization runs on the GPU; A*, rip-up/reroute, optimization,
+DRC and SES writing remain exact CPU code. The feature needs no CUDA toolkit
+and does not support multiple GPUs. It is compile-checked for
+`x86_64-pc-windows-msvc` and `x86_64-unknown-linux-musl`; runtime validation
+used Linux Vulkan on the RTX 2060 host.
+
 ## Design-rule checking
 
 `src/drc.rs` checks different-net pads, traces and vias on each layer with
@@ -166,8 +213,10 @@ batch routing:
 rurouting -de design.dsn+board.kicad_pro -do design.ses [-drc report.json] [options]
 ```
 
-The full option list is in the [README](../README.md#cli). The GUI and REST API
-switches are accepted only with `false`; enabling them is an error.
+The full option list is in the [README](../README.md#cli).
+`--router.gpu.enabled <true|false>` enables the optional GPU rasterizer when
+the binary was built with the `gpu` feature (default false). The GUI and REST
+API switches are accepted only with `false`; enabling them is an error.
 
 ## MCP server
 
@@ -229,8 +278,9 @@ are rasterized with row-wise segment corridors, reused by the optimizer and
 fanout stage, and built per class on the `rayon` worker pool. A* uses a
 reusable monotone `radix-heap` queue with packed 64-bit keys, packed search
 state and grouped via links. The initial round skips history-cost lookups.
-The only added runtime dependencies are `radix-heap` and `rayon`; `serde_json`
-remains for JSON parsing. `smallvec`/`arrayvec`, `rustc-hash`/`foldhash`/
+Default builds add only `radix-heap` and `rayon`; JSON parsing uses
+`serde_json`. The optional `gpu` feature adds `wgpu` 31.0.1 and `pollster`
+1.0.3, with no CUDA toolkit. `smallvec`/`arrayvec`, `rustc-hash`/`foldhash`/
 `ahash`, indexed priority-queue crates and `mimalloc`/jemalloc were evaluated
 but not added: after buffer and map reuse, per-search small allocations and
 hash lookups are not hot, and C allocators complicate static musl and
@@ -252,6 +302,20 @@ routes 33/33 connections with 0 DRC violations in about 180 ms with one worker
 and about 200 ms with the default pool (about 727,000 A* nodes, 942 x 511 grid
 at a 50 um pitch). These are spot measurements, not a formal benchmark suite;
 `just check` keeps the correctness gates green.
+
+On the container's NVIDIA GeForce RTX 2060 (driver 620.70.06, Vulkan 1.4.357),
+the optional `gpu` feature with `--router.gpu.enabled=true` and
+`--router.max_threads=1` reduced `Issue027-zMRETestFixture.dsn` wall time from
+about 3.4-3.6 s to 2.4-2.6 s (roughly 25% lower; 10 obstacle maps rasterized
+on the GPU) with byte-identical SES output. Its map build fell from
+about 1.55 s on one CPU thread to about 0.30 s warm, plus 0.18-0.31 s one-time
+device and pipeline initialization. That cold startup cannot beat the 20-core
+CPU path for this board, and small boards gain nothing, so the built-in
+cold/warm thresholds kept `Issue508-DAC2020_bm09.dsn`,
+`PCBench-SMDBreakouts-smd-breakout-quad.dsn` and the default 20-thread
+`Issue027` run on CPU with unchanged timing. The GPU path targets CPU-limited
+or single-thread map building, very class/shape-heavy boards and long-lived
+processes (such as MCP) after initialization; A* and DRC still run on the CPU.
 
 In a local single-threaded corpus run over 167 DSN fixtures (15 s timeout),
 all 55 baseline exit-0 fixtures kept the same exit status, routed count and
@@ -308,6 +372,13 @@ optional bearer authentication.
   PathFinder per-resource occupancy negotiation, so dense boards can still
   leave connections unrouted. A per-search `max_steps` limit can also make a
   large search give up early.
+- GPU acceleration is an opt-in `gpu` feature, not part of the default build
+  or default-release command, and requires a Vulkan/DX12 adapter with
+  `SHADER_INT64`; GPU rasterization covers obstacle maps only. A*, rip-up,
+  optimizer, DRC and SES are CPU code, planes are applied on the CPU after GPU
+  rasterization, and small boards or high-core-count cold runs deliberately
+  stay on CPU because device initialization costs more than it saves. There is
+  no CUDA/OpenCL backend or multi-GPU split.
 - MCP HTTP is stateless and JSON-only: no SSE streams, sessions/resumability,
   server-initiated requests, OAuth/OIDC or built-in TLS. Use a TLS reverse
   proxy for remote exposure and set `RURUTING_MCP_TOKEN`; only protocol
@@ -315,13 +386,16 @@ optional bearer authentication.
 
 ## Validation
 
-`just check` runs the strict lint, docs-alignment, dependency and test gates.
-The repository tests cover S-expression parsing, geometry, DSN parsing, the
-grid, routing on one and two layers, negotiated rounds, priority classes and
-step limits, DRC, SES output, the CLI, MCP JSON-RPC validation, tool schemas
-and structured results, stdio and HTTP behavior, `KiCad` JSON boards,
-supplemental `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` files, fanout and
-teardrops. The reference fixtures
+`just check` runs the strict lint, docs-alignment, dependency and test gates
+on the default CPU build. The repository tests cover S-expression parsing,
+geometry, DSN parsing, the grid, routing on one and two layers, negotiated
+rounds, priority classes and step limits, DRC, SES output, the CLI, MCP
+JSON-RPC validation, tool schemas and structured results, stdio and HTTP
+behavior, `KiCad` JSON boards, supplemental
+`.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` files, fanout and teardrops.
+`cargo test --features gpu` additionally runs the GPU-vs-CPU map equivalence
+test when a suitable adapter exists, and the CLI test accepts
+`--router.gpu.enabled` in both feature configurations. The reference fixtures
 are used only for local validation and are not committed.
 
 ## Licensing and reference

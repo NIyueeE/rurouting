@@ -27,6 +27,11 @@
   栅格化、障碍图复用与 rayon 并行工作线程,通过过孔换层,`fromto`
   与 MST 连接规划,拆线重布,以及路径拉直。
 - 设计规则检查(JSON 报告)与 Specctra SES 写出。
+- 可选的 GPU 障碍图栅格化:启用 `gpu` Cargo feature
+  (`cargo build --release --features gpu`) 后,通过 `wgpu` 31 与精确 64 位
+  WGSL compute 在 Windows/Linux 的 Vulkan/DX12 上执行;没有合适适配器时
+  自动回退 CPU/rayon(见
+  [GPU 栅格化](docs/router.zh.md#gpu-障碍图栅格化))。
 - 最新 stable 工具链:`rust-toolchain.toml` 声明 `channel = "stable"`,
   任何人 clone 后 rustup 都会解析当时的最新 stable 版本,并自带
   `clippy` 与 `rustfmt` 组件。
@@ -53,6 +58,9 @@ just setup   # (或手动:git config core.hooksPath githooks)
 # 布线一个夹具,写出 session 和 DRC 报告
 cargo run -- -de tests/fixtures/two_pin.dsn \
   -do /tmp/two_pin.ses -drc /tmp/two_pin.drc.json
+
+# 可选:构建带 GPU 障碍图栅格化的版本
+cargo build --release --features gpu
 
 # 随时跑完整的本地检查链(pre-commit + pre-push)
 just check
@@ -97,6 +105,8 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   `--router.fanout.min_pins` 的元件预放过孔(默认 false,12)。
 - `--router.teardrops.enabled <true|false>`:在焊盘与走线交界添加加宽的
   teardrop 短线段(默认 false)。
+- `--router.gpu.enabled <true|false>`:在以 `--features gpu` 构建时尝试
+  GPU 障碍图栅格化(默认 false;否则回退 CPU)。
 - 为兼容性接受 `--gui.enabled=false`、`--api_server.enabled=false` 与
   `--mcp_server.enabled=false`。
 - `rurouting mcp`:stdio 按行分隔 JSON-RPC 2.0;`rurouting mcp --http <addr>`
@@ -121,7 +131,8 @@ Specctra `.rules` 与 `KiCad` `.kicad_dru`/`.kicad_pro`/`.kicad_pcb`/JSON
 
 已实现:MCP 2025-06-18 服务(stdio 与无状态 Streamable HTTP、经过校验的
 JSON-RPC、带 JSON Schema 契约和结构化结果的 `route`/`drc`/`inspect` 工具、
-Origin/CORS 校验与可选 Bearer 认证)。
+Origin/CORS 校验与可选 Bearer 认证),以及可选、按 feature 开关的
+`wgpu`/WGSL GPU 障碍图栅格化与 CPU 回退。
 
 尚未实现:GUI 与 REST API、几何推挤式 shove、初始 `.ses` 会话输入,以及完整的
 `KiCad` 热焊盘/反焊盘/拓扑建模。

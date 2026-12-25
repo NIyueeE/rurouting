@@ -16,13 +16,15 @@
 | `src/specctra_rules.rs` | Specctra `.rules` 文件支持 |
 | `src/geom.rs` | 整数点/线段/多边形几何与形状距离 |
 | `src/grid.rs` | 自适应布线网格、走廊式栅格化与按网类的障碍图 |
+| `src/gpu.rs` | 可选 `wgpu` 适配器选择、tile/job 编码、调度与障碍图 CPU 回退 |
+| `src/gpu.wgsl` | 用于 GPU 障碍图栅格化的精确 64 位 WGSL compute kernel |
 | `src/router.rs` | radix-heap A* 布线、过孔换层、拆线重布、优化器与 rayon 工作线程池 |
 | `src/drc.rs` | 间距检查与 JSON 报告 |
 | `src/ses.rs` | Specctra SES 写出 |
 | `src/mcp.rs` | MCP 2025-06-18 服务:stdio 与无状态 Streamable HTTP、JSON Schema 工具契约、`route`/`drc`/`inspect` |
-| `tests/cli.rs` | 端到端 CLI 测试,包括布线、MCP stdio 与 HTTP |
+| `tests/cli.rs` | 端到端 CLI 测试,包括布线、GPU 选项回退、MCP stdio 与 HTTP |
 | `tests/fixtures/` | CLI 测试使用的自建 DSN 夹具 |
-| `Cargo.toml` | 清单:严格 `[lints]`、调优后的 release profile、运行时依赖(`radix-heap`、`rayon`、`serde_json`)、包元数据 |
+| `Cargo.toml` | 清单:严格 `[lints]`、调优后的 release profile、运行时依赖(`radix-heap`、`rayon`、`serde_json`)与可选 `gpu` feature 依赖(`wgpu`、`pollster`)、包元数据 |
 | `Cargo.lock` | 入库提交(二进制模板惯例) |
 | `rust-toolchain.toml` | `channel = "stable"` + clippy/rustfmt 组件 |
 | `justfile` | `just setup`(hook + 工具)/ `fmt` / `test` / `check`(本地 hook)/ `verify`(CI/发布确定性门)/ `build-release` / `image`(静态 musl + GHCR smoke test)/ `deps` / `freshness` / `docs-gate-selfcheck` / `tag-check` / `tag` |

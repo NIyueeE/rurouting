@@ -18,7 +18,7 @@ something the next session needs to know.
   `just deps`.
 - Tests: `just test` (cargo-nextest when installed, otherwise `cargo test`).
 
-## Current state (2026-12-25)
+## Current state (2026-12-26)
 
 - Implemented the headless pipeline: S-expression reader, Specctra DSN
   reader, `KiCad` JSON board reader, supplemental `.rules`/`.kicad_dru`/
@@ -39,6 +39,19 @@ something the next session needs to know.
   speculative multithreading with a reusable `rayon` worker pool and Searcher
   buffers (distinct-net batches, immutable map snapshots, ordered merge and
   conflict validation).
+- Optional GPU rasterization: the `gpu` Cargo feature adds `wgpu` 31.0.1 +
+  `pollster` 1.0.3 and `src/gpu.rs`/`src/gpu.wgsl`. With
+  `--router.gpu.enabled=true` (MCP `gpu_enabled`), hardware Vulkan/DX12 adapters
+  supporting `SHADER_INT64` rasterize per-class obstacle maps from CPU-encoded
+  tiles using exact signed 64-bit WGSL predicates, 128-bit product comparison
+  for point-to-segment tests and atomic phase merging that matches the CPU map
+  values byte for byte; planes are still applied on the CPU after download.
+  Adapter selection ignores CPU devices and prefers discrete GPUs and Vulkan
+  among equally ranked devices; `--router.gpu.enabled` works without the
+  feature as an accepted CPU fallback. Cold/warm element-class thresholds scaled by
+  `sqrt(min(classes, CPU workers))` keep small boards and default high-core
+  runs on CPU. CLI prints `gpu: N obstacle map(s) rasterized` and MCP exposes
+  `gpu_maps`; features and limitations are documented in `docs/router*.md`.
 - Output/checks: DRC JSON report, Specctra SES writer, shared engine
   configuration layer.
 - MCP server: stdio newline-delimited JSON-RPC 2.0 and stateless, JSON-only
@@ -59,8 +72,11 @@ something the next session needs to know.
   parallel-map equivalence, router, negotiation/stagnation, priority classes,
   step limits, optimizer, fanout, teardrops, DRC, SES, MCP
   JSON-RPC/schema/HTTP/stdio handlers, `KiCad` files and rules; CLI tests cover
-  routing, DRC, negotiated flags, MCP stdio/HTTP and combined supplemental
-  inputs.
+  routing, DRC, negotiated flags, GPU-option fallback, MCP stdio/HTTP and
+  combined supplemental inputs. `cargo test --features gpu` adds three GPU
+  tests: coordinate-range boundary, threshold calibration and a synthetic
+  multi-layer/multi-class CPU-vs-GPU map equivalence check (skipped cleanly
+  when no suitable adapter exists; passed on the RTX 2060 validation host).
 - Real-fixture validation: `Issue026-J2_reference.dsn` (2 layers, 24 nets,
   65 pads, 33 connections) routes 33/33 with 0 DRC violations. In the release
   build on this 20-logical-CPU container, optimized wall time is about 0.18 s
@@ -78,6 +94,21 @@ something the next session needs to know.
   and `Issue035-ReadPlaceScope` (218/225 -> 225/225, DRC still reports 28
   pre-existing violations), improve `Issue508-SMD-routing-issue-demo` (3/6 ->
   4/6), and leave the other 11 unchanged.
+- GPU validation (RTX 2060, driver 620.70.06, Vulkan 1.4.357, `gpu` feature):
+  with `--router.max_threads=1`, `Issue027-zMRETestFixture.dsn` dropped from
+  about 3.4-3.6 s CPU to 2.4-2.6 s GPU (`gpu: 10 obstacle map(s)`), SES
+  byte-identical; GPU map build was ~0.30 s warm vs ~1.55 s CPU single-thread,
+  plus 0.18-0.31 s one-time wgpu device/pipeline init. Cold/warm thresholds
+  kept bm09, PCBench and the default 20-thread Issue027 run on CPU with
+  unchanged output/timing. A temporary forced-GPU test build matched CPU SES
+  and DRC JSON byte for byte on Issue026, bm09, Issue027, PCBench quad,
+  bm07, Issue035, Issue558, SMD demo and the KiCad JSON fixture (every run
+  reported GPU maps); source thresholds were then restored. `cargo check
+  --features gpu --target x86_64-pc-windows-msvc --lib` and
+  `--target x86_64-unknown-linux-musl --lib` both passed; runtime remains
+  Linux-Vulkan-only validated. The container needed `libvulkan1`,
+  `vulkan-tools`, `libegl1` and `libxext6` (disposable apt layer) for the
+  NVIDIA Vulkan ICD to enumerate in `vulkaninfo`.
 - `reference/freerouting/` is a local, git-ignored checkout used for
   validation. No Freerouting source code or fixtures are committed. A local
   `reference/` survey covered Freerouting upstream PRs (#1325, #1328, #1335,
@@ -193,9 +224,10 @@ something the next session needs to know.
   Adopting `rmcp` was rejected to keep the synchronous lightweight design;
   SDK-heavy features (tasks, elicitation, sampling, resources, prompts) are
   not needed for this CLI.
-- Performance: added only two runtime crates, `radix-heap` for the monotone
-  A* open set and `rayon` for the work-stealing worker pool and parallel
-  per-class map builds (`serde_json` remains). The A* key packs `(f, g)` into
+- Performance: added only two default runtime crates, `radix-heap` for the
+  monotone A* open set and `rayon` for the work-stealing worker pool and
+  parallel per-class map builds (`serde_json` remains); optional `wgpu` and
+  `pollster` are behind the `gpu` feature only. The A* key packs `(f, g)` into
   a 64-bit word (pop order is deterministic insertion order for equal keys);
   state stores generation+g in one `u64` plus parent, and buffers are reused
   per worker. Via links are grouped by via definition, per-search target
@@ -213,6 +245,17 @@ something the next session needs to know.
   roughly 28-79% on the dense benchmark set; output differs from pre-optimization
   SES in some boards because equal-key pop ordering now uses insertion order
   instead of state index, but remains deterministic for a fixed thread count.
+- GPU acceleration is an optional `gpu` Cargo feature (not in default builds
+  or the release command). `wgpu` + WGSL was chosen over CUDA-only `cudarc`
+  and CubeCL for Windows/Linux portability without a CUDA toolkit; exact
+  integer semantics use native `i64` plus a WGSL 128-bit multiply helper, with
+  no floating-point geometry. The GPU only builds base obstacle maps; A*,
+  rip-up, optimizer and DRC remain CPU, keeping deterministic results and the
+  CPU fallback authoritative. Cold-start and CPU-worker-scaled thresholds
+  prevent GPU init from regressing small boards or high-core default runs.
+  `libvulkan1` + NVIDIA ICD are required on Linux; slim containers also need
+  GLVND `libegl1` for ICD loading. DX12 selection is limited to adapters that
+  expose `SHADER_INT64` (no `static-dxc` feature was added).
 - Freerouting is a GPLv3 reference for requirements and algorithms; this
   implementation is independent and does not vendor its code or fixtures.
 
@@ -242,6 +285,15 @@ something the next session needs to know.
   state counts), avoid optimizer map rebuilds across passes, or parallelize
   optimizer/soft-retry trials; the current bottlenecks are single-thread soft
   retries on dense boards and serial optimizer passes.
+- GPU work is limited to base obstacle-map rasterization. A*, soft/rip-up
+  searches, optimizer and DRC remain CPU. Cold init hurts one-shot small
+  boards and default high-core runs, so thresholds skip GPU there; the warm
+  path benefits long-lived MCP processes and single-thread/huge-map runs.
+  Possible follow-ups: batch targets/classes per submit, move existing-copper
+  marks back to CPU to shorten finalize passes, consider optional CUDA via
+  CubeCL/cudarc for NVIDIA-only hosts, enable `static-dxc` or test Windows
+  DX12, and verify Windows compilation/runtime on real hardware (only Linux
+  Vulkan RTX 2060 was validated in this session).
 
 ## Validation commands
 
@@ -254,4 +306,11 @@ cargo run -- mcp                                   # stdio JSON-RPC
 cargo run -- mcp --http 127.0.0.1:8765              # stateless HTTP JSON-RPC (set RURUTING_MCP_TOKEN to require auth)
 cargo run -- -de reference/freerouting/fixtures/Issue026-J2_reference.dsn \
   -do /tmp/issue026.ses -drc /tmp/issue026.drc.json
+
+# optional GPU feature: Linux needs libvulkan1 + NVIDIA Vulkan ICD/loader
+# (slim containers also libegl1); no CUDA toolkit required
+cargo test --features gpu
+cargo build --release --features gpu
+cargo run --release --features gpu -- -de reference/freerouting/fixtures/Issue027-zMRETestFixture.dsn \
+  -do /tmp/issue027-gpu.ses --router.max_threads=1 --router.gpu.enabled=true
 ```
