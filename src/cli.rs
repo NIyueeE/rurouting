@@ -5,12 +5,10 @@ use std::process::ExitCode;
 
 use crate::drc;
 use crate::dsn;
-use crate::grid::MapOptions;
+use crate::engine::{DEFAULT_COPPER_TO_EDGE_UM, RouteConfig};
 use crate::mcp;
-use crate::router::{self, RouterOptions};
+use crate::router;
 use crate::ses;
-
-const DEFAULT_COPPER_TO_EDGE_UM: f64 = 250.0;
 
 #[derive(Debug, Default)]
 struct Cli {
@@ -92,27 +90,19 @@ pub fn run(args: &[String]) -> ExitCode {
         board.pads.len(),
         board.traces.len()
     );
-    let units_per_micrometer = board.resolution.units_per_micrometer();
-    let pitch = cli
-        .grid_pitch_um
-        .map(|value| round_to_i64(value * units_per_micrometer).max(1));
-    let copper_to_edge = round_to_i64(
-        cli.copper_to_edge_um.unwrap_or(DEFAULT_COPPER_TO_EDGE_UM) * units_per_micrometer,
-    )
-    .max(0);
-    let router_options = RouterOptions {
+    let config = RouteConfig {
         max_passes: cli.max_passes.unwrap_or(10),
-        map: MapOptions {
-            pitch,
-            copper_to_edge,
-            plane_as_obstacle: cli.plane_as_obstacle.unwrap_or(false),
-        },
+        grid_pitch_um: cli.grid_pitch_um,
+        copper_to_edge_um: cli.copper_to_edge_um.unwrap_or(DEFAULT_COPPER_TO_EDGE_UM),
+        plane_as_obstacle: cli.plane_as_obstacle.unwrap_or(false),
         optimizer: cli.optimizer.unwrap_or(true),
         optimizer_passes: cli.optimizer_passes.unwrap_or(2),
-        optimizer_improvement_threshold_pct: cli.optimizer_threshold_pct.unwrap_or(2.5),
+        optimizer_improvement_threshold: cli.optimizer_threshold_pct.unwrap_or(2.5),
         ignore_net_classes: cli.ignore_classes.clone(),
         max_threads: cli.max_threads.unwrap_or(0),
     };
+    let router_options = config.to_router_options(&board);
+    let copper_to_edge = router_options.map.copper_to_edge;
     let routing = if cli.routing_enabled.unwrap_or(true) && cli.output.is_some() {
         Some(router::route_board(&board, &router_options))
     } else {
@@ -279,7 +269,9 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 }
                 "mcp_server.enabled" => {
                     if parse_bool(&take_value(args, &mut index, inline, name)?)? {
-                        return Err("the MCP server is reserved but not implemented; use the 'mcp' entry point".to_string());
+                        return Err(
+                            "start the MCP server with the 'rurouting mcp' subcommand".to_string()
+                        );
                     }
                 }
                 _ => return Err(format!("unknown option '--{name}'")),
@@ -399,21 +391,13 @@ fn parse_f64(value: &str) -> Result<f64, String> {
         .map_err(|_| format!("invalid number '{value}'"))
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "micrometre values are small positive lengths rounded to board units"
-)]
-fn round_to_i64(value: f64) -> i64 {
-    value.round() as i64
-}
-
 const USAGE: &str = "\
 rurouting — headless Specctra DSN autorouter
 
 USAGE:
   rurouting -de <design.dsn> -do <output.ses> [options]
   rurouting -de <design.dsn> -drc <report.json> [options]
-  rurouting mcp [args]        reserved MCP entry point (not implemented)
+  rurouting mcp [--http <addr>]  MCP server (stdio or HTTP JSON-RPC)
   rurouting hello             smoke-test command
 
 OPTIONS:
@@ -434,7 +418,7 @@ OPTIONS:
   --router.plane_as_obstacle <true|false>   treat planes as obstacles (default false)
   --gui.enabled=false         accepted; the GUI is not supported
   --api_server.enabled=false  accepted; the API server is not supported
-  --mcp_server.enabled=false  accepted; the MCP server is not implemented
+  --mcp_server.enabled=false  accepted; start the server with 'rurouting mcp'
   -h, --help                  show this help
   --version                   show the version
 ";

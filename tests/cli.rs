@@ -1,8 +1,9 @@
 //! End-to-end CLI smoke tests.
 
 use std::error::Error;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_rurouting")
@@ -89,9 +90,46 @@ fn uses_a_via_across_layers() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn mcp_entry_point_is_reserved() -> Result<(), Box<dyn Error>> {
-    let output = Command::new(binary()).arg("mcp").output()?;
-    assert_eq!(output.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("not implemented"));
+fn mcp_stdio_answers_initialize_and_tools_list() -> Result<(), Box<dyn Error>> {
+    let mut child = Command::new(binary())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    {
+        let stdin = child.stdin.as_mut().ok_or("missing stdin")?;
+        let requests = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        ];
+        for request in requests {
+            stdin.write_all(request.as_bytes())?;
+            stdin.write_all(b"\n")?;
+        }
+    }
+    drop(child.stdin.take());
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    let initialize: serde_json::Value = serde_json::from_str(lines[0])?;
+    assert_eq!(
+        initialize
+            .pointer("/result/serverInfo/name")
+            .and_then(serde_json::Value::as_str),
+        Some("rurouting")
+    );
+    let listed: serde_json::Value = serde_json::from_str(lines[1])?;
+    let tools = listed
+        .pointer("/result/tools")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing tools")?;
+    assert_eq!(tools.len(), 3);
     Ok(())
 }

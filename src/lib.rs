@@ -9,6 +9,7 @@ mod cli;
 mod connectivity;
 mod drc;
 mod dsn;
+mod engine;
 mod geom;
 mod grid;
 mod mcp;

@@ -11,13 +11,14 @@
 | `src/dsn.rs` | Specctra DSN reader: structure, placement, library, network, wiring |
 | `src/model.rs` | board, net, net-class, pad, via and keepout model |
 | `src/connectivity.rs` | union-find over existing pads, traces, vias and planes |
+| `src/engine.rs` | shared route/DRC pipeline and route configuration |
 | `src/geom.rs` | integer point/segment/polygon geometry and shape distances |
 | `src/grid.rs` | adaptive routing grid and per-class obstacle maps |
 | `src/router.rs` | A* maze router, via transitions, rip-up/reroute and path smoothing |
 | `src/drc.rs` | clearance checking and JSON report |
 | `src/ses.rs` | Specctra SES writer |
-| `src/mcp.rs` | reserved MCP entry point (not implemented) |
-| `tests/cli.rs` | end-to-end CLI tests, including routing and the `mcp` exit code |
+| `src/mcp.rs` | MCP server: stdio/HTTP JSON-RPC and the `route`, `drc`, `inspect` tools |
+| `tests/cli.rs` | end-to-end CLI tests, including routing and MCP stdio |
 | `tests/fixtures/` | self-authored DSN fixtures used by the CLI tests |
 | `Cargo.toml` | manifest: strict `[lints]`, tuned release profile, package metadata |
 | `Cargo.lock` | committed (binary template convention) |

@@ -11,13 +11,14 @@
 | `src/dsn.rs` | Specctra DSN 读取器:structure、placement、library、network、wiring |
 | `src/model.rs` | 板、网络、网类、焊盘、过孔与禁布区模型 |
 | `src/connectivity.rs` | 对已有焊盘、走线、过孔和平面的并查集分析 |
+| `src/engine.rs` | 共享的布线/DRC 流水线与布线配置 |
 | `src/geom.rs` | 整数点/线段/多边形几何与形状距离 |
 | `src/grid.rs` | 自适应布线网格与按网类的障碍图 |
 | `src/router.rs` | A* 迷宫布线、过孔换层、拆线重布与路径拉直 |
 | `src/drc.rs` | 间距检查与 JSON 报告 |
 | `src/ses.rs` | Specctra SES 写出 |
-| `src/mcp.rs` | 预留的 MCP 入口(尚未实现) |
-| `tests/cli.rs` | 端到端 CLI 测试,包括布线与 `mcp` 退出码 |
+| `src/mcp.rs` | MCP 服务:stdio/HTTP JSON-RPC 与 `route`、`drc`、`inspect` 工具 |
+| `tests/cli.rs` | 端到端 CLI 测试,包括布线与 MCP stdio |
 | `tests/fixtures/` | CLI 测试使用的自建 DSN 夹具 |
 | `Cargo.toml` | 清单:严格 `[lints]`、调优后的 release profile、包元数据 |
 | `Cargo.lock` | 入库提交(二进制模板惯例) |

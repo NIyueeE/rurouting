@@ -17,8 +17,8 @@
 
 ## 特性
 
-- 无头 CLI:`rurouting -de design.dsn -do design.ses`;没有 GUI,也没有 HTTP
-  API 服务。MCP 入口已预留,但尚未实现。
+- 无头 CLI:`rurouting -de design.dsn -do design.ses`;没有 GUI,也没有 REST
+  API 服务。MCP 服务支持 stdio 与 HTTP。
 - Specctra DSN 读取器:支持 structure、placement、library、network、wiring,
   包括网类、过孔、禁布区和已有铜。
 - 确定性网格迷宫布线:按网类构建障碍图,A* 搜索,通过过孔换层,`fromto`
@@ -84,7 +84,9 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   (默认 false)。
 - 为兼容性接受 `--gui.enabled=false`、`--api_server.enabled=false` 与
   `--mcp_server.enabled=false`。
-- `rurouting mcp`:预留的 MCP 入口,当前以退出码 3 结束。
+- `rurouting mcp`:stdio MCP JSON-RPC;`rurouting mcp --http <addr>` 提供
+  `POST /v1/mcp`(以及 `/health` 与 `/.well-known/agent.json`)。工具:
+  `route`、`drc`、`inspect`。
 - `rurouting hello`:镜像 recipe 使用的 smoke test 命令。
 
 架构、算法与当前限制见 [docs/router.zh.md](docs/router.zh.md)。
@@ -96,7 +98,10 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 `fromto` 与 MST 连接规划、拆线重布、布线后优化器、确定性推测式多线程、
 DRC 与 SES 输出。
 
-尚未实现:GUI 与 REST API、MCP 服务、fanout/BGA 布线、shove 与 teardrop。
+已实现:MCP 服务(stdio 与 HTTP JSON-RPC,提供 `route`、`drc`、`inspect`
+工具)。
+
+尚未实现:GUI 与 REST API、fanout/BGA 布线、shove 与 teardrop。
 
 ## 文档
 

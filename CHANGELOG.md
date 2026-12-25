@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Deterministic speculative multithreading: distinct-net batches share an
   immutable obstacle snapshot and merge in connection-index order with
   conflict validation.
+- MCP server over stdio and HTTP JSON-RPC (`POST /v1/mcp`) with `route`,
+  `drc` and `inspect` tools, plus the shared engine configuration layer and
+  `serde_json` for protocol/JSON parsing.
 - Reserved `rurouting mcp` entry point; the protocol is not implemented yet.
 - Self-authored DSN fixtures and end-to-end CLI tests for one- and two-layer
   routing, DRC, SES output and the `mcp` exit code.

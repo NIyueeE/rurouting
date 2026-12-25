@@ -119,11 +119,24 @@ rurouting -de design.dsn -do design.ses [-drc report.json] [options]
 The full option list is in the [README](../README.md#cli). The GUI and REST API
 switches are accepted only with `false`; enabling them is an error.
 
-## MCP entry point
+## MCP server
 
-`rurouting mcp` is a reserved process entry point. It prints a message and
-exits with code 3. `src/mcp.rs` is the place where an MCP server will live;
-no protocol or tool implementation exists yet.
+`rurouting mcp` speaks newline-delimited JSON-RPC 2.0 over stdio.
+`rurouting mcp --http <address>` serves HTTP JSON-RPC at `POST /v1/mcp`, an
+agent card at `GET /.well-known/agent.json` and a health check at `GET /health`.
+Supported methods are `initialize`, `ping`, `tools/list`, `tools/call`,
+`resources/list` and `prompts/list`; notifications are accepted and produce no
+response.
+
+The server exposes three tools:
+
+- `route`: load a DSN file or inline `design_text`, route with optional
+  overrides, write `output`/`drc_output` if given, and return routing
+  statistics, unrouted connections, the DRC report and optionally the SES text.
+- `drc`: run clearance checking on an existing design and return the JSON
+  report.
+- `inspect`: parse a design and return layers, nets, classes, planes and
+  counts.
 
 ## Performance
 
@@ -143,7 +156,6 @@ larger boards. This is a single measurement, not a benchmark suite;
 
 - No fanout, BGA escape, shove or teardrop; the optimizer re-routes and
   straightens candidates rather than pushing copper geometrically.
-- The MCP server is not implemented.
 - The CLI is a subset of Freerouting's: it does not read `.rules`,
   `.kicad_dru`, `.kicad_pro`, `.kicad_pcb` or KiCad JSON.
 - Existing wiring is treated as fixed copper; the router does not optimize
@@ -155,9 +167,9 @@ larger boards. This is a single measurement, not a benchmark suite;
 
 `just check` runs the strict lint, docs-alignment, dependency and test gates.
 The repository tests cover S-expression parsing, geometry, DSN parsing, the
-grid, routing on one and two layers, DRC, SES output and the CLI, including
-the `mcp` exit code. The reference fixtures are used only for local
-validation and are not committed.
+grid, routing on one and two layers, DRC, SES output, the CLI and the MCP
+stdio/HTTP handlers. The reference fixtures are used only for local validation
+and are not committed.
 
 ## Licensing and reference
 

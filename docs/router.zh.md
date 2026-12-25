@@ -99,10 +99,21 @@ rurouting -de design.dsn -do design.ses [-drc report.json] [options]
 完整选项见 [README](../README.zh.md#cli)。GUI 与 REST API 开关只接受
 `false`;启用它们会报错。
 
-## MCP 入口
+## MCP 服务
 
-`rurouting mcp` 是预留的进程入口。它会打印提示并以退出码 3 结束。
-`src/mcp.rs` 是未来 MCP 服务的位置;目前没有任何协议或工具实现。
+`rurouting mcp` 通过 stdio 提供按行分隔的 JSON-RPC 2.0。
+`rurouting mcp --http <地址>` 在 `POST /v1/mcp` 提供 HTTP JSON-RPC,
+在 `GET /.well-known/agent.json` 提供 agent card,在 `GET /health` 提供
+健康检查。支持的方法有 `initialize`、`ping`、`tools/list`、`tools/call`、
+`resources/list` 与 `prompts/list`;通知会被接受但不产生响应。
+
+服务暴露三个工具:
+
+- `route`:读取 DSN 文件或内联 `design_text`,按可选覆盖参数布线,按需写出
+  `output`/`drc_output`,返回布线统计、未布通连接、DRC 报告以及可选的 SES
+  文本。
+- `drc`:对已有设计运行间距检查并返回 JSON 报告。
+- `inspect`:解析设计并返回层、网络、网类、平面与计数。
 
 ## 性能
 
@@ -120,7 +131,6 @@ rurouting -de design.dsn -do design.ses [-drc report.json] [options]
 
 - 没有 fanout、BGA 逃逸、shove 或 teardrop;优化器通过重布和拉直候选路径
   工作,不是几何推挤。
-- MCP 服务尚未实现。
 - CLI 是 Freerouting 的子集:不读取 `.rules`、`.kicad_dru`、`.kicad_pro`、
   `.kicad_pcb` 或 KiCad JSON。
 - 已有走线被视为固定铜;布线器不会优化已有走线。
@@ -129,8 +139,8 @@ rurouting -de design.dsn -do design.ses [-drc report.json] [options]
 ## 验证
 
 `just check` 运行严格 lint、文档对齐、依赖和测试门禁。仓库测试覆盖
-S-expression 解析、几何、DSN 解析、网格、单层与双层布线、DRC、SES 输出
-和 CLI,包括 `mcp` 的退出码。参考夹具只用于本地验证,不会提交。
+S-expression 解析、几何、DSN 解析、网格、单层与双层布线、DRC、SES 输出、
+CLI 以及 MCP 的 stdio/HTTP 处理。参考夹具只用于本地验证,不会提交。
 
 ## 许可与参考
 

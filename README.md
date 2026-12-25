@@ -18,8 +18,8 @@ pre-commit, pre-push and CI.
 
 ## Features
 
-- Headless CLI: `rurouting -de design.dsn -do design.ses`; no GUI and no HTTP
-  API server. The MCP entry point is reserved but not implemented yet.
+- Headless CLI: `rurouting -de design.dsn -do design.ses`; no GUI and no REST
+  API server. The MCP server runs over stdio or HTTP.
 - Specctra DSN reader for structure, placement, library, network and wiring
   scopes, including net classes, vias, keepouts and existing copper.
 - Deterministic grid maze router: per-net-class obstacle maps, A* search,
@@ -89,7 +89,9 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   foreign nets (default false).
 - `--gui.enabled=false`, `--api_server.enabled=false` and
   `--mcp_server.enabled=false` are accepted for compatibility.
-- `rurouting mcp`: reserved MCP entry point; currently exits with code 3.
+- `rurouting mcp`: MCP JSON-RPC over stdio; `rurouting mcp --http <addr>`
+  serves `POST /v1/mcp` (plus `/health` and `/.well-known/agent.json`). Tools:
+  `route`, `drc`, `inspect`.
 - `rurouting hello`: smoke-test command used by the image recipe.
 
 See [docs/router.md](docs/router.md) for the architecture, algorithm and
@@ -104,8 +106,11 @@ routing, via transitions, `fromto` and MST connection planning, rip-up and
 reroute, the post-route optimizer and deterministic speculative multithreading,
 DRC and SES output.
 
-Not implemented yet: GUI and REST API, the MCP server, fanout/BGA routing,
-shove and teardrop operations.
+Implemented: the MCP server (stdio and HTTP JSON-RPC with `route`, `drc` and
+`inspect` tools).
+
+Not implemented yet: GUI and REST API, fanout/BGA routing, shove and teardrop
+operations.
 
 ## Documentation
 
