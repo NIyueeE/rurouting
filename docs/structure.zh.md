@@ -19,8 +19,8 @@
 | `src/router.rs` | A* 迷宫布线、过孔换层、拆线重布与路径拉直 |
 | `src/drc.rs` | 间距检查与 JSON 报告 |
 | `src/ses.rs` | Specctra SES 写出 |
-| `src/mcp.rs` | MCP 服务:stdio/HTTP JSON-RPC 与 `route`、`drc`、`inspect` 工具 |
-| `tests/cli.rs` | 端到端 CLI 测试,包括布线与 MCP stdio |
+| `src/mcp.rs` | MCP 2025-06-18 服务:stdio 与无状态 Streamable HTTP、JSON Schema 工具契约、`route`/`drc`/`inspect` |
+| `tests/cli.rs` | 端到端 CLI 测试,包括布线、MCP stdio 与 HTTP |
 | `tests/fixtures/` | CLI 测试使用的自建 DSN 夹具 |
 | `Cargo.toml` | 清单:严格 `[lints]`、调优后的 release profile、包元数据 |
 | `Cargo.lock` | 入库提交(二进制模板惯例) |

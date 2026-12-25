@@ -37,9 +37,12 @@ something the next session needs to know.
   ordered merge and conflict validation).
 - Output/checks: DRC JSON report, Specctra SES writer, shared engine
   configuration layer.
-- MCP server: stdio newline-delimited JSON-RPC and HTTP JSON-RPC (`POST
-  /v1/mcp`, `GET /.well-known/agent.json`, `GET /health`) with `route`, `drc`
-  and `inspect` tools.
+- MCP server: stdio newline-delimited JSON-RPC 2.0 and stateless, JSON-only
+  Streamable HTTP at `POST /mcp` (alias `/v1/mcp`), `GET /.well-known/agent.json`
+  and `GET /health`; protocol 2025-06-18 with validated `initialize`/params,
+  JSON Schema 2020-12 tool contracts, `structuredContent`, loopback Origin/CORS
+  checks, bounded request/concurrency limits and optional
+  `RURUTING_MCP_TOKEN` bearer auth; `route`, `drc` and `inspect` tools.
 - CLI: `-de` accepts a `+`-separated primary `.dsn`/`.json` plus supplemental
   files; `-do`, `-drc`, `-mp`, `-mt`, `-inc` and the long `--router.*` flags
   (passes, negotiation rounds, per-search step limit, priority net classes,
@@ -49,9 +52,10 @@ something the next session needs to know.
 - `just check` is green: fmt, docs alignment, clippy with all/pedantic denied,
   cargo audit, cargo deny and tests. Unit tests cover parsing, geometry, DSN,
   clearance matrix, planes, grid, router, negotiation/stagnation, priority
-  classes, step limits, optimizer, fanout, teardrops, DRC, SES, MCP handlers,
-  `KiCad` files and rules; CLI tests cover routing, DRC, negotiated flags, MCP
-  stdio, KiCad JSON and combined supplemental inputs.
+  classes, step limits, optimizer, fanout, teardrops, DRC, SES, MCP
+  JSON-RPC/schema/HTTP/stdio handlers, `KiCad` files and rules; CLI tests cover
+  routing, DRC, negotiated flags, MCP stdio and HTTP bearer auth, KiCad JSON
+  and combined supplemental inputs.
 - Real-fixture validation: `Issue026-J2_reference.dsn` (2 layers, 24 nets,
   65 pads, 33 connections) routes 33/33 with 0 DRC violations in about 300 ms
   with the release build and one worker thread (about 725,000 A* nodes,
@@ -148,6 +152,41 @@ something the next session needs to know.
   without rasterizing obstacle maps, avoiding a duplicate map build. On
   `Issue026-J2_reference.dsn` this brings user CPU back to slightly below the
   committed baseline (roughly 3-4% lower) despite negotiation support.
+- MCP: implements protocol 2025-06-18 only. `initialize` validates
+  `protocolVersion`, `capabilities` and `clientInfo`, negotiates down to
+  2025-06-18 when another version is requested, and advertises only the
+  `tools` capability. JSON-RPC batches are rejected as required by 2025-06-18;
+  `resources/list` and `prompts/list` are not implemented and return method
+  not found. The HTTP transport is stateless and JSON-only: `/mcp` is primary
+  with `/v1/mcp` as an alias, notifications/responses return `202`,
+  parse/invalid-request/batch errors return `400` with a JSON-RPC error body,
+  and `GET`/`DELETE` on the endpoint return `405` (no SSE/session
+  termination). Requests require `Content-Type: application/json`, validate
+  `Origin` to loopback hosts, echo only allowed CORS origins (never `*`), and
+  validate `MCP-Protocol-Version` when present. Limits are 64 KiB headers,
+  32 MiB body, 32 concurrent connections and 30 s socket timeouts. Setting
+  `RURUTING_MCP_TOKEN` requires `Authorization: Bearer <token>` on MCP
+  endpoint requests using a constant-time comparison; preflight `OPTIONS` and
+  the health/agent metadata stay unauthenticated, and binding a non-loopback
+  address without a token logs a warning.
+- MCP tools: all three tools declare JSON Schema 2020-12 input/output
+  schemas, titles, descriptions and conservative annotations (`route`/`drc`
+  mark `destructiveHint` because optional output paths can overwrite files).
+  A small schema validator enforces `additionalProperties: false`, required
+  fields, exactly one of `design`/`design_text`, types, ranges and array item
+  types before execution. Invalid arguments and unknown tools are JSON-RPC
+  `-32602` protocol errors; design parsing, I/O and routing failures are tool
+  results with `isError: true`. Successful results include both pretty JSON
+  text content and `structuredContent` validated against the tool output
+  schema in tests. The `drc` output schema is shared with the route summary's
+  `drc` field.
+- MCP research sources: MCP 2025-06-18 lifecycle/transports/tools/security
+  specifications and the official Rust SDK `rmcp` README (plus TypeScript SDK
+  conventions) informed the stateless JSON-only transport, JSON Schema
+  2020-12, structured results, Origin validation and optional bearer auth.
+  Adopting `rmcp` was rejected to keep the synchronous single-dependency
+  design; SDK-heavy features (tasks, elicitation, sampling, resources,
+  prompts) are not needed for this CLI.
 - Freerouting is a GPLv3 reference for requirements and algorithms; this
   implementation is independent and does not vendor its code or fixtures.
 
@@ -167,8 +206,11 @@ something the next session needs to know.
   (10,000,000); pass `0` to remove the limit.
 - Pins placed on the outline can produce edge-clearance DRC reports; decide
   whether to model Freerouting's pin-near-edge exception.
-- MCP HTTP has no SSE/WebSocket event streams; only JSON-RPC POST and the
-  metadata endpoints exist.
+- MCP is stateless JSON-only: no SSE streams, sessions/resumability,
+  server-initiated requests, OAuth/OIDC or built-in TLS; use a TLS reverse
+  proxy and set `RURUTING_MCP_TOKEN` for remote access. Only protocol
+  2025-06-18 is implemented; `resources`/`prompts`, tasks, elicitation and the
+  2026-07-28 server/discover era are not.
 
 ## Validation commands
 
@@ -178,7 +220,7 @@ cargo run -- -de tests/fixtures/two_pin.dsn -do /tmp/two_pin.ses -drc /tmp/two_p
 cargo run -- -de tests/fixtures/kicad_board.json -do /tmp/kicad.ses
 cargo run -- -de tests/fixtures/two_pin.dsn+tests/fixtures/two_pin.rules+tests/fixtures/two_pin.kicad_dru+tests/fixtures/two_pin.kicad_pro+tests/fixtures/two_pin.kicad_pcb -do /tmp/combo.ses
 cargo run -- mcp                                   # stdio JSON-RPC
-cargo run -- mcp --http 127.0.0.1:8765              # HTTP JSON-RPC
+cargo run -- mcp --http 127.0.0.1:8765              # stateless HTTP JSON-RPC (set RURUTING_MCP_TOKEN to require auth)
 cargo run -- -de reference/freerouting/fixtures/Issue026-J2_reference.dsn \
   -do /tmp/issue026.ses -drc /tmp/issue026.drc.json
 ```

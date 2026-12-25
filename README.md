@@ -103,9 +103,13 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   pad-to-trace junctions (default false).
 - `--gui.enabled=false`, `--api_server.enabled=false` and
   `--mcp_server.enabled=false` are accepted for compatibility.
-- `rurouting mcp`: MCP JSON-RPC over stdio; `rurouting mcp --http <addr>`
-  serves `POST /v1/mcp` (plus `/health` and `/.well-known/agent.json`). Tools:
-  `route`, `drc`, `inspect`.
+- `rurouting mcp`: newline-delimited JSON-RPC 2.0 over stdio;
+  `rurouting mcp --http <addr>` serves a stateless JSON-only MCP 2025-06-18
+  Streamable HTTP endpoint at `POST /mcp` (alias `/v1/mcp`), plus `/health`
+  and `/.well-known/agent.json`. Requires `Content-Type: application/json`,
+  validates loopback `Origin` values and optional `MCP-Protocol-Version`,
+  and requires Bearer auth when `RURUTING_MCP_TOKEN` is set. Tools: `route`,
+  `drc`, `inspect`, with JSON Schema 2020-12 contracts and structured content.
 - `rurouting hello`: smoke-test command used by the image recipe.
 
 See [docs/router.md](docs/router.md) for the architecture, algorithm and
@@ -123,8 +127,9 @@ speculative multithreading, DRC and SES output, Specctra `.rules` and `KiCad`
 `.kicad_dru`/`.kicad_pro`/`.kicad_pcb`/JSON input, opt-in fanout and teardrop
 stages.
 
-Implemented: the MCP server (stdio and HTTP JSON-RPC with `route`, `drc` and
-`inspect` tools).
+Implemented: the MCP 2025-06-18 server (stdio and stateless Streamable HTTP,
+validated JSON-RPC, schema-constrained `route`/`drc`/`inspect` tools with
+structured results, Origin/CORS checks and optional Bearer auth).
 
 Not implemented yet: GUI and REST API, geometric push-and-shove, initial `.ses`
 session input, and full `KiCad` thermal/antipad/topology modeling.

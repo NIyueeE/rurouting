@@ -133,17 +133,41 @@ rurouting -de design.dsn+board.kicad_pro -do design.ses [-drc report.json] [opti
 ## MCP 服务
 
 `rurouting mcp` 通过 stdio 提供按行分隔的 JSON-RPC 2.0。
-`rurouting mcp --http <地址>` 在 `POST /v1/mcp` 提供 HTTP JSON-RPC,
-在 `GET /.well-known/agent.json` 提供 agent card,在 `GET /health` 提供
-健康检查。支持的方法有 `initialize`、`ping`、`tools/list`、`tools/call`、
-`resources/list` 与 `prompts/list`;通知会被接受但不产生响应。
+`rurouting mcp --http <地址>` 在 `POST /mcp`(别名 `POST /v1/mcp`)提供无状态、
+仅 JSON 响应的 MCP 2025-06-18 Streamable HTTP 端点,另有 `GET /health` 与
+`GET /.well-known/agent.json`。支持的方法为 `initialize`、`ping`、
+`tools/list` 与 `tools/call`;通知被接受但不返回响应,客户端响应被忽略,
+JSON-RPC 批量请求按 2025-06-18 规范拒绝。`initialize` 校验
+`protocolVersion`、`capabilities` 与 `clientInfo`,返回 `2025-06-18`
+(请求其他版本时也回退到该版本),并仅声明 `tools` 能力。HTTP 传输是无状态的:
+不发放 `Mcp-Session-Id`,不提供 SSE 流;对 MCP 端点的 `GET`/`DELETE` 返回
+`405 Method Not Allowed`。
 
-服务暴露三个工具:
+POST 请求必须使用 `Content-Type: application/json`;若提供 `Accept`,它必须
+允许 JSON。`MCP-Protocol-Version` 若提供则必须为 `2025-06-18`。HTTP 错误使用
+标准状态码(解析错误/无效请求/不支持的协议版本为 `400`,Bearer 认证失败为
+`401`,Origin 不允许为 `403`,方法不支持为 `405`,Accept 不兼容为 `406`,
+缺少 Content-Length 为 `411`,请求体过大为 `413`,媒体类型不支持为 `415`,
+请求头过大为 `431`,Transfer-Encoding 不支持为 `501`);JSON 载荷解析错误和
+无效 JSON-RPC 请求带 JSON-RPC 错误响应体,而 HTTP 框架错误使用小型 JSON 错误
+对象。被接受的通知和客户端响应返回无响应体的 `202 Accepted`。
+请求限制为 64 KiB 请求头、32 MiB 请求体和 32 个并发连接,套接字超时 30 秒。
+`Origin` 只允许本地回环主机(`localhost`、`127.0.0.1`、`[::1]`);CORS 只回显
+通过校验的 Origin,不会发送 `*`。设置 `RURUTING_MCP_TOKEN` 后,MCP 端点请求
+必须携带 `Authorization: Bearer <token>`(常量时间比较;预检 `OPTIONS` 不要求
+认证);绑定非回环地址且未设置 token 时会输出警告。`/health` 与 agent card
+仍是公开元数据。
 
-- `route`:读取 DSN 文件或内联 `design_text`,按可选覆盖参数布线,按需写出
-  `output`/`drc_output`,返回布线统计、未布通连接、DRC 报告以及可选的 SES
-  文本。
-- `drc`:对已有设计运行间距检查并返回 JSON 报告。
+三个工具声明 JSON Schema 2020-12 的 `inputSchema`/`outputSchema`、标题、描述
+和行为注解。输入 schema 禁止未知属性,要求 `design`/`design_text` 恰好提供一个,
+并编码类型与取值范围约束。成功的 `tools/call` 结果同时包含用于向后兼容的
+格式化 JSON 文本块和符合输出 schema 的 `structuredContent` 对象;非法参数返回
+协议错误 `-32602`,而设计解析、I/O 与布线失败返回 `isError: true` 的工具结果。
+
+- `route`:读取 DSN/KiCad 文件或内联 `design_text`,按可选覆盖参数布线,按需写出
+  `output`/`drc_output`,返回板级/布线统计、未布通连接、DRC 报告、已写路径以及
+  可选的 SES 文本。
+- `drc`:对已有设计运行间距检查,可按需把报告写到 `output`,并返回 JSON 报告。
 - `inspect`:解析设计并返回层、网络、网类、平面与计数。
 
 ## 性能
@@ -180,6 +204,14 @@ PathFinder 风格循环;确定性的搜索步数上限和停滞保护机制参�
 [#1335](https://github.com/freerouting/freerouting/pull/1335))。Topor 与
 pcb-rnd 等无网格拓扑布线器使用了不同的搜索结构,经过调研但未移植。
 
+MCP 层遵循 MCP 2025-06-18 的
+[生命周期](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle)、
+[传输](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
+与 [工具](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)
+规范,并参考官方 Rust SDK(`rmcp`)的 schema/结构化结果约定及 MCP 安全建议:
+JSON Schema 2020-12 工具契约、带文本回退的结构化结果、本地回环 Origin 校验
+和可选 Bearer 认证。
+
 ## 限制
 
 - 没有几何推挤式 shove:冲突通过拆线重布与优化器重布/拉直解决。fanout 使用
@@ -194,14 +226,17 @@ pcb-rnd 等无网格拓扑布线器使用了不同的搜索结构,经过调研�
 - 协商拥塞是基于网格单元历史代价的粗粒度启发式,不是完整的 PathFinder
   按资源占用协商,因此高密度板仍可能留下未布通连接。单次搜索的
   `max_steps` 上限也可能让大规模搜索提前放弃。
+- MCP HTTP 是无状态且仅返回 JSON:没有 SSE 流、会话/断点续传、服务端发起请求、
+  OAuth/OIDC 或内置 TLS。远程暴露应使用 TLS 反向代理并设置
+  `RURUTING_MCP_TOKEN`;协议仅支持 2025-06-18(请求其他版本时会协商到该版本)。
 
 ## 验证
 
 `just check` 运行严格 lint、文档对齐、依赖和测试门禁。仓库测试覆盖
 S-expression 解析、几何、DSN 解析、网格、单层与双层布线、协商轮、优先网类
-与步数上限、DRC、SES 输出、CLI、MCP 的 stdio/HTTP 处理、`KiCad` JSON 板、
-补充 `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` 文件、fanout 与
-teardrop。参考夹具只用于本地验证,
+与步数上限、DRC、SES 输出、CLI、MCP JSON-RPC 校验、工具 schema 与结构化结果、
+stdio 与 HTTP 行为、`KiCad` JSON 板、补充
+`.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` 文件、fanout 与 teardrop。参考夹具只用于本地验证,
 不会提交。
 
 ## 许可与参考

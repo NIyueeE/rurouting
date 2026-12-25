@@ -39,9 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Deterministic speculative multithreading: distinct-net batches share an
   immutable obstacle snapshot and merge in connection-index order with
   conflict validation.
-- MCP server over stdio and HTTP JSON-RPC (`POST /v1/mcp`) with `route`,
+- MCP server over stdio and HTTP (`POST /mcp`, alias `/v1/mcp`) with `route`,
   `drc` and `inspect` tools, plus the shared engine configuration layer and
   `serde_json` for protocol/JSON parsing.
+- MCP 2025-06-18 hardening: strict JSON-RPC/initialization/parameter
+  validation, batch rejection, tools-only capability advertisement, JSON
+  Schema 2020-12 input/output contracts, tool annotations, `structuredContent`
+  results, Origin/CORS validation, optional `RURUTING_MCP_TOKEN` Bearer auth,
+  bounded header/body/concurrency limits and explicit HTTP status/error
+  handling.
 - Input compatibility: `KiCad` JSON boards as primary input, and `+`-joined
   Specctra `.rules`, `KiCad` `.kicad_dru`, `.kicad_pro` and `.kicad_pcb`
   supplemental rules; `.kicad_pro` supplies copper-to-edge and minimum width
@@ -51,7 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   copper.
 - Self-authored DSN/KiCad fixtures and end-to-end CLI tests for one- and
   two-layer routing, DRC, SES output, supplemental inputs, negotiated routing
-  and MCP stdio.
+  and MCP stdio/HTTP.
 
 ### Changed
 
@@ -66,6 +72,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the first negotiation round; `Shape::violates` rejects disjoint
   bounding boxes first, target lookups use binary search, and the initial grid
   is planned without rasterizing obstacles when fanout is disabled.
+- MCP HTTP is stateless JSON-only (no SSE streams or sessions; `GET`/`DELETE`
+  on the endpoint return 405) and uses `/mcp` as the primary endpoint. The
+  server advertises only the `tools` capability, so unsupported
+  `resources/list` and `prompts/list` requests return method not found.
+- Tool calls reject unknown properties and out-of-range values as JSON-RPC
+  `-32602`; tool execution failures remain `isError: true` results. Successful
+  results include pretty JSON text plus schema-conforming `structuredContent`.
 - The README pair, project structure table and new router architecture pages
   describe the implemented pipeline and its current limitations.
 

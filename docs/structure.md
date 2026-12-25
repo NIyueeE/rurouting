@@ -19,8 +19,8 @@
 | `src/router.rs` | A* maze router, via transitions, rip-up/reroute and path smoothing |
 | `src/drc.rs` | clearance checking and JSON report |
 | `src/ses.rs` | Specctra SES writer |
-| `src/mcp.rs` | MCP server: stdio/HTTP JSON-RPC and the `route`, `drc`, `inspect` tools |
-| `tests/cli.rs` | end-to-end CLI tests, including routing and MCP stdio |
+| `src/mcp.rs` | MCP 2025-06-18 server: stdio and stateless Streamable HTTP, JSON Schema tool contracts, `route`/`drc`/`inspect` |
+| `tests/cli.rs` | end-to-end CLI tests, including routing, MCP stdio and HTTP |
 | `tests/fixtures/` | self-authored DSN fixtures used by the CLI tests |
 | `Cargo.toml` | manifest: strict `[lints]`, tuned release profile, package metadata |
 | `Cargo.lock` | committed (binary template convention) |

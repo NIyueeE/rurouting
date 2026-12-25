@@ -160,19 +160,51 @@ switches are accepted only with `false`; enabling them is an error.
 ## MCP server
 
 `rurouting mcp` speaks newline-delimited JSON-RPC 2.0 over stdio.
-`rurouting mcp --http <address>` serves HTTP JSON-RPC at `POST /v1/mcp`, an
-agent card at `GET /.well-known/agent.json` and a health check at `GET /health`.
-Supported methods are `initialize`, `ping`, `tools/list`, `tools/call`,
-`resources/list` and `prompts/list`; notifications are accepted and produce no
-response.
+`rurouting mcp --http <address>` serves a stateless, JSON-only MCP 2025-06-18
+Streamable HTTP endpoint at `POST /mcp` (alias `POST /v1/mcp`), plus
+`GET /health` and `GET /.well-known/agent.json`. Supported methods are
+`initialize`, `ping`, `tools/list` and `tools/call`; notifications are accepted
+without a response, client responses are ignored, and JSON-RPC batches are
+rejected as required by protocol revision 2025-06-18. `initialize` validates
+`protocolVersion`, `capabilities` and `clientInfo`, returns `2025-06-18`
+(falling back to that version when another is requested) and advertises only
+the `tools` capability. The HTTP transport is stateless: it issues no
+`Mcp-Session-Id`, offers no SSE stream, and returns `405 Method Not Allowed`
+for `GET` or `DELETE` on the MCP endpoint.
 
-The server exposes three tools:
+POST requests must use `Content-Type: application/json`; `Accept` must allow
+JSON when present. `MCP-Protocol-Version` is validated against `2025-06-18`
+when supplied. HTTP errors use standard status codes (`400` parse/invalid
+request or unsupported protocol version, `401` bearer auth, `403` disallowed
+Origin, `405` unsupported method, `406` incompatible Accept, `411` missing
+Content-Length, `413` body too large, `415` unsupported media type, `431`
+headers too large, `501` Transfer-Encoding); JSON payload parse errors and
+invalid JSON-RPC requests carry a JSON-RPC error body, while HTTP framing
+errors use a small JSON error object. Accepted notifications and client
+responses return `202 Accepted` with no body. Requests are limited to 64 KiB of headers, 32 MiB
+of body and 32 concurrent connections with 30 s socket timeouts. `Origin`
+headers are restricted to loopback hosts (`localhost`, `127.0.0.1`, `[::1]`);
+CORS echoes only the validated origin and never sends `*`. When
+`RURUTING_MCP_TOKEN` is set, MCP endpoint requests require
+`Authorization: Bearer <token>` (constant-time comparison; preflight `OPTIONS`
+remains unauthenticated); binding a non-loopback address without a token logs
+a warning. `/health` and the agent card remain public metadata.
 
-- `route`: load a DSN file or inline `design_text`, route with optional
-  overrides, write `output`/`drc_output` if given, and return routing
-  statistics, unrouted connections, the DRC report and optionally the SES text.
-- `drc`: run clearance checking on an existing design and return the JSON
-  report.
+The three tools declare JSON Schema 2020-12 `inputSchema`/`outputSchema`
+contracts, titles, descriptions and behavior annotations. Input schemas forbid
+unknown properties, require exactly one of `design`/`design_text`, and encode
+type/range constraints. Successful `tools/call` results include a pretty JSON
+text block for backward compatibility and a `structuredContent` object that
+matches the output schema; invalid arguments return protocol error `-32602`,
+while design parsing, I/O and routing failures return `isError: true` tool
+results.
+
+- `route`: load a DSN/KiCad file or inline `design_text`, route with optional
+  overrides, write `output`/`drc_output` if given, and return board/routing
+  statistics, unrouted connections, the DRC report, written paths and
+  optionally the SES text.
+- `drc`: run clearance checking on an existing design, optionally write the
+  report to `output`, and return the JSON report.
 - `inspect`: parse a design and return layers, nets, classes, planes and
   counts.
 
@@ -217,6 +249,15 @@ upstream work
 topological routers such as Topor and pcb-rnd use different search structures
 and were reviewed but not ported.
 
+The MCP layer follows the MCP 2025-06-18
+[lifecycle](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle),
+[transport](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
+and [tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)
+specifications and the schema/structured-result conventions of the official
+Rust SDK (`rmcp`) and MCP security guidance: JSON Schema 2020-12 tool
+contracts, structured results with text fallback, loopback Origin checks and
+optional bearer authentication.
+
 ## Limitations
 
 - No geometric push-and-shove: conflicts are resolved by rip-up/reroute and
@@ -236,15 +277,20 @@ and were reviewed but not ported.
   PathFinder per-resource occupancy negotiation, so dense boards can still
   leave connections unrouted. A per-search `max_steps` limit can also make a
   large search give up early.
+- MCP HTTP is stateless and JSON-only: no SSE streams, sessions/resumability,
+  server-initiated requests, OAuth/OIDC or built-in TLS. Use a TLS reverse
+  proxy for remote exposure and set `RURUTING_MCP_TOKEN`; only protocol
+  revision 2025-06-18 is supported (other requested versions negotiate to it).
 
 ## Validation
 
 `just check` runs the strict lint, docs-alignment, dependency and test gates.
 The repository tests cover S-expression parsing, geometry, DSN parsing, the
 grid, routing on one and two layers, negotiated rounds, priority classes and
-step limits, DRC, SES output, the CLI, the MCP stdio/HTTP handlers, `KiCad`
-JSON boards, supplemental `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb`
-files, fanout and teardrops. The reference fixtures
+step limits, DRC, SES output, the CLI, MCP JSON-RPC validation, tool schemas
+and structured results, stdio and HTTP behavior, `KiCad` JSON boards,
+supplemental `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` files, fanout and
+teardrops. The reference fixtures
 are used only for local validation and are not committed.
 
 ## Licensing and reference

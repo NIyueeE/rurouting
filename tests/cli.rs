@@ -5,6 +5,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use serde_json::json;
+
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_rurouting")
 }
@@ -90,7 +92,7 @@ fn uses_a_via_across_layers() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn mcp_stdio_answers_initialize_and_tools_list() -> Result<(), Box<dyn Error>> {
+fn mcp_stdio_answers_initialize_and_tool_calls() -> Result<(), Box<dyn Error>> {
     let mut child = Command::new(binary())
         .arg("mcp")
         .stdin(Stdio::piped())
@@ -100,11 +102,30 @@ fn mcp_stdio_answers_initialize_and_tools_list() -> Result<(), Box<dyn Error>> {
     {
         let stdin = child.stdin.as_mut().ok_or("missing stdin")?;
         let requests = [
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "rurouting-cli-test", "version": "1.0.0"},
+                },
+            }),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "inspect",
+                    "arguments": {"design": fixture("two_pin.dsn").display().to_string()},
+                },
+            }),
         ];
         for request in requests {
-            stdin.write_all(request.as_bytes())?;
+            stdin.write_all(serde_json::to_string(&request)?.as_bytes())?;
             stdin.write_all(b"\n")?;
         }
     }
@@ -117,7 +138,7 @@ fn mcp_stdio_answers_initialize_and_tools_list() -> Result<(), Box<dyn Error>> {
     );
     let text = String::from_utf8_lossy(&output.stdout);
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 2);
+    assert_eq!(lines.len(), 3);
     let initialize: serde_json::Value = serde_json::from_str(lines[0])?;
     assert_eq!(
         initialize
@@ -125,12 +146,37 @@ fn mcp_stdio_answers_initialize_and_tools_list() -> Result<(), Box<dyn Error>> {
             .and_then(serde_json::Value::as_str),
         Some("rurouting")
     );
+    assert_eq!(
+        initialize
+            .pointer("/result/protocolVersion")
+            .and_then(serde_json::Value::as_str),
+        Some("2025-06-18")
+    );
     let listed: serde_json::Value = serde_json::from_str(lines[1])?;
     let tools = listed
         .pointer("/result/tools")
         .and_then(serde_json::Value::as_array)
         .ok_or("missing tools")?;
     assert_eq!(tools.len(), 3);
+    assert!(
+        tools
+            .iter()
+            .all(|tool| tool.get("outputSchema").is_some() && tool.get("annotations").is_some())
+    );
+    let called: serde_json::Value = serde_json::from_str(lines[2])?;
+    assert_eq!(
+        called
+            .pointer("/result/isError")
+            .and_then(serde_json::Value::as_bool),
+        Some(false)
+    );
+    let structured = called
+        .pointer("/result/structuredContent")
+        .ok_or("missing structuredContent")?;
+    assert_eq!(
+        structured.get("name").and_then(serde_json::Value::as_str),
+        Some("two_pin")
+    );
     Ok(())
 }
 
@@ -226,4 +272,87 @@ fn negotiated_routing_flags_are_parsed() -> Result<(), Box<dyn Error>> {
     assert!(String::from_utf8_lossy(&limited.stdout).contains("routing: 0/1"));
     let _ = std::fs::remove_file(&limited_ses);
     Ok(())
+}
+
+fn mcp_http_post(
+    authority: &str,
+    body: &str,
+    token: Option<&str>,
+) -> Result<String, Box<dyn Error>> {
+    use std::io::Read;
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let mut stream = TcpStream::connect(authority)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let authorization = token.map_or_default(|token| format!("Authorization: Bearer {token}\r\n"));
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{authorization}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes())?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    Ok(response)
+}
+
+#[test]
+fn mcp_http_serves_stateless_mcp_with_bearer_token() -> Result<(), Box<dyn Error>> {
+    use std::io::{BufRead, BufReader};
+
+    let mut child = Command::new(binary())
+        .args(["mcp", "--http", "127.0.0.1:0"])
+        .env("RURUTING_MCP_TOKEN", "cli-test-token")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("missing HTTP server stdout".into());
+    };
+    let result = (|| -> Result<(), Box<dyn Error>> {
+        let mut lines = BufReader::new(stdout).lines();
+        let line = lines
+            .next()
+            .transpose()?
+            .ok_or("missing HTTP listening line")?;
+        let url = line
+            .split_whitespace()
+            .find(|part| part.starts_with("http://"))
+            .ok_or("missing HTTP URL")?;
+        let authority = url
+            .strip_prefix("http://")
+            .ok_or("URL must use HTTP")?
+            .split('/')
+            .next()
+            .ok_or("missing HTTP authority")?;
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"rurouting-cli-http-test","version":"1.0.0"}}}"#;
+        let unauthorized = mcp_http_post(authority, body, None)?;
+        if !unauthorized.starts_with("HTTP/1.1 401 Unauthorized") {
+            return Err(format!("expected 401, got {unauthorized}").into());
+        }
+        let authorized = mcp_http_post(authority, body, Some("cli-test-token"))?;
+        if !authorized.starts_with("HTTP/1.1 200 OK") {
+            return Err(format!("expected 200, got {authorized}").into());
+        }
+        let (_, payload) = authorized
+            .split_once("\r\n\r\n")
+            .ok_or("malformed HTTP response")?;
+        let parsed: serde_json::Value = serde_json::from_str(payload)?;
+        if parsed
+            .pointer("/result/protocolVersion")
+            .and_then(serde_json::Value::as_str)
+            != Some("2025-06-18")
+        {
+            return Err(format!("unexpected response: {parsed}").into());
+        }
+        Ok(())
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result
 }

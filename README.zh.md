@@ -98,9 +98,12 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   teardrop 短线段(默认 false)。
 - 为兼容性接受 `--gui.enabled=false`、`--api_server.enabled=false` 与
   `--mcp_server.enabled=false`。
-- `rurouting mcp`:stdio MCP JSON-RPC;`rurouting mcp --http <addr>` 提供
-  `POST /v1/mcp`(以及 `/health` 与 `/.well-known/agent.json`)。工具:
-  `route`、`drc`、`inspect`。
+- `rurouting mcp`:stdio 按行分隔 JSON-RPC 2.0;`rurouting mcp --http <addr>`
+  在 `POST /mcp`(别名 `/v1/mcp`)提供无状态、仅 JSON 的 MCP 2025-06-18
+  Streamable HTTP 服务,另有 `/health` 与 `/.well-known/agent.json`。要求
+  `Content-Type: application/json`,校验本地回环 `Origin` 与可选的
+  `MCP-Protocol-Version`;设置 `RURUTING_MCP_TOKEN` 时要求 Bearer 认证。工具:
+  `route`、`drc`、`inspect`,提供 JSON Schema 2020-12 契约与结构化结果。
 - `rurouting hello`:镜像 recipe 使用的 smoke test 命令。
 
 架构、算法与当前限制见 [docs/router.zh.md](docs/router.zh.md)。
@@ -114,8 +117,9 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 `.rules` 与 `KiCad` `.kicad_dru`/`.kicad_pro`/`.kicad_pcb`/JSON 输入、可选的
 fanout 与 teardrop 阶段。
 
-已实现:MCP 服务(stdio 与 HTTP JSON-RPC,提供 `route`、`drc`、`inspect`
-工具)。
+已实现:MCP 2025-06-18 服务(stdio 与无状态 Streamable HTTP、经过校验的
+JSON-RPC、带 JSON Schema 契约和结构化结果的 `route`/`drc`/`inspect` 工具、
+Origin/CORS 校验与可选 Bearer 认证)。
 
 尚未实现:GUI 与 REST API、几何推挤式 shove、初始 `.ses` 会话输入,以及完整的
 `KiCad` 热焊盘/反焊盘/拓扑建模。
