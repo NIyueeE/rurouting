@@ -70,7 +70,13 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `-drc <file>`:写出 JSON 间距报告。给出 `-do` 时报告包含新布的铜;
   否则检查输入板。
 - `-mp`、`--router.autorouter.max_passes <n>`:布线轮数(默认 10)。
-- `--router.optimizer.enabled <true|false>`:拉直布线路径。
+- `--router.optimizer.enabled <true|false>`:布线后优化器(路径拉直、减少
+  过孔、缩短路径)。
+- `--router.optimizer.max_passes <n>`:优化轮数(默认 2)。
+- `--router.optimizer.improvement_threshold <pct>`:某一轮加权代价改进低于
+  该百分比时停止(默认 2.5)。
+- `--router.max_threads <n>`:推测式并行布线线程数;0 使用全部可用核心
+  (默认)。
 - `--router.autorouter.ignore_net_classes <a,b>`:跳过这些网类的网络。
 - `--router.grid_pitch_um <um>`:覆盖自适应网格间距。
 - `--router.copper_to_edge_clearance_um <um>`:板边间距(默认 250 um)。
@@ -87,12 +93,10 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 
 已实现:DSN structure/placement/library/network/wiring 解析、网类与间距矩阵
 (按项类型与类对)、焊盘与过孔几何、已有走线与平面连通、网格 A* 布线、过孔换层、
-`fromto` 与 MST 连接规划、
-拆线重布、路径拉直、DRC 与 SES 输出。
+`fromto` 与 MST 连接规划、拆线重布、布线后优化器、确定性推测式多线程、
+DRC 与 SES 输出。
 
-尚未实现:GUI 与 REST API、MCP 服务、fanout/BGA 布线、shove 与 teardrop、
-完整的 Freerouting 优化器,以及
-多线程布线。当前布线器是确定性单线程的。
+尚未实现:GUI 与 REST API、MCP 服务、fanout/BGA 布线、shove 与 teardrop。
 
 ## 文档
 

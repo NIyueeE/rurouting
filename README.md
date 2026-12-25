@@ -74,7 +74,13 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `-drc <file>`: write a JSON clearance report. If `-do` is given the report
   includes the newly routed copper; otherwise it checks the input board.
 - `-mp`, `--router.autorouter.max_passes <n>`: routing passes (default 10).
-- `--router.optimizer.enabled <true|false>`: straighten routed paths.
+- `--router.optimizer.enabled <true|false>`: post-route optimizer (path
+  straightening, via reduction and length improvement).
+- `--router.optimizer.max_passes <n>`: optimizer passes (default 2).
+- `--router.optimizer.improvement_threshold <pct>`: stop when a pass improves
+  the weighted route cost by less than this percent (default 2.5).
+- `--router.max_threads <n>`: speculative routing worker threads; 0 uses all
+  available cores (default).
 - `--router.autorouter.ignore_net_classes <a,b>`: skip nets in these classes.
 - `--router.grid_pitch_um <um>`: override the adaptive grid pitch.
 - `--router.copper_to_edge_clearance_um <um>`: board-edge clearance
@@ -95,11 +101,11 @@ Implemented: DSN structure/placement/library/network/wiring parsing, net
 classes and the clearance matrix (typed item classes and class pairs), pad and
 via geometry, existing-wiring and plane connectivity, grid A*
 routing, via transitions, `fromto` and MST connection planning, rip-up and
-reroute, path straightening, DRC and SES output.
+reroute, the post-route optimizer and deterministic speculative multithreading,
+DRC and SES output.
 
 Not implemented yet: GUI and REST API, the MCP server, fanout/BGA routing,
-shove and teardrop operations, the full Freerouting optimizer and
-multi-threaded routing. The router is deterministic and single-threaded.
+shove and teardrop operations.
 
 ## Documentation
 

@@ -39,8 +39,14 @@ pub struct RouterOptions {
     pub map: MapOptions,
     /// Whether to straighten routed paths.
     pub optimizer: bool,
+    /// Maximum optimizer passes after autorouting.
+    pub optimizer_passes: u32,
+    /// Stop optimizing when a pass improves the weighted cost by less than this percent.
+    pub optimizer_improvement_threshold_pct: f64,
     /// Net class names that should not be routed.
     pub ignore_net_classes: Vec<String>,
+    /// Worker threads for speculative route searches; 0 uses all available.
+    pub max_threads: usize,
 }
 
 impl Default for RouterOptions {
@@ -53,7 +59,10 @@ impl Default for RouterOptions {
                 plane_as_obstacle: false,
             },
             optimizer: true,
+            optimizer_passes: 2,
+            optimizer_improvement_threshold_pct: 2.5,
             ignore_net_classes: Vec::new(),
+            max_threads: 0,
         }
     }
 }
@@ -71,6 +80,10 @@ pub struct RouteStats {
     pub nodes: u64,
     /// Routing passes performed.
     pub passes: u32,
+    /// Connections improved by the optimizer.
+    pub optimizer_improved: usize,
+    /// Vias removed by the optimizer.
+    pub optimizer_vias_saved: usize,
     /// Grid pitch in board units.
     pub grid_pitch: i64,
     /// Grid width in cells.
@@ -112,6 +125,7 @@ pub struct RoutingResult {
 pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
     let pin_pads = board.pin_pads();
     let connections = build_connections(board, &pin_pads, &options.ignore_net_classes);
+    let direct_lengths = direct_lengths(board, &pin_pads, &connections);
     let mut maps = build_mapset(board, &options.map);
     let grid = maps.grid;
     let via_links = build_via_links(board);
@@ -132,79 +146,135 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
     let mut pending: Vec<usize> = (0..connections.len()).collect();
     let mut passes = 0;
     let mut ripups = 0;
+    let threads = effective_threads(options);
+    let ripup_args = RipupArgs {
+        board,
+        options,
+        connections: &connections,
+        via_links: &via_links,
+        pin_states: &pin_states,
+        planes_by_net: &planes_by_net,
+    };
     while !pending.is_empty() && passes < options.max_passes.max(1) {
         passes += 1;
         let mut next_pending = Vec::new();
         let mut progress = false;
-        for connection_index in pending {
-            if let Some(copper) = route_connection(
-                &RouteEnv {
-                    board,
-                    maps: &maps,
-                    via_links: &via_links,
-                    pin_states: &pin_states,
-                    planes_by_net: &planes_by_net,
-                },
-                &mut searcher,
-                &connections[connection_index],
-                options.optimizer,
-            ) {
-                maps.add_copper(board, &copper.traces, &copper.vias);
-                routes[connection_index] = Some(copper);
-                progress = true;
-                continue;
-            }
-            if options.max_passes > 1
-                && ripups < MAX_RIPUPS
-                && let Some(foreign) = soft_foreign_nets(
-                    &RouteEnv {
+        if threads > 1 && pending.len() > 1 {
+            let mut retry = Vec::new();
+            let mut remaining = pending;
+            while !remaining.is_empty() {
+                let batch = next_distinct_batch(&mut remaining, &connections, threads);
+                if batch.len() == 1 {
+                    let connection_index = batch[0];
+                    let env = RouteEnv {
                         board,
                         maps: &maps,
                         via_links: &via_links,
                         pin_states: &pin_states,
                         planes_by_net: &planes_by_net,
-                    },
-                    &mut searcher,
-                    &connections[connection_index],
-                )
-            {
-                let mut ripped_any = false;
-                for (index, connection) in connections.iter().enumerate() {
-                    if foreign.contains(&connection.net) && routes[index].is_some() {
-                        routes[index] = None;
-                        ripped_any = true;
-                    }
-                }
-                if ripped_any {
-                    ripups += 1;
-                    maps = rebuild_maps(board, &options.map, &routes);
-                    for (index, connection) in connections.iter().enumerate() {
-                        if foreign.contains(&connection.net) && routes[index].is_none() {
-                            next_pending.push(index);
-                        }
-                    }
-                    if let Some(copper) = route_connection(
-                        &RouteEnv {
-                            board,
-                            maps: &maps,
-                            via_links: &via_links,
-                            pin_states: &pin_states,
-                            planes_by_net: &planes_by_net,
-                        },
+                    };
+                    let candidate = route_connection(
+                        &env,
                         &mut searcher,
                         &connections[connection_index],
                         options.optimizer,
-                    ) {
+                    );
+                    if let Some(copper) = candidate
+                        && !route_conflicts(
+                            board,
+                            &maps,
+                            connections[connection_index].net,
+                            &copper,
+                        )
+                    {
                         maps.add_copper(board, &copper.traces, &copper.vias);
                         routes[connection_index] = Some(copper);
                         progress = true;
                     } else {
-                        next_pending.push(connection_index);
+                        retry.push(connection_index);
                     }
                     continue;
                 }
+                let env = RouteEnv {
+                    board,
+                    maps: &maps,
+                    via_links: &via_links,
+                    pin_states: &pin_states,
+                    planes_by_net: &planes_by_net,
+                };
+                let results = parallel_candidates(&env, &connections, &batch, options.optimizer);
+                for BatchResult {
+                    index: connection_index,
+                    copper: candidate,
+                    nodes,
+                } in results
+                {
+                    searcher.nodes = searcher.nodes.saturating_add(nodes);
+                    if let Some(copper) = candidate
+                        && !route_conflicts(
+                            board,
+                            &maps,
+                            connections[connection_index].net,
+                            &copper,
+                        )
+                    {
+                        maps.add_copper(board, &copper.traces, &copper.vias);
+                        routes[connection_index] = Some(copper);
+                        progress = true;
+                    } else {
+                        retry.push(connection_index);
+                    }
+                }
             }
-            next_pending.push(connection_index);
+            retry.sort_unstable();
+            retry.dedup();
+            for connection_index in retry {
+                if soft_retry(
+                    &ripup_args,
+                    connection_index,
+                    &mut routes,
+                    &mut maps,
+                    &mut searcher,
+                    &mut ripups,
+                    &mut next_pending,
+                ) {
+                    progress = true;
+                } else {
+                    next_pending.push(connection_index);
+                }
+            }
+        } else {
+            for connection_index in pending {
+                let env = RouteEnv {
+                    board,
+                    maps: &maps,
+                    via_links: &via_links,
+                    pin_states: &pin_states,
+                    planes_by_net: &planes_by_net,
+                };
+                if let Some(copper) = route_connection(
+                    &env,
+                    &mut searcher,
+                    &connections[connection_index],
+                    options.optimizer,
+                ) {
+                    maps.add_copper(board, &copper.traces, &copper.vias);
+                    routes[connection_index] = Some(copper);
+                    progress = true;
+                } else if soft_retry(
+                    &ripup_args,
+                    connection_index,
+                    &mut routes,
+                    &mut maps,
+                    &mut searcher,
+                    &mut ripups,
+                    &mut next_pending,
+                ) {
+                    progress = true;
+                } else {
+                    next_pending.push(connection_index);
+                }
+            }
         }
         next_pending.sort_unstable();
         next_pending.dedup();
@@ -216,6 +286,21 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
         }
         pending = next_pending;
     }
+    let optimizer_summary = if options.optimizer && options.optimizer_passes > 0 {
+        let context = OptimizerContext {
+            board,
+            options,
+            connections: &connections,
+            direct_lengths: &direct_lengths,
+            pin_states: &pin_states,
+            planes_by_net: &planes_by_net,
+            via_links: &via_links,
+            pitch: grid.pitch,
+        };
+        context.optimize(&mut routes, &mut searcher)
+    } else {
+        OptimizerSummary::default()
+    };
     let mut traces = Vec::new();
     let mut vias = Vec::new();
     let mut unrouted = Vec::new();
@@ -247,6 +332,8 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
         unrouted: unrouted.len(),
         nodes: searcher.nodes,
         passes,
+        optimizer_improved: optimizer_summary.improved,
+        optimizer_vias_saved: optimizer_summary.vias_saved,
         grid_pitch: grid.pitch,
         grid_width: grid.width,
         grid_height: grid.height,
@@ -277,6 +364,362 @@ struct RouteEnv<'a> {
     via_links: &'a [Vec<(usize, usize)>],
     pin_states: &'a HashMap<PinKey, Vec<usize>>,
     planes_by_net: &'a HashMap<usize, Vec<usize>>,
+}
+
+struct RipupArgs<'a> {
+    board: &'a Board,
+    options: &'a RouterOptions,
+    connections: &'a [Connection],
+    via_links: &'a [Vec<(usize, usize)>],
+    pin_states: &'a HashMap<PinKey, Vec<usize>>,
+    planes_by_net: &'a HashMap<usize, Vec<usize>>,
+}
+
+struct BatchResult {
+    index: usize,
+    copper: Option<RouteCopper>,
+    nodes: u64,
+}
+
+fn effective_threads(options: &RouterOptions) -> usize {
+    if options.max_threads == 0 {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    } else {
+        options.max_threads
+    }
+}
+
+fn next_distinct_batch(
+    remaining: &mut Vec<usize>,
+    connections: &[Connection],
+    limit: usize,
+) -> Vec<usize> {
+    let mut used_nets = HashSet::new();
+    let mut batch = Vec::with_capacity(limit.min(remaining.len()));
+    let mut deferred = Vec::new();
+    for index in remaining.drain(..) {
+        let net = connections
+            .get(index)
+            .map_or(usize::MAX, |connection| connection.net);
+        if batch.len() < limit && used_nets.insert(net) {
+            batch.push(index);
+        } else {
+            deferred.push(index);
+        }
+    }
+    *remaining = deferred;
+    batch
+}
+
+fn parallel_candidates(
+    env: &RouteEnv<'_>,
+    connections: &[Connection],
+    batch: &[usize],
+    optimizer: bool,
+) -> Vec<BatchResult> {
+    let board = env.board;
+    let maps = env.maps;
+    let via_links = env.via_links;
+    let pin_states = env.pin_states;
+    let planes_by_net = env.planes_by_net;
+    let grid = maps.grid;
+    let layers = board.layers.len().max(1);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = batch
+            .iter()
+            .copied()
+            .map(|index| {
+                let handle = scope.spawn(move || {
+                    let mut searcher = Searcher::new(grid, layers);
+                    let thread_env = RouteEnv {
+                        board,
+                        maps,
+                        via_links,
+                        pin_states,
+                        planes_by_net,
+                    };
+                    let copper = route_connection(
+                        &thread_env,
+                        &mut searcher,
+                        &connections[index],
+                        optimizer,
+                    );
+                    (index, copper, searcher.nodes)
+                });
+                (index, handle)
+            })
+            .collect();
+        let mut results = Vec::with_capacity(handles.len());
+        for (index, handle) in handles {
+            match handle.join() {
+                Ok((result_index, copper, nodes)) => results.push(BatchResult {
+                    index: result_index,
+                    copper,
+                    nodes,
+                }),
+                Err(_) => results.push(BatchResult {
+                    index,
+                    copper: None,
+                    nodes: 0,
+                }),
+            }
+        }
+        results.sort_by_key(|result| result.index);
+        results
+    })
+}
+
+fn route_conflicts(board: &Board, maps: &MapSet, net: usize, route: &RouteCopper) -> bool {
+    let Some(net_entry) = board.nets.get(net) else {
+        return true;
+    };
+    let map = maps.for_class(net_entry.class);
+    for trace in &route.traces {
+        for pair in trace.points.windows(2) {
+            let [start, end] = pair else {
+                continue;
+            };
+            if !line_clear(&maps.grid, map, trace.layer, net, *start, *end) {
+                return true;
+            }
+        }
+    }
+    for via in &route.vias {
+        let Some(definition) = board.vias.get(via.def) else {
+            return true;
+        };
+        let Some(cell) = maps.grid.cell_of(via.center) else {
+            return true;
+        };
+        for (layer, _) in &definition.shapes {
+            if !map.via_passable(*layer, cell, net) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn soft_retry(
+    args: &RipupArgs<'_>,
+    connection_index: usize,
+    routes: &mut [Option<RouteCopper>],
+    maps: &mut MapSet,
+    searcher: &mut Searcher,
+    ripups: &mut u32,
+    next_pending: &mut Vec<usize>,
+) -> bool {
+    if args.options.max_passes <= 1 || *ripups >= MAX_RIPUPS {
+        return false;
+    }
+    let foreign = {
+        let env = RouteEnv {
+            board: args.board,
+            maps: &*maps,
+            via_links: args.via_links,
+            pin_states: args.pin_states,
+            planes_by_net: args.planes_by_net,
+        };
+        soft_foreign_nets(&env, searcher, &args.connections[connection_index])
+    };
+    let Some(foreign) = foreign else {
+        return false;
+    };
+    let mut ripped_any = false;
+    for (index, connection) in args.connections.iter().enumerate() {
+        if foreign.contains(&connection.net) && routes[index].is_some() {
+            routes[index] = None;
+            ripped_any = true;
+        }
+    }
+    if !ripped_any {
+        return false;
+    }
+    *ripups += 1;
+    *maps = rebuild_maps(args.board, &args.options.map, routes);
+    for (index, connection) in args.connections.iter().enumerate() {
+        if foreign.contains(&connection.net) && routes[index].is_none() {
+            next_pending.push(index);
+        }
+    }
+    let retry = {
+        let env = RouteEnv {
+            board: args.board,
+            maps: &*maps,
+            via_links: args.via_links,
+            pin_states: args.pin_states,
+            planes_by_net: args.planes_by_net,
+        };
+        route_connection(
+            &env,
+            searcher,
+            &args.connections[connection_index],
+            args.options.optimizer,
+        )
+    };
+    if let Some(copper) = retry {
+        maps.add_copper(args.board, &copper.traces, &copper.vias);
+        routes[connection_index] = Some(copper);
+    } else {
+        next_pending.push(connection_index);
+    }
+    true
+}
+
+#[derive(Default)]
+struct OptimizerSummary {
+    improved: usize,
+    vias_saved: usize,
+}
+
+fn direct_lengths(
+    board: &Board,
+    pin_pads: &HashMap<PinKey, Vec<usize>>,
+    connections: &[Connection],
+) -> Vec<Option<i64>> {
+    connections
+        .iter()
+        .map(|connection| {
+            let ConnectionTarget::Pin(to) = &connection.to else {
+                return None;
+            };
+            let from = pin_center(board, pin_pads, &connection.from)?;
+            let to = pin_center(board, pin_pads, to)?;
+            Some((from.x - to.x).abs() + (from.y - to.y).abs())
+        })
+        .collect()
+}
+
+struct OptimizerContext<'a> {
+    board: &'a Board,
+    options: &'a RouterOptions,
+    connections: &'a [Connection],
+    direct_lengths: &'a [Option<i64>],
+    pin_states: &'a HashMap<PinKey, Vec<usize>>,
+    planes_by_net: &'a HashMap<usize, Vec<usize>>,
+    via_links: &'a [Vec<(usize, usize)>],
+    pitch: i64,
+}
+
+impl OptimizerContext<'_> {
+    fn optimize(
+        &self,
+        routes: &mut [Option<RouteCopper>],
+        searcher: &mut Searcher,
+    ) -> OptimizerSummary {
+        let via_penalty = self.pitch.saturating_mul(10);
+        let mut summary = OptimizerSummary::default();
+        for _ in 0..self.options.optimizer_passes.max(1) {
+            let before = total_route_cost(routes, via_penalty);
+            let mut maps = build_mapset(self.board, &self.options.map);
+            for route in routes.iter().flatten() {
+                maps.add_copper(self.board, &route.traces, &route.vias);
+            }
+            let mut pass_improved = 0_usize;
+            for index in 0..routes.len() {
+                let Some(current) = routes.get(index).and_then(Option::as_ref).cloned() else {
+                    continue;
+                };
+                let has_vias = !current.vias.is_empty();
+                let too_long = self
+                    .direct_lengths
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|direct| route_length(&current) > direct.saturating_mul(3) / 2);
+                if !has_vias && !too_long {
+                    continue;
+                }
+                let connection = &self.connections[index];
+                let normal_env = RouteEnv {
+                    board: self.board,
+                    maps: &maps,
+                    via_links: self.via_links,
+                    pin_states: self.pin_states,
+                    planes_by_net: self.planes_by_net,
+                };
+                let mut best = route_connection(&normal_env, searcher, connection, true);
+                if has_vias {
+                    let no_via: [Vec<(usize, usize)>; 0] = [];
+                    let no_via_env = RouteEnv {
+                        board: self.board,
+                        maps: &maps,
+                        via_links: &no_via,
+                        pin_states: self.pin_states,
+                        planes_by_net: self.planes_by_net,
+                    };
+                    if let Some(candidate) =
+                        route_connection(&no_via_env, searcher, connection, true)
+                        && best.as_ref().is_none_or(|current_best| {
+                            route_cost(&candidate, via_penalty)
+                                < route_cost(current_best, via_penalty)
+                        })
+                    {
+                        best = Some(candidate);
+                    }
+                }
+                if let Some(candidate) = best
+                    && route_cost(&candidate, via_penalty) < route_cost(&current, via_penalty)
+                {
+                    summary.vias_saved = summary
+                        .vias_saved
+                        .saturating_add(current.vias.len().saturating_sub(candidate.vias.len()));
+                    maps.add_copper(self.board, &candidate.traces, &candidate.vias);
+                    routes[index] = Some(candidate);
+                    summary.improved += 1;
+                    pass_improved += 1;
+                }
+            }
+            let after = total_route_cost(routes, via_penalty);
+            if pass_improved == 0 {
+                break;
+            }
+            if before > 0 {
+                let improvement = f64_from_i64(before - after) * 100.0 / f64_from_i64(before);
+                if improvement < self.options.optimizer_improvement_threshold_pct {
+                    break;
+                }
+            }
+        }
+        summary
+    }
+}
+
+fn route_length(route: &RouteCopper) -> i64 {
+    route
+        .traces
+        .iter()
+        .map(|trace| polyline_length(&trace.points))
+        .fold(0_i64, i64::saturating_add)
+}
+
+fn polyline_length(points: &[Point]) -> i64 {
+    points
+        .windows(2)
+        .filter_map(|pair| {
+            let [first, second] = pair else {
+                return None;
+            };
+            Some(
+                (first.x - second.x)
+                    .abs()
+                    .saturating_add((first.y - second.y).abs()),
+            )
+        })
+        .fold(0_i64, i64::saturating_add)
+}
+
+fn route_cost(route: &RouteCopper, via_penalty: i64) -> i64 {
+    let vias = i64::try_from(route.vias.len()).unwrap_or(0);
+    route_length(route).saturating_add(vias.saturating_mul(via_penalty))
+}
+
+fn total_route_cost(routes: &[Option<RouteCopper>], via_penalty: i64) -> i64 {
+    routes
+        .iter()
+        .flatten()
+        .map(|route| route_cost(route, via_penalty))
+        .fold(0_i64, i64::saturating_add)
 }
 
 #[derive(Clone)]
@@ -915,7 +1358,8 @@ impl Searcher {
                     self.relax(&mut heap, next_state, next_g, heuristic, state);
                 }
             }
-            for &(other_layer, definition) in &via_links[layer] {
+            let layer_vias = via_links.get(layer).map_or(&[][..], Vec::as_slice);
+            for &(other_layer, definition) in layer_vias {
                 let Some(definition) = board.vias.get(definition) else {
                     continue;
                 };
@@ -1065,6 +1509,14 @@ fn heuristic(cell_x: usize, cell_y: usize, boxes: &[(usize, usize, usize, usize)
 fn add_step(value: usize, step: i64) -> Option<usize> {
     let value = i64::try_from(value).ok()?;
     usize::try_from(value.checked_add(step)?).ok()
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "route costs are bounded by the board size"
+)]
+fn f64_from_i64(value: i64) -> f64 {
+    value as f64
 }
 
 #[cfg(test)]
@@ -1217,5 +1669,64 @@ mod tests {
             },
         );
         assert_eq!(result.stats.connections, 0);
+    }
+
+    #[test]
+    fn parallel_routing_is_deterministic() {
+        let mut board = two_pin_board();
+        for net_index in 1..3 {
+            let component_a = format!("U{}", net_index * 2 + 1);
+            let component_b = format!("U{}", net_index * 2 + 2);
+            let y = 5_000 + i64::try_from(net_index).unwrap_or(0) * 4_000;
+            let from = PinKey {
+                component: component_a,
+                pin: "1".to_string(),
+            };
+            let to = PinKey {
+                component: component_b,
+                pin: "1".to_string(),
+            };
+            board.pads.push(Pad {
+                net: Some(net_index),
+                pin: from.clone(),
+                layer: 0,
+                is_smd: true,
+                shape: Shape::Circle {
+                    center: Point::new(3_000, y),
+                    radius: 500,
+                },
+            });
+            board.pads.push(Pad {
+                net: Some(net_index),
+                pin: to.clone(),
+                layer: 0,
+                is_smd: true,
+                shape: Shape::Circle {
+                    center: Point::new(17_000, y),
+                    radius: 500,
+                },
+            });
+            board.nets.push(Net {
+                name: format!("SIG{net_index}"),
+                class: 0,
+                pins: vec![from, to],
+                fromto: Vec::new(),
+            });
+        }
+        board.classes[0].nets = vec![0, 1, 2];
+        let options = RouterOptions {
+            map: crate::grid::MapOptions {
+                pitch: Some(100),
+                copper_to_edge: 0,
+                plane_as_obstacle: false,
+            },
+            max_threads: 2,
+            ..RouterOptions::default()
+        };
+        let first = route_board(&board, &options);
+        let second = route_board(&board, &options);
+        assert_eq!(first.stats.routed, 3);
+        assert_eq!(first.traces, second.traces);
+        assert_eq!(first.vias, second.vias);
     }
 }

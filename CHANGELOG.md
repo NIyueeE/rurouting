@@ -27,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Plane connectivity: pads, traces and vias touching a plane are detected with
   a per-net union-find, non-connected components are routed to the plane, and
   `--router.plane_as_obstacle` can block foreign nets from plane copper.
+- Post-route optimizer: re-route connections with vias or long detours,
+  attempt no-via routes, and stop on the configured improvement threshold.
+- Deterministic speculative multithreading: distinct-net batches share an
+  immutable obstacle snapshot and merge in connection-index order with
+  conflict validation.
 - Reserved `rurouting mcp` entry point; the protocol is not implemented yet.
 - Self-authored DSN fixtures and end-to-end CLI tests for one- and two-layer
   routing, DRC, SES output and the `mcp` exit code.

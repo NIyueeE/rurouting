@@ -70,6 +70,21 @@ pass loop retries them. `--router.autorouter.max_passes` bounds the loop.
 Routed paths are straightened with a line-of-sight pass over the obstacle map,
 then collinear points are removed.
 
+The post-route optimizer runs after the routing passes. A connection with vias
+or a route more than 50% longer than its pin-to-pin Manhattan distance is
+re-routed against the full map, and a second no-via attempt is made when the
+current route has vias. A weighted cost (Manhattan route length plus ten grid
+pitches per via) decides whether to accept the candidate. The optimizer stops
+when a pass improves the total cost by less than
+`--router.optimizer.improvement_threshold` percent or after
+`--router.optimizer.max_passes`.
+
+With `--router.max_threads` above one, the router builds batches of pending
+connections with distinct nets and evaluates the speculative routes against an
+immutable map snapshot in parallel. Results merge in connection-index order;
+a candidate that conflicts with copper accepted earlier in the batch is
+deferred. For a fixed thread count and input the output is deterministic.
+
 The grid pitch is adaptive: by default it is one quarter of the smallest
 clearance, clamped to 25-100 um. A grid with more than four million cells per
 layer is coarsened automatically.
@@ -118,17 +133,16 @@ template (thin LTO, one codegen unit, abort on panic, stripped symbols).
 
 On the reference fixture `Issue026-J2_reference.dsn` (2 layers, 24 nets,
 65 pads, 33 connections) the release build routes 33/33 connections, reports
-0 DRC violations and takes about 190 ms in this container. The run expands
-444,274 A* nodes on a 942 x 511 grid at a 50 um pitch. This is a single
-measurement, not a benchmark suite; `just check` keeps the correctness gates
-green.
+0 DRC violations and takes about 320 ms in this container with one worker
+thread (about 730,000 A* nodes, 942 x 511 grid at a 50 um pitch). On this
+small board eight workers are comparable; the parallel batches are aimed at
+larger boards. This is a single measurement, not a benchmark suite;
+`just check` keeps the correctness gates green.
 
 ## Limitations
 
-- No fanout, BGA escape, shove, teardrop or full Freerouting optimizer; the
-  optimizer stage is path straightening.
-- The router is deterministic and single-threaded. `--router.max_threads` is
-  accepted but not used.
+- No fanout, BGA escape, shove or teardrop; the optimizer re-routes and
+  straightens candidates rather than pushing copper geometrically.
 - The MCP server is not implemented.
 - The CLI is a subset of Freerouting's: it does not read `.rules`,
   `.kicad_dru`, `.kicad_pro`, `.kicad_pcb` or KiCad JSON.

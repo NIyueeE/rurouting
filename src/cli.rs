@@ -20,6 +20,8 @@ struct Cli {
     max_passes: Option<u32>,
     max_threads: Option<usize>,
     optimizer: Option<bool>,
+    optimizer_passes: Option<u32>,
+    optimizer_threshold_pct: Option<f64>,
     routing_enabled: Option<bool>,
     ignore_classes: Vec<String>,
     grid_pitch_um: Option<f64>,
@@ -106,15 +108,11 @@ pub fn run(args: &[String]) -> ExitCode {
             plane_as_obstacle: cli.plane_as_obstacle.unwrap_or(false),
         },
         optimizer: cli.optimizer.unwrap_or(true),
+        optimizer_passes: cli.optimizer_passes.unwrap_or(2),
+        optimizer_improvement_threshold_pct: cli.optimizer_threshold_pct.unwrap_or(2.5),
         ignore_net_classes: cli.ignore_classes.clone(),
+        max_threads: cli.max_threads.unwrap_or(0),
     };
-    if let Some(threads) = cli.max_threads
-        && threads > 1
-    {
-        eprintln!(
-            "note: the current router is deterministic and single-threaded; --router.max_threads={threads} is accepted but not used"
-        );
-    }
     let routing = if cli.routing_enabled.unwrap_or(true) && cli.output.is_some() {
         Some(router::route_board(&board, &router_options))
     } else {
@@ -139,6 +137,12 @@ pub fn run(args: &[String]) -> ExitCode {
             stats.grid_height,
             stats.grid_pitch
         );
+        if stats.optimizer_improved > 0 {
+            println!(
+                "optimizer: {} connection(s) improved, {} via(s) removed",
+                stats.optimizer_improved, stats.optimizer_vias_saved
+            );
+        }
         for unrouted in result.unrouted.iter().take(20) {
             eprintln!(
                 "unrouted: net {} {}-{} -> {}",
@@ -225,10 +229,16 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.max_threads =
                         Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
                 }
-                "router.autorouter.max_threads"
-                | "router.optimizer.max_threads"
-                | "router.optimizer.improvement_threshold" => {
+                "router.autorouter.max_threads" | "router.optimizer.max_threads" => {
                     let _ = take_value(args, &mut index, inline, name)?;
+                }
+                "router.optimizer.improvement_threshold" => {
+                    cli.optimizer_threshold_pct =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.optimizer.max_passes" => {
+                    cli.optimizer_passes =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
                 }
                 "router.optimizer.enabled" => {
                     cli.optimizer = Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
@@ -411,11 +421,14 @@ OPTIONS:
   -do <file>                  output Specctra SES
   -drc <file>                 write a JSON DRC report
   -mp, --router.autorouter.max_passes <n>   routing passes (default 10)
-  -mt, --router.max_threads <n>             accepted for compatibility
+  -mt, --router.max_threads <n>             worker threads (0/auto = all available)
   -inc, --router.autorouter.ignore_net_classes <a,b>
                               skip nets in these net classes
   --router.autorouter.enabled <true|false>  enable/disable routing
-  --router.optimizer.enabled <true|false>   straighten routed paths (default true)
+  --router.optimizer.enabled <true|false>   post-route optimizer (default true)
+  --router.optimizer.max_passes <n>         optimizer passes (default 2)
+  --router.optimizer.improvement_threshold <pct>
+                                            stop below this pass improvement (default 2.5)
   --router.grid_pitch_um <um>               grid pitch (default 100 um)
   --router.copper_to_edge_clearance_um <um> board-edge clearance (default 250 um)
   --router.plane_as_obstacle <true|false>   treat planes as obstacles (default false)
