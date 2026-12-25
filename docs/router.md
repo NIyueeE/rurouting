@@ -1,0 +1,151 @@
+# Router architecture
+
+> English | [简体中文](router.zh.md)
+
+`rurouting` is a headless Specctra DSN autorouter. It follows the Freerouting
+pipeline (`DSN -> board and rule model -> autorouter -> DRC -> SES`) while
+keeping the implementation small, deterministic and free of GUI or server
+code.
+
+## Pipeline
+
+1. `src/sexpr.rs` tokenizes the S-expression grammar, including the DSN
+   `string_quote` setting.
+2. `src/dsn.rs` turns the parsed scopes into the board model in
+   `src/model.rs`: layers, outline, pads, nets, net classes, vias, keepouts,
+   planes and existing wiring.
+3. `src/grid.rs` builds one clearance-aware obstacle map per net class.
+4. `src/router.rs` decomposes nets into two-pin connections and routes them
+   with A*, including vias, rip-up and path straightening.
+5. `src/drc.rs` checks clearances with a sweep line over each layer.
+6. `src/ses.rs` writes the routed session.
+
+Coordinates are exact integers: a DSN coordinate is multiplied by the file
+resolution, so a `(resolution um 10)` coordinate `100` becomes `1000` board
+units. `src/geom.rs` uses integer arithmetic for point, segment, polygon and
+shape distances.
+
+## DSN support
+
+| Scope | Supported |
+|-------|-----------|
+| `structure` | layers, boundary paths, via names, untyped width/clearance rules, keepouts, planes |
+| `placement` | components, placements, rotation, front/back, `place_control` flip style |
+| `library` | images and pins, padstacks with circle, rect, polygon and path shapes |
+| `network` | nets with pins and `fromto`, net classes with width/clearance rules |
+| `wiring` | existing wires and vias |
+
+Typed rules such as `(clearance 50 (type smd_smd))` are parsed but not used;
+the router applies the maximum clearance of the two net classes. Planes are
+parsed into the model but are not yet used for connectivity or as obstacles.
+
+## Routing algorithm
+
+Connections come from explicit `fromto` pairs, or from a minimum spanning tree
+over the pads of a net when no `fromto` is present.
+
+For every net class, `src/grid.rs` rasterizes board edges, keepouts, pads,
+existing traces, existing vias and the outline into a map. A cell stores `0`
+for free space, `1 + net` for copper of a known net, and a hard marker for
+blocked space. A board-edge clearance cell can be overridden by a pad, so pins
+placed near the outline remain reachable; a real copper conflict cannot be
+overridden. Obstacle inflation is `clearance + trace_width / 2` and adds one
+grid pitch to account for the segment between two cell centers.
+
+The A* search uses eight grid directions (45-degree routing), a via transition
+for every pair of layers covered by a via definition, an octile heuristic and
+a via cost. Search buffers (`g`, parent and generation stamps) are reused
+between connections. The router is deterministic: nets and pins are sorted and
+heap ties break on the state index.
+
+A failed connection falls back to a soft search that may cross foreign nets at
+a high cost. The crossed nets are ripped up, the maps are rebuilt, and the
+pass loop retries them. `--router.autorouter.max_passes` bounds the loop.
+Routed paths are straightened with a line-of-sight pass over the obstacle map,
+then collinear points are removed.
+
+The grid pitch is adaptive: by default it is one quarter of the smallest
+clearance, clamped to 25-100 um. A grid with more than four million cells per
+layer is coarsened automatically.
+
+## Design-rule checking
+
+`src/drc.rs` checks different-net pads, traces and vias on each layer with
+exact shape distances. A sweep line keeps the candidate set small. It also
+checks copper against the board outline using the configured copper-to-edge
+clearance. The result is a JSON document with the layer, nets, item types,
+position and required clearance.
+
+Pads that intentionally sit on or near the board outline are reported as edge
+clearance violations, as they are in a full DRC. Pass
+`--router.copper_to_edge_clearance_um=0` to disable the edge check.
+
+## SES output
+
+`src/ses.rs` writes the placement, the used via padstacks and one
+`network_out` net entry with `wire` paths and `via` entries. Coordinates and
+widths are in board units, using the resolution of the input file.
+
+## CLI
+
+The CLI mirrors the headless Freerouting entry points that matter for
+batch routing:
+
+```text
+rurouting -de design.dsn -do design.ses [-drc report.json] [options]
+```
+
+The full option list is in the [README](../README.md#cli). The GUI and REST API
+switches are accepted only with `false`; enabling them is an error.
+
+## MCP entry point
+
+`rurouting mcp` is a reserved process entry point. It prints a message and
+exits with code 3. `src/mcp.rs` is the place where an MCP server will live;
+no protocol or tool implementation exists yet.
+
+## Performance
+
+The implementation uses integer geometry, precomputed per-class obstacle
+maps, reused A* buffers, a sweep-line DRC and the release profile from the
+template (thin LTO, one codegen unit, abort on panic, stripped symbols).
+
+On the reference fixture `Issue026-J2_reference.dsn` (2 layers, 24 nets,
+65 pads, 33 connections) the release build routes 33/33 connections, reports
+0 DRC violations and takes about 190 ms in this container. The run expands
+444,274 A* nodes on a 942 x 511 grid at a 50 um pitch. This is a single
+measurement, not a benchmark suite; `just check` keeps the correctness gates
+green.
+
+## Limitations
+
+- Planes are parsed but not used for connectivity or as obstacles.
+- Per-item-type and class-pair clearance rules are collapsed to the maximum
+  class clearance.
+- No fanout, BGA escape, shove, teardrop or full Freerouting optimizer; the
+  optimizer stage is path straightening.
+- The router is deterministic and single-threaded. `--router.max_threads` is
+  accepted but not used.
+- The MCP server is not implemented.
+- The CLI is a subset of Freerouting's: it does not read `.rules`,
+  `.kicad_dru`, `.kicad_pro`, `.kicad_pcb` or KiCad JSON.
+- Existing wiring is treated as fixed copper; the router does not optimize
+  pre-existing traces.
+- Keepout clearances are simplified to the keepout shape plus half a trace
+  width.
+
+## Validation
+
+`just check` runs the strict lint, docs-alignment, dependency and test gates.
+The repository tests cover S-expression parsing, geometry, DSN parsing, the
+grid, routing on one and two layers, DRC, SES output and the CLI, including
+the `mcp` exit code. The reference fixtures are used only for local
+validation and are not committed.
+
+## Licensing and reference
+
+[Freerouting](https://github.com/freerouting/freerouting) (GPLv3) is the
+reference implementation for the pipeline, board and rule model and routing
+stages. This is an independent Rust implementation; Freerouting source code
+and fixtures are not vendored. The local `reference/freerouting` checkout is
+ignored by git.

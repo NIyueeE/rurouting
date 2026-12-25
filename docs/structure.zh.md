@@ -5,7 +5,19 @@
 | 路径 | 用途 |
 |------|------|
 | `src/main.rs` | 二进制入口 |
-| `tests/cli.rs` | 二进制冒烟测试 |
+| `src/lib.rs` | 库入口与模块接线 |
+| `src/cli.rs` | 无头 CLI 解析与 DSN → 布线 → SES/DRC 流水线 |
+| `src/sexpr.rs` | S-expression 词法与语法解析,包括 `string_quote` |
+| `src/dsn.rs` | Specctra DSN 读取器:structure、placement、library、network、wiring |
+| `src/model.rs` | 板、网络、网类、焊盘、过孔与禁布区模型 |
+| `src/geom.rs` | 整数点/线段/多边形几何与形状距离 |
+| `src/grid.rs` | 自适应布线网格与按网类的障碍图 |
+| `src/router.rs` | A* 迷宫布线、过孔换层、拆线重布与路径拉直 |
+| `src/drc.rs` | 间距检查与 JSON 报告 |
+| `src/ses.rs` | Specctra SES 写出 |
+| `src/mcp.rs` | 预留的 MCP 入口(尚未实现) |
+| `tests/cli.rs` | 端到端 CLI 测试,包括布线与 `mcp` 退出码 |
+| `tests/fixtures/` | CLI 测试使用的自建 DSN 夹具 |
 | `Cargo.toml` | 清单:严格 `[lints]`、调优后的 release profile、包元数据 |
 | `Cargo.lock` | 入库提交(二进制模板惯例) |
 | `rust-toolchain.toml` | `channel = "stable"` + clippy/rustfmt 组件 |
@@ -36,4 +48,4 @@
 | `.agents/skills/` | 项目级 skill 根目录:每个 `<name>/SKILL.md`(或 `<name>.md`)会被本仓库会话发现;`.gitkeep` 用于跟踪空目录 |
 | `docs/` | 模块化文档(本目录) |
 
-延伸阅读:[检查](checks.zh.md) · [Lint 策略](lint-policy.zh.md) · [发布](release.zh.md)
+延伸阅读:[布线器](router.zh.md) · [检查](checks.zh.md) · [Lint 策略](lint-policy.zh.md) · [发布](release.zh.md)

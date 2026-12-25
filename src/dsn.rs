@@ -1,0 +1,1186 @@
+//! Specctra DSN reader.
+//!
+//! The reader understands the subset of the DSN grammar needed for headless
+//! routing: structure, placement, library, network and wiring. Unsupported
+//! scopes are skipped instead of rejecting the whole file.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::geom::{Point, Shape, rotate_point};
+use crate::model::{
+    Board, ComponentPlacement, Keepout, Layer, Net, NetClass, Pad, PinKey, Place, Plane,
+    Resolution, Trace, Unit, Via, ViaDef,
+};
+use crate::sexpr::{Sexp, parse_with_quote};
+
+const DEFAULT_RESOLUTION: u32 = 100;
+
+/// Parses a DSN document into a board model.
+///
+/// # Errors
+///
+/// Returns an error when the S-expression is malformed or the board has no
+/// usable outline, layers or library data.
+pub fn parse_dsn(text: &str, fallback_name: &str) -> Result<Board, String> {
+    let quote = detect_quote_character(text).unwrap_or(b'"');
+    let sanitized = sanitize_quote_setting(text);
+    let root = parse_with_quote(&sanitized, quote).map_err(|error| error.to_string())?;
+    let items = root
+        .list()
+        .ok_or_else(|| "DSN root must be a list".to_string())?;
+    let Some("pcb") = items.first().and_then(Sexp::atom) else {
+        return Err("DSN root must start with (pcb ...)".to_string());
+    };
+    let name = items
+        .get(1)
+        .and_then(Sexp::atom)
+        .unwrap_or(fallback_name)
+        .to_string();
+    let resolution = find_resolution(items);
+    let scale = i64::from(resolution.value.max(1));
+    let mut raw = RawDsn::default();
+    for scope in items.iter().skip(2) {
+        match scope.head() {
+            Some("structure") => parse_structure(scope, scale, &mut raw)?,
+            Some("placement") => parse_placement(scope, scale, &mut raw)?,
+            Some("library") => parse_library(scope, scale, &mut raw)?,
+            Some("network") => parse_network(scope, scale, &mut raw)?,
+            Some("wiring") => parse_wiring(scope, scale, &mut raw)?,
+            _ => {}
+        }
+    }
+    build_board(name, resolution, raw)
+}
+
+fn detect_quote_character(text: &str) -> Option<u8> {
+    let index = text.find("string_quote")?;
+    let rest = &text[index + "string_quote".len()..];
+    let trimmed = rest.trim_start();
+    trimmed.as_bytes().first().copied()
+}
+
+fn sanitize_quote_setting(text: &str) -> String {
+    let Some(index) = text.find("string_quote") else {
+        return text.to_string();
+    };
+    let value_start = index
+        + "string_quote".len()
+        + (text[index + "string_quote".len()..].len()
+            - text[index + "string_quote".len()..].trim_start().len());
+    let mut result = text.to_string();
+    if let Some(character) = result.get(value_start..=value_start)
+        && (character == "\"" || character == "'")
+    {
+        result.replace_range(value_start..=value_start, "_");
+    }
+    result
+}
+
+#[derive(Default)]
+struct RawDsn {
+    layers: Vec<Layer>,
+    outlines: Vec<Vec<Point>>,
+    via_names: Vec<String>,
+    keepouts: Vec<Keepout>,
+    planes: Vec<RawPlane>,
+    default_width: i64,
+    default_clearance: i64,
+    images: HashMap<String, Image>,
+    padstacks: HashMap<String, Padstack>,
+    places: Vec<RawPlace>,
+    raw_nets: Vec<RawNet>,
+    raw_classes: Vec<RawClass>,
+    raw_traces: Vec<RawTrace>,
+    raw_vias: Vec<RawVia>,
+    flip_style_rotate_first: bool,
+}
+
+struct RawPlane {
+    net_name: String,
+    layer: usize,
+    shape: Shape,
+}
+
+struct RawPlace {
+    image: String,
+    place: Place,
+}
+
+struct RawNet {
+    name: String,
+    pin_refs: Vec<String>,
+    fromto: Vec<(String, String)>,
+}
+
+struct RawClass {
+    name: String,
+    net_names: Vec<String>,
+    width: Option<i64>,
+    clearance: Option<i64>,
+}
+
+struct RawTrace {
+    net_name: String,
+    layer: usize,
+    width: i64,
+    points: Vec<Point>,
+}
+
+struct RawVia {
+    padstack: String,
+    center: Point,
+    net_name: Option<String>,
+}
+
+#[derive(Default)]
+struct Image {
+    pins: Vec<ImagePin>,
+}
+
+struct ImagePin {
+    padstack: String,
+    name: String,
+    x: i64,
+    y: i64,
+    rotation: f64,
+}
+
+#[derive(Default)]
+struct Padstack {
+    shapes: Vec<PadstackShape>,
+}
+
+struct PadstackShape {
+    layer: String,
+    shape: Shape,
+}
+
+struct ShapeInfo {
+    layer: String,
+    shape: Shape,
+}
+
+fn find_resolution(items: &[Sexp]) -> Resolution {
+    let mut unit = Unit::Um;
+    let mut value = DEFAULT_RESOLUTION;
+    for item in items {
+        match item.head() {
+            Some("unit") => {
+                if let Some(parsed) = item.atom_at(1).and_then(Unit::parse) {
+                    unit = parsed;
+                }
+            }
+            Some("resolution") => {
+                if let Some(parsed) = item.atom_at(1).and_then(Unit::parse) {
+                    unit = parsed;
+                }
+                if let Some(parsed) = item.atom_at(2).and_then(parse_u32) {
+                    value = parsed;
+                }
+            }
+            _ => {}
+        }
+    }
+    Resolution { unit, value }
+}
+
+fn parse_u32(text: &str) -> Option<u32> {
+    text.parse::<u32>()
+        .ok()
+        .or_else(|| text.parse::<f64>().ok().map(round_to_u32))
+}
+
+fn parse_structure(scope: &Sexp, scale: i64, raw: &mut RawDsn) -> Result<(), String> {
+    let Some(items) = scope.list() else {
+        return Ok(());
+    };
+    for item in items.iter().skip(1) {
+        let Some(parts) = item.list() else {
+            continue;
+        };
+        match item.head() {
+            Some("layer") => {
+                let name = parts
+                    .get(1)
+                    .and_then(Sexp::atom)
+                    .ok_or_else(|| "layer scope without a name".to_string())?;
+                let signal = parts
+                    .iter()
+                    .skip(2)
+                    .find(|part| part.head() == Some("type"))
+                    .and_then(|part| part.atom_at(1))
+                    .is_none_or(|kind| !kind.eq_ignore_ascii_case("power"));
+                raw.layers.push(Layer {
+                    name: name.to_string(),
+                    signal,
+                });
+            }
+            Some("boundary") => {
+                for shape_scope in parts.iter().skip(1) {
+                    if shape_scope.list().is_none() {
+                        continue;
+                    }
+                    let info = parse_shape_scope(shape_scope, scale)?;
+                    let points = shape_points(&info.shape);
+                    if points.len() >= 3 {
+                        raw.outlines.push(points);
+                    }
+                }
+            }
+            Some("via") => {
+                for part in parts.iter().skip(1) {
+                    if let Some(name) = part.atom() {
+                        raw.via_names.push(name.to_string());
+                    }
+                }
+            }
+            Some("rule") => parse_rule(parts, scale, raw)?,
+            Some("keepout") => parse_keepout(parts, scale, raw)?,
+            Some("plane") => parse_plane(parts, scale, raw)?,
+            Some("place_control") => parse_place_control(parts, raw),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_rule(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), String> {
+    for part in parts.iter().skip(1) {
+        if part.get(2).is_some() {
+            // Typed rules such as `(clearance 50 (type smd_smd))` describe a
+            // pair of item types, not the board default.
+            continue;
+        }
+        match part.head() {
+            Some("width") => {
+                if let Some(value) = part.atom_at(1) {
+                    raw.default_width = scale_value(parse_f64(value)?, scale);
+                }
+            }
+            Some("clearance") => {
+                if let Some(value) = part.atom_at(1) {
+                    raw.default_clearance = scale_value(parse_f64(value)?, scale);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_keepout(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), String> {
+    for shape_scope in parts.iter().skip(1) {
+        if shape_scope.list().is_none() {
+            continue;
+        }
+        let info = parse_shape_scope(shape_scope, scale)?;
+        let layers = resolve_layers(&info.layer, &raw.layers);
+        if !layers.is_empty() {
+            raw.keepouts.push(Keepout {
+                layers,
+                shape: info.shape,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn parse_plane(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), String> {
+    let Some(net_name) = parts.get(1).and_then(Sexp::atom) else {
+        return Ok(());
+    };
+    for shape_scope in parts.iter().skip(2) {
+        if shape_scope.list().is_none() {
+            continue;
+        }
+        let info = parse_shape_scope(shape_scope, scale)?;
+        for layer in resolve_layers(&info.layer, &raw.layers) {
+            raw.planes.push(RawPlane {
+                net_name: net_name.to_string(),
+                layer,
+                shape: info.shape.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn parse_place_control(parts: &[Sexp], raw: &mut RawDsn) {
+    for part in parts.iter().skip(1) {
+        if part.head() == Some("flip_style") {
+            raw.flip_style_rotate_first = part.atom_at(1) == Some("rotate_first");
+        }
+    }
+}
+
+fn parse_placement(scope: &Sexp, scale: i64, raw: &mut RawDsn) -> Result<(), String> {
+    let Some(items) = scope.list() else {
+        return Ok(());
+    };
+    for item in items.iter().skip(1) {
+        let Some(parts) = item.list() else {
+            continue;
+        };
+        match item.head() {
+            Some("place_control") => parse_place_control(parts, raw),
+            Some("component") => {
+                let Some(image) = parts.get(1).and_then(Sexp::atom) else {
+                    continue;
+                };
+                for place_scope in parts.iter().skip(2) {
+                    let Some(place_parts) = place_scope.list() else {
+                        continue;
+                    };
+                    if place_scope.head() != Some("place") {
+                        continue;
+                    }
+                    if let Some(place) = parse_place(place_parts, scale)? {
+                        raw.places.push(RawPlace {
+                            image: image.to_string(),
+                            place,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_place(parts: &[Sexp], scale: i64) -> Result<Option<Place>, String> {
+    let Some(reference) = parts.get(1).and_then(Sexp::atom) else {
+        return Ok(None);
+    };
+    let Some(x) = parts.get(2).and_then(Sexp::atom) else {
+        return Ok(None);
+    };
+    let Some(y) = parts.get(3).and_then(Sexp::atom) else {
+        return Ok(None);
+    };
+    let side = parts.get(4).and_then(Sexp::atom).unwrap_or("front");
+    let rotation = parts
+        .get(5)
+        .and_then(Sexp::atom)
+        .and_then(|value| parse_f64(value).ok())
+        .unwrap_or(0.0);
+    Ok(Some(Place {
+        reference: reference.to_string(),
+        x: scale_value(parse_f64(x)?, scale),
+        y: scale_value(parse_f64(y)?, scale),
+        front: side.eq_ignore_ascii_case("front"),
+        rotation,
+    }))
+}
+
+fn parse_library(scope: &Sexp, scale: i64, raw: &mut RawDsn) -> Result<(), String> {
+    let Some(items) = scope.list() else {
+        return Ok(());
+    };
+    for item in items.iter().skip(1) {
+        let Some(parts) = item.list() else {
+            continue;
+        };
+        match item.head() {
+            Some("image") => parse_image(parts, scale, raw)?,
+            Some("padstack") => parse_padstack(parts, scale, raw)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_image(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), String> {
+    let Some(name) = parts.get(1).and_then(Sexp::atom) else {
+        return Ok(());
+    };
+    let mut image = Image::default();
+    for item in parts.iter().skip(2) {
+        let Some(pin_parts) = item.list() else {
+            continue;
+        };
+        if item.head() != Some("pin") {
+            continue;
+        }
+        let Some(padstack) = pin_parts.get(1).and_then(Sexp::atom) else {
+            continue;
+        };
+        let Some(pin_name) = pin_parts.get(2).and_then(Sexp::atom) else {
+            continue;
+        };
+        let Some(x) = pin_parts.get(3).and_then(Sexp::atom) else {
+            continue;
+        };
+        let Some(y) = pin_parts.get(4).and_then(Sexp::atom) else {
+            continue;
+        };
+        let rotation = pin_parts
+            .iter()
+            .skip(5)
+            .find(|part| part.head() == Some("rotate"))
+            .and_then(|part| part.atom_at(1))
+            .and_then(|value| parse_f64(value).ok())
+            .unwrap_or(0.0);
+        image.pins.push(ImagePin {
+            padstack: padstack.to_string(),
+            name: pin_name.to_string(),
+            x: scale_value(parse_f64(x)?, scale),
+            y: scale_value(parse_f64(y)?, scale),
+            rotation,
+        });
+    }
+    raw.images.insert(name.to_string(), image);
+    Ok(())
+}
+
+fn parse_padstack(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), String> {
+    let Some(name) = parts.get(1).and_then(Sexp::atom) else {
+        return Ok(());
+    };
+    let mut padstack = Padstack::default();
+    for item in parts.iter().skip(2) {
+        let Some(shape_parts) = item.list() else {
+            continue;
+        };
+        if item.head() != Some("shape") {
+            continue;
+        }
+        let Some(shape_scope) = shape_parts.get(1) else {
+            continue;
+        };
+        let info = parse_shape_scope(shape_scope, scale)?;
+        padstack.shapes.push(PadstackShape {
+            layer: info.layer,
+            shape: info.shape,
+        });
+    }
+    raw.padstacks.insert(name.to_string(), padstack);
+    Ok(())
+}
+
+fn parse_network(scope: &Sexp, scale: i64, raw: &mut RawDsn) -> Result<(), String> {
+    let Some(items) = scope.list() else {
+        return Ok(());
+    };
+    for item in items.iter().skip(1) {
+        let Some(parts) = item.list() else {
+            continue;
+        };
+        match item.head() {
+            Some("net") => parse_net(parts, raw),
+            Some("class") => parse_class(parts, scale, raw)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_net(parts: &[Sexp], raw: &mut RawDsn) {
+    let Some(name) = parts.get(1).and_then(Sexp::atom) else {
+        return;
+    };
+    let mut pin_refs = Vec::new();
+    let mut fromto = Vec::new();
+    for item in parts.iter().skip(2) {
+        let Some(sub) = item.list() else {
+            continue;
+        };
+        match item.head() {
+            Some("pins") => {
+                pin_refs.extend(
+                    sub.iter()
+                        .skip(1)
+                        .filter_map(Sexp::atom)
+                        .map(str::to_string),
+                );
+            }
+            Some("fromto") => {
+                let refs: Vec<&str> = sub.iter().skip(1).filter_map(Sexp::atom).collect();
+                if refs.len() >= 2 {
+                    fromto.push((refs[0].to_string(), refs[1].to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+    raw.raw_nets.push(RawNet {
+        name: name.to_string(),
+        pin_refs,
+        fromto,
+    });
+}
+
+fn parse_class(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), String> {
+    let Some(name) = parts.get(1).and_then(Sexp::atom) else {
+        return Ok(());
+    };
+    let mut net_names = Vec::new();
+    let mut width = None;
+    let mut clearance = None;
+    for item in parts.iter().skip(2) {
+        if let Some(net_name) = item.atom() {
+            net_names.push(net_name.to_string());
+            continue;
+        }
+        let Some(sub) = item.list() else {
+            continue;
+        };
+        if item.head() == Some("rule") {
+            for rule in sub.iter().skip(1) {
+                if rule.get(2).is_some() {
+                    continue;
+                }
+                match rule.head() {
+                    Some("width") => {
+                        if let Some(value) = rule.atom_at(1) {
+                            width = Some(scale_value(parse_f64(value)?, scale));
+                        }
+                    }
+                    Some("clearance") => {
+                        if let Some(value) = rule.atom_at(1) {
+                            clearance = Some(scale_value(parse_f64(value)?, scale));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    raw.raw_classes.push(RawClass {
+        name: name.to_string(),
+        net_names,
+        width,
+        clearance,
+    });
+    Ok(())
+}
+
+fn parse_wiring(scope: &Sexp, scale: i64, raw: &mut RawDsn) -> Result<(), String> {
+    let Some(items) = scope.list() else {
+        return Ok(());
+    };
+    for item in items.iter().skip(1) {
+        let Some(parts) = item.list() else {
+            continue;
+        };
+        match item.head() {
+            Some("wire") => parse_wire(parts, scale, raw)?,
+            Some("via") => parse_wiring_via(parts, scale, raw)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_wire(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), String> {
+    let mut net_name = None;
+    for item in parts.iter().skip(1) {
+        if item.head() == Some("net") {
+            net_name = item.atom_at(1).map(str::to_string);
+        }
+    }
+    for item in parts.iter().skip(1) {
+        let Some(sub) = item.list() else {
+            continue;
+        };
+        if item.head() != Some("path") {
+            continue;
+        }
+        let Some(layer_name) = sub.get(1).and_then(Sexp::atom) else {
+            continue;
+        };
+        let Some(width) = sub.get(2).and_then(Sexp::atom) else {
+            continue;
+        };
+        let Some(layer) = raw.layers.iter().position(|entry| entry.name == layer_name) else {
+            continue;
+        };
+        let points = parse_points(sub, 3, scale)?;
+        if points.len() < 2 {
+            continue;
+        }
+        raw.raw_traces.push(RawTrace {
+            net_name: net_name.clone().unwrap_or_default(),
+            layer,
+            width: scale_value(parse_f64(width)?, scale),
+            points,
+        });
+    }
+    Ok(())
+}
+
+fn parse_wiring_via(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), String> {
+    let Some(padstack) = parts.get(1).and_then(Sexp::atom) else {
+        return Ok(());
+    };
+    let Some(x) = parts.get(2).and_then(Sexp::atom) else {
+        return Ok(());
+    };
+    let Some(y) = parts.get(3).and_then(Sexp::atom) else {
+        return Ok(());
+    };
+    let mut net_name = None;
+    for item in parts.iter().skip(4) {
+        if item.head() == Some("net") {
+            net_name = item.atom_at(1).map(str::to_string);
+        }
+    }
+    raw.raw_vias.push(RawVia {
+        padstack: padstack.to_string(),
+        center: Point::new(
+            scale_value(parse_f64(x)?, scale),
+            scale_value(parse_f64(y)?, scale),
+        ),
+        net_name,
+    });
+    Ok(())
+}
+
+fn parse_shape_scope(scope: &Sexp, scale: i64) -> Result<ShapeInfo, String> {
+    let Some(parts) = scope.list() else {
+        return Err("shape must be a list".to_string());
+    };
+    let Some(kind) = parts.first().and_then(Sexp::atom) else {
+        return Err("shape scope without a kind".to_string());
+    };
+    let layer = parts
+        .get(1)
+        .and_then(Sexp::atom)
+        .ok_or_else(|| format!("{kind} shape without a layer"))?
+        .to_string();
+    let shape = match kind {
+        "circle" => parse_circle(parts, scale)?,
+        "rect" => parse_rect(parts, scale)?,
+        "polygon" => Shape::Polygon {
+            points: parse_points(parts, 3, scale)?,
+        },
+        "path" | "line" => {
+            let width = parts
+                .get(2)
+                .and_then(Sexp::atom)
+                .ok_or_else(|| "path shape without a width".to_string())?;
+            let radius = scale_value(parse_f64(width)?, scale) / 2;
+            let points = parse_points(parts, 3, scale)?;
+            if radius == 0 {
+                Shape::Polygon { points }
+            } else {
+                Shape::Path { points, radius }
+            }
+        }
+        other => return Err(format!("unsupported shape kind '{other}'")),
+    };
+    Ok(ShapeInfo { layer, shape })
+}
+
+fn parse_circle(parts: &[Sexp], scale: i64) -> Result<Shape, String> {
+    let diameter = parts
+        .get(2)
+        .and_then(Sexp::atom)
+        .ok_or_else(|| "circle shape without a diameter".to_string())?;
+    let radius = scale_value(parse_f64(diameter)?, scale) / 2;
+    let center = if parts.len() >= 5 {
+        let x = parts
+            .get(3)
+            .and_then(Sexp::atom)
+            .ok_or_else(|| "circle center x missing".to_string())?;
+        let y = parts
+            .get(4)
+            .and_then(Sexp::atom)
+            .ok_or_else(|| "circle center y missing".to_string())?;
+        Point::new(
+            scale_value(parse_f64(x)?, scale),
+            scale_value(parse_f64(y)?, scale),
+        )
+    } else {
+        Point::new(0, 0)
+    };
+    Ok(Shape::Circle { center, radius })
+}
+
+fn parse_rect(parts: &[Sexp], scale: i64) -> Result<Shape, String> {
+    let mut coordinates = Vec::with_capacity(4);
+    for index in 2..6 {
+        let value = parts
+            .get(index)
+            .and_then(Sexp::atom)
+            .ok_or_else(|| "rect shape needs four coordinates".to_string())?;
+        coordinates.push(scale_value(parse_f64(value)?, scale));
+    }
+    let (Some(&x1), Some(&y1), Some(&x2), Some(&y2)) = (
+        coordinates.first(),
+        coordinates.get(1),
+        coordinates.get(2),
+        coordinates.get(3),
+    ) else {
+        return Err("rect shape needs four coordinates".to_string());
+    };
+    Ok(Shape::Polygon {
+        points: vec![
+            Point::new(x1, y1),
+            Point::new(x2, y1),
+            Point::new(x2, y2),
+            Point::new(x1, y2),
+        ],
+    })
+}
+
+fn parse_points(parts: &[Sexp], start: usize, scale: i64) -> Result<Vec<Point>, String> {
+    let mut points = Vec::new();
+    let mut index = start;
+    while index + 1 < parts.len() {
+        let Some(x) = parts.get(index).and_then(Sexp::atom) else {
+            break;
+        };
+        let Some(y) = parts.get(index + 1).and_then(Sexp::atom) else {
+            break;
+        };
+        points.push(Point::new(
+            scale_value(parse_f64(x)?, scale),
+            scale_value(parse_f64(y)?, scale),
+        ));
+        index += 2;
+    }
+    Ok(points)
+}
+
+fn shape_points(shape: &Shape) -> Vec<Point> {
+    match shape {
+        Shape::Polygon { points } | Shape::Path { points, .. } => points.clone(),
+        Shape::Circle { center, radius } => {
+            let mut points = Vec::with_capacity(64);
+            for step in 0..64 {
+                let angle = std::f64::consts::TAU * f64_from_usize(step) / 64.0;
+                let (sin, cos) = angle.sin_cos();
+                points.push(Point::new(
+                    center.x + round_to_i64(f64_from_i64(*radius) * cos),
+                    center.y + round_to_i64(f64_from_i64(*radius) * sin),
+                ));
+            }
+            points
+        }
+    }
+}
+
+fn resolve_layers(name: &str, layers: &[Layer]) -> Vec<usize> {
+    if name.eq_ignore_ascii_case("signal") {
+        return layers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, layer)| layer.signal.then_some(index))
+            .collect();
+    }
+    if name.eq_ignore_ascii_case("pcb") {
+        return (0..layers.len()).collect();
+    }
+    if let Some(index) = layers.iter().position(|layer| layer.name == name) {
+        vec![index]
+    } else {
+        Vec::new()
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "building the board is one linear resolution of the parsed scopes"
+)]
+fn build_board(name: String, resolution: Resolution, raw: RawDsn) -> Result<Board, String> {
+    if raw.layers.is_empty() {
+        return Err("DSN has no layers".to_string());
+    }
+    if raw.outlines.is_empty() {
+        return Err("DSN has no boundary".to_string());
+    }
+    let mut nets = Vec::with_capacity(raw.raw_nets.len());
+    for raw_net in &raw.raw_nets {
+        let mut pins: Vec<PinKey> = raw_net
+            .pin_refs
+            .iter()
+            .map(|reference| resolve_pin_ref(reference, &raw.places))
+            .collect();
+        let fromto: Vec<(PinKey, PinKey)> = raw_net
+            .fromto
+            .iter()
+            .map(|(first, second)| {
+                (
+                    resolve_pin_ref(first, &raw.places),
+                    resolve_pin_ref(second, &raw.places),
+                )
+            })
+            .collect();
+        for (from, to) in &fromto {
+            pins.push(from.clone());
+            pins.push(to.clone());
+        }
+        pins.sort();
+        pins.dedup();
+        nets.push(Net {
+            name: raw_net.name.clone(),
+            class: 0,
+            pins,
+            fromto,
+        });
+    }
+    let mut classes = build_classes(&raw, &mut nets);
+    for (index, net) in nets.iter().enumerate() {
+        if let Some(class) = classes.get_mut(net.class) {
+            class.nets.push(index);
+        }
+    }
+    let net_by_name: HashMap<&str, usize> = nets
+        .iter()
+        .enumerate()
+        .map(|(index, net)| (net.name.as_str(), index))
+        .collect();
+    let net_by_pin = build_net_pin_map(&nets);
+    let pads = build_pads(&raw, &net_by_pin);
+    let via_defs = build_via_defs(&raw);
+    let via_by_name: HashMap<&str, usize> = via_defs
+        .iter()
+        .enumerate()
+        .map(|(index, via)| (via.name.as_str(), index))
+        .collect();
+    let traces = raw
+        .raw_traces
+        .iter()
+        .filter_map(|trace| {
+            let net = *net_by_name.get(trace.net_name.as_str())?;
+            Some(Trace {
+                net,
+                layer: trace.layer,
+                width: trace.width,
+                points: trace.points.clone(),
+            })
+        })
+        .collect();
+    let placed_vias = raw
+        .raw_vias
+        .iter()
+        .filter_map(|via| {
+            let def = *via_by_name.get(via.padstack.as_str())?;
+            let net = via
+                .net_name
+                .as_deref()
+                .and_then(|name| net_by_name.get(name).copied())?;
+            Some(Via {
+                net,
+                def,
+                center: via.center,
+            })
+        })
+        .collect();
+    let planes = raw
+        .planes
+        .iter()
+        .filter_map(|plane| {
+            let net = *net_by_name.get(plane.net_name.as_str())?;
+            Some(Plane {
+                net,
+                layer: plane.layer,
+                shape: plane.shape.clone(),
+            })
+        })
+        .collect();
+    let components = build_components(&raw.places);
+    Ok(Board {
+        name,
+        resolution,
+        layers: raw.layers,
+        outlines: raw.outlines,
+        pads,
+        nets,
+        classes,
+        vias: via_defs,
+        keepouts: raw.keepouts,
+        planes,
+        traces,
+        placed_vias,
+        components,
+        default_width: raw.default_width,
+        default_clearance: raw.default_clearance,
+    })
+}
+
+fn build_classes(raw: &RawDsn, nets: &mut [Net]) -> Vec<NetClass> {
+    let default_raw = raw.raw_classes.iter().find(|class| {
+        class.name.eq_ignore_ascii_case("default")
+            || class.name.eq_ignore_ascii_case("kicad_default")
+    });
+    let default_width = default_raw
+        .and_then(|class| class.width)
+        .unwrap_or(raw.default_width);
+    let default_clearance = default_raw
+        .and_then(|class| class.clearance)
+        .unwrap_or(raw.default_clearance);
+    let mut classes = vec![NetClass {
+        name: "default".to_string(),
+        width: default_width,
+        clearance: default_clearance,
+        nets: Vec::new(),
+    }];
+    let mut index_by_name: HashMap<String, usize> = HashMap::new();
+    index_by_name.insert("default".to_string(), 0);
+    index_by_name.insert("kicad_default".to_string(), 0);
+    for class in &raw.raw_classes {
+        let is_default = class.name.eq_ignore_ascii_case("default")
+            || class.name.eq_ignore_ascii_case("kicad_default");
+        if is_default {
+            continue;
+        }
+        let index = classes.len();
+        classes.push(NetClass {
+            name: class.name.clone(),
+            width: class.width.unwrap_or(raw.default_width),
+            clearance: class.clearance.unwrap_or(raw.default_clearance),
+            nets: Vec::new(),
+        });
+        index_by_name.insert(class.name.clone(), index);
+    }
+    for class in &raw.raw_classes {
+        let Some(&class_index) = index_by_name.get(&class.name) else {
+            continue;
+        };
+        for net_name in &class.net_names {
+            if let Some(net) = nets.iter_mut().find(|net| &net.name == net_name) {
+                net.class = class_index;
+            }
+        }
+    }
+    classes
+}
+
+fn build_net_pin_map(nets: &[Net]) -> HashMap<PinKey, usize> {
+    let mut result = HashMap::new();
+    for (index, net) in nets.iter().enumerate() {
+        for pin in &net.pins {
+            result.entry(pin.clone()).or_insert(index);
+        }
+    }
+    result
+}
+
+fn build_pads(raw: &RawDsn, net_by_pin: &HashMap<PinKey, usize>) -> Vec<Pad> {
+    let layer_count = raw.layers.len();
+    let mut pads = Vec::new();
+    for raw_place in &raw.places {
+        let Some(image) = raw.images.get(&raw_place.image) else {
+            continue;
+        };
+        for pin in &image.pins {
+            let Some(padstack) = raw.padstacks.get(&pin.padstack) else {
+                continue;
+            };
+            let pin_key = PinKey {
+                component: raw_place.place.reference.clone(),
+                pin: pin.name.clone(),
+            };
+            let net = net_by_pin.get(&pin_key).copied();
+            for shape_entry in &padstack.shapes {
+                let Some(original_layer) = raw
+                    .layers
+                    .iter()
+                    .position(|layer| layer.name == shape_entry.layer)
+                else {
+                    continue;
+                };
+                let layer = if raw_place.place.front {
+                    original_layer
+                } else {
+                    layer_count - 1 - original_layer
+                };
+                let shape = transform_shape(
+                    &shape_entry.shape,
+                    pin,
+                    &raw_place.place,
+                    raw.flip_style_rotate_first,
+                );
+                pads.push(Pad {
+                    net,
+                    pin: pin_key.clone(),
+                    layer,
+                    shape,
+                });
+            }
+        }
+    }
+    pads
+}
+
+fn build_via_defs(raw: &RawDsn) -> Vec<ViaDef> {
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    for name in &raw.via_names {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let Some(padstack) = raw.padstacks.get(name) else {
+            continue;
+        };
+        let mut shapes = Vec::new();
+        let mut radius = 0_i64;
+        for shape_entry in &padstack.shapes {
+            let Some(layer) = raw
+                .layers
+                .iter()
+                .position(|layer| layer.name == shape_entry.layer)
+            else {
+                continue;
+            };
+            if let Shape::Circle {
+                radius: shape_radius,
+                ..
+            } = &shape_entry.shape
+            {
+                radius = radius.max(*shape_radius);
+            }
+            shapes.push((layer, shape_entry.shape.clone()));
+        }
+        if radius == 0 {
+            for (_, shape) in &shapes {
+                let bbox = shape.bbox();
+                radius = radius.max((bbox.max.x - bbox.min.x) / 2);
+                radius = radius.max((bbox.max.y - bbox.min.y) / 2);
+            }
+        }
+        result.push(ViaDef {
+            name: name.clone(),
+            shapes,
+            radius,
+        });
+    }
+    result
+}
+
+fn build_components(places: &[RawPlace]) -> Vec<ComponentPlacement> {
+    let mut result: Vec<ComponentPlacement> = Vec::new();
+    for raw_place in places {
+        if let Some(component) = result
+            .iter_mut()
+            .find(|component| component.image == raw_place.image)
+        {
+            component.places.push(raw_place.place.clone());
+        } else {
+            result.push(ComponentPlacement {
+                image: raw_place.image.clone(),
+                places: vec![raw_place.place.clone()],
+            });
+        }
+    }
+    result
+}
+
+fn resolve_pin_ref(reference: &str, places: &[RawPlace]) -> PinKey {
+    let mut best: Option<&str> = None;
+    for place in places {
+        let component = place.place.reference.as_str();
+        let matches = reference
+            .strip_prefix(component)
+            .is_some_and(|rest| rest.starts_with('-'));
+        if matches && best.is_none_or(|current| component.len() > current.len()) {
+            best = Some(component);
+        }
+    }
+    if let Some(component) = best {
+        return PinKey {
+            component: component.to_string(),
+            pin: reference[component.len() + 1..].to_string(),
+        };
+    }
+    match reference.split_once('-') {
+        Some((component, pin)) => PinKey {
+            component: component.to_string(),
+            pin: pin.to_string(),
+        },
+        None => PinKey {
+            component: reference.to_string(),
+            pin: String::new(),
+        },
+    }
+}
+
+fn transform_shape(shape: &Shape, pin: &ImagePin, place: &Place, rotate_first: bool) -> Shape {
+    match shape {
+        Shape::Circle { center, radius } => Shape::Circle {
+            center: transform_point(*center, pin, place, rotate_first),
+            radius: *radius,
+        },
+        Shape::Polygon { points } => Shape::Polygon {
+            points: points
+                .iter()
+                .map(|point| transform_point(*point, pin, place, rotate_first))
+                .collect(),
+        },
+        Shape::Path { points, radius } => Shape::Path {
+            points: points
+                .iter()
+                .map(|point| transform_point(*point, pin, place, rotate_first))
+                .collect(),
+            radius: *radius,
+        },
+    }
+}
+
+fn transform_point(point: Point, pin: &ImagePin, place: &Place, rotate_first: bool) -> Point {
+    let rotated = rotate_point(point, pin.rotation);
+    let local = Point::new(pin.x + rotated.x, pin.y + rotated.y);
+    let direction = placement_direction(local, place, rotate_first);
+    Point::new(place.x + direction.x, place.y + direction.y)
+}
+
+fn placement_direction(point: Point, place: &Place, rotate_first: bool) -> Point {
+    let mut result = point;
+    if !place.front && !rotate_first {
+        result.x = -result.x;
+    }
+    result = rotate_point(result, place.rotation);
+    if !place.front && rotate_first {
+        result.x = -result.x;
+    }
+    result
+}
+
+fn parse_f64(text: &str) -> Result<f64, String> {
+    text.parse::<f64>()
+        .map_err(|_| format!("invalid number '{text}'"))
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "DSN coordinates are small enough to fit exactly in f64 before rounding to board units"
+)]
+fn scale_value(value: f64, scale: i64) -> i64 {
+    (value * scale as f64).round() as i64
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "resolution values are positive and bounded by the parser"
+)]
+fn round_to_u32(value: f64) -> u32 {
+    value.round() as u32
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "board coordinates are bounded well below 2^53"
+)]
+fn f64_from_i64(value: i64) -> f64 {
+    value as f64
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "circle approximation steps are small integers"
+)]
+fn f64_from_usize(value: usize) -> f64 {
+    value as f64
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "approximated circle coordinates are rounded to board units"
+)]
+fn round_to_i64(value: f64) -> i64 {
+    value.round() as i64
+}

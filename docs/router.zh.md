@@ -1,0 +1,126 @@
+# 布线器架构
+
+> English | [简体中文](router.zh.md)
+
+`rurouting` 是一个无头 Specctra DSN 自动布线器。它沿用 Freerouting 的流水线
+(`DSN -> 板级与规则模型 -> 自动布线 -> DRC -> SES`),同时让实现保持精简、
+确定性,并且不包含 GUI 或服务端代码。
+
+## 流水线
+
+1. `src/sexpr.rs` 对 S-expression 语法做词法解析,包括 DSN 的
+   `string_quote` 设置。
+2. `src/dsn.rs` 把解析出的作用域转成 `src/model.rs` 中的板级模型:层、
+   板框、焊盘、网络、网类、过孔、禁布区、平面和已有布线。
+3. `src/grid.rs` 为每个网类构建一张带间距的障碍图。
+4. `src/router.rs` 把网络拆成两引脚连接,用 A* 布线,并支持过孔、拆线重布
+   和路径拉直。
+5. `src/drc.rs` 在每一层上用扫描线检查间距。
+6. `src/ses.rs` 写出布线后的会话文件。
+
+坐标使用精确整数:DSN 坐标乘以文件 resolution,例如
+`(resolution um 10)` 下的坐标 `100` 变成 `1000` 个板级单位。
+`src/geom.rs` 用整数运算处理点、线段、多边形和形状距离。
+
+## DSN 支持
+
+| 作用域 | 支持内容 |
+|--------|----------|
+| `structure` | 层、板框路径、过孔名、无类型的 width/clearance 规则、禁布区、平面 |
+| `placement` | 元件、放置、旋转、正反面、`place_control` 翻转风格 |
+| `library` | 封装与引脚、焊盘栈(circle、rect、polygon、path 形状) |
+| `network` | 带 pins/fromto 的网络、带 width/clearance 规则的网类 |
+| `wiring` | 已有走线和过孔 |
+
+`(clearance 50 (type smd_smd))` 这类带类型的规则会被解析但不参与计算;
+布线器使用两个网类间距的最大值。平面会被解析进模型,但尚未用于连通或作为
+障碍。
+
+## 布线算法
+
+连接来自显式的 `fromto` 对;没有 `fromto` 时,对网络的焊盘做最小生成树。
+
+`src/grid.rs` 为每个网类栅格化板边、禁布区、焊盘、已有走线、已有过孔和
+板框。单元存 `0`(空闲)、`1 + net`(已知网络的铜)或硬障碍标记。板边间距
+单元可以被焊盘覆盖,因此贴近板框的引脚仍然可达;真正的铜冲突则不能被覆盖。
+障碍膨胀量为 `clearance + trace_width / 2`,并额外增加一个网格步长,以覆盖
+两个单元中心之间的线段。
+
+A* 搜索使用八个网格方向(45 度布线),对每个过孔定义覆盖的层对做换层,
+使用八方向启发式与过孔代价。搜索缓冲区(`g`、父指针和 generation 标记)
+在连接之间复用。布线器是确定性的:网络和引脚排序,堆的平局按状态序号
+打破。
+
+连接失败时会退回“软搜索”:允许以高代价穿过其他网络。被穿过的网络会被
+拆线,重建障碍图,并在后续轮次重试。`--router.autorouter.max_passes` 限制
+轮数。布出的路径会在障碍图上做视线拉直,然后移除共线点。
+
+网格间距是自适应的:默认取最小间距的四分之一,限制在 25-100 um。每层
+超过四百万个单元的网格会自动变粗。
+
+## 设计规则检查
+
+`src/drc.rs` 对每一层上不同网络的焊盘、走线和过孔做精确形状距离检查。
+扫描线用于缩小候选集合。它还会按配置的铜到板边间距检查铜与板框的距离。
+结果是 JSON 文档,包含层、网络、项类型、位置和所需间距。
+
+故意放在板框上或贴近板框的焊盘会被报告为板边间距违规,完整的 DRC 也会
+这样报告。传入 `--router.copper_to_edge_clearance_um=0` 可以关闭板边检查。
+
+## SES 输出
+
+`src/ses.rs` 写出 placement、用到的过孔焊盘栈,以及每个网络的
+`network_out` 条目,其中包含 `wire` 路径和 `via`。坐标和宽度使用板级
+单位,并沿用输入文件的 resolution。
+
+## CLI
+
+CLI 对齐无头 Freerouting 中与批量布线相关的入口:
+
+```text
+rurouting -de design.dsn -do design.ses [-drc report.json] [options]
+```
+
+完整选项见 [README](../README.zh.md#cli)。GUI 与 REST API 开关只接受
+`false`;启用它们会报错。
+
+## MCP 入口
+
+`rurouting mcp` 是预留的进程入口。它会打印提示并以退出码 3 结束。
+`src/mcp.rs` 是未来 MCP 服务的位置;目前没有任何协议或工具实现。
+
+## 性能
+
+实现使用整数几何、按网类预计算的障碍图、复用的 A* 缓冲区、扫描线 DRC,
+以及模板的 release profile(thin LTO、单 codegen unit、panic 时中止、
+剥离符号)。
+
+在参考夹具 `Issue026-J2_reference.dsn`(2 层、24 网络、65 焊盘、33 个连接)
+上,release 构建布通 33/33,DRC 0 违规,在本容器中耗时约 190 ms。该次运行
+在 942 x 511、50 um 间距的网格上扩展了 444,274 个 A* 节点。这只是单次
+测量,不是基准测试套件;`just check` 负责保持正确性门禁为绿。
+
+## 限制
+
+- 平面会被解析,但尚未用于连通或作为障碍。
+- 按项类型和类对的间距规则被折叠为网类间距的最大值。
+- 没有 fanout、BGA 逃逸、shove、teardrop 或完整的 Freerouting 优化器;
+  优化阶段只做路径拉直。
+- 布线器是确定性单线程的。`--router.max_threads` 会被接受但不使用。
+- MCP 服务尚未实现。
+- CLI 是 Freerouting 的子集:不读取 `.rules`、`.kicad_dru`、`.kicad_pro`、
+  `.kicad_pcb` 或 KiCad JSON。
+- 已有走线被视为固定铜;布线器不会优化已有走线。
+- 禁布区间距被简化为禁布形状加半个走线宽度。
+
+## 验证
+
+`just check` 运行严格 lint、文档对齐、依赖和测试门禁。仓库测试覆盖
+S-expression 解析、几何、DSN 解析、网格、单层与双层布线、DRC、SES 输出
+和 CLI,包括 `mcp` 的退出码。参考夹具只用于本地验证,不会提交。
+
+## 许可与参考
+
+[Freerouting](https://github.com/freerouting/freerouting)(GPLv3)是流水线、
+板级与规则模型以及布线阶段的参考实现。本仓库是独立的 Rust 实现,未内置
+Freerouting 源码或夹具。本地的 `reference/freerouting` 检出已被 git 忽略。

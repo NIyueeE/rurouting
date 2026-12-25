@@ -1,0 +1,38 @@
+(pcb two_pin
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu
+      (type signal)
+      (property (index 0))
+    )
+    (boundary
+      (path pcb 0  0 0  20000 0  20000 -20000  0 -20000  0 0)
+    )
+    (rule
+      (width 250)
+      (clearance 200)
+    )
+  )
+  (placement
+    (component Pad800
+      (place U1 3000 -10000 front 0)
+      (place U2 17000 -10000 front 0)
+    )
+  )
+  (library
+    (image Pad800
+      (pin Pad800 1 0 0)
+    )
+    (padstack Pad800
+      (shape (circle F.Cu 800))
+      (attach off)
+    )
+  )
+  (network
+    (net SIG (pins U1-1 U2-1))
+    (class default SIG
+      (rule (width 250) (clearance 200))
+    )
+  )
+)

@@ -101,7 +101,7 @@ image:
         --build-arg "BIN=${package}" \
         --build-arg "SOURCE_URL=${SOURCE_URL:-}" \
         -f Containerfile -t "$image" .
-    "$engine" run --rm "$image" | grep -q 'Hello, world!'
+    "$engine" run --rm "$image" hello | grep -q 'Hello, world!'
     echo "image ok: $image"
 
 # Dependency policy: unused dependencies + advisories/licenses. `just setup` installs the tools.

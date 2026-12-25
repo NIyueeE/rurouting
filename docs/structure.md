@@ -5,7 +5,19 @@
 | Path | Purpose |
 |------|---------|
 | `src/main.rs` | binary entry point |
-| `tests/cli.rs` | smoke test for the binary |
+| `src/lib.rs` | library entry and module wiring |
+| `src/cli.rs` | headless CLI parsing and the DSN → route → SES/DRC pipeline |
+| `src/sexpr.rs` | S-expression tokenizer and parser, including `string_quote` |
+| `src/dsn.rs` | Specctra DSN reader: structure, placement, library, network, wiring |
+| `src/model.rs` | board, net, net-class, pad, via and keepout model |
+| `src/geom.rs` | integer point/segment/polygon geometry and shape distances |
+| `src/grid.rs` | adaptive routing grid and per-class obstacle maps |
+| `src/router.rs` | A* maze router, via transitions, rip-up/reroute and path smoothing |
+| `src/drc.rs` | clearance checking and JSON report |
+| `src/ses.rs` | Specctra SES writer |
+| `src/mcp.rs` | reserved MCP entry point (not implemented) |
+| `tests/cli.rs` | end-to-end CLI tests, including routing and the `mcp` exit code |
+| `tests/fixtures/` | self-authored DSN fixtures used by the CLI tests |
 | `Cargo.toml` | manifest: strict `[lints]`, tuned release profile, package metadata |
 | `Cargo.lock` | committed (binary template convention) |
 | `rust-toolchain.toml` | `channel = "stable"` + clippy/rustfmt components |
@@ -36,4 +48,4 @@
 | `.agents/skills/` | project-level skill root: each `<name>/SKILL.md` (or `<name>.md`) is discovered for sessions in this repo; `.gitkeep` keeps the empty directory tracked |
 | `docs/` | modular documentation (this directory) |
 
-See also: [Checks](checks.md) · [Lint policy](lint-policy.md) · [Release](release.md)
+See also: [Router](router.md) · [Checks](checks.md) · [Lint policy](lint-policy.md) · [Release](release.md)

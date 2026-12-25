@@ -1,22 +1,34 @@
 # rurouting
 
-> A Rust PCB autorouter.
+> A headless Rust PCB autorouter.
 
 [![CI](https://github.com/NIyueeE/rurouting/actions/workflows/ci.yml/badge.svg)](https://github.com/NIyueeE/rurouting/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 
 [English](README.md) | [简体中文](README.zh.md)
 
-A Rust autorouter for PCB designs. The repository starts from the
+A headless autorouter for PCB designs that speak the Specctra DSN interface.
+It reads a `.dsn` design, builds the board and rule model, routes nets with a
+deterministic grid maze router, checks clearances and writes a `.ses` session.
+
+The repository starts from the
 [rust-agents-template](https://github.com/NIyueeE/rust-agents-template)
 scaffold and keeps its strict lint policy and layered check pipeline:
 pre-commit, pre-push and CI.
 
 ## Features
 
-- Latest stable toolchain: `rust-toolchain.toml` declares `channel = "stable"`,
-  so rustup resolves the newest stable release on each machine. `clippy` and
-  `rustfmt` are required components.
+- Headless CLI: `rurouting -de design.dsn -do design.ses`; no GUI and no HTTP
+  API server. The MCP entry point is reserved but not implemented yet.
+- Specctra DSN reader for structure, placement, library, network and wiring
+  scopes, including net classes, vias, keepouts and existing copper.
+- Deterministic grid maze router: per-net-class obstacle maps, A* search,
+  layer changes through vias, `fromto` and MST connection planning,
+  rip-up/reroute passes and path straightening.
+- Design-rule checking with a JSON report, and a Specctra SES writer.
+- Latest stable toolchain: `rust-toolchain.toml` declares
+  `channel = "stable"`, so rustup resolves the newest stable release on each
+  machine; `clippy` and `rustfmt` are required components.
 - Strict lints: `unsafe_code = "forbid"`; clippy `all` and `pedantic` are
   denied (see [Lint policy](docs/lint-policy.md)).
 - Layered check gates: pre-commit runs the fast checks, pre-push runs the heavy
@@ -38,7 +50,9 @@ cd rurouting
 # one-time setup per clone: activate hooks + install missing tools
 just setup   # (or manually: git config core.hooksPath githooks)
 
-cargo run
+# route a fixture and write a session plus a DRC report
+cargo run -- -de tests/fixtures/two_pin.dsn \
+  -do /tmp/two_pin.ses -drc /tmp/two_pin.drc.json
 
 # run the full local check chain (pre-commit + pre-push) any time
 just check
@@ -48,10 +62,48 @@ just check
 just image
 ```
 
+## CLI
+
+```text
+rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
+```
+
+- `-de <file>`: input Specctra DSN. A `+`-separated list is accepted and the
+  `.dsn` member is selected.
+- `-do <file>`: output Specctra SES.
+- `-drc <file>`: write a JSON clearance report. If `-do` is given the report
+  includes the newly routed copper; otherwise it checks the input board.
+- `-mp`, `--router.autorouter.max_passes <n>`: routing passes (default 10).
+- `--router.optimizer.enabled <true|false>`: straighten routed paths.
+- `--router.autorouter.ignore_net_classes <a,b>`: skip nets in these classes.
+- `--router.grid_pitch_um <um>`: override the adaptive grid pitch.
+- `--router.copper_to_edge_clearance_um <um>`: board-edge clearance
+  (default 250 um).
+- `--gui.enabled=false`, `--api_server.enabled=false` and
+  `--mcp_server.enabled=false` are accepted for compatibility.
+- `rurouting mcp`: reserved MCP entry point; currently exits with code 3.
+- `rurouting hello`: smoke-test command used by the image recipe.
+
+See [docs/router.md](docs/router.md) for the architecture, algorithm and
+current limitations.
+
+## Implementation status
+
+Implemented: DSN structure/placement/library/network/wiring parsing, net
+classes and clearances, pad and via geometry, existing wiring, grid A*
+routing, via transitions, `fromto` and MST connection planning, rip-up and
+reroute, path straightening, DRC and SES output.
+
+Not implemented yet: GUI and REST API, the MCP server, plane/conduction-area
+connectivity, per-item-type and class-pair clearance rules, fanout/BGA
+routing, shove and teardrop operations, the full Freerouting optimizer and
+multi-threaded routing. The router is deterministic and single-threaded.
+
 ## Documentation
 
 | Document | Content |
 |----------|---------|
+| [docs/router.md](docs/router.md) | pipeline, algorithm, CLI, performance and limitations |
 | [docs/using-this-template.md](docs/using-this-template.md) | derive a new project: the rename checklist |
 | [docs/checks.md](docs/checks.md) | the gates, docs-only path, layered hooks, CI |
 | [docs/lint-policy.md](docs/lint-policy.md) | every lint and its level, waiver rules |
@@ -69,6 +121,13 @@ is mirrored too. Repository meta files (`AGENTS.md`, `HANDOFF.md`,
 ## Contributing
 
 PRs are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Acknowledgements
+
+[Freerouting](https://github.com/freerouting/freerouting) (GPLv3) is the
+reference implementation for the DSN/SES pipeline, the board and rule model
+and the routing stages. This repository contains an independent Rust
+implementation; Freerouting source code and test fixtures are not vendored.
 
 ## License
 

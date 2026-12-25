@@ -1,18 +1,29 @@
 # rurouting
 
-> 一个 Rust 编写的 PCB 自动布线器。
+> 一个无头的 Rust PCB 自动布线器。
 
 [![CI](https://github.com/NIyueeE/rurouting/actions/workflows/ci.yml/badge.svg)](https://github.com/NIyueeE/rurouting/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 
 [English](README.md) | [简体中文](README.zh.md)
 
-一个用 Rust 编写的 PCB 自动布线器。仓库从
+一个面向 Specctra DSN 接口的无头 PCB 自动布线器。它读取 `.dsn` 设计,建立
+板级与规则模型,用确定性的网格迷宫布线器连接网络,检查间距并写出 `.ses`
+会话文件。
+
+仓库从
 [rust-agents-template](https://github.com/NIyueeE/rust-agents-template)
 脚手架派生,沿用其严格 lint 策略与分层检查流水线:pre-commit、pre-push 与 CI。
 
 ## 特性
 
+- 无头 CLI:`rurouting -de design.dsn -do design.ses`;没有 GUI,也没有 HTTP
+  API 服务。MCP 入口已预留,但尚未实现。
+- Specctra DSN 读取器:支持 structure、placement、library、network、wiring,
+  包括网类、过孔、禁布区和已有铜。
+- 确定性网格迷宫布线:按网类构建障碍图,A* 搜索,通过过孔换层,`fromto`
+  与 MST 连接规划,拆线重布,以及路径拉直。
+- 设计规则检查(JSON 报告)与 Specctra SES 写出。
 - 最新 stable 工具链:`rust-toolchain.toml` 声明 `channel = "stable"`,
   任何人 clone 后 rustup 都会解析当时的最新 stable 版本,并自带
   `clippy` 与 `rustfmt` 组件。
@@ -36,7 +47,9 @@ cd rurouting
 # 每个 clone 一次:激活 hook + 安装缺失工具
 just setup   # (或手动:git config core.hooksPath githooks)
 
-cargo run
+# 布线一个夹具,写出 session 和 DRC 报告
+cargo run -- -de tests/fixtures/two_pin.dsn \
+  -do /tmp/two_pin.ses -drc /tmp/two_pin.drc.json
 
 # 随时跑完整的本地检查链(pre-commit + pre-push)
 just check
@@ -46,10 +59,43 @@ just check
 just image
 ```
 
+## CLI
+
+```text
+rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
+```
+
+- `-de <file>`:输入 Specctra DSN。接受 `+` 分隔的列表,并选择其中的 `.dsn`。
+- `-do <file>`:输出 Specctra SES。
+- `-drc <file>`:写出 JSON 间距报告。给出 `-do` 时报告包含新布的铜;
+  否则检查输入板。
+- `-mp`、`--router.autorouter.max_passes <n>`:布线轮数(默认 10)。
+- `--router.optimizer.enabled <true|false>`:拉直布线路径。
+- `--router.autorouter.ignore_net_classes <a,b>`:跳过这些网类的网络。
+- `--router.grid_pitch_um <um>`:覆盖自适应网格间距。
+- `--router.copper_to_edge_clearance_um <um>`:板边间距(默认 250 um)。
+- 为兼容性接受 `--gui.enabled=false`、`--api_server.enabled=false` 与
+  `--mcp_server.enabled=false`。
+- `rurouting mcp`:预留的 MCP 入口,当前以退出码 3 结束。
+- `rurouting hello`:镜像 recipe 使用的 smoke test 命令。
+
+架构、算法与当前限制见 [docs/router.zh.md](docs/router.zh.md)。
+
+## 实现状态
+
+已实现:DSN structure/placement/library/network/wiring 解析、网类与间距、焊盘
+与过孔几何、已有走线、网格 A* 布线、过孔换层、`fromto` 与 MST 连接规划、
+拆线重布、路径拉直、DRC 与 SES 输出。
+
+尚未实现:GUI 与 REST API、MCP 服务、平面/铜皮连通、按项类型与类对的间距
+规则、fanout/BGA 布线、shove 与 teardrop、完整的 Freerouting 优化器,以及
+多线程布线。当前布线器是确定性单线程的。
+
 ## 文档
 
 | 文档 | 内容 |
 |------|------|
+| [docs/router.zh.md](docs/router.zh.md) | 流水线、算法、CLI、性能与限制 |
 | [docs/using-this-template.zh.md](docs/using-this-template.zh.md) | 从本模板派生新项目:改名清单 |
 | [docs/checks.zh.md](docs/checks.zh.md) | 检查门、仅文档路径、分层 hook、CI |
 | [docs/lint-policy.zh.md](docs/lint-policy.zh.md) | 每条 lint 与级别、放行规则 |
@@ -67,6 +113,12 @@ README 也是中英成对;仓库元文件(`AGENTS.md`、`HANDOFF.md`、`CONTRIBU
 ## 参与贡献
 
 欢迎提交 PR,参见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 致谢
+
+[Freerouting](https://github.com/freerouting/freerouting)(GPLv3)是
+DSN/SES 流水线、板级与规则模型以及布线阶段的参考实现。本仓库包含独立的
+Rust 实现,未内置 Freerouting 源码或测试夹具。
 
 ## 许可证
 

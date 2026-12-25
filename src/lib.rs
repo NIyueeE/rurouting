@@ -1,0 +1,24 @@
+//! rurouting — a headless Specctra DSN autorouter.
+//!
+//! The crate is organised as a small pipeline:
+//! `dsn` parses a design into `model`, `geom` provides exact integer
+//! geometry, `router` turns the model into routed copper and `ses` writes the
+//! result. The command-line entry point is [`run`].
+
+mod cli;
+mod drc;
+mod dsn;
+mod geom;
+mod grid;
+mod mcp;
+mod model;
+mod router;
+mod ses;
+mod sexpr;
+
+use std::process::ExitCode;
+
+/// Runs the command-line program with the arguments after the binary name.
+pub fn run(args: &[String]) -> ExitCode {
+    cli::run(args)
+}

@@ -1,0 +1,57 @@
+(pcb two_layer
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu
+      (type signal)
+      (property (index 0))
+    )
+    (layer B.Cu
+      (type signal)
+      (property (index 1))
+    )
+    (boundary
+      (path pcb 0  0 0  20000 0  20000 -20000  0 -20000  0 0)
+    )
+    (via Via800)
+    (rule
+      (width 250)
+      (clearance 200)
+    )
+  )
+  (placement
+    (component PadF
+      (place U1 3000 -10000 front 0)
+    )
+    (component PadB
+      (place U2 17000 -10000 front 0)
+    )
+  )
+  (library
+    (image PadF
+      (pin SmdF 1 0 0)
+    )
+    (image PadB
+      (pin SmdB 1 0 0)
+    )
+    (padstack SmdF
+      (shape (circle F.Cu 800))
+      (attach off)
+    )
+    (padstack SmdB
+      (shape (circle B.Cu 800))
+      (attach off)
+    )
+    (padstack Via800
+      (shape (circle F.Cu 800))
+      (shape (circle B.Cu 800))
+      (attach off)
+    )
+  )
+  (network
+    (net SIG (pins U1-1 U2-1))
+    (class default SIG
+      (rule (width 250) (clearance 200))
+    )
+  )
+)

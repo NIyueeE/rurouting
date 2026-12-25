@@ -1,0 +1,424 @@
+//! Headless command-line interface modelled on the Freerouting CLI.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use crate::drc;
+use crate::dsn;
+use crate::grid::MapOptions;
+use crate::mcp;
+use crate::router::{self, RouterOptions};
+use crate::ses;
+
+const DEFAULT_COPPER_TO_EDGE_UM: f64 = 250.0;
+
+#[derive(Debug, Default)]
+struct Cli {
+    design: Option<PathBuf>,
+    output: Option<PathBuf>,
+    drc: Option<PathBuf>,
+    max_passes: Option<u32>,
+    max_threads: Option<usize>,
+    optimizer: Option<bool>,
+    routing_enabled: Option<bool>,
+    ignore_classes: Vec<String>,
+    grid_pitch_um: Option<f64>,
+    copper_to_edge_um: Option<f64>,
+    help: bool,
+    version: bool,
+}
+
+/// Runs the command-line program.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the top-level flow reads better as one linear pipeline"
+)]
+pub fn run(args: &[String]) -> ExitCode {
+    if let Some(first) = args.first() {
+        if first == "mcp" {
+            return mcp::run(&args[1..]);
+        }
+        if first == "hello" {
+            println!("Hello, world!");
+            return ExitCode::SUCCESS;
+        }
+    }
+    let cli = match parse_args(args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            eprintln!("rurouting: {error}");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if cli.help {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if cli.version {
+        println!("rurouting {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    let Some(design) = cli.design.as_deref() else {
+        eprintln!("rurouting: no input design file specified (use -de <design.dsn>)");
+        return ExitCode::from(2);
+    };
+    let text = match std::fs::read_to_string(design) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("rurouting: cannot read {}: {error}", design.display());
+            return ExitCode::from(1);
+        }
+    };
+    let fallback_name = design
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("design");
+    let board = match dsn::parse_dsn(&text, fallback_name) {
+        Ok(board) => board,
+        Err(error) => {
+            eprintln!("rurouting: cannot parse {}: {error}", design.display());
+            return ExitCode::from(1);
+        }
+    };
+    println!(
+        "board: {} ({} layers, {} nets, {} pads, {} existing traces)",
+        board.name,
+        board.layers.len(),
+        board.nets.len(),
+        board.pads.len(),
+        board.traces.len()
+    );
+    let units_per_micrometer = board.resolution.units_per_micrometer();
+    let pitch = cli
+        .grid_pitch_um
+        .map(|value| round_to_i64(value * units_per_micrometer).max(1));
+    let copper_to_edge = round_to_i64(
+        cli.copper_to_edge_um.unwrap_or(DEFAULT_COPPER_TO_EDGE_UM) * units_per_micrometer,
+    )
+    .max(0);
+    let router_options = RouterOptions {
+        max_passes: cli.max_passes.unwrap_or(10),
+        map: MapOptions {
+            pitch,
+            copper_to_edge,
+        },
+        optimizer: cli.optimizer.unwrap_or(true),
+        ignore_net_classes: cli.ignore_classes.clone(),
+    };
+    if let Some(threads) = cli.max_threads
+        && threads > 1
+    {
+        eprintln!(
+            "note: the current router is deterministic and single-threaded; --router.max_threads={threads} is accepted but not used"
+        );
+    }
+    let routing = if cli.routing_enabled.unwrap_or(true) && cli.output.is_some() {
+        Some(router::route_board(&board, &router_options))
+    } else {
+        None
+    };
+    let empty_traces = Vec::new();
+    let empty_vias = Vec::new();
+    let traces = routing
+        .as_ref()
+        .map_or(&empty_traces, |result| &result.traces);
+    let vias = routing.as_ref().map_or(&empty_vias, |result| &result.vias);
+    let mut exit_code = ExitCode::SUCCESS;
+    if let Some(result) = &routing {
+        let stats = &result.stats;
+        println!(
+            "routing: {}/{} connections routed in {} passes, {} A* nodes, grid {}x{} at pitch {}",
+            stats.routed,
+            stats.connections,
+            stats.passes,
+            stats.nodes,
+            stats.grid_width,
+            stats.grid_height,
+            stats.grid_pitch
+        );
+        for unrouted in result.unrouted.iter().take(20) {
+            eprintln!(
+                "unrouted: net {} {}-{} -> {}-{}",
+                unrouted.net,
+                unrouted.from.component,
+                unrouted.from.pin,
+                unrouted.to.component,
+                unrouted.to.pin
+            );
+        }
+        if stats.unrouted > 0 {
+            exit_code = ExitCode::from(1);
+        }
+    }
+    if let Some(output) = cli.output.as_deref() {
+        let session_name = design
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("session");
+        let ses_text = ses::write_ses(&board, traces, vias, session_name);
+        if let Err(error) = std::fs::write(output, ses_text) {
+            eprintln!("rurouting: cannot write {}: {error}", output.display());
+            return ExitCode::from(1);
+        }
+        println!("wrote {}", output.display());
+    }
+    if let Some(report_path) = cli.drc.as_deref() {
+        let report = drc::check_board(&board, traces, vias, copper_to_edge);
+        let json = report.to_json();
+        if let Err(error) = std::fs::write(report_path, json) {
+            eprintln!("rurouting: cannot write {}: {error}", report_path.display());
+            return ExitCode::from(1);
+        }
+        println!(
+            "drc: {} violation(s) across {} items (report: {})",
+            report.violations.len(),
+            report.items_checked,
+            report_path.display()
+        );
+        if !report.is_clean() {
+            exit_code = ExitCode::from(1);
+        }
+    }
+    if cli.output.is_none() && cli.drc.is_none() {
+        println!("no output requested; parsed the design only");
+    }
+    exit_code
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the option table is intentionally one flat match"
+)]
+fn parse_args(args: &[String]) -> Result<Cli, String> {
+    let mut cli = Cli::default();
+    let mut index = 0;
+    while index < args.len() {
+        let argument = args[index].as_str();
+        if argument == "--help" || argument == "-h" || argument == "-help" {
+            cli.help = true;
+            index += 1;
+            continue;
+        }
+        if argument == "--version" || argument == "-version" {
+            cli.version = true;
+            index += 1;
+            continue;
+        }
+        if let Some(value) = argument.strip_prefix("--") {
+            let (name, inline) = match value.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (value, None),
+            };
+            match name {
+                "design" => {
+                    cli.design = Some(select_design(&take_value(args, &mut index, inline, name)?));
+                }
+                "output" => {
+                    cli.output = Some(PathBuf::from(take_value(args, &mut index, inline, name)?));
+                }
+                "drc" => {
+                    cli.drc = Some(PathBuf::from(take_value(args, &mut index, inline, name)?));
+                }
+                "router.autorouter.max_passes" => {
+                    cli.max_passes = Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.max_threads" => {
+                    cli.max_threads =
+                        Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.max_threads"
+                | "router.optimizer.max_threads"
+                | "router.optimizer.improvement_threshold" => {
+                    let _ = take_value(args, &mut index, inline, name)?;
+                }
+                "router.optimizer.enabled" => {
+                    cli.optimizer = Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.enabled" => {
+                    cli.routing_enabled =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.ignore_net_classes" => {
+                    cli.ignore_classes = split_list(&take_value(args, &mut index, inline, name)?);
+                }
+                "router.grid_pitch_um" => {
+                    cli.grid_pitch_um =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.copper_to_edge_clearance_um" => {
+                    cli.copper_to_edge_um =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "gui.enabled" => {
+                    if parse_bool(&take_value(args, &mut index, inline, name)?)? {
+                        return Err(
+                            "the GUI is not supported; this build is headless-only".to_string()
+                        );
+                    }
+                }
+                "api_server.enabled" => {
+                    if parse_bool(&take_value(args, &mut index, inline, name)?)? {
+                        return Err(
+                            "the REST API server is not supported; this build is headless-only"
+                                .to_string(),
+                        );
+                    }
+                }
+                "mcp_server.enabled" => {
+                    if parse_bool(&take_value(args, &mut index, inline, name)?)? {
+                        return Err("the MCP server is reserved but not implemented; use the 'mcp' entry point".to_string());
+                    }
+                }
+                _ => return Err(format!("unknown option '--{name}'")),
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(flag) = argument.strip_prefix('-') {
+            match flag {
+                "de" => {
+                    cli.design = Some(select_design(&take_value(args, &mut index, None, flag)?));
+                }
+                "do" => {
+                    cli.output = Some(PathBuf::from(take_value(args, &mut index, None, flag)?));
+                }
+                "drc" => {
+                    cli.drc = Some(PathBuf::from(take_value(args, &mut index, None, flag)?));
+                }
+                "mp" => {
+                    cli.max_passes = Some(parse_u32(&take_value(args, &mut index, None, flag)?)?);
+                }
+                "mt" => {
+                    let threads = parse_i64(&take_value(args, &mut index, None, flag)?)?;
+                    if threads <= 0 {
+                        cli.optimizer = Some(false);
+                    } else {
+                        cli.max_threads = Some(usize::try_from(threads).unwrap_or(0));
+                    }
+                }
+                "inc" => {
+                    cli.ignore_classes = split_list(&take_value(args, &mut index, None, flag)?);
+                }
+                "oit" | "spl" | "is" | "us" | "hr" | "im" | "di" | "dr" => {
+                    let _ = take_value(args, &mut index, None, flag)?;
+                    eprintln!("note: '-{flag}' is accepted for compatibility and has no effect");
+                }
+                other => return Err(format!("unknown option '-{other}'")),
+            }
+            index += 1;
+            continue;
+        }
+        return Err(format!("unexpected argument '{argument}'"));
+    }
+    Ok(cli)
+}
+
+fn take_value(
+    args: &[String],
+    index: &mut usize,
+    inline: Option<&str>,
+    name: &str,
+) -> Result<String, String> {
+    if let Some(value) = inline {
+        return Ok(value.to_string());
+    }
+    let next = index.checked_add(1).and_then(|position| args.get(position));
+    let Some(next) = next else {
+        return Err(format!("option '{name}' needs a value"));
+    };
+    *index += 1;
+    Ok(next.clone())
+}
+
+fn select_design(value: &str) -> PathBuf {
+    let parts: Vec<&str> = value.split('+').collect();
+    let selected = parts
+        .iter()
+        .find(|part| {
+            Path::new(part)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("dsn"))
+        })
+        .or_else(|| parts.first())
+        .copied()
+        .unwrap_or(value);
+    PathBuf::from(selected)
+}
+
+fn split_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_bool(value: &str) -> Result<bool, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" | "yes" => Ok(true),
+        "false" | "0" | "off" | "no" => Ok(false),
+        _ => Err(format!("invalid boolean '{value}'")),
+    }
+}
+
+fn parse_u32(value: &str) -> Result<u32, String> {
+    value
+        .parse::<u32>()
+        .map_err(|_| format!("invalid unsigned integer '{value}'"))
+}
+
+fn parse_usize(value: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .map_err(|_| format!("invalid integer '{value}'"))
+}
+
+fn parse_i64(value: &str) -> Result<i64, String> {
+    value
+        .parse::<i64>()
+        .map_err(|_| format!("invalid integer '{value}'"))
+}
+
+fn parse_f64(value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .map_err(|_| format!("invalid number '{value}'"))
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "micrometre values are small positive lengths rounded to board units"
+)]
+fn round_to_i64(value: f64) -> i64 {
+    value.round() as i64
+}
+
+const USAGE: &str = "\
+rurouting — headless Specctra DSN autorouter
+
+USAGE:
+  rurouting -de <design.dsn> -do <output.ses> [options]
+  rurouting -de <design.dsn> -drc <report.json> [options]
+  rurouting mcp [args]        reserved MCP entry point (not implemented)
+  rurouting hello             smoke-test command
+
+OPTIONS:
+  -de <file>                  input Specctra DSN
+  -do <file>                  output Specctra SES
+  -drc <file>                 write a JSON DRC report
+  -mp, --router.autorouter.max_passes <n>   routing passes (default 10)
+  -mt, --router.max_threads <n>             accepted for compatibility
+  -inc, --router.autorouter.ignore_net_classes <a,b>
+                              skip nets in these net classes
+  --router.autorouter.enabled <true|false>  enable/disable routing
+  --router.optimizer.enabled <true|false>   straighten routed paths (default true)
+  --router.grid_pitch_um <um>               grid pitch (default 100 um)
+  --router.copper_to_edge_clearance_um <um> board-edge clearance (default 250 um)
+  --gui.enabled=false         accepted; the GUI is not supported
+  --api_server.enabled=false  accepted; the API server is not supported
+  --mcp_server.enabled=false  accepted; the MCP server is not implemented
+  -h, --help                  show this help
+  --version                   show the version
+";

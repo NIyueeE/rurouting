@@ -1,0 +1,221 @@
+//! Minimal S-expression reader for Specctra DSN and SES files.
+
+use std::fmt;
+
+/// A parsed S-expression: either an atom or a parenthesised list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sexp {
+    Atom(String),
+    List(Vec<Sexp>),
+}
+
+impl Sexp {
+    /// Returns the atom text when this node is an atom.
+    pub fn atom(&self) -> Option<&str> {
+        match self {
+            Self::Atom(text) => Some(text),
+            Self::List(_) => None,
+        }
+    }
+
+    /// Returns the list items when this node is a list.
+    pub fn list(&self) -> Option<&[Sexp]> {
+        match self {
+            Self::List(items) => Some(items),
+            Self::Atom(_) => None,
+        }
+    }
+
+    /// Returns the first atom of a list, the usual scope keyword.
+    pub fn head(&self) -> Option<&str> {
+        self.list()?.first()?.atom()
+    }
+
+    /// Returns the item at `index` of a list.
+    pub fn get(&self, index: usize) -> Option<&Sexp> {
+        self.list()?.get(index)
+    }
+
+    /// Returns the atom at `index` of a list.
+    pub fn atom_at(&self, index: usize) -> Option<&str> {
+        self.get(index)?.atom()
+    }
+}
+
+/// Error produced when an S-expression cannot be parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    message: String,
+    position: usize,
+}
+
+impl ParseError {
+    fn new(message: impl Into<String>, position: usize) -> Self {
+        Self {
+            message: message.into(),
+            position,
+        }
+    }
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} at byte {}", self.message, self.position)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// Parses exactly one S-expression from `input`.
+///
+/// Trailing whitespace is allowed; trailing non-whitespace data is an error.
+#[cfg(test)]
+pub fn parse(input: &str) -> Result<Sexp, ParseError> {
+    parse_with_quote(input, b'"')
+}
+
+/// Parses exactly one S-expression using `quote` as the string delimiter.
+pub fn parse_with_quote(input: &str, quote: u8) -> Result<Sexp, ParseError> {
+    let mut parser = Reader::new(input, quote);
+    parser.skip_whitespace();
+    let value = parser.read_sexp()?;
+    parser.skip_whitespace();
+    if parser.position < parser.bytes.len() {
+        return Err(ParseError::new("unexpected trailing data", parser.position));
+    }
+    Ok(value)
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    position: usize,
+    quote: u8,
+}
+
+impl<'a> Reader<'a> {
+    const fn new(input: &'a str, quote: u8) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            position: 0,
+            quote,
+        }
+    }
+
+    fn skip_whitespace(&mut self) {
+        while let Some(&byte) = self.bytes.get(self.position) {
+            if byte.is_ascii_whitespace() {
+                self.position += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn read_sexp(&mut self) -> Result<Sexp, ParseError> {
+        self.skip_whitespace();
+        match self.bytes.get(self.position) {
+            None => Err(ParseError::new("unexpected end of input", self.position)),
+            Some(b'(') => self.read_list(),
+            Some(b')') => Err(ParseError::new("unexpected ')'", self.position)),
+            Some(byte) if *byte == self.quote => self.read_quoted().map(Sexp::Atom),
+            Some(_) => self.read_atom().map(Sexp::Atom),
+        }
+    }
+
+    fn read_list(&mut self) -> Result<Sexp, ParseError> {
+        self.position += 1;
+        let mut items = Vec::new();
+        loop {
+            self.skip_whitespace();
+            match self.bytes.get(self.position) {
+                None => return Err(ParseError::new("unclosed list", self.position)),
+                Some(b')') => {
+                    self.position += 1;
+                    return Ok(Sexp::List(items));
+                }
+                Some(_) => items.push(self.read_sexp()?),
+            }
+        }
+    }
+
+    fn read_quoted(&mut self) -> Result<String, ParseError> {
+        let start = self.position;
+        self.position += 1;
+        let mut result = String::new();
+        while let Some(&byte) = self.bytes.get(self.position) {
+            self.position += 1;
+            match byte {
+                byte if byte == self.quote => return Ok(result),
+                b'\\' => {
+                    let Some(&escaped) = self.bytes.get(self.position) else {
+                        return Err(ParseError::new("unfinished escape", self.position));
+                    };
+                    self.position += 1;
+                    result.push(char::from(escaped));
+                }
+                _ => result.push(char::from(byte)),
+            }
+        }
+        Err(ParseError::new("unclosed quoted string", start))
+    }
+
+    fn read_atom(&mut self) -> Result<String, ParseError> {
+        let start = self.position;
+        while let Some(&byte) = self.bytes.get(self.position) {
+            if byte.is_ascii_whitespace() || byte == b'(' || byte == b')' {
+                break;
+            }
+            self.position += 1;
+        }
+        if start == self.position {
+            return Err(ParseError::new("empty atom", start));
+        }
+        String::from_utf8(self.bytes[start..self.position].to_vec())
+            .map_err(|_| ParseError::new("atom is not valid UTF-8", start))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Sexp, parse};
+
+    #[test]
+    fn parses_nested_scopes() -> Result<(), String> {
+        let parsed = parse("(pcb demo (structure (layer F.Cu (type signal))))")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(parsed.head(), Some("pcb"));
+        assert_eq!(parsed.atom_at(1), Some("demo"));
+        let structure = parsed.get(2).ok_or("structure missing")?;
+        assert_eq!(structure.head(), Some("structure"));
+        assert_eq!(
+            structure.get(1).ok_or("layer missing")?.head(),
+            Some("layer")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_quoted_strings() -> Result<(), String> {
+        let parsed = parse(r#"(place "U 1" 0 0 front 90)"#).map_err(|e| e.to_string())?;
+        assert_eq!(parsed.atom_at(1), Some("U 1"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unclosed_lists() {
+        assert!(parse("(pcb demo").is_err());
+    }
+
+    #[test]
+    fn rejects_trailing_data() {
+        assert!(parse("(pcb demo) extra").is_err());
+    }
+
+    #[test]
+    fn list_helpers_are_safe_on_atoms() {
+        let atom = Sexp::Atom("x".to_string());
+        assert!(atom.list().is_none());
+        assert!(atom.get(0).is_none());
+        assert_eq!(atom.head(), None);
+    }
+}
