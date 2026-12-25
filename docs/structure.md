@@ -12,6 +12,8 @@
 | `src/model.rs` | board, net, net-class, pad, via and keepout model |
 | `src/connectivity.rs` | union-find over existing pads, traces, vias and planes |
 | `src/engine.rs` | shared route/DRC pipeline and route configuration |
+| `src/kicad.rs` | `KiCad` JSON board reader and `.kicad_dru`/`.kicad_pro`/`.kicad_pcb` supplements |
+| `src/specctra_rules.rs` | Specctra `.rules` file support |
 | `src/geom.rs` | integer point/segment/polygon geometry and shape distances |
 | `src/grid.rs` | adaptive routing grid and per-class obstacle maps |
 | `src/router.rs` | A* maze router, via transitions, rip-up/reroute and path smoothing |

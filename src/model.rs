@@ -240,6 +240,31 @@ impl ClearanceMatrix {
         }
         maximum
     }
+
+    /// Raises every class base and explicit matrix entry to at least `value`.
+    pub fn raise_all(&mut self, value: i64) {
+        self.default_value = self.default_value.max(value);
+        for base in &mut self.bases {
+            if *base > 0 {
+                *base = (*base).max(value);
+            }
+        }
+        for entry in &mut self.values {
+            if *entry > 0 {
+                *entry = (*entry).max(value);
+            }
+        }
+    }
+
+    /// Raises a symmetric named entry to at least `value`.
+    pub fn raise_by_name(&mut self, first: &str, second: &str, value: i64) {
+        let first_id = self.ensure_class(first);
+        let second_id = self.ensure_class(second);
+        let size = self.names.len();
+        let current = self.value(first_id, second_id).max(value);
+        self.values[first_id * size + second_id] = current;
+        self.values[second_id * size + first_id] = current;
+    }
 }
 
 /// A net and its pins.
@@ -506,6 +531,60 @@ impl Board {
                 .classes
                 .get(class)
                 .is_some_and(|entry| entry.explicit_clearance)
+    }
+
+    /// Finds a net class by name, mapping `KiCad`'s default name to index 0.
+    #[must_use]
+    pub fn net_class_index(&self, name: &str) -> Option<usize> {
+        if name.eq_ignore_ascii_case("default") || name.eq_ignore_ascii_case("kicad_default") {
+            return Some(0);
+        }
+        self.classes
+            .iter()
+            .position(|class| class.name == name)
+            .or_else(|| {
+                self.classes
+                    .iter()
+                    .position(|class| class.name.eq_ignore_ascii_case(name))
+            })
+    }
+
+    /// Raises the global clearance on the board and clearances of all classes.
+    pub fn raise_global_clearance(&mut self, value: i64) {
+        self.default_clearance = self.default_clearance.max(value);
+        for class in &mut self.classes {
+            class.clearance = class.clearance.max(value);
+        }
+        self.clearance_matrix.raise_all(value);
+    }
+
+    /// Raises the clearance between two net classes.
+    pub fn raise_clearance(&mut self, first: usize, second: usize, value: i64) {
+        let first_name = self.trace_class_name(first).to_string();
+        let second_name = self.trace_class_name(second).to_string();
+        self.clearance_matrix
+            .raise_by_name(&first_name, &second_name, value);
+        let item_classes = ["smd", "pin", "via", "area", "boundary"];
+        for item in item_classes {
+            self.clearance_matrix
+                .raise_by_name(&first_name, item, value);
+            self.clearance_matrix
+                .raise_by_name(&second_name, item, value);
+        }
+        if first == 0 || second == 0 || !self.class_uses_own_clearance(first) {
+            for first_item in item_classes {
+                for second_item in item_classes {
+                    self.clearance_matrix
+                        .raise_by_name(first_item, second_item, value);
+                }
+            }
+        }
+        if let Some(class) = self.classes.get_mut(first) {
+            class.clearance = class.clearance.max(value);
+        }
+        if let Some(class) = self.classes.get_mut(second) {
+            class.clearance = class.clearance.max(value);
+        }
     }
 
     /// Returns the clearance between a trace class and another clearance item.

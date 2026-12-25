@@ -22,6 +22,8 @@ pre-commit, pre-push and CI.
   API server. The MCP server runs over stdio or HTTP.
 - Specctra DSN reader for structure, placement, library, network and wiring
   scopes, including net classes, vias, keepouts and existing copper.
+- Supplemental input: Specctra `.rules`, `KiCad` `.kicad_dru`/`.kicad_pro`/
+  `.kicad_pcb`, and primary `KiCad` JSON boards.
 - Deterministic grid maze router: per-net-class obstacle maps, A* search,
   layer changes through vias, `fromto` and MST connection planning,
   rip-up/reroute passes and path straightening.
@@ -68,8 +70,9 @@ just image
 rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 ```
 
-- `-de <file>`: input Specctra DSN. A `+`-separated list is accepted and the
-  `.dsn` member is selected.
+- `-de <file>[+<extra>...]`: primary Specctra `.dsn` or `KiCad` `.json` board,
+  plus optional `.rules`, `.kicad_dru`, `.kicad_pro` and `.kicad_pcb` files
+  separated by `+`.
 - `-do <file>`: output Specctra SES.
 - `-drc <file>`: write a JSON clearance report. If `-do` is given the report
   includes the newly routed copper; otherwise it checks the input board.
@@ -87,6 +90,10 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   (default 250 um).
 - `--router.plane_as_obstacle <true|false>`: treat planes as obstacles for
   foreign nets (default false).
+- `--router.fanout.enabled <true|false>`: pre-place fanout vias for components
+  with at least `--router.fanout.min_pins` pins (default false, 12).
+- `--router.teardrops.enabled <true|false>`: add widened teardrop stubs at
+  pad-to-trace junctions (default false).
 - `--gui.enabled=false`, `--api_server.enabled=false` and
   `--mcp_server.enabled=false` are accepted for compatibility.
 - `rurouting mcp`: MCP JSON-RPC over stdio; `rurouting mcp --http <addr>`
@@ -104,13 +111,14 @@ classes and the clearance matrix (typed item classes and class pairs), pad and
 via geometry, existing-wiring and plane connectivity, grid A*
 routing, via transitions, `fromto` and MST connection planning, rip-up and
 reroute, the post-route optimizer and deterministic speculative multithreading,
-DRC and SES output.
+DRC and SES output, Specctra `.rules` and `KiCad` `.kicad_dru`/`.kicad_pro`/
+`.kicad_pcb`/JSON input, opt-in fanout and teardrop stages.
 
 Implemented: the MCP server (stdio and HTTP JSON-RPC with `route`, `drc` and
 `inspect` tools).
 
-Not implemented yet: GUI and REST API, fanout/BGA routing, shove and teardrop
-operations.
+Not implemented yet: GUI and REST API, geometric push-and-shove, initial `.ses`
+session input, and full `KiCad` thermal/antipad/topology modeling.
 
 ## Documentation
 

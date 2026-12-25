@@ -12,11 +12,13 @@ mod dsn;
 mod engine;
 mod geom;
 mod grid;
+mod kicad;
 mod mcp;
 mod model;
 mod router;
 mod ses;
 mod sexpr;
+mod specctra_rules;
 
 use std::process::ExitCode;
 

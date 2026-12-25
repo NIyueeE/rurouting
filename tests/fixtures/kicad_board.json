@@ -1,0 +1,36 @@
+{
+  "designName": "kicad_json_two_pin",
+  "unit": "MM",
+  "resolution": 10000,
+  "layers": [
+    {"index": 0, "name": "F.Cu", "type": "signal"}
+  ],
+  "netClasses": [
+    {"name": "default", "clearance": 0.2, "traceWidth": 0.25, "netNames": ["SIG"]}
+  ],
+  "nets": [
+    {"id": 1, "name": "SIG", "className": "default"}
+  ],
+  "components": [
+    {
+      "reference": "U1",
+      "footprint": "PAD",
+      "position": {"x": 3.0, "y": 5.0},
+      "rotation": 0,
+      "layer": "F.Cu",
+      "pads": [
+        {"name": "1", "netName": "SIG", "shape": "circle", "size": {"x": 0.8, "y": 0.8}, "position": {"x": 3.0, "y": 5.0}, "layers": ["F.Cu"]},
+        {"name": "2", "netName": "SIG", "shape": "circle", "size": {"x": 0.8, "y": 0.8}, "position": {"x": 17.0, "y": 5.0}, "layers": ["F.Cu"]}
+      ]
+    }
+  ],
+  "outline": {
+    "corners": [
+      {"x": 0.0, "y": 20.0},
+      {"x": 20.0, "y": 20.0},
+      {"x": 20.0, "y": 0.0},
+      {"x": 0.0, "y": 0.0}
+    ],
+    "clearance": 0.25
+  }
+}

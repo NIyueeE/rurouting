@@ -151,6 +151,73 @@ pub fn check_board(
     report
 }
 
+/// Returns true when a candidate copper shape of `net` on `layer` keeps the
+/// required clearance from all foreign pads, traces and vias.
+#[must_use]
+pub fn shape_is_clear(
+    board: &Board,
+    traces: &[Trace],
+    vias: &[Via],
+    net: usize,
+    layer: usize,
+    shape: &Shape,
+) -> bool {
+    let Some(net_entry) = board.nets.get(net) else {
+        return false;
+    };
+    let candidate = ClearanceItem::Trace(net_entry.class);
+    for pad in &board.pads {
+        if pad.net == Some(net) || pad.layer != layer {
+            continue;
+        }
+        let required = board.clearance_between(candidate, board.pad_clearance_item(pad));
+        if shape.violates(&pad.shape, required) {
+            return false;
+        }
+    }
+    for trace in board.traces.iter().chain(traces.iter()) {
+        if trace.net == net || trace.layer != layer {
+            continue;
+        }
+        let Some(other_net) = board.nets.get(trace.net) else {
+            continue;
+        };
+        let other = ClearanceItem::Trace(other_net.class);
+        let required = board.clearance_between(candidate, other);
+        let other_shape = Shape::Path {
+            points: trace.points.clone(),
+            radius: trace.width / 2,
+        };
+        if shape.violates(&other_shape, required) {
+            return false;
+        }
+    }
+    for via in board.placed_vias.iter().chain(vias.iter()) {
+        if via.net == net {
+            continue;
+        }
+        let Some(definition) = board.vias.get(via.def) else {
+            continue;
+        };
+        if !definition
+            .shapes
+            .iter()
+            .any(|(via_layer, _)| *via_layer == layer)
+        {
+            continue;
+        }
+        let required = board.clearance_between(candidate, board.via_clearance_item(via.net));
+        let other = Shape::Circle {
+            center: via.center,
+            radius: definition.radius,
+        };
+        if shape.violates(&other, required) {
+            return false;
+        }
+    }
+    true
+}
+
 fn trace_shape_bbox(trace: &Trace) -> BBox {
     let Some(first) = trace.points.first() else {
         return BBox::new(crate::geom::Point::new(0, 0), crate::geom::Point::new(0, 0));

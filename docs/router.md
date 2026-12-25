@@ -41,6 +41,21 @@ classes; the router and DRC query it by item class. Planes participate in
 connectivity (a pad or via touching a plane is connected) and can be marked
 as obstacles for foreign nets with `--router.plane_as_obstacle`.
 
+## Input formats
+
+| Input | Role |
+|-------|------|
+| `.dsn` | primary Specctra design |
+| `.json` | primary `KiCad` JSON board (the schema used by Freerouting) |
+| `.rules` | supplemental Specctra width/clearance/class/padstack rules |
+| `.kicad_dru` | supplemental `KiCad` clearance/creepage rules |
+| `.kicad_pro` | minimum track/connection width and copper-to-edge clearance |
+| `.kicad_pcb` | setup trace minima and zone clearance floors |
+
+Supplemental files are joined with `+` after the primary input, for example
+`-de board.dsn+board.rules+board.kicad_dru+board.kicad_pro+board.kicad_pcb`.
+An initial `.ses` session is not accepted as input.
+
 ## Routing algorithm
 
 Connections come from explicit `fromto` pairs, or from a minimum spanning tree
@@ -85,6 +100,14 @@ immutable map snapshot in parallel. Results merge in connection-index order;
 a candidate that conflicts with copper accepted earlier in the batch is
 deferred. For a fixed thread count and input the output is deterministic.
 
+With `--router.fanout.enabled`, SMD pads of components with at least
+`--router.fanout.min_pins` unique pins receive a short stub to a via on the
+first free ring cell (2-16 grid cells away). With
+`--router.teardrops.enabled`, routed trace endpoints touching a same-net pad
+receive a widened stub (twice the trace width, up to twice the width in
+length); a stub is accepted only after an exact clearance check against
+foreign copper.
+
 The grid pitch is adaptive: by default it is one quarter of the smallest
 clearance, clamped to 25-100 um. A grid with more than four million cells per
 layer is coarsened automatically.
@@ -113,7 +136,7 @@ The CLI mirrors the headless Freerouting entry points that matter for
 batch routing:
 
 ```text
-rurouting -de design.dsn -do design.ses [-drc report.json] [options]
+rurouting -de design.dsn+board.kicad_pro -do design.ses [-drc report.json] [options]
 ```
 
 The full option list is in the [README](../README.md#cli). The GUI and REST API
@@ -146,18 +169,23 @@ template (thin LTO, one codegen unit, abort on panic, stripped symbols).
 
 On the reference fixture `Issue026-J2_reference.dsn` (2 layers, 24 nets,
 65 pads, 33 connections) the release build routes 33/33 connections, reports
-0 DRC violations and takes about 320 ms in this container with one worker
-thread (about 730,000 A* nodes, 942 x 511 grid at a 50 um pitch). On this
+0 DRC violations and takes about 300 ms in this container with one worker
+thread (about 725,000 A* nodes, 942 x 511 grid at a 50 um pitch). On this
 small board eight workers are comparable; the parallel batches are aimed at
 larger boards. This is a single measurement, not a benchmark suite;
 `just check` keeps the correctness gates green.
 
 ## Limitations
 
-- No fanout, BGA escape, shove or teardrop; the optimizer re-routes and
-  straightens candidates rather than pushing copper geometrically.
-- The CLI is a subset of Freerouting's: it does not read `.rules`,
-  `.kicad_dru`, `.kicad_pro`, `.kicad_pcb` or KiCad JSON.
+- No geometric push-and-shove: conflicts are resolved by rip-up/reroute and
+  the optimizer re-routes or straightens candidates. Fanout uses a heuristic
+  ring search rather than full BGA escape logic, and teardrops are widened
+  straight stubs rather than tapered polygons.
+- No initial `.ses` session input. `.kicad_dru` evaluates `NetName`/`NetClass`
+  conditions and applies other condition terms conservatively; `.kicad_pcb`
+  reads setup minima and zone clearance floors but not thermal relief or
+  antipad topology. The `.json` reader expects the Freerouting `KiCad` JSON
+  schema, not a `.kicad_pcb` file renamed to `.json`.
 - Existing wiring is treated as fixed copper; the router does not optimize
   pre-existing traces.
 - Keepout clearances are simplified to the keepout shape plus half a trace
@@ -167,9 +195,10 @@ larger boards. This is a single measurement, not a benchmark suite;
 
 `just check` runs the strict lint, docs-alignment, dependency and test gates.
 The repository tests cover S-expression parsing, geometry, DSN parsing, the
-grid, routing on one and two layers, DRC, SES output, the CLI and the MCP
-stdio/HTTP handlers. The reference fixtures are used only for local validation
-and are not committed.
+grid, routing on one and two layers, DRC, SES output, the CLI, the MCP
+stdio/HTTP handlers, `KiCad` JSON boards, supplemental `.rules`/`.kicad_dru`/
+`.kicad_pro`/`.kicad_pcb` files, fanout and teardrops. The reference fixtures
+are used only for local validation and are not committed.
 
 ## Licensing and reference
 

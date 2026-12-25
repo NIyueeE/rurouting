@@ -1,18 +1,17 @@
 //! Headless command-line interface modelled on the Freerouting CLI.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::drc;
-use crate::dsn;
-use crate::engine::{DEFAULT_COPPER_TO_EDGE_UM, RouteConfig};
+use crate::engine::{self, DEFAULT_COPPER_TO_EDGE_UM, RouteConfig};
 use crate::mcp;
 use crate::router;
 use crate::ses;
 
 #[derive(Debug, Default)]
 struct Cli {
-    design: Option<PathBuf>,
+    design_files: Vec<PathBuf>,
     output: Option<PathBuf>,
     drc: Option<PathBuf>,
     max_passes: Option<u32>,
@@ -25,6 +24,9 @@ struct Cli {
     grid_pitch_um: Option<f64>,
     copper_to_edge_um: Option<f64>,
     plane_as_obstacle: Option<bool>,
+    fanout: Option<bool>,
+    fanout_min_pins: Option<usize>,
+    teardrops: Option<bool>,
     help: bool,
     version: bool,
 }
@@ -60,28 +62,19 @@ pub fn run(args: &[String]) -> ExitCode {
         println!("rurouting {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    let Some(design) = cli.design.as_deref() else {
+    if cli.design_files.is_empty() {
         eprintln!("rurouting: no input design file specified (use -de <design.dsn>)");
         return ExitCode::from(2);
-    };
-    let text = match std::fs::read_to_string(design) {
-        Ok(text) => text,
+    }
+    let loaded = match engine::load_design(&cli.design_files) {
+        Ok(loaded) => loaded,
         Err(error) => {
-            eprintln!("rurouting: cannot read {}: {error}", design.display());
+            eprintln!("rurouting: {error}");
             return ExitCode::from(1);
         }
     };
-    let fallback_name = design
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("design");
-    let board = match dsn::parse_dsn(&text, fallback_name) {
-        Ok(board) => board,
-        Err(error) => {
-            eprintln!("rurouting: cannot parse {}: {error}", design.display());
-            return ExitCode::from(1);
-        }
-    };
+    let board = loaded.board;
+    let session_name = loaded.session_name;
     println!(
         "board: {} ({} layers, {} nets, {} pads, {} existing traces)",
         board.name,
@@ -93,13 +86,19 @@ pub fn run(args: &[String]) -> ExitCode {
     let config = RouteConfig {
         max_passes: cli.max_passes.unwrap_or(10),
         grid_pitch_um: cli.grid_pitch_um,
-        copper_to_edge_um: cli.copper_to_edge_um.unwrap_or(DEFAULT_COPPER_TO_EDGE_UM),
+        copper_to_edge_um: cli
+            .copper_to_edge_um
+            .or(loaded.copper_to_edge_um)
+            .unwrap_or(DEFAULT_COPPER_TO_EDGE_UM),
         plane_as_obstacle: cli.plane_as_obstacle.unwrap_or(false),
         optimizer: cli.optimizer.unwrap_or(true),
         optimizer_passes: cli.optimizer_passes.unwrap_or(2),
         optimizer_improvement_threshold: cli.optimizer_threshold_pct.unwrap_or(2.5),
         ignore_net_classes: cli.ignore_classes.clone(),
         max_threads: cli.max_threads.unwrap_or(0),
+        fanout: cli.fanout.unwrap_or(false),
+        fanout_min_pins: cli.fanout_min_pins.unwrap_or(12),
+        teardrops: cli.teardrops.unwrap_or(false),
     };
     let router_options = config.to_router_options(&board);
     let copper_to_edge = router_options.map.copper_to_edge;
@@ -133,6 +132,12 @@ pub fn run(args: &[String]) -> ExitCode {
                 stats.optimizer_improved, stats.optimizer_vias_saved
             );
         }
+        if stats.fanout_vias > 0 {
+            println!("fanout: {} via(s) placed", stats.fanout_vias);
+        }
+        if stats.teardrops > 0 {
+            println!("teardrops: {} stub(s) added", stats.teardrops);
+        }
         for unrouted in result.unrouted.iter().take(20) {
             eprintln!(
                 "unrouted: net {} {}-{} -> {}",
@@ -144,11 +149,7 @@ pub fn run(args: &[String]) -> ExitCode {
         }
     }
     if let Some(output) = cli.output.as_deref() {
-        let session_name = design
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("session");
-        let ses_text = ses::write_ses(&board, traces, vias, session_name);
+        let ses_text = ses::write_ses(&board, traces, vias, &session_name);
         if let Err(error) = std::fs::write(output, ses_text) {
             eprintln!("rurouting: cannot write {}: {error}", output.display());
             return ExitCode::from(1);
@@ -204,7 +205,8 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
             };
             match name {
                 "design" => {
-                    cli.design = Some(select_design(&take_value(args, &mut index, inline, name)?));
+                    cli.design_files =
+                        split_design_list(&take_value(args, &mut index, inline, name)?);
                 }
                 "output" => {
                     cli.output = Some(PathBuf::from(take_value(args, &mut index, inline, name)?));
@@ -252,6 +254,16 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.plane_as_obstacle =
                         Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "router.fanout.enabled" => {
+                    cli.fanout = Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.fanout.min_pins" => {
+                    cli.fanout_min_pins =
+                        Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.teardrops.enabled" => {
+                    cli.teardrops = Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
                 "gui.enabled" => {
                     if parse_bool(&take_value(args, &mut index, inline, name)?)? {
                         return Err(
@@ -282,7 +294,8 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
         if let Some(flag) = argument.strip_prefix('-') {
             match flag {
                 "de" => {
-                    cli.design = Some(select_design(&take_value(args, &mut index, None, flag)?));
+                    cli.design_files =
+                        split_design_list(&take_value(args, &mut index, None, flag)?);
                 }
                 "do" => {
                     cli.output = Some(PathBuf::from(take_value(args, &mut index, None, flag)?));
@@ -335,19 +348,13 @@ fn take_value(
     Ok(next.clone())
 }
 
-fn select_design(value: &str) -> PathBuf {
-    let parts: Vec<&str> = value.split('+').collect();
-    let selected = parts
-        .iter()
-        .find(|part| {
-            Path::new(part)
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("dsn"))
-        })
-        .or_else(|| parts.first())
-        .copied()
-        .unwrap_or(value);
-    PathBuf::from(selected)
+fn split_design_list(value: &str) -> Vec<PathBuf> {
+    value
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(PathBuf::from)
+        .collect()
 }
 
 fn split_list(value: &str) -> Vec<String> {
@@ -395,13 +402,13 @@ const USAGE: &str = "\
 rurouting — headless Specctra DSN autorouter
 
 USAGE:
-  rurouting -de <design.dsn> -do <output.ses> [options]
-  rurouting -de <design.dsn> -drc <report.json> [options]
+  rurouting -de <design> -do <output.ses> [options]
+  rurouting -de <design> -drc <report.json> [options]
   rurouting mcp [--http <addr>]  MCP server (stdio or HTTP JSON-RPC)
   rurouting hello             smoke-test command
 
 OPTIONS:
-  -de <file>                  input Specctra DSN
+  -de <file>[+<extra>...]     input DSN or KiCad JSON, plus .rules/.kicad_dru/.kicad_pro/.kicad_pcb
   -do <file>                  output Specctra SES
   -drc <file>                 write a JSON DRC report
   -mp, --router.autorouter.max_passes <n>   routing passes (default 10)
@@ -416,6 +423,9 @@ OPTIONS:
   --router.grid_pitch_um <um>               grid pitch (default 100 um)
   --router.copper_to_edge_clearance_um <um> board-edge clearance (default 250 um)
   --router.plane_as_obstacle <true|false>   treat planes as obstacles (default false)
+  --router.fanout.enabled <true|false>      fanout vias for high-pin-count parts (default false)
+  --router.fanout.min_pins <n>              minimum pins for fanout (default 12)
+  --router.teardrops.enabled <true|false>   add teardrop stubs at pad junctions (default false)
   --gui.enabled=false         accepted; the GUI is not supported
   --api_server.enabled=false  accepted; the API server is not supported
   --mcp_server.enabled=false  accepted; start the server with 'rurouting mcp'

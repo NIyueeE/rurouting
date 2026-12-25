@@ -22,9 +22,7 @@ const DEFAULT_RESOLUTION: u32 = 100;
 /// Returns an error when the S-expression is malformed or the board has no
 /// usable outline, layers or library data.
 pub fn parse_dsn(text: &str, fallback_name: &str) -> Result<Board, String> {
-    let quote = detect_quote_character(text).unwrap_or(b'"');
-    let sanitized = sanitize_quote_setting(text);
-    let root = parse_with_quote(&sanitized, quote).map_err(|error| error.to_string())?;
+    let root = parse_document(text)?;
     let items = root
         .list()
         .ok_or_else(|| "DSN root must be a list".to_string())?;
@@ -50,6 +48,17 @@ pub fn parse_dsn(text: &str, fallback_name: &str) -> Result<Board, String> {
         }
     }
     build_board(name, resolution, raw)
+}
+
+/// Parses a Specctra S-expression document, honoring its `string_quote` setting.
+///
+/// # Errors
+///
+/// Returns a parse error when the document is malformed.
+pub fn parse_document(text: &str) -> Result<Sexp, String> {
+    let quote = detect_quote_character(text).unwrap_or(b'"');
+    let sanitized = sanitize_quote_setting(text);
+    parse_with_quote(&sanitized, quote).map_err(|error| error.to_string())
 }
 
 fn detect_quote_character(text: &str) -> Option<u8> {

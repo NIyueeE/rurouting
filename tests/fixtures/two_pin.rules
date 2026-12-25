@@ -1,0 +1,6 @@
+(rules PCB two_pin
+  (rule
+    (width 300)
+    (clear 150)
+  )
+)

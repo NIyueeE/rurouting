@@ -133,3 +133,61 @@ fn mcp_stdio_answers_initialize_and_tools_list() -> Result<(), Box<dyn Error>> {
     assert_eq!(tools.len(), 3);
     Ok(())
 }
+
+#[test]
+fn applies_supplemental_rules_and_kicad_files() -> Result<(), Box<dyn Error>> {
+    let ses_path = temp_path("supplemental", "ses");
+    let drc_path = temp_path("supplemental", "json");
+    let spec = format!(
+        "{}+{}+{}+{}+{}",
+        fixture("two_pin.dsn").display(),
+        fixture("two_pin.rules").display(),
+        fixture("two_pin.kicad_dru").display(),
+        fixture("two_pin.kicad_pro").display(),
+        fixture("two_pin.kicad_pcb").display()
+    );
+    let output = Command::new(binary())
+        .arg("-de")
+        .arg(&spec)
+        .arg("-do")
+        .arg(&ses_path)
+        .arg("-drc")
+        .arg(&drc_path)
+        .arg("--router.max_threads=1")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let ses = std::fs::read_to_string(&ses_path)?;
+    assert!(ses.contains("(path F.Cu 4000"));
+    let drc = std::fs::read_to_string(&drc_path)?;
+    assert!(!drc.contains("\"type\""));
+    let _ = std::fs::remove_file(&ses_path);
+    let _ = std::fs::remove_file(&drc_path);
+    Ok(())
+}
+
+#[test]
+fn routes_kicad_json_board() -> Result<(), Box<dyn Error>> {
+    let ses_path = temp_path("kicad-json", "ses");
+    let output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("kicad_board.json"))
+        .arg("-do")
+        .arg(&ses_path)
+        .arg("--router.max_threads=1")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let ses = std::fs::read_to_string(&ses_path)?;
+    assert!(ses.contains("(session kicad_board"));
+    assert!(ses.contains("(net SIG"));
+    assert!(ses.contains("(wire"));
+    let _ = std::fs::remove_file(&ses_path);
+    Ok(())
+}

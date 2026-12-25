@@ -7,7 +7,7 @@
 use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::drc;
 use crate::engine::{
-    DEFAULT_COPPER_TO_EDGE_UM, RouteConfig, load_board, parse_board_text, route_and_check,
+    self, DEFAULT_COPPER_TO_EDGE_UM, RouteConfig, parse_board_text, route_and_check,
 };
 use crate::model::Board;
 use crate::ses;
@@ -335,6 +335,9 @@ fn tool_definitions() -> Vec<Value> {
                     "optimizer_passes": {"type": "integer", "minimum": 0},
                     "optimizer_improvement_threshold": {"type": "number"},
                     "max_threads": {"type": "integer", "minimum": 0},
+                    "fanout_enabled": {"type": "boolean"},
+                    "fanout_min_pins": {"type": "integer", "minimum": 2},
+                    "teardrops_enabled": {"type": "boolean"},
                     "ignore_net_classes": {
                         "type": "array",
                         "items": {"type": "string"}
@@ -436,6 +439,15 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_u32(args, "max_threads")? {
         config.max_threads = usize::try_from(value).map_err(|_| "max_threads too large")?;
     }
+    if let Some(value) = arg_bool(args, "fanout_enabled")? {
+        config.fanout = value;
+    }
+    if let Some(value) = arg_u32(args, "fanout_min_pins")? {
+        config.fanout_min_pins = usize::try_from(value).map_err(|_| "fanout_min_pins too large")?;
+    }
+    if let Some(value) = arg_bool(args, "teardrops_enabled")? {
+        config.teardrops = value;
+    }
     if let Some(value) = arg_string_list(args, "ignore_net_classes")? {
         config.ignore_net_classes = value;
     }
@@ -443,8 +455,13 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
 }
 
 fn run_route_tool(args: &Value) -> Result<String, String> {
-    let (board, session_name) = load_design(args)?;
-    let config = config_from_args(args)?;
+    let (board, session_name, copper_override) = load_design(args)?;
+    let mut config = config_from_args(args)?;
+    if arg_f64(args, "copper_to_edge_um")?.is_none()
+        && let Some(value) = copper_override
+    {
+        config.copper_to_edge_um = value;
+    }
     let options = config.to_router_options(&board);
     let (routing, report) = route_and_check(&board, &options);
     let include_session = arg_bool(args, "include_session")?.unwrap_or(false);
@@ -496,6 +513,8 @@ fn run_route_tool(args: &Value) -> Result<String, String> {
             "nodes": stats.nodes,
             "optimizer_improved": stats.optimizer_improved,
             "optimizer_vias_saved": stats.optimizer_vias_saved,
+            "fanout_vias": stats.fanout_vias,
+            "teardrops": stats.teardrops,
             "grid_pitch": stats.grid_pitch,
             "grid_width": stats.grid_width,
             "grid_height": stats.grid_height,
@@ -514,9 +533,10 @@ fn run_route_tool(args: &Value) -> Result<String, String> {
 }
 
 fn run_drc_tool(args: &Value) -> Result<String, String> {
-    let (board, _) = load_design(args)?;
-    let copper_to_edge_um =
-        arg_f64(args, "copper_to_edge_um")?.unwrap_or(DEFAULT_COPPER_TO_EDGE_UM);
+    let (board, _, copper_override) = load_design(args)?;
+    let copper_to_edge_um = arg_f64(args, "copper_to_edge_um")?
+        .or(copper_override)
+        .unwrap_or(DEFAULT_COPPER_TO_EDGE_UM);
     let units_per_micrometer = board.resolution.units_per_micrometer();
     let copper_to_edge = {
         #[expect(
@@ -535,7 +555,7 @@ fn run_drc_tool(args: &Value) -> Result<String, String> {
 }
 
 fn run_inspect_tool(args: &Value) -> Result<String, String> {
-    let (board, _) = load_design(args)?;
+    let (board, _, _) = load_design(args)?;
     let layers: Vec<Value> = board
         .layers
         .iter()
@@ -598,20 +618,15 @@ fn run_inspect_tool(args: &Value) -> Result<String, String> {
     serde_json::to_string_pretty(&summary).map_err(|error| error.to_string())
 }
 
-fn load_design(args: &Value) -> Result<(Board, String), String> {
+fn load_design(args: &Value) -> Result<(Board, String, Option<f64>), String> {
     if let Some(path) = arg_str(args, "design") {
-        let board = load_board(Path::new(path))?;
-        let name = Path::new(path)
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("design")
-            .to_string();
-        return Ok((board, name));
+        let loaded = engine::load_design(&[PathBuf::from(path)])?;
+        return Ok((loaded.board, loaded.session_name, loaded.copper_to_edge_um));
     }
     if let Some(text) = arg_str(args, "design_text") {
         let name = arg_str(args, "name").unwrap_or("design");
         let board = parse_board_text(text, name)?;
-        return Ok((board, name.to_string()));
+        return Ok((board, name.to_string(), None));
     }
     Err("tool requires 'design' (file path) or 'design_text'".to_string())
 }

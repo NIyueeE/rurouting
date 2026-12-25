@@ -12,6 +12,8 @@
 | `src/model.rs` | 板、网络、网类、焊盘、过孔与禁布区模型 |
 | `src/connectivity.rs` | 对已有焊盘、走线、过孔和平面的并查集分析 |
 | `src/engine.rs` | 共享的布线/DRC 流水线与布线配置 |
+| `src/kicad.rs` | `KiCad` JSON 板读取器与 `.kicad_dru`/`.kicad_pro`/`.kicad_pcb` 补充 |
+| `src/specctra_rules.rs` | Specctra `.rules` 文件支持 |
 | `src/geom.rs` | 整数点/线段/多边形几何与形状距离 |
 | `src/grid.rs` | 自适应布线网格与按网类的障碍图 |
 | `src/router.rs` | A* 迷宫布线、过孔换层、拆线重布与路径拉直 |

@@ -10,6 +10,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 use crate::connectivity::analyze_net;
+use crate::drc;
 use crate::geom::{Point, Shape};
 use crate::grid::{
     EDGE_BLOCK, HARD_BLOCK, MapOptions, MapSet, ObstacleMap, build_mapset, net_value, value_net,
@@ -47,6 +48,12 @@ pub struct RouterOptions {
     pub ignore_net_classes: Vec<String>,
     /// Worker threads for speculative route searches; 0 uses all available.
     pub max_threads: usize,
+    /// Pre-place fanout vias for pads of high-pin-count components.
+    pub fanout: bool,
+    /// Minimum unique pins for a component to receive fanout vias.
+    pub fanout_min_pins: usize,
+    /// Add widened teardrop trace segments at pad-to-trace junctions.
+    pub teardrops: bool,
 }
 
 impl Default for RouterOptions {
@@ -63,6 +70,9 @@ impl Default for RouterOptions {
             optimizer_improvement_threshold_pct: 2.5,
             ignore_net_classes: Vec::new(),
             max_threads: 0,
+            fanout: false,
+            fanout_min_pins: 12,
+            teardrops: false,
         }
     }
 }
@@ -84,6 +94,10 @@ pub struct RouteStats {
     pub optimizer_improved: usize,
     /// Vias removed by the optimizer.
     pub optimizer_vias_saved: usize,
+    /// Vias inserted by the fanout stage.
+    pub fanout_vias: usize,
+    /// Teardrop segments added at pad junctions.
+    pub teardrops: usize,
     /// Grid pitch in board units.
     pub grid_pitch: i64,
     /// Grid width in cells.
@@ -130,6 +144,11 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
     let grid = maps.grid;
     let via_links = build_via_links(board);
     let planes_by_net = plane_indices_by_net(board);
+    let (fanout_traces, fanout_vias) = if options.fanout {
+        create_fanout(board, &mut maps, options)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut searcher = Searcher::new(grid, board.layers.len().max(1));
     let mut pin_states: HashMap<PinKey, Vec<usize>> = HashMap::new();
     for connection in &connections {
@@ -154,6 +173,8 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
         via_links: &via_links,
         pin_states: &pin_states,
         planes_by_net: &planes_by_net,
+        extra_traces: &fanout_traces,
+        extra_vias: &fanout_vias,
     };
     while !pending.is_empty() && passes < options.max_passes.max(1) {
         passes += 1;
@@ -296,13 +317,15 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
             planes_by_net: &planes_by_net,
             via_links: &via_links,
             pitch: grid.pitch,
+            extra_traces: &fanout_traces,
+            extra_vias: &fanout_vias,
         };
         context.optimize(&mut routes, &mut searcher)
     } else {
         OptimizerSummary::default()
     };
-    let mut traces = Vec::new();
-    let mut vias = Vec::new();
+    let mut traces = fanout_traces.clone();
+    let mut vias = fanout_vias.clone();
     let mut unrouted = Vec::new();
     let mut routed_count = 0_usize;
     for (index, connection) in connections.iter().enumerate() {
@@ -326,6 +349,12 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
             });
         }
     }
+    let teardrop_traces = if options.teardrops {
+        create_teardrops(board, &traces, &vias, grid.pitch)
+    } else {
+        Vec::new()
+    };
+    traces.extend(teardrop_traces.iter().cloned());
     let stats = RouteStats {
         connections: connections.len(),
         routed: routed_count,
@@ -334,6 +363,8 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
         passes,
         optimizer_improved: optimizer_summary.improved,
         optimizer_vias_saved: optimizer_summary.vias_saved,
+        fanout_vias: fanout_vias.len(),
+        teardrops: teardrop_traces.len(),
         grid_pitch: grid.pitch,
         grid_width: grid.width,
         grid_height: grid.height,
@@ -373,6 +404,8 @@ struct RipupArgs<'a> {
     via_links: &'a [Vec<(usize, usize)>],
     pin_states: &'a HashMap<PinKey, Vec<usize>>,
     planes_by_net: &'a HashMap<usize, Vec<usize>>,
+    extra_traces: &'a [Trace],
+    extra_vias: &'a [Via],
 }
 
 struct BatchResult {
@@ -536,7 +569,13 @@ fn soft_retry(
         return false;
     }
     *ripups += 1;
-    *maps = rebuild_maps(args.board, &args.options.map, routes);
+    *maps = rebuild_maps(
+        args.board,
+        &args.options.map,
+        routes,
+        args.extra_traces,
+        args.extra_vias,
+    );
     for (index, connection) in args.connections.iter().enumerate() {
         if foreign.contains(&connection.net) && routes[index].is_none() {
             next_pending.push(index);
@@ -599,6 +638,8 @@ struct OptimizerContext<'a> {
     planes_by_net: &'a HashMap<usize, Vec<usize>>,
     via_links: &'a [Vec<(usize, usize)>],
     pitch: i64,
+    extra_traces: &'a [Trace],
+    extra_vias: &'a [Via],
 }
 
 impl OptimizerContext<'_> {
@@ -612,6 +653,7 @@ impl OptimizerContext<'_> {
         for _ in 0..self.options.optimizer_passes.max(1) {
             let before = total_route_cost(routes, via_penalty);
             let mut maps = build_mapset(self.board, &self.options.map);
+            maps.add_copper(self.board, self.extra_traces, self.extra_vias);
             for route in routes.iter().flatten() {
                 maps.add_copper(self.board, &route.traces, &route.vias);
             }
@@ -966,6 +1008,233 @@ fn plane_indices_by_net(board: &Board) -> HashMap<usize, Vec<usize>> {
     result
 }
 
+fn fanout_offsets() -> Vec<(i64, i64)> {
+    let mut offsets = Vec::new();
+    for dy in -16_i64..=16 {
+        for dx in -16_i64..=16 {
+            let distance = dx.abs().max(dy.abs());
+            if (2..=16).contains(&distance) {
+                offsets.push((dx, dy));
+            }
+        }
+    }
+    offsets.sort_by_key(|&(dx, dy)| (dx * dx + dy * dy, dy.abs(), dx.abs(), dy, dx));
+    offsets
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "fanout placement scans deterministic via and offset candidates"
+)]
+fn create_fanout(
+    board: &Board,
+    maps: &mut MapSet,
+    options: &RouterOptions,
+) -> (Vec<Trace>, Vec<Via>) {
+    let minimum_pins = options.fanout_min_pins.max(2);
+    let mut component_pins: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for pad in &board.pads {
+        component_pins
+            .entry(pad.pin.component.as_str())
+            .or_default()
+            .insert(pad.pin.pin.as_str());
+    }
+    let mut candidates: Vec<usize> = board
+        .pads
+        .iter()
+        .enumerate()
+        .filter_map(|(index, pad)| {
+            if !pad.is_smd || pad.net.is_none() {
+                return None;
+            }
+            let pin_count = component_pins
+                .get(pad.pin.component.as_str())
+                .map_or(0, HashSet::len);
+            (pin_count >= minimum_pins).then_some(index)
+        })
+        .collect();
+    candidates.sort_by(|&first, &second| {
+        let first_pad = &board.pads[first];
+        let second_pad = &board.pads[second];
+        (
+            first_pad.pin.component.as_str(),
+            first_pad.pin.pin.as_str(),
+            first_pad.layer,
+        )
+            .cmp(&(
+                second_pad.pin.component.as_str(),
+                second_pad.pin.pin.as_str(),
+                second_pad.layer,
+            ))
+    });
+    let grid = maps.grid;
+    let offsets = fanout_offsets();
+    let mut seen_pins: HashSet<(PinKey, usize)> = HashSet::new();
+    let mut traces = Vec::new();
+    let mut vias = Vec::new();
+    for index in candidates {
+        let Some(pad) = board.pads.get(index) else {
+            continue;
+        };
+        let Some(net) = pad.net else {
+            continue;
+        };
+        if !seen_pins.insert((pad.pin.clone(), pad.layer)) {
+            continue;
+        }
+        let Some(net_entry) = board.nets.get(net) else {
+            continue;
+        };
+        let class = net_entry.class;
+        let pad_center = pad.shape.report_center();
+        let Some(pad_cell) = grid.cell_of(pad_center) else {
+            continue;
+        };
+        let (pad_x, pad_y) = grid.cell_xy(pad_cell);
+        let width = board.class_width(class).max(1);
+        let mut via_candidates: Vec<usize> = board
+            .vias
+            .iter()
+            .enumerate()
+            .filter_map(|(via_index, definition)| {
+                let has_pad_layer = definition
+                    .shapes
+                    .iter()
+                    .any(|(layer, _)| *layer == pad.layer);
+                let has_other_signal_layer = definition.shapes.iter().any(|(layer, _)| {
+                    *layer != pad.layer && board.layers.get(*layer).is_none_or(|entry| entry.signal)
+                });
+                (definition.radius > 0 && has_pad_layer && has_other_signal_layer)
+                    .then_some(via_index)
+            })
+            .collect();
+        via_candidates.sort_by_key(|&via_index| (board.vias[via_index].radius, via_index));
+        let placement = (|| {
+            for &via_index in &via_candidates {
+                let definition = board.vias.get(via_index)?;
+                for &(dx, dy) in &offsets {
+                    let cell_x = i64::try_from(pad_x).ok()? + dx;
+                    let cell_y = i64::try_from(pad_y).ok()? + dy;
+                    if cell_x < 0 || cell_y < 0 {
+                        continue;
+                    }
+                    let cell_x = usize::try_from(cell_x).ok()?;
+                    let cell_y = usize::try_from(cell_y).ok()?;
+                    if cell_x >= grid.width || cell_y >= grid.height {
+                        continue;
+                    }
+                    let cell = cell_y * grid.width + cell_x;
+                    let center = grid.center(cell);
+                    let map = maps.for_class(class);
+                    if definition
+                        .shapes
+                        .iter()
+                        .any(|(layer, _)| !map.via_passable(*layer, cell, net))
+                    {
+                        continue;
+                    }
+                    if !line_clear(&grid, map, pad.layer, net, pad_center, center) {
+                        continue;
+                    }
+                    return Some((via_index, center));
+                }
+            }
+            None
+        })();
+        let Some((via_index, center)) = placement else {
+            continue;
+        };
+        let trace = Trace {
+            net,
+            layer: pad.layer,
+            width,
+            points: vec![pad_center, center],
+        };
+        let via = Via {
+            net,
+            def: via_index,
+            center,
+        };
+        maps.add_trace(board, &trace);
+        maps.add_via(board, &via);
+        traces.push(trace);
+        vias.push(via);
+    }
+    (traces, vias)
+}
+
+fn create_teardrops(board: &Board, traces: &[Trace], vias: &[Via], pitch: i64) -> Vec<Trace> {
+    let mut all_traces: Vec<Trace> = traces.to_vec();
+    let mut result = Vec::new();
+    let mut seen: HashSet<(usize, usize, Point, Point)> = HashSet::new();
+    let tolerance = pitch.max(1);
+    for trace in traces {
+        if trace.points.len() < 2 {
+            continue;
+        }
+        let width = trace.width.max(1);
+        let desired = width.saturating_mul(2).max(tolerance);
+        let endpoints = [
+            (0_usize, 1_usize),
+            (trace.points.len() - 1, trace.points.len() - 2),
+        ];
+        for (endpoint_index, neighbor_index) in endpoints {
+            let Some(&endpoint) = trace.points.get(endpoint_index) else {
+                continue;
+            };
+            let Some(&neighbor) = trace.points.get(neighbor_index) else {
+                continue;
+            };
+            let touches_pad = board.pads.iter().any(|pad| {
+                pad.net == Some(trace.net)
+                    && pad.layer == trace.layer
+                    && pad.shape.contains_inflated(endpoint, tolerance)
+            });
+            if !touches_pad {
+                continue;
+            }
+            let dx = neighbor.x - endpoint.x;
+            let dy = neighbor.y - endpoint.y;
+            let distance = dx.abs().max(dy.abs());
+            if distance == 0 {
+                continue;
+            }
+            let length = desired.min(distance);
+            let tip = Point::new(
+                endpoint.x.saturating_add(interpolate(dx, length, distance)),
+                endpoint.y.saturating_add(interpolate(dy, length, distance)),
+            );
+            if tip == endpoint || !seen.insert((trace.net, trace.layer, endpoint, tip)) {
+                continue;
+            }
+            let shape = Shape::Path {
+                points: vec![endpoint, tip],
+                radius: width,
+            };
+            if !drc::shape_is_clear(board, &all_traces, vias, trace.net, trace.layer, &shape) {
+                continue;
+            }
+            let teardrop = Trace {
+                net: trace.net,
+                layer: trace.layer,
+                width: width.saturating_mul(2),
+                points: vec![endpoint, tip],
+            };
+            all_traces.push(teardrop.clone());
+            result.push(teardrop);
+        }
+    }
+    result
+}
+
+fn interpolate(delta: i64, length: i64, distance: i64) -> i64 {
+    if distance == 0 {
+        return 0;
+    }
+    let value = i128::from(delta) * i128::from(length) / i128::from(distance);
+    i64::try_from(value).unwrap_or(0)
+}
+
 fn route_connection(
     env: &RouteEnv<'_>,
     searcher: &mut Searcher,
@@ -1042,8 +1311,15 @@ fn soft_foreign_nets(
     Some(foreign)
 }
 
-fn rebuild_maps(board: &Board, options: &MapOptions, routes: &[Option<RouteCopper>]) -> MapSet {
+fn rebuild_maps(
+    board: &Board,
+    options: &MapOptions,
+    routes: &[Option<RouteCopper>],
+    extra_traces: &[Trace],
+    extra_vias: &[Via],
+) -> MapSet {
     let mut maps = build_mapset(board, options);
+    maps.add_copper(board, extra_traces, extra_vias);
     for route in routes.iter().flatten() {
         maps.add_copper(board, &route.traces, &route.vias);
     }
@@ -1522,7 +1798,9 @@ fn f64_from_i64(value: i64) -> f64 {
 #[cfg(test)]
 mod tests {
     use crate::geom::{Point, Shape};
-    use crate::model::{Board, Layer, Net, NetClass, Pad, PinKey, Plane, Resolution, Trace, Unit};
+    use crate::model::{
+        Board, Layer, Net, NetClass, Pad, PinKey, Plane, Resolution, Trace, Unit, ViaDef,
+    };
 
     use super::{RouterOptions, route_board};
 
@@ -1728,5 +2006,121 @@ mod tests {
         assert_eq!(first.stats.routed, 3);
         assert_eq!(first.traces, second.traces);
         assert_eq!(first.vias, second.vias);
+    }
+
+    #[test]
+    fn fanout_places_vias_for_dense_component() {
+        let mut board = two_pin_board();
+        board.outlines = vec![vec![
+            Point::new(0, 0),
+            Point::new(120_000, 0),
+            Point::new(120_000, 120_000),
+            Point::new(0, 120_000),
+        ]];
+        board.layers.push(Layer {
+            name: "B.Cu".to_string(),
+            signal: true,
+        });
+        board.vias.push(ViaDef {
+            name: "Via".to_string(),
+            shapes: vec![
+                (
+                    0,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 4_000,
+                    },
+                ),
+                (
+                    1,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 4_000,
+                    },
+                ),
+            ],
+            radius: 4_000,
+        });
+        board.pads.clear();
+        board.nets.clear();
+        for index in 0..16 {
+            let row = index / 4;
+            let column = index % 4;
+            let pin = PinKey {
+                component: "BGA".to_string(),
+                pin: format!("{index}"),
+            };
+            board.pads.push(Pad {
+                net: Some(index),
+                pin: pin.clone(),
+                layer: 0,
+                is_smd: true,
+                shape: Shape::Circle {
+                    center: Point::new(
+                        20_000 + i64::try_from(column).unwrap_or(0) * 20_000,
+                        20_000 + i64::try_from(row).unwrap_or(0) * 20_000,
+                    ),
+                    radius: 4_000,
+                },
+            });
+            board.nets.push(Net {
+                name: format!("N{index}"),
+                class: 0,
+                pins: vec![pin],
+                fromto: Vec::new(),
+            });
+        }
+        board.classes[0].nets = (0..16).collect();
+        let without = route_board(
+            &board,
+            &RouterOptions {
+                map: crate::grid::MapOptions {
+                    pitch: Some(500),
+                    copper_to_edge: 0,
+                    plane_as_obstacle: false,
+                },
+                max_threads: 1,
+                ..RouterOptions::default()
+            },
+        );
+        assert_eq!(without.stats.fanout_vias, 0);
+        let with = route_board(
+            &board,
+            &RouterOptions {
+                map: crate::grid::MapOptions {
+                    pitch: Some(500),
+                    copper_to_edge: 0,
+                    plane_as_obstacle: false,
+                },
+                max_threads: 1,
+                fanout: true,
+                fanout_min_pins: 8,
+                ..RouterOptions::default()
+            },
+        );
+        assert_ne!(with.stats.fanout_vias, 0);
+        assert_eq!(with.vias.len(), with.stats.fanout_vias);
+    }
+
+    #[test]
+    fn teardrops_add_stubs_at_pad_junctions() {
+        let board = two_pin_board();
+        let result = route_board(
+            &board,
+            &RouterOptions {
+                map: crate::grid::MapOptions {
+                    pitch: Some(100),
+                    copper_to_edge: 0,
+                    plane_as_obstacle: false,
+                },
+                max_threads: 1,
+                teardrops: true,
+                ..RouterOptions::default()
+            },
+        );
+        assert_eq!(result.stats.routed, 1);
+        assert_ne!(result.stats.teardrops, 0);
+        let report = crate::drc::check_board(&board, &result.traces, &result.vias, 0);
+        assert!(report.is_clean(), "violations: {:?}", report.violations);
     }
 }

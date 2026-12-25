@@ -21,6 +21,8 @@
   API 服务。MCP 服务支持 stdio 与 HTTP。
 - Specctra DSN 读取器:支持 structure、placement、library、network、wiring,
   包括网类、过孔、禁布区和已有铜。
+- 补充输入:Specctra `.rules`、`KiCad` `.kicad_dru`/`.kicad_pro`/
+  `.kicad_pcb`,以及作为主输入的 `KiCad` JSON 板。
 - 确定性网格迷宫布线:按网类构建障碍图,A* 搜索,通过过孔换层,`fromto`
   与 MST 连接规划,拆线重布,以及路径拉直。
 - 设计规则检查(JSON 报告)与 Specctra SES 写出。
@@ -65,7 +67,8 @@ just image
 rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 ```
 
-- `-de <file>`:输入 Specctra DSN。接受 `+` 分隔的列表,并选择其中的 `.dsn`。
+- `-de <file>[+<extra>...]`:主输入为 Specctra `.dsn` 或 `KiCad` `.json` 板,
+  可用 `+` 追加 `.rules`、`.kicad_dru`、`.kicad_pro` 与 `.kicad_pcb`。
 - `-do <file>`:输出 Specctra SES。
 - `-drc <file>`:写出 JSON 间距报告。给出 `-do` 时报告包含新布的铜;
   否则检查输入板。
@@ -82,6 +85,10 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `--router.copper_to_edge_clearance_um <um>`:板边间距(默认 250 um)。
 - `--router.plane_as_obstacle <true|false>`:把平面作为其他网络的障碍
   (默认 false)。
+- `--router.fanout.enabled <true|false>`:为引脚数不少于
+  `--router.fanout.min_pins` 的元件预放过孔(默认 false,12)。
+- `--router.teardrops.enabled <true|false>`:在焊盘与走线交界添加加宽的
+  teardrop 短线段(默认 false)。
 - 为兼容性接受 `--gui.enabled=false`、`--api_server.enabled=false` 与
   `--mcp_server.enabled=false`。
 - `rurouting mcp`:stdio MCP JSON-RPC;`rurouting mcp --http <addr>` 提供
@@ -96,12 +103,14 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 已实现:DSN structure/placement/library/network/wiring 解析、网类与间距矩阵
 (按项类型与类对)、焊盘与过孔几何、已有走线与平面连通、网格 A* 布线、过孔换层、
 `fromto` 与 MST 连接规划、拆线重布、布线后优化器、确定性推测式多线程、
-DRC 与 SES 输出。
+DRC 与 SES 输出、Specctra `.rules` 与 `KiCad` `.kicad_dru`/`.kicad_pro`/
+`.kicad_pcb`/JSON 输入、可选的 fanout 与 teardrop 阶段。
 
 已实现:MCP 服务(stdio 与 HTTP JSON-RPC,提供 `route`、`drc`、`inspect`
 工具)。
 
-尚未实现:GUI 与 REST API、fanout/BGA 布线、shove 与 teardrop。
+尚未实现:GUI 与 REST API、几何推挤式 shove、初始 `.ses` 会话输入,以及完整的
+`KiCad` 热焊盘/反焊盘/拓扑建模。
 
 ## 文档
 

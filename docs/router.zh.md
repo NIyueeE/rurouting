@@ -37,6 +37,21 @@
 DRC 按项类别查询。平面参与连通(接触平面的焊盘或过孔视为已连接),
 并可通过 `--router.plane_as_obstacle` 标记为其他网络的障碍。
 
+## 输入格式
+
+| 输入 | 用途 |
+|------|------|
+| `.dsn` | 主输入:Specctra 设计 |
+| `.json` | 主输入:`KiCad` JSON 板(Freerouting 使用的模式) |
+| `.rules` | 补充:Specctra 宽度/间距/网类/焊盘栈规则 |
+| `.kicad_dru` | 补充:`KiCad` 间距/爬电规则 |
+| `.kicad_pro` | 最小走线/连接宽度与铜到板边间距 |
+| `.kicad_pcb` | setup 走线下限与铜皮间距下限 |
+
+补充文件用 `+` 接在主输入之后,例如
+`-de board.dsn+board.rules+board.kicad_dru+board.kicad_pro+board.kicad_pcb`。
+当前不接受初始 `.ses` 会话作为输入。
+
 ## 布线算法
 
 连接来自显式的 `fromto` 对;没有 `fromto` 时,对网络的焊盘做最小生成树。
@@ -70,6 +85,12 @@ A* 搜索使用八个网格方向(45 度布线),对每个过孔定义覆盖的�
 在不可变的障碍快照上并行评估推测路径。结果按连接序号合并;与同批中已被
 接受铜冲突的候选会被推迟。固定线程数和输入时输出是确定性的。
 
+启用 `--router.fanout.enabled` 时,引脚数不少于 `--router.fanout.min_pins`
+的元件上的 SMD 焊盘会得到一条短引线,连到首个空闲环形位置(距焊盘
+2-16 个网格)的过孔。启用 `--router.teardrops.enabled` 时,接触同网焊盘的
+布线端点会得到加宽短段(两倍线宽,长度最多两倍线宽);只有通过针对异网铜的
+精确间距检查后才会添加。
+
 网格间距是自适应的:默认取最小间距的四分之一,限制在 25-100 um。每层
 超过四百万个单元的网格会自动变粗。
 
@@ -93,7 +114,7 @@ A* 搜索使用八个网格方向(45 度布线),对每个过孔定义覆盖的�
 CLI 对齐无头 Freerouting 中与批量布线相关的入口:
 
 ```text
-rurouting -de design.dsn -do design.ses [-drc report.json] [options]
+rurouting -de design.dsn+board.kicad_pro -do design.ses [-drc report.json] [options]
 ```
 
 完整选项见 [README](../README.zh.md#cli)。GUI 与 REST API 开关只接受
@@ -122,17 +143,20 @@ rurouting -de design.dsn -do design.ses [-drc report.json] [options]
 剥离符号)。
 
 在参考夹具 `Issue026-J2_reference.dsn`(2 层、24 网络、65 焊盘、33 个连接)
-上,release 构建布通 33/33,DRC 0 违规;单线程在本容器中耗时约 320 ms
-(约 730,000 个 A* 节点,942 x 511 网格、50 um 间距)。在这个小板上八线程
+上,release 构建布通 33/33,DRC 0 违规;单线程在本容器中耗时约 300 ms
+(约 725,000 个 A* 节点,942 x 511 网格、50 um 间距)。在这个小板上八线程
 耗时接近;并行批次主要面向更大的板。这只是单次测量,不是基准测试套件;
 `just check` 负责保持正确性门禁为绿。
 
 ## 限制
 
-- 没有 fanout、BGA 逃逸、shove 或 teardrop;优化器通过重布和拉直候选路径
-  工作,不是几何推挤。
-- CLI 是 Freerouting 的子集:不读取 `.rules`、`.kicad_dru`、`.kicad_pro`、
-  `.kicad_pcb` 或 KiCad JSON。
+- 没有几何推挤式 shove:冲突通过拆线重布与优化器重布/拉直解决。fanout 使用
+  启发式环形搜索,不是完整的 BGA 逃逸逻辑;teardrop 是加宽直线段,不是渐缩
+  多边形。
+- 不支持初始 `.ses` 会话输入。`.kicad_dru` 会解析 `NetName`/`NetClass` 条件,
+  其他条件项保守地应用规则;`.kicad_pcb` 读取 setup 下限与铜皮间距下限,但不
+  建模热焊盘或反焊盘拓扑。`.json` 读取器期望 Freerouting 的 `KiCad` JSON
+  模式,不是把 `.kicad_pcb` 改名为 `.json`。
 - 已有走线被视为固定铜;布线器不会优化已有走线。
 - 禁布区间距被简化为禁布形状加半个走线宽度。
 
@@ -140,7 +164,9 @@ rurouting -de design.dsn -do design.ses [-drc report.json] [options]
 
 `just check` 运行严格 lint、文档对齐、依赖和测试门禁。仓库测试覆盖
 S-expression 解析、几何、DSN 解析、网格、单层与双层布线、DRC、SES 输出、
-CLI 以及 MCP 的 stdio/HTTP 处理。参考夹具只用于本地验证,不会提交。
+CLI、MCP 的 stdio/HTTP 处理、`KiCad` JSON 板、补充 `.rules`/`.kicad_dru`/
+`.kicad_pro`/`.kicad_pcb` 文件、fanout 与 teardrop。参考夹具只用于本地验证,
+不会提交。
 
 ## 许可与参考
 

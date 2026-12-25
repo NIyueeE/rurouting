@@ -35,6 +35,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCP server over stdio and HTTP JSON-RPC (`POST /v1/mcp`) with `route`,
   `drc` and `inspect` tools, plus the shared engine configuration layer and
   `serde_json` for protocol/JSON parsing.
+- Input compatibility: `KiCad` JSON boards as primary input, and `+`-joined
+  Specctra `.rules`, `KiCad` `.kicad_dru`, `.kicad_pro` and `.kicad_pcb`
+  supplemental rules; `.kicad_pro` supplies copper-to-edge and minimum width
+  floors, `.kicad_dru` translates clearance/creepage constraints.
+- Optional fanout stage for high-pin-count components and optional widened
+  teardrop stubs at pad-to-trace junctions, both validated against foreign
+  copper.
 - Reserved `rurouting mcp` entry point; the protocol is not implemented yet.
 - Self-authored DSN fixtures and end-to-end CLI tests for one- and two-layer
   routing, DRC, SES output and the `mcp` exit code.
