@@ -90,13 +90,14 @@ current limitations.
 ## Implementation status
 
 Implemented: DSN structure/placement/library/network/wiring parsing, net
-classes and clearances, pad and via geometry, existing wiring, grid A*
+classes and the clearance matrix (typed item classes and class pairs), pad and
+via geometry, existing wiring, grid A*
 routing, via transitions, `fromto` and MST connection planning, rip-up and
 reroute, path straightening, DRC and SES output.
 
 Not implemented yet: GUI and REST API, the MCP server, plane/conduction-area
-connectivity, per-item-type and class-pair clearance rules, fanout/BGA
-routing, shove and teardrop operations, the full Freerouting optimizer and
+connectivity, fanout/BGA routing, shove and teardrop operations, the full
+Freerouting optimizer and
 multi-threaded routing. The router is deterministic and single-threaded.
 
 ## Documentation

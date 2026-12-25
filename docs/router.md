@@ -35,9 +35,10 @@ shape distances.
 | `network` | nets with pins and `fromto`, net classes with width/clearance rules |
 | `wiring` | existing wires and vias |
 
-Typed rules such as `(clearance 50 (type smd_smd))` are parsed but not used;
-the router applies the maximum clearance of the two net classes. Planes are
-parsed into the model but are not yet used for connectivity or as obstacles.
+Typed rules such as `(clearance 50 (type smd_smd))` and `class_class` scopes
+populate a clearance matrix over trace, SMD, pin, via, area and boundary
+classes; the router and DRC query it by item class. Planes are parsed into the
+model but are not yet used for connectivity or as obstacles.
 
 ## Routing algorithm
 
@@ -120,8 +121,6 @@ green.
 ## Limitations
 
 - Planes are parsed but not used for connectivity or as obstacles.
-- Per-item-type and class-pair clearance rules are collapsed to the maximum
-  class clearance.
 - No fanout, BGA escape, shove, teardrop or full Freerouting optimizer; the
   optimizer stage is path straightening.
 - The router is deterministic and single-threaded. `--router.max_threads` is

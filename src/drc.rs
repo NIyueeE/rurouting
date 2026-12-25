@@ -3,7 +3,7 @@
 use std::fmt::Write;
 
 use crate::geom::{BBox, Shape};
-use crate::model::{Board, Trace, Via};
+use crate::model::{Board, ClearanceItem, Trace, Via};
 
 /// One clearance violation.
 #[derive(Debug, Clone)]
@@ -76,6 +76,7 @@ impl DrcReport {
 struct Item {
     net: Option<usize>,
     layer: usize,
+    clearance: ClearanceItem,
     shape: Shape,
     bbox: BBox,
     label: &'static str,
@@ -94,6 +95,7 @@ pub fn check_board(
         items.push(Item {
             net: pad.net,
             layer: pad.layer,
+            clearance: board.pad_clearance_item(pad),
             shape: pad.shape.clone(),
             bbox: pad.shape.bbox(),
             label: "pad",
@@ -107,6 +109,7 @@ pub fn check_board(
         items.push(Item {
             net: Some(trace.net),
             layer: trace.layer,
+            clearance: ClearanceItem::Trace(board.nets.get(trace.net).map_or(0, |net| net.class)),
             shape,
             bbox: trace_shape_bbox(trace),
             label: "trace",
@@ -124,6 +127,7 @@ pub fn check_board(
             items.push(Item {
                 net: Some(via.net),
                 layer: *layer,
+                clearance: board.via_clearance_item(via.net),
                 shape: shape.clone(),
                 bbox: shape.bbox(),
                 label: "via",
@@ -134,12 +138,12 @@ pub fn check_board(
         violations: Vec::new(),
         items_checked: items.len(),
     };
-    let max_clearance = board
-        .classes
-        .iter()
-        .map(|class| class.clearance)
-        .max()
-        .unwrap_or(board.default_clearance);
+    let max_clearance = board.classes.iter().map(|class| class.clearance).fold(
+        board
+            .default_clearance
+            .max(board.clearance_matrix.max_value()),
+        i64::max,
+    );
     for layer in 0..board.layers.len() {
         check_layer(board, &items, layer, max_clearance, &mut report);
     }
@@ -194,7 +198,7 @@ fn check_layer(
             if first.net.is_some() && first.net == second.net {
                 continue;
             }
-            let clearance = pair_clearance(board, first.net, second.net);
+            let clearance = board.clearance_between(first.clearance, second.clearance);
             if first.shape.violates(&second.shape, clearance) {
                 let center = first.shape.report_center();
                 report.violations.push(Violation {
@@ -227,7 +231,9 @@ fn check_outline(board: &Board, items: &[Item], copper_to_edge: i64, report: &mu
                 radius: 0,
             };
             for item in items {
-                if item.shape.violates(&edge, copper_to_edge) {
+                let required = copper_to_edge
+                    .max(board.clearance_between(item.clearance, ClearanceItem::Boundary));
+                if item.shape.violates(&edge, required) {
                     let center = item.shape.report_center();
                     report.violations.push(Violation {
                         kind: "edge_clearance",
@@ -241,22 +247,11 @@ fn check_outline(board: &Board, items: &[Item], copper_to_edge: i64, report: &mu
                         item2: "board_edge",
                         x: center.x,
                         y: center.y,
-                        required: copper_to_edge,
+                        required,
                     });
                 }
             }
         }
-    }
-}
-
-fn pair_clearance(board: &Board, first: Option<usize>, second: Option<usize>) -> i64 {
-    match (first, second) {
-        (Some(first), Some(second)) => {
-            let first_class = board.nets.get(first).map_or(0, |net| net.class);
-            let second_class = board.nets.get(second).map_or(0, |net| net.class);
-            board.clearance(first_class, second_class)
-        }
-        _ => board.default_clearance,
     }
 }
 
@@ -318,6 +313,7 @@ mod tests {
                         pin: "1".to_string(),
                     },
                     layer: 0,
+                    is_smd: true,
                     shape: Shape::Circle {
                         center: Point::new(0, 0),
                         radius: 500,
@@ -330,6 +326,7 @@ mod tests {
                         pin: "1".to_string(),
                     },
                     layer: 0,
+                    is_smd: true,
                     shape: Shape::Circle {
                         center: Point::new(700, 0),
                         radius: 500,
@@ -355,7 +352,9 @@ mod tests {
                 width: 100,
                 clearance: 100,
                 nets: vec![0, 1],
+                explicit_clearance: false,
             }],
+            clearance_matrix: crate::model::ClearanceMatrix::default(),
             vias: Vec::new(),
             keepouts: Vec::new(),
             planes: Vec::new(),

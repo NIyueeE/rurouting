@@ -228,6 +228,7 @@ mod tests {
                     pin: "1".to_string(),
                 },
                 layer: 0,
+                is_smd: true,
                 shape: Shape::Circle {
                     center: Point::new(100, 100),
                     radius: 10,
@@ -244,7 +245,9 @@ mod tests {
                 width: 20,
                 clearance: 10,
                 nets: vec![0],
+                explicit_clearance: false,
             }],
+            clearance_matrix: crate::model::ClearanceMatrix::default(),
             vias: Vec::new(),
             keepouts: Vec::new(),
             planes: Vec::new(),

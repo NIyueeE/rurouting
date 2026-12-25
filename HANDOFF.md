@@ -45,8 +45,10 @@ something the next session needs to know.
 
 - Coordinates are exact integers; a DSN coordinate is multiplied by the file
   resolution. Geometry and shape distances use integer arithmetic.
-- Net-class clearance is the maximum of the two class clearances. Typed rules
-  and class-pair rules are not applied yet.
+- Clearance is resolved by a pairwise matrix over trace, SMD, pin, via, area
+  and boundary classes. Typed DSN rules (`default_smd`, `smd_smd`, ...) and
+  `class_class` scopes populate it; non-default classes with their own
+  clearance rule use their class for all item types.
 - Obstacle inflation is `clearance + trace_width / 2` plus one grid pitch.
   Board-edge cells are a separate marker that pads may override; real copper
   conflicts are not overridable.
@@ -68,7 +70,6 @@ something the next session needs to know.
 
 - Plane/conduction-area connectivity and plane obstacles. Planes are parsed
   and stored but not routed.
-- Per-item-type clearances (`smd_smd`, etc.) and class-pair clearance rules.
 - Fanout/BGA escape, shove, teardrop and the full optimizer. The current
   optimizer stage only straightens paths.
 - Multi-threaded routing while preserving deterministic output.

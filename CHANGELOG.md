@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `fromto` and MST connection planning, rip-up/reroute passes and path
   straightening.
 - Design-rule checker with a JSON report and a Specctra SES writer.
+- Clearance matrix over trace, SMD, pin, via, area and boundary classes, with
+  DSN typed rules and `class_class` scope support.
 - Reserved `rurouting mcp` entry point; the protocol is not implemented yet.
 - Self-authored DSN fixtures and end-to-end CLI tests for one- and two-layer
   routing, DRC, SES output and the `mcp` exit code.

@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::geom::{Point, Shape, rotate_point};
 use crate::model::{
-    Board, ComponentPlacement, Keepout, Layer, Net, NetClass, Pad, PinKey, Place, Plane,
-    Resolution, Trace, Unit, Via, ViaDef,
+    Board, ClearanceMatrix, ComponentPlacement, Keepout, Layer, Net, NetClass, Pad, PinKey, Place,
+    Plane, Resolution, Trace, Unit, Via, ViaDef,
 };
 use crate::sexpr::{Sexp, parse_with_quote};
 
@@ -92,6 +92,8 @@ struct RawDsn {
     raw_classes: Vec<RawClass>,
     raw_traces: Vec<RawTrace>,
     raw_vias: Vec<RawVia>,
+    clearance_rules: Vec<RawClearanceRule>,
+    class_pair_rules: Vec<RawClassPair>,
     flip_style_rotate_first: bool,
 }
 
@@ -130,6 +132,16 @@ struct RawVia {
     padstack: String,
     center: Point,
     net_name: Option<String>,
+}
+
+struct RawClearanceRule {
+    value: i64,
+    names: Vec<String>,
+}
+
+struct RawClassPair {
+    classes: Vec<String>,
+    clearances: Vec<(i64, Vec<String>)>,
 }
 
 #[derive(Default)]
@@ -246,26 +258,56 @@ fn parse_structure(scope: &Sexp, scale: i64, raw: &mut RawDsn) -> Result<(), Str
 
 fn parse_rule(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), String> {
     for part in parts.iter().skip(1) {
-        if part.get(2).is_some() {
-            // Typed rules such as `(clearance 50 (type smd_smd))` describe a
-            // pair of item types, not the board default.
-            continue;
-        }
         match part.head() {
             Some("width") => {
-                if let Some(value) = part.atom_at(1) {
+                if part.get(2).is_none()
+                    && let Some(value) = part.atom_at(1)
+                {
                     raw.default_width = scale_value(parse_f64(value)?, scale);
                 }
             }
             Some("clearance") => {
-                if let Some(value) = part.atom_at(1) {
-                    raw.default_clearance = scale_value(parse_f64(value)?, scale);
+                let Some((value, names)) = parse_clearance_rule(part, scale)? else {
+                    continue;
+                };
+                if let Some(names) = names {
+                    raw.clearance_rules.push(RawClearanceRule { value, names });
+                } else {
+                    raw.default_clearance = value;
                 }
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+type ClearanceSpec = (i64, Option<Vec<String>>);
+
+fn parse_clearance_rule(part: &Sexp, scale: i64) -> Result<Option<ClearanceSpec>, String> {
+    let Some(raw_value) = part.atom_at(1) else {
+        return Ok(None);
+    };
+    let value = scale_value(parse_f64(raw_value)?, scale);
+    let names = match part.get(2) {
+        None => None,
+        Some(scope) if scope.head() == Some("type") => {
+            let typed: Vec<String> = scope.list().map_or_else(Vec::new, |items| {
+                items
+                    .iter()
+                    .skip(1)
+                    .filter_map(Sexp::atom)
+                    .map(str::to_string)
+                    .collect()
+            });
+            if typed.is_empty() {
+                return Ok(None);
+            }
+            Some(typed)
+        }
+        Some(_) => return Ok(None),
+    };
+    Ok(Some((value, names)))
 }
 
 fn parse_keepout(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), String> {
@@ -469,6 +511,7 @@ fn parse_network(scope: &Sexp, scale: i64, raw: &mut RawDsn) -> Result<(), Strin
         match item.head() {
             Some("net") => parse_net(parts, raw),
             Some("class") => parse_class(parts, scale, raw)?,
+            Some("class_class") => parse_class_pair(parts, scale, raw)?,
             _ => {}
         }
     }
@@ -527,18 +570,22 @@ fn parse_class(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), Strin
         };
         if item.head() == Some("rule") {
             for rule in sub.iter().skip(1) {
-                if rule.get(2).is_some() {
-                    continue;
-                }
                 match rule.head() {
                     Some("width") => {
-                        if let Some(value) = rule.atom_at(1) {
+                        if rule.get(2).is_none()
+                            && let Some(value) = rule.atom_at(1)
+                        {
                             width = Some(scale_value(parse_f64(value)?, scale));
                         }
                     }
                     Some("clearance") => {
-                        if let Some(value) = rule.atom_at(1) {
-                            clearance = Some(scale_value(parse_f64(value)?, scale));
+                        let Some((value, names)) = parse_clearance_rule(rule, scale)? else {
+                            continue;
+                        };
+                        if let Some(names) = names {
+                            raw.clearance_rules.push(RawClearanceRule { value, names });
+                        } else {
+                            clearance = Some(value);
                         }
                     }
                     _ => {}
@@ -552,6 +599,45 @@ fn parse_class(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), Strin
         width,
         clearance,
     });
+    Ok(())
+}
+
+fn parse_class_pair(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), String> {
+    let mut classes = Vec::new();
+    let mut clearances = Vec::new();
+    for item in parts.iter().skip(1) {
+        let Some(sub) = item.list() else {
+            continue;
+        };
+        match item.head() {
+            Some("classes") => {
+                classes.extend(
+                    sub.iter()
+                        .skip(1)
+                        .filter_map(Sexp::atom)
+                        .map(str::to_string),
+                );
+            }
+            Some("rule") => {
+                for rule in sub.iter().skip(1) {
+                    if rule.head() != Some("clearance") {
+                        continue;
+                    }
+                    let Some((value, names)) = parse_clearance_rule(rule, scale)? else {
+                        continue;
+                    };
+                    clearances.push((value, names.unwrap_or_default()));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !classes.is_empty() && !clearances.is_empty() {
+        raw.class_pair_rules.push(RawClassPair {
+            classes,
+            clearances,
+        });
+    }
     Ok(())
 }
 
@@ -821,6 +907,7 @@ fn build_board(name: String, resolution: Resolution, raw: RawDsn) -> Result<Boar
         });
     }
     let mut classes = build_classes(&raw, &mut nets);
+    let clearance_matrix = build_clearance_matrix(&raw, &classes);
     for (index, net) in nets.iter().enumerate() {
         if let Some(class) = classes.get_mut(net.class) {
             class.nets.push(index);
@@ -889,6 +976,7 @@ fn build_board(name: String, resolution: Resolution, raw: RawDsn) -> Result<Boar
         pads,
         nets,
         classes,
+        clearance_matrix,
         vias: via_defs,
         keepouts: raw.keepouts,
         planes,
@@ -916,6 +1004,7 @@ fn build_classes(raw: &RawDsn, nets: &mut [Net]) -> Vec<NetClass> {
         width: default_width,
         clearance: default_clearance,
         nets: Vec::new(),
+        explicit_clearance: false,
     }];
     let mut index_by_name: HashMap<String, usize> = HashMap::new();
     index_by_name.insert("default".to_string(), 0);
@@ -930,8 +1019,9 @@ fn build_classes(raw: &RawDsn, nets: &mut [Net]) -> Vec<NetClass> {
         classes.push(NetClass {
             name: class.name.clone(),
             width: class.width.unwrap_or(raw.default_width),
-            clearance: class.clearance.unwrap_or(raw.default_clearance),
+            clearance: class.clearance.unwrap_or(default_clearance),
             nets: Vec::new(),
+            explicit_clearance: class.clearance.is_some(),
         });
         index_by_name.insert(class.name.clone(), index);
     }
@@ -946,6 +1036,99 @@ fn build_classes(raw: &RawDsn, nets: &mut [Net]) -> Vec<NetClass> {
         }
     }
     classes
+}
+
+fn build_clearance_matrix(raw: &RawDsn, classes: &[NetClass]) -> ClearanceMatrix {
+    let mut matrix = ClearanceMatrix::new(raw.default_clearance);
+    for name in ["default", "smd", "pin", "via", "area", "boundary"] {
+        matrix.ensure_class(name);
+    }
+    let default_id = matrix.id("default").unwrap_or(0);
+    let default_class_clearance = classes
+        .first()
+        .map_or(raw.default_clearance, |class| class.clearance);
+    matrix.set_base(default_id, default_class_clearance);
+    matrix.set(default_id, default_id, default_class_clearance);
+    let mut trace_classes = Vec::with_capacity(classes.len());
+    for (index, class) in classes.iter().enumerate() {
+        if index == 0 || !class.explicit_clearance {
+            trace_classes.push(default_id);
+            continue;
+        }
+        let id = matrix.ensure_class(&class.name);
+        matrix.set_base(id, class.clearance);
+        matrix.set(id, id, class.clearance);
+        trace_classes.push(id);
+    }
+    for (first_index, &first_id) in trace_classes.iter().enumerate() {
+        for (&second_id, second_class) in trace_classes
+            .iter()
+            .zip(classes.iter())
+            .skip(first_index + 1)
+        {
+            let first_class = &classes[first_index];
+            let value = first_class.clearance.max(second_class.clearance);
+            matrix.set(first_id, second_id, value);
+        }
+    }
+    for rule in &raw.clearance_rules {
+        for (first, second) in clearance_pairs(&rule.names) {
+            matrix.set_by_name(&first, &second, rule.value);
+        }
+    }
+    for pair in &raw.class_pair_rules {
+        let classes: Vec<String> = pair
+            .classes
+            .iter()
+            .map(|name| map_clearance_name(name))
+            .collect();
+        for (value, names) in &pair.clearances {
+            if names.is_empty() {
+                for (first_index, first) in classes.iter().enumerate() {
+                    for second in classes.iter().skip(first_index) {
+                        matrix.set_by_name(first, second, *value);
+                    }
+                }
+            } else {
+                for (first, second) in clearance_pairs(names) {
+                    matrix.set_by_name(&first, &second, *value);
+                }
+            }
+        }
+    }
+    matrix
+}
+
+fn clearance_pairs(names: &[String]) -> Vec<(String, String)> {
+    let mut result = Vec::new();
+    if names.len() >= 2 {
+        result.push((map_clearance_name(&names[0]), map_clearance_name(&names[1])));
+        return result;
+    }
+    let Some(name) = names.first() else {
+        return result;
+    };
+    if name.eq_ignore_ascii_case("smd_to_turn_gap") {
+        return result;
+    }
+    if let Some((first, second)) = name.split_once('_') {
+        result.push((map_clearance_name(first), map_clearance_name(second)));
+    } else {
+        let mapped = map_clearance_name(name);
+        result.push((mapped.clone(), mapped));
+    }
+    result
+}
+
+fn map_clearance_name(name: &str) -> String {
+    if name.eq_ignore_ascii_case("wire")
+        || name.eq_ignore_ascii_case("kicad_default")
+        || name.eq_ignore_ascii_case("default")
+    {
+        "default".to_string()
+    } else {
+        name.to_string()
+    }
 }
 
 fn build_net_pin_map(nets: &[Net]) -> HashMap<PinKey, usize> {
@@ -974,6 +1157,16 @@ fn build_pads(raw: &RawDsn, net_by_pin: &HashMap<PinKey, usize>) -> Vec<Pad> {
                 pin: pin.name.clone(),
             };
             let net = net_by_pin.get(&pin_key).copied();
+            let distinct_layers: HashSet<usize> = padstack
+                .shapes
+                .iter()
+                .filter_map(|shape| {
+                    raw.layers
+                        .iter()
+                        .position(|layer| layer.name == shape.layer)
+                })
+                .collect();
+            let is_smd = distinct_layers.len() <= 1;
             for shape_entry in &padstack.shapes {
                 let Some(original_layer) = raw
                     .layers
@@ -997,6 +1190,7 @@ fn build_pads(raw: &RawDsn, net_by_pin: &HashMap<PinKey, usize>) -> Vec<Pad> {
                     net,
                     pin: pin_key.clone(),
                     layer,
+                    is_smd,
                     shape,
                 });
             }
@@ -1183,4 +1377,51 @@ fn f64_from_usize(value: usize) -> f64 {
 )]
 fn round_to_i64(value: f64) -> i64 {
     value.round() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::ClearanceItem;
+
+    use super::parse_dsn;
+
+    #[test]
+    fn builds_typed_and_class_pair_clearances() -> Result<(), String> {
+        let dsn = r"(pcb clearance_test
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu (type signal) (property (index 0)))
+    (boundary (path pcb 0 0 0 10000 0 10000 10000 0 10000 0 0))
+    (rule
+      (width 200)
+      (clearance 300)
+      (clearance 50 (type smd_smd))
+    )
+  )
+  (network
+    (net A (pins U1-1))
+    (net B (pins U2-1))
+    (class default A (rule (width 200) (clearance 300)))
+    (class fast B (rule (width 150) (clearance 150)))
+    (class_class (classes default fast) (rule (clearance 120)))
+  )
+)";
+        let board = parse_dsn(dsn, "clearance_test")?;
+        assert_eq!(
+            board.clearance_between(ClearanceItem::Trace(0), ClearanceItem::Trace(1)),
+            1200
+        );
+        assert_eq!(
+            board.clearance_between(ClearanceItem::Smd, ClearanceItem::Smd),
+            500
+        );
+        assert_eq!(
+            board.clearance_between(ClearanceItem::Trace(0), ClearanceItem::Smd),
+            3000
+        );
+        assert_eq!(board.trace_class_name(1), "fast");
+        assert!(board.class_uses_own_clearance(1));
+        Ok(())
+    }
 }

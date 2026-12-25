@@ -32,9 +32,9 @@
 | `network` | 带 pins/fromto 的网络、带 width/clearance 规则的网类 |
 | `wiring` | 已有走线和过孔 |
 
-`(clearance 50 (type smd_smd))` 这类带类型的规则会被解析但不参与计算;
-布线器使用两个网类间距的最大值。平面会被解析进模型,但尚未用于连通或作为
-障碍。
+`(clearance 50 (type smd_smd))` 这类带类型的规则和 `class_class` 作用域会
+填充一张覆盖走线、SMD、通孔、过孔、区域和板边间距类的间距矩阵;布线器和
+DRC 按项类别查询。平面会被解析进模型,但尚未用于连通或作为障碍。
 
 ## 布线算法
 
@@ -103,7 +103,6 @@ rurouting -de design.dsn -do design.ses [-drc report.json] [options]
 ## 限制
 
 - 平面会被解析,但尚未用于连通或作为障碍。
-- 按项类型和类对的间距规则被折叠为网类间距的最大值。
 - 没有 fanout、BGA 逃逸、shove、teardrop 或完整的 Freerouting 优化器;
   优化阶段只做路径拉直。
 - 布线器是确定性单线程的。`--router.max_threads` 会被接受但不使用。

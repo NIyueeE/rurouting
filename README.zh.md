@@ -83,12 +83,13 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 
 ## 实现状态
 
-已实现:DSN structure/placement/library/network/wiring 解析、网类与间距、焊盘
-与过孔几何、已有走线、网格 A* 布线、过孔换层、`fromto` 与 MST 连接规划、
+已实现:DSN structure/placement/library/network/wiring 解析、网类与间距矩阵
+(按项类型与类对)、焊盘与过孔几何、已有走线、网格 A* 布线、过孔换层、
+`fromto` 与 MST 连接规划、
 拆线重布、路径拉直、DRC 与 SES 输出。
 
-尚未实现:GUI 与 REST API、MCP 服务、平面/铜皮连通、按项类型与类对的间距
-规则、fanout/BGA 布线、shove 与 teardrop、完整的 Freerouting 优化器,以及
+尚未实现:GUI 与 REST API、MCP 服务、平面/铜皮连通、fanout/BGA 布线、
+shove 与 teardrop、完整的 Freerouting 优化器,以及
 多线程布线。当前布线器是确定性单线程的。
 
 ## 文档

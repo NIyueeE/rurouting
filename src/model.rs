@@ -97,8 +97,149 @@ pub struct Pad {
     pub pin: PinKey,
     /// Board layer index.
     pub layer: usize,
+    /// True for a single-layer SMD pad, false for a through-hole pin.
+    pub is_smd: bool,
     /// Absolute copper shape.
     pub shape: Shape,
+}
+
+/// One side of a clearance query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearanceItem {
+    /// A trace belonging to a net class index.
+    Trace(usize),
+    /// A single-layer SMD pad.
+    Smd,
+    /// A through-hole pin pad.
+    Pin,
+    /// A via.
+    Via,
+    /// A copper area or keepout.
+    Area,
+    /// The board boundary.
+    Boundary,
+}
+
+/// A pairwise clearance matrix over named clearance classes.
+#[derive(Debug, Clone, Default)]
+pub struct ClearanceMatrix {
+    names: Vec<String>,
+    index: HashMap<String, usize>,
+    values: Vec<i64>,
+    bases: Vec<i64>,
+    default_value: i64,
+}
+
+impl ClearanceMatrix {
+    /// Creates an empty matrix with a fallback clearance.
+    #[must_use]
+    pub fn new(default_value: i64) -> Self {
+        Self {
+            default_value,
+            ..Self::default()
+        }
+    }
+
+    /// Returns true when no clearance class has been registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// Registers a clearance class name and returns its index.
+    pub fn ensure_class(&mut self, name: &str) -> usize {
+        if let Some(&id) = self.index.get(name) {
+            return id;
+        }
+        let id = self.names.len();
+        self.names.push(name.to_string());
+        self.index.insert(name.to_string(), id);
+        let size = self.names.len();
+        let old_size = size - 1;
+        let mut values = vec![0_i64; size * size];
+        for row in 0..old_size {
+            for column in 0..old_size {
+                values[row * size + column] = self.values[row * old_size + column];
+            }
+        }
+        self.values = values;
+        self.bases.push(0);
+        id
+    }
+
+    /// Returns the index of a clearance class name.
+    #[must_use]
+    pub fn id(&self, name: &str) -> Option<usize> {
+        self.index.get(name).copied()
+    }
+
+    /// Sets the base clearance of a class (used for fallback resolution).
+    pub fn set_base(&mut self, class: usize, value: i64) {
+        if let Some(slot) = self.bases.get_mut(class) {
+            *slot = value;
+        }
+    }
+
+    /// Sets a symmetric matrix entry.
+    pub fn set(&mut self, first: usize, second: usize, value: i64) {
+        let size = self.names.len();
+        if first >= size || second >= size {
+            return;
+        }
+        self.values[first * size + second] = value;
+        self.values[second * size + first] = value;
+    }
+
+    /// Sets a symmetric entry by class name, creating missing classes.
+    pub fn set_by_name(&mut self, first: &str, second: &str, value: i64) {
+        let first_id = self.ensure_class(first);
+        let second_id = self.ensure_class(second);
+        self.set(first_id, second_id, value);
+    }
+
+    /// Resolves the clearance between two classes.
+    #[must_use]
+    pub fn value(&self, first: usize, second: usize) -> i64 {
+        let size = self.names.len();
+        if first >= size || second >= size {
+            return self.default_value;
+        }
+        let explicit = self.values[first * size + second];
+        if explicit > 0 {
+            return explicit;
+        }
+        let first_base = self.bases[first];
+        let second_base = self.bases[second];
+        if first_base > 0 && second_base > 0 {
+            return first_base.max(second_base);
+        }
+        if first_base > 0 || second_base > 0 {
+            let (net_class, item_class) = if first_base > 0 {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            let net_clearance = self.bases[net_class];
+            let default_id = self.index.get("default").copied();
+            let fallback = if default_id == Some(net_class) {
+                self.default_value
+            } else {
+                default_id.map_or(self.default_value, |id| self.value(id, item_class))
+            };
+            return net_clearance.max(fallback);
+        }
+        self.default_value
+    }
+
+    /// Returns the largest value known to the matrix.
+    #[must_use]
+    pub fn max_value(&self) -> i64 {
+        let mut maximum = self.default_value;
+        for value in self.values.iter().chain(self.bases.iter()) {
+            maximum = maximum.max(*value);
+        }
+        maximum
+    }
 }
 
 /// A net and its pins.
@@ -125,6 +266,8 @@ pub struct NetClass {
     pub clearance: i64,
     /// Nets assigned to this class.
     pub nets: Vec<usize>,
+    /// True when the DSN class declared its own clearance rule.
+    pub explicit_clearance: bool,
 }
 
 /// A via padstack definition.
@@ -232,6 +375,8 @@ pub struct Board {
     pub nets: Vec<Net>,
     /// Net classes.
     pub classes: Vec<NetClass>,
+    /// Pairwise clearance matrix over net and item clearance classes.
+    pub clearance_matrix: ClearanceMatrix,
     /// Via definitions.
     pub vias: Vec<ViaDef>,
     /// Keepout areas.
@@ -252,20 +397,104 @@ pub struct Board {
 
 impl Board {
     /// Returns the clearance between two net classes.
-    ///
-    /// Like `KiCad` and `Freerouting`, the larger of the two class clearances
-    /// applies to a pair of classes.
     #[must_use]
     pub fn clearance(&self, first: usize, second: usize) -> i64 {
-        let first_clearance = self
-            .classes
-            .get(first)
-            .map_or(self.default_clearance, |class| class.clearance);
-        let second_clearance = self
-            .classes
-            .get(second)
-            .map_or(self.default_clearance, |class| class.clearance);
-        first_clearance.max(second_clearance)
+        self.clearance_between(ClearanceItem::Trace(first), ClearanceItem::Trace(second))
+    }
+
+    /// Returns the clearance between two clearance items.
+    #[must_use]
+    pub fn clearance_between(&self, first: ClearanceItem, second: ClearanceItem) -> i64 {
+        if self.clearance_matrix.is_empty() {
+            let first_clearance = self.fallback_clearance(first);
+            let second_clearance = self.fallback_clearance(second);
+            return first_clearance.max(second_clearance);
+        }
+        let first_id = self.clearance_item_id(first);
+        let second_id = self.clearance_item_id(second);
+        self.clearance_matrix.value(first_id, second_id)
+    }
+
+    fn fallback_clearance(&self, item: ClearanceItem) -> i64 {
+        match item {
+            ClearanceItem::Trace(class) => self
+                .classes
+                .get(class)
+                .map_or(self.default_clearance, |entry| entry.clearance),
+            _ => self.default_clearance,
+        }
+    }
+
+    fn clearance_item_id(&self, item: ClearanceItem) -> usize {
+        let name = match item {
+            ClearanceItem::Trace(class) => self.trace_class_name(class),
+            ClearanceItem::Smd => "smd",
+            ClearanceItem::Pin => "pin",
+            ClearanceItem::Via => "via",
+            ClearanceItem::Area => "area",
+            ClearanceItem::Boundary => "boundary",
+        };
+        self.clearance_matrix
+            .id(name)
+            .or_else(|| self.clearance_matrix.id("default"))
+            .unwrap_or(0)
+    }
+
+    /// Returns the clearance class name of a net class's traces.
+    #[must_use]
+    pub fn trace_class_name(&self, class: usize) -> &str {
+        match self.classes.get(class) {
+            Some(entry) if self.class_uses_own_clearance(class) => entry.name.as_str(),
+            _ => "default",
+        }
+    }
+
+    /// Returns the clearance item class of a pad.
+    #[must_use]
+    pub fn pad_clearance_item(&self, pad: &Pad) -> ClearanceItem {
+        if let Some(net) = pad.net.and_then(|index| self.nets.get(index))
+            && self.class_uses_own_clearance(net.class)
+        {
+            return ClearanceItem::Trace(net.class);
+        }
+        if pad.is_smd {
+            ClearanceItem::Smd
+        } else {
+            ClearanceItem::Pin
+        }
+    }
+
+    /// Returns the clearance item class of a via in a net class.
+    #[must_use]
+    pub fn via_clearance_for_class(&self, class: usize) -> ClearanceItem {
+        if self.class_uses_own_clearance(class) {
+            ClearanceItem::Trace(class)
+        } else {
+            ClearanceItem::Via
+        }
+    }
+
+    /// Returns the clearance item class of a via on a net.
+    #[must_use]
+    pub fn via_clearance_item(&self, net: usize) -> ClearanceItem {
+        let class = self.nets.get(net).map_or(0, |entry| entry.class);
+        self.via_clearance_for_class(class)
+    }
+
+    /// Returns true when a non-default net class owns its clearance class.
+    #[must_use]
+    pub fn class_uses_own_clearance(&self, class: usize) -> bool {
+        class != 0
+            && self
+                .classes
+                .get(class)
+                .is_some_and(|entry| entry.explicit_clearance)
+    }
+
+    /// Returns the clearance between a trace class and another clearance item.
+    #[must_use]
+    pub fn clearance_to_item(&self, class: usize, second: ClearanceItem) -> i64 {
+        self.clearance_between(ClearanceItem::Trace(class), second)
     }
 
     /// Returns the trace width of a net class.

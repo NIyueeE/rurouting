@@ -6,7 +6,7 @@
 //! `HARD_BLOCK` for board edges, keepouts and unconnected copper.
 
 use crate::geom::{BBox, Point, Shape, polygon_edges};
-use crate::model::{Board, Trace, Via};
+use crate::model::{Board, ClearanceItem, Trace, Via};
 
 /// Marker for a cell that no net may enter.
 pub const HARD_BLOCK: u32 = u32::MAX;
@@ -307,19 +307,23 @@ impl MapSet {
             radius: trace.width / 2,
         };
         for (class, map) in self.maps.iter_mut().enumerate() {
-            let clearance = board.clearance(class, net.class);
+            let trace_clearance = board.clearance(class, net.class);
+            let via_clearance = board.clearance_between(
+                board.via_clearance_for_class(class),
+                ClearanceItem::Trace(net.class),
+            );
             let width = board.class_width(class);
             map.mark_trace(
                 trace.layer,
                 &shape,
-                clearance + width / 2,
+                trace_clearance + width / 2,
                 net_value(trace.net),
                 false,
             );
             map.mark_via(
                 trace.layer,
                 &shape,
-                clearance + self.via_radius,
+                via_clearance + self.via_radius,
                 net_value(trace.net),
                 false,
             );
@@ -328,29 +332,34 @@ impl MapSet {
 
     /// Adds a routed via to every class map.
     pub fn add_via(&mut self, board: &Board, via: &Via) {
-        let (Some(net), Some(definition)) = (board.nets.get(via.net), board.vias.get(via.def))
-        else {
+        let Some(definition) = board.vias.get(via.def) else {
             return;
         };
+        if board.nets.get(via.net).is_none() {
+            return;
+        }
         let shape = Shape::Circle {
             center: via.center,
             radius: definition.radius,
         };
         for (class, map) in self.maps.iter_mut().enumerate() {
-            let clearance = board.clearance(class, net.class);
+            let obstacle_via = board.via_clearance_item(via.net);
+            let trace_clearance = board.clearance_to_item(class, obstacle_via);
+            let via_clearance =
+                board.clearance_between(board.via_clearance_for_class(class), obstacle_via);
             let width = board.class_width(class);
             for (layer, _) in &definition.shapes {
                 map.mark_trace(
                     *layer,
                     &shape,
-                    clearance + width / 2,
+                    trace_clearance + width / 2,
                     net_value(via.net),
                     false,
                 );
                 map.mark_via(
                     *layer,
                     &shape,
-                    clearance + self.via_radius,
+                    via_clearance + self.via_radius,
                     net_value(via.net),
                     false,
                 );
@@ -455,6 +464,13 @@ fn add_outline_clearance(
     via_radius: i64,
 ) {
     let width = board.class_width(class);
+    let trace_edge = options
+        .copper_to_edge
+        .max(board.clearance_to_item(class, ClearanceItem::Boundary));
+    let via_edge = options.copper_to_edge.max(board.clearance_between(
+        board.via_clearance_for_class(class),
+        ClearanceItem::Boundary,
+    ));
     for outline in &board.outlines {
         for (start, end) in polygon_edges(outline) {
             let shape = Shape::Path {
@@ -462,20 +478,8 @@ fn add_outline_clearance(
                 radius: 0,
             };
             for layer in 0..map.blocked.len() / map.grid.cells().max(1) {
-                map.mark_trace(
-                    layer,
-                    &shape,
-                    options.copper_to_edge + width / 2,
-                    EDGE_BLOCK,
-                    true,
-                );
-                map.mark_via(
-                    layer,
-                    &shape,
-                    options.copper_to_edge + via_radius,
-                    EDGE_BLOCK,
-                    true,
-                );
+                map.mark_trace(layer, &shape, trace_edge + width / 2, EDGE_BLOCK, true);
+                map.mark_via(layer, &shape, via_edge + via_radius, EDGE_BLOCK, true);
             }
         }
     }
@@ -483,10 +487,25 @@ fn add_outline_clearance(
 
 fn add_keepouts(map: &mut ObstacleMap, board: &Board, class: usize, via_radius: i64) {
     let width = board.class_width(class);
+    let trace_clearance = board.clearance_to_item(class, ClearanceItem::Area);
+    let via_clearance =
+        board.clearance_between(board.via_clearance_for_class(class), ClearanceItem::Area);
     for keepout in &board.keepouts {
         for layer in &keepout.layers {
-            map.mark_trace(*layer, &keepout.shape, width / 2, HARD_BLOCK, true);
-            map.mark_via(*layer, &keepout.shape, via_radius, HARD_BLOCK, true);
+            map.mark_trace(
+                *layer,
+                &keepout.shape,
+                trace_clearance + width / 2,
+                HARD_BLOCK,
+                true,
+            );
+            map.mark_via(
+                *layer,
+                &keepout.shape,
+                via_clearance + via_radius,
+                HARD_BLOCK,
+                true,
+            );
         }
     }
 }
@@ -494,14 +513,24 @@ fn add_keepouts(map: &mut ObstacleMap, board: &Board, class: usize, via_radius: 
 fn add_pads(map: &mut ObstacleMap, board: &Board, class: usize, via_radius: i64) {
     let width = board.class_width(class);
     for pad in &board.pads {
-        let other_class = pad
-            .net
-            .and_then(|net| board.nets.get(net))
-            .map_or(0, |net| net.class);
-        let clearance = board.clearance(class, other_class);
+        let pad_item = board.pad_clearance_item(pad);
+        let trace_clearance = board.clearance_to_item(class, pad_item);
+        let via_clearance = board.clearance_between(board.via_clearance_for_class(class), pad_item);
         let value = pad.net.map_or(HARD_BLOCK, net_value);
-        map.mark_trace(pad.layer, &pad.shape, clearance + width / 2, value, true);
-        map.mark_via(pad.layer, &pad.shape, clearance + via_radius, value, true);
+        map.mark_trace(
+            pad.layer,
+            &pad.shape,
+            trace_clearance + width / 2,
+            value,
+            true,
+        );
+        map.mark_via(
+            pad.layer,
+            &pad.shape,
+            via_clearance + via_radius,
+            value,
+            true,
+        );
     }
 }
 
@@ -511,7 +540,11 @@ fn add_existing_copper(map: &mut ObstacleMap, board: &Board, class: usize, via_r
         let Some(net) = board.nets.get(trace.net) else {
             continue;
         };
-        let clearance = board.clearance(class, net.class);
+        let trace_clearance = board.clearance(class, net.class);
+        let via_clearance = board.clearance_between(
+            board.via_clearance_for_class(class),
+            ClearanceItem::Trace(net.class),
+        );
         let shape = Shape::Path {
             points: trace.points.clone(),
             radius: trace.width / 2,
@@ -519,24 +552,29 @@ fn add_existing_copper(map: &mut ObstacleMap, board: &Board, class: usize, via_r
         map.mark_trace(
             trace.layer,
             &shape,
-            clearance + width / 2,
+            trace_clearance + width / 2,
             net_value(trace.net),
             false,
         );
         map.mark_via(
             trace.layer,
             &shape,
-            clearance + via_radius,
+            via_clearance + via_radius,
             net_value(trace.net),
             false,
         );
     }
     for via in &board.placed_vias {
-        let (Some(net), Some(definition)) = (board.nets.get(via.net), board.vias.get(via.def))
-        else {
+        let Some(definition) = board.vias.get(via.def) else {
             continue;
         };
-        let clearance = board.clearance(class, net.class);
+        if board.nets.get(via.net).is_none() {
+            continue;
+        }
+        let obstacle_via = board.via_clearance_item(via.net);
+        let trace_clearance = board.clearance_to_item(class, obstacle_via);
+        let via_clearance =
+            board.clearance_between(board.via_clearance_for_class(class), obstacle_via);
         let shape = Shape::Circle {
             center: via.center,
             radius: definition.radius,
@@ -545,14 +583,14 @@ fn add_existing_copper(map: &mut ObstacleMap, board: &Board, class: usize, via_r
             map.mark_trace(
                 *layer,
                 &shape,
-                clearance + width / 2,
+                trace_clearance + width / 2,
                 net_value(via.net),
                 false,
             );
             map.mark_via(
                 *layer,
                 &shape,
-                clearance + via_radius,
+                via_clearance + via_radius,
                 net_value(via.net),
                 false,
             );
@@ -671,6 +709,7 @@ mod tests {
             pads: Vec::new(),
             nets: Vec::new(),
             classes: Vec::new(),
+            clearance_matrix: crate::model::ClearanceMatrix::default(),
             vias: Vec::new(),
             keepouts: Vec::new(),
             planes: Vec::new(),
@@ -712,6 +751,7 @@ mod tests {
             width: 100,
             clearance: 100,
             nets: Vec::new(),
+            explicit_clearance: false,
         });
         board.nets.push(crate::model::Net {
             name: "A".to_string(),
@@ -726,6 +766,7 @@ mod tests {
                 pin: "1".to_string(),
             },
             layer: 0,
+            is_smd: true,
             shape: Shape::Circle {
                 center: Point::new(5_000, 5_000),
                 radius: 500,

@@ -922,6 +922,7 @@ mod tests {
                     net: Some(0),
                     pin: first.clone(),
                     layer: 0,
+                    is_smd: true,
                     shape: Shape::Circle {
                         center: Point::new(3_000, 5_000),
                         radius: 500,
@@ -931,6 +932,7 @@ mod tests {
                     net: Some(0),
                     pin: second.clone(),
                     layer: 0,
+                    is_smd: true,
                     shape: Shape::Circle {
                         center: Point::new(17_000, 5_000),
                         radius: 500,
@@ -948,7 +950,9 @@ mod tests {
                 width: 250,
                 clearance: 200,
                 nets: vec![0],
+                explicit_clearance: false,
             }],
+            clearance_matrix: crate::model::ClearanceMatrix::default(),
             vias: Vec::new(),
             keepouts: Vec::new(),
             planes: Vec::new(),
