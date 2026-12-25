@@ -25,9 +25,11 @@ pre-commit, pre-push and CI.
 - Supplemental input: Specctra `.rules`, `KiCad` `.kicad_dru`/`.kicad_pro`/
   `.kicad_pcb`, and primary `KiCad` JSON boards.
 - Deterministic grid maze router: per-net-class obstacle maps, monotone
-  radix-heap A* search, corridor obstacle rasterization, map reuse and
-  rayon-backed parallel workers, layer changes through vias, `fromto` and MST
-  connection planning, rip-up/reroute passes and path straightening.
+  radix-heap A* search with bounded reverse reachability pruning, corridor
+  obstacle rasterization, map reuse and rayon-backed parallel workers,
+  layer changes through vias, `fromto` and MST connection planning,
+  rip-up/reroute passes, state-cycle/pass-stagnation termination, adaptive
+  finer-grid retry and path straightening.
 - Design-rule checking with a JSON report, and a Specctra SES writer.
 - Optional GPU obstacle-map rasterization behind the `gpu` Cargo feature
   (`cargo build --release --features gpu`): `wgpu` 31 + exact 64-bit WGSL
@@ -101,7 +103,8 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `--router.max_threads <n>`: speculative routing worker threads; 0 uses all
   available cores (default).
 - `--router.autorouter.ignore_net_classes <a,b>`: skip nets in these classes.
-- `--router.grid_pitch_um <um>`: override the adaptive grid pitch.
+- `--router.grid_pitch_um <um>`: override the adaptive grid pitch (also
+  disables the automatic finer-grid retry).
 - `--router.copper_to_edge_clearance_um <um>`: board-edge clearance
   (default 250 um).
 - `--router.plane_as_obstacle <true|false>`: treat planes as obstacles for
@@ -131,11 +134,13 @@ current limitations.
 Implemented: DSN structure/placement/library/network/wiring parsing, net
 classes and the clearance matrix (typed item classes and class pairs), pad and
 via geometry, existing-wiring and plane connectivity, grid A* routing with a
-monotone radix heap, corridor obstacle rasterization, map reuse and
-rayon-backed parallel map/search workers, via transitions, `fromto` and MST
-connection planning, rip-up and reroute, negotiated-congestion history rounds,
-priority net classes, deterministic search step limits, the post-route
-optimizer and deterministic speculative multithreading, DRC and SES output,
+monotone radix heap, bounded reverse reachability pruning, corridor obstacle
+rasterization, map reuse and rayon-backed parallel map/search workers, via
+transitions, `fromto` and MST connection planning, rip-up and reroute,
+negotiated-congestion history rounds, priority net classes, deterministic
+search step limits, state-cycle/pass-stagnation termination, adaptive
+finer-grid retry, the post-route optimizer and deterministic speculative
+multithreading, DRC and SES output,
 Specctra `.rules` and `KiCad`
 `.kicad_dru`/`.kicad_pro`/`.kicad_pcb`/JSON input, opt-in fanout and teardrop
 stages.

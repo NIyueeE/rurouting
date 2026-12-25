@@ -87,6 +87,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   board time by roughly 28-79% while preserving routed/DRC counts; default
   runtime dependencies are now `radix-heap`, `rayon` and `serde_json`, plus
   optional `wgpu`/`pollster` behind the `gpu` feature.
+- Routing algorithm pass: A* searches now run a bounded (2048-cell) reverse
+  reachability BFS from the target component and fail immediately when the
+  component is exhausted without a source; negotiation rounds end early when
+  a pass neither ripped up copper nor deferred a parallel conflict candidate,
+  or when the deterministic route/pending state repeats; and adaptive-pitch
+  runs with cheap coarse failures retry once at half pitch, keeping the finer
+  result only when it routes more connections. CLI/MCP stats expose
+  `grid_refinements`. The 233-fixture local corpus had no routed/DRC/exit
+  regressions, 57 -> 24 timeouts at 20 s and 33 newly completed fixtures;
+  `DAC2020_bm06` improved 52/57 -> 57/57, while default-thread `PCBench quad`
+  fell 5.8 s -> 2.2 s and `Issue035` 19.0 s -> 9.7 s.
 - The optional GPU rasterizer reproduces the CPU obstacle-map values bit for
   bit (planes still applied on the CPU), falls back on unsupported adapters,
   limits or out-of-range coordinates, and scales its cold/warm startup

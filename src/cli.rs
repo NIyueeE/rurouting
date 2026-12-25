@@ -149,6 +149,12 @@ pub fn run(args: &[String]) -> ExitCode {
         if stats.negotiation_rounds > 1 {
             println!("negotiation: {} round(s) used", stats.negotiation_rounds);
         }
+        if stats.grid_refinements > 0 {
+            println!(
+                "refinement: {} finer-grid retry(s) improved the route",
+                stats.grid_refinements
+            );
+        }
         if stats.gpu_maps > 0 {
             println!("gpu: {} obstacle map(s) rasterized", stats.gpu_maps);
         } else if cli.gpu.unwrap_or(false) {

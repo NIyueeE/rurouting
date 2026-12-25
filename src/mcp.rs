@@ -1248,7 +1248,7 @@ fn route_output_schema() -> Value {
                     "connections", "routed", "unrouted", "passes", "nodes",
                     "optimizer_improved", "optimizer_vias_saved", "fanout_vias",
                     "teardrops", "negotiation_rounds", "grid_pitch", "grid_width",
-                    "grid_height", "gpu_maps"
+                    "grid_height", "gpu_maps", "grid_refinements"
                 ],
                 "properties": {
                     "connections": {"type": "integer"},
@@ -1265,6 +1265,7 @@ fn route_output_schema() -> Value {
                     "grid_width": {"type": "integer"},
                     "grid_height": {"type": "integer"},
                     "gpu_maps": {"type": "integer"},
+                    "grid_refinements": {"type": "integer"},
                 },
             },
             "unrouted": {
@@ -1674,6 +1675,7 @@ fn run_route_tool(args: &Value) -> Result<Value, String> {
             "grid_width": stats.grid_width,
             "grid_height": stats.grid_height,
             "gpu_maps": stats.gpu_maps,
+            "grid_refinements": stats.grid_refinements,
         },
         "unrouted": unrouted,
         "drc": drc_json,
@@ -2142,6 +2144,10 @@ mod tests {
         assert!(
             required.iter().any(|value| value == "gpu_maps"),
             "route output schema missing gpu_maps"
+        );
+        assert!(
+            required.iter().any(|value| value == "grid_refinements"),
+            "route output schema missing grid_refinements"
         );
         assert_eq!(
             route

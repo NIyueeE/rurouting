@@ -76,6 +76,13 @@ generation 与 g 打包进一个 `u64`,另加父指针数组,这些缓冲区在�
 `--router.autorouter.max_steps` 时停止(默认 10,000,000;`0` 表示不限)。
 布线器是确定性的:网络和引脚排序,并行批次按连接序号合并。
 
+每次搜索前(平面目标搜索除外),会从目标状态出发运行一次有界反向可达性 BFS,
+并镜像正向搜索的正交、对角侧边和过孔可通行规则。如果目标连通分量耗尽仍未
+到达任一源状态,搜索直接在出堆任何 A* 状态前返回 `None`;如果达到 2048 个
+单元的预算,就假定目标可能可达并回退 A*。因此它不会剪掉超预算或平面目标
+搜索,而困住的焊盘与禁布区死角只需数百次单元访问就会失败,而不是数百万次
+A* 扩展。
+
 连接失败时会退回“软搜索”:允许以高代价穿过其他网络。被穿过的网络会被
 拆线,重建障碍图,并在后续轮次重试。`--router.autorouter.max_passes` 限制
 单个协商轮内的轮数。布出的路径会在障碍图上做视线拉直,然后移除共线点。
@@ -88,6 +95,13 @@ generation 与 g 打包进一个 `u64`,另加父指针数组,这些缓冲区在�
 提升时会提前停止。`--router.autorouter.negotiation_rounds` 设置轮数上限
 (默认 2;`1` 表示关闭)。`--router.autorouter.priority_net_classes` 给出
 网类名列表(逗号分隔,大小写不敏感),这些网类在每一轮都先于其他网类布线。
+
+协商轮内,如果某个 pass 结束后仍有 pending 连接,但该 pass 既没有通过拆线移除
+铜,也没有因并行批次的冲突推迟任何推测候选,本轮就提前结束:没有移除铜时,
+后续 pass 只会继续增加障碍,而冲突推迟的候选必须在更新后的批次障碍图上重新
+搜索。pass 循环还会在每轮之后对确定性的走线/过孔几何与排序后的 pending 集合
+计算哈希,哈希重复时结束本轮,避免拆线/重布振荡耗尽所有 pass 次数。下一协商轮
+仍从全新的障碍图、走廊历史代价和失败连接优先排序开始。
 
 布线后优化器在布线轮次结束后运行。带过孔、或路径比引脚间曼哈顿距离长
 50% 以上的连接,会在完整障碍图上重新布线;当前路径带过孔时还会再尝试
@@ -111,6 +125,13 @@ generation 与 g 打包进一个 `u64`,另加父指针数组,这些缓冲区在�
 
 网格间距是自适应的:默认取最小间距的四分之一,限制在 25-100 um。每层
 超过四百万个单元的网格会自动变粗。
+
+未显式给出 `--router.grid_pitch_um` 且所有协商轮结束后仍有未布通连接时,只要
+粗网格尝试的 A* 节点数不超过细网格的总层单元数,`route_board` 会用自适应间距
+的一半再重试一次(每层仍自动限制在四百万单元以内)。只有在布通数更多时才用
+细网格结果替换粗网格结果。成功重试会累加粗/细两次的 A* 节点数、pass 数和
+GPU 建图数,报告最终细网格几何并设置 `grid_refinements = 1`。显式网格间距会
+禁用这次重试。
 
 ## GPU 障碍图栅格化
 
@@ -172,7 +193,10 @@ rurouting -de design.dsn+board.kicad_pro -do design.ses [-drc report.json] [opti
 
 完整选项见 [README](../README.zh.md#cli)。二进制以 `gpu` feature 构建时,
 `--router.gpu.enabled <true|false>` 可启用可选 GPU 栅格化(默认 false)。
-GUI 与 REST API 开关只接受 `false`;启用它们会报错。
+启用自适应间距时,成功的细网格重试会打印
+`refinement: N finer-grid retry(s) improved the route`;显式
+`--router.grid_pitch_um` 会禁用自动重试。GUI 与 REST API 开关只接受
+`false`;启用它们会报错。
 
 ## MCP 服务
 
@@ -209,8 +233,8 @@ POST 请求必须使用 `Content-Type: application/json`;若提供 `Accept`,它�
 协议错误 `-32602`,而设计解析、I/O 与布线失败返回 `isError: true` 的工具结果。
 
 - `route`:读取 DSN/KiCad 文件或内联 `design_text`,按可选覆盖参数布线,按需写出
-  `output`/`drc_output`,返回板级/布线统计、未布通连接、DRC 报告、已写路径以及
-  可选的 SES 文本。
+  `output`/`drc_output`,返回板级/布线统计(包含 `gpu_maps` 与
+  `grid_refinements`)、未布通连接、DRC 报告、已写路径以及可选的 SES 文本。
 - `drc`:对已有设计运行间距检查,可按需把报告写到 `output`,并返回 JSON 报告。
 - `inspect`:解析设计并返回层、网络、网类、平面与计数。
 
@@ -266,16 +290,42 @@ feature 另外引入 `wgpu` 31.0.1 与 `pollster` 1.0.3,不依赖 CUDA toolkit�
 18 个夹具,退出状态、布通数和 DRC 数均保持一致;固定线程数重复运行产生的
 SES 输出完全相同。
 
+在提交 `8bcf306` 之上进行的算法优化复测(同一容器,单次代表性运行;默认使用
+20 线程池):
+
+| 夹具 | 基线单线程 | 新单线程 | 基线默认 | 新默认 | 布通数(基线 -> 新) |
+|------|------------|----------|----------|--------|---------------------|
+| `Issue027-zMRETestFixture.dsn` | 3.6 s | 3.6 s | 2.1 s | 2.2 s | 188/188 -> 188/188 |
+| `PCBench-SMDBreakouts-smd-breakout-quad.dsn` | 7.0 s | 2.0 s | 5.8 s | 2.2 s | 64/64 -> 64/64 |
+| `Issue508-DAC2020_bm07.dsn` | 1.4 s | 0.6 s | 0.3 s | 0.3 s | 30/30 -> 30/30 |
+| `Issue508-DAC2020_bm06.dsn` | 6.1 s | 0.8 s | 6.7 s | 0.9 s | 52/57 -> 57/57 |
+| `Issue558-dev-board.dsn` | 6.4 s | 2.0 s | 6.9 s | 6.9 s | 53/59(单线程),53/59 -> 59/59(默认) |
+| `Issue035-ReadPlaceScope.dsn` | 7.3 s | 7.1 s | 19.0 s | 9.7 s | 225/225(单线程),219/225(默认) |
+| `Issue034-Green14SegLED.dsn` | 18.9 s | 18.8 s | 9.2 s | 9.1 s | 113/113 -> 113/113 |
+
+单线程 `Issue027`/`Issue034` 与优化器占比较高的 `Issue035` 仍受精确的优化器/
+A* 计算主导,可达性剪枝与协商改动无法消除这部分工作。在剪枝/循环检测构建对
+本地 233 个 DSN 夹具的单线程对照中(每个 20 s 超时),基线已完成的夹具没有任何退出码、布通数或
+DRC 数变化;33 个基线超时夹具在 20 s 内完成(同一运行中基线超时数 57 -> 24),
+双方都完成的 176 个夹具总墙钟时间下降约 21.5%。在经上述剪枝/循环检测后仍
+未布通或超时的 100 个夹具上,最终加入细网格重试/冲突保护的版本零回归,完成了
+28 个基线超时用例,并把四个 `DAC2020_bm06` 变体从 52/57 提升到 57/57。20 个
+代表性夹具的默认线程对照同样零回归,包含上述 `bm06`/`Issue558` 的布通提升。
+
 ## 先前工作
 
 批量流水线沿用 Freerouting。带单元历史代价和失败连接优先排序的协商拥塞轮
 改编自 [ecto/vcad#357](https://github.com/ecto/vcad/pull/357) 中的
-PathFinder 风格循环;确定性的搜索步数上限和停滞保护机制参考了 Freerouting
-上游工作
+PathFinder 风格循环与 McMurchie/Ebeling 的 PathFinder 表述(FPGA 1995);
+确定性的搜索步数上限和停滞保护机制参考了 Freerouting 上游工作
 ([#1340](https://github.com/freerouting/freerouting/pull/1340)、
 [#1352](https://github.com/freerouting/freerouting/pull/1352)、
-[#1335](https://github.com/freerouting/freerouting/pull/1335))。Topor 与
-pcb-rnd 等无网格拓扑布线器使用了不同的搜索结构,经过调研但未移植。
+[#1335](https://github.com/freerouting/freerouting/pull/1335))。后续算法优化
+引入了有界反向可达性剪枝(经典双向迷宫搜索剪枝)、确定性路径状态循环检测与
+无拆线早停(受本地 Freerouting 参考实现中的拆线代价、rip-up 记忆与
+board-history 停滞逻辑启发),以及一次自适应半间距重试(多分辨率网格布线),
+但都直接实现在本仓库的整数网格模型中,没有移植其代码。Topor 与 pcb-rnd 等
+无网格拓扑布线器使用了不同的搜索结构,经过调研但未移植。
 
 MCP 层遵循 MCP 2025-06-18 的
 [生命周期](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle)、
@@ -298,7 +348,12 @@ JSON Schema 2020-12 工具契约、带文本回退的结构化结果、本地回
 - 禁布区间距被简化为禁布形状加半个走线宽度。
 - 协商拥塞是基于网格单元历史代价的粗粒度启发式,不是完整的 PathFinder
   按资源占用协商,因此高密度板仍可能留下未布通连接。单次搜索的
-  `max_steps` 上限也可能让大规模搜索提前放弃。
+  `max_steps` 上限也可能让大规模搜索提前放弃。反向可达性剪枝有 2048 单元
+  预算,也没有跨连接缓存;更大的不连通分量仍会回退 A*。自适应细网格重试只
+  针对自适应默认间距做一次半间距尝试,且只在布通数增加时替换粗网格结果;
+  物理上无法进入的焊盘仍需显式更细的 `--router.grid_pitch_um`、fanout 或
+  缩颈线宽支持(例如 SMD demo 仍为 4/6、CONGFLOCK 为 5/10,而 `Issue558`
+  在 25 um 下可布通 58/59,但代价高得多)。
 - GPU 加速是可选 `gpu` feature,不在默认构建或默认发布命令中,且需要支持
   `SHADER_INT64` 的 Vulkan/DX12 适配器;GPU 栅格化只覆盖障碍图。A*、拆线
   重布、优化器、DRC 与 SES 仍为 CPU 代码,平面在 GPU 栅格化之后由 CPU 应用;
@@ -312,8 +367,9 @@ JSON Schema 2020-12 工具契约、带文本回退的结构化结果、本地回
 
 `just check` 在默认 CPU 构建上运行严格 lint、文档对齐、依赖和测试门禁。仓库
 测试覆盖 S-expression 解析、几何、DSN 解析、网格、单层与双层布线、协商轮、
-优先网类与步数上限、DRC、SES 输出、CLI、MCP JSON-RPC 校验、工具 schema 与
-结构化结果、stdio 与 HTTP 行为、`KiCad` JSON 板、补充
+优先网类与步数上限、有界可达性剪枝、无拆线/循环 pass 提前结束、自适应细网格
+重试门控、DRC、SES 输出、CLI、MCP JSON-RPC 校验、工具 schema 与结构化结果、
+stdio 与 HTTP 行为、`KiCad` JSON 板、补充
 `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` 文件、fanout 与 teardrop。
 `cargo test --features gpu` 会在存在合适适配器时额外运行 GPU 与 CPU 障碍图
 等价测试,CLI 测试在两种 feature 配置下都接受 `--router.gpu.enabled`。参考夹具

@@ -39,6 +39,17 @@ something the next session needs to know.
   speculative multithreading with a reusable `rayon` worker pool and Searcher
   buffers (distinct-net batches, immutable map snapshots, ordered merge and
   conflict validation).
+- Algorithmic routing pass: every non-plane A* search first runs a bounded
+  reverse reachability BFS from its targets (2048-cell budget, mirroring
+  forward orthogonal/diagonal/via rules); negotiation rounds end on a pass with
+  pending connections that neither ripped copper nor deferred a parallel
+  conflict candidate, and deterministic route-state cycle detection ends a
+  round when the routed trace/via geometry plus sorted pending set repeats.
+  With adaptive default pitch, a cheap coarse failure (coarse A* nodes <= fine
+  layer-cells) retries once at half pitch up to the four-million-cell cap and
+  keeps the finer result only if it routes more connections; successful stats
+  sum coarse+fine nodes/passes/GPU maps and report `grid_refinements = 1`
+  (CLI `refinement:` line, MCP field).
 - Optional GPU rasterization: the `gpu` Cargo feature adds `wgpu` 31.0.1 +
   `pollster` 1.0.3 and `src/gpu.rs`/`src/gpu.wgsl`. With
   `--router.gpu.enabled=true` (MCP `gpu_enabled`), hardware Vulkan/DX12 adapters
@@ -73,15 +84,17 @@ something the next session needs to know.
   step limits, optimizer, fanout, teardrops, DRC, SES, MCP
   JSON-RPC/schema/HTTP/stdio handlers, `KiCad` files and rules; CLI tests cover
   routing, DRC, negotiated flags, GPU-option fallback, MCP stdio/HTTP and
-  combined supplemental inputs. `cargo test --features gpu` adds three GPU
-  tests: coordinate-range boundary, threshold calibration and a synthetic
-  multi-layer/multi-class CPU-vs-GPU map equivalence check (skipped cleanly
-  when no suitable adapter exists; passed on the RTX 2060 validation host).
-- Real-fixture validation: `Issue026-J2_reference.dsn` (2 layers, 24 nets,
-  65 pads, 33 connections) routes 33/33 with 0 DRC violations. In the release
-  build on this 20-logical-CPU container, optimized wall time is about 0.18 s
-  single-thread and 0.20 s with the default pool (baseline 0.29 s / 0.34 s);
-  dense benchmarks improve as follows: `DAC2020_bm09` 6.03 s -> 2.43 s
+  combined supplemental inputs. Default `cargo test` has 44 lib + 10 CLI tests
+  (including reverse reachability pruning, no-ripup early stop, state hash and
+  refinement gating). `cargo test --features gpu` adds three GPU tests:
+  coordinate-range boundary, threshold calibration and a synthetic
+  multi-layer/multi-class CPU-vs-GPU map equivalence check (47 lib + 10 CLI;
+  skipped cleanly when no suitable adapter exists; passed on the RTX 2060
+  validation host).
+- Real-fixture validation after the earlier performance pass:
+  `Issue026-J2_reference.dsn` (2 layers, 24 nets, 65 pads, 33 connections)
+  routes 33/33 with 0 DRC violations in about 0.18 s single-thread and 0.20 s
+  with the default pool (baseline 0.29 s / 0.34 s); dense benchmarks were: `DAC2020_bm09` 6.03 s -> 2.43 s
   single and 6.38 s -> 1.80 s default; `Issue027-zMRETestFixture` 9.00 s ->
   3.65 s single and 10.10 s -> 2.15 s default; `PCBench-SMDBreakouts` 9.85 s
   -> 7.08 s single and 7.46 s -> 5.13 s default. Repeated fixed-thread runs
@@ -109,6 +122,21 @@ something the next session needs to know.
   Linux-Vulkan-only validated. The container needed `libvulkan1`,
   `vulkan-tools`, `libegl1` and `libxext6` (disposable apt layer) for the
   NVIDIA Vulkan ICD to enumerate in `vulkaninfo`.
+- Algorithm validation (commit `8bcf306` baseline, single thread, 20 s timeout):
+  full local 233-fixture corpus had zero exit/routed/DRC differences on every
+  baseline-completed fixture; 33 baseline-timeout fixtures completed within
+  20 s (timeouts 57 -> 24) and total wall time on the 176 fixtures completed
+  by both fell about 21.5%. On the 100 fixtures still unrouted or timed out
+  after the pruning/cycle pass, the final refinement/conflict-guard build had
+  zero regressions, completed 28 baseline timeouts, and improved all four
+  `DAC2020_bm06` variants 52/57 -> 57/57. A 20-fixture default-20-thread
+  comparison also had zero regressions: `PCBench quad` 64/64 5.8 s -> 2.2 s,
+  `Issue035` 219/225 19.0 s -> 9.7 s, `Issue508 bm06` 52/57 6.7 s -> 57/57
+  0.9 s, `Issue558-dev-board` 53/59 6.9 s -> 59/59 6.9 s, `Issue027` 188/188
+  about 2.1 s -> 2.2 s. Single-thread spot improvements: `PCBench quad`
+  7.0 s -> 2.0 s, `Issue508 bm07` 1.4 s -> 0.6 s, `Issue508 bm06` 6.1 s ->
+  0.8 s (57/57), `Issue558` 6.4 s -> 2.0 s (53/59), `Issue035` 7.3 s -> 7.1 s,
+  `Issue034` 18.9 s -> 18.8 s (113/113, unchanged routed count).
 - `reference/freerouting/` is a local, git-ignored checkout used for
   validation. No Freerouting source code or fixtures are committed. A local
   `reference/` survey covered Freerouting upstream PRs (#1325, #1328, #1335,
@@ -245,6 +273,19 @@ something the next session needs to know.
   roughly 28-79% on the dense benchmark set; output differs from pre-optimization
   SES in some boards because equal-key pop ordering now uses insertion order
   instead of state index, but remains deterministic for a fixed thread count.
+- Algorithmic routing choices: reverse reachability mirrors the exact forward
+  rules with a deterministic 2048-cell budget and falls back to A* when the
+  budget is exceeded or plane targets exist. A count-only stagnation cutoff
+  was rejected after it lost one route on `Issue034-Green14SegLED.dsn`; exact
+  route-state hashing catches true oscillation instead. Early round stop is
+  allowed only when a pass has pending work, removed no copper by rip-up and
+  deferred no speculative batch conflict, because a conflict-deferred candidate
+  can find a different route against the updated map (parallel runs regressed
+  before this guard). Adaptive refinement is limited to default pitch, one
+  half-pitch step, coarse A* nodes <= fine grid total layer-cells, and accepts
+  only a result with more routed connections; explicit `--router.grid_pitch_um`
+  disables it. `grid_refinements` reports the accepted retry and summed
+  nodes/passes/GPU maps.
 - GPU acceleration is an optional `gpu` Cargo feature (not in default builds
   or the release command). `wgpu` + WGSL was chosen over CUDA-only `cudarc`
   and CubeCL for Windows/Linux portability without a CUDA toolkit; exact
@@ -282,9 +323,16 @@ something the next session needs to know.
   2026-07-28 server/discover era are not.
 - Further routing performance work could use a cell-major search array layout
   for many-layer boards, reduce Searcher parent storage to u32 (guarded for
-  state counts), avoid optimizer map rebuilds across passes, or parallelize
-  optimizer/soft-retry trials; the current bottlenecks are single-thread soft
-  retries on dense boards and serial optimizer passes.
+  state counts), bound/prioritize optimizer candidates or parallelize
+  optimizer trials; after this pass, large-board time is dominated by the
+  optimizer (Issue027/Issue035) and remaining dense failed searches.
+- Reverse reachability pruning has a 2048-cell budget and no cross-connection
+  cache; larger disconnected components fall back to A*. Negotiation is still
+  a grid-cell history heuristic rather than full PathFinder occupancy.
+  Adaptive refinement does one half-pitch retry and cannot enter pads that are
+  physically inaccessible at the current width/clearance (SMD demo 4/6,
+  CONGFLOCK 5/10; explicit 25 um on Issue558 routes 58/59 but is much slower).
+  Necked-width routing/fanout for fine-pitch pads remains open.
 - GPU work is limited to base obstacle-map rasterization. A*, soft/rip-up
   searches, optimizer and DRC remain CPU. Cold init hurts one-shot small
   boards and default high-core runs, so thresholds skip GPU there; the warm

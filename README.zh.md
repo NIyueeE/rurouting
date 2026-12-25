@@ -23,9 +23,10 @@
   包括网类、过孔、禁布区和已有铜。
 - 补充输入:Specctra `.rules`、`KiCad` `.kicad_dru`/`.kicad_pro`/
   `.kicad_pcb`,以及作为主输入的 `KiCad` JSON 板。
-- 确定性网格迷宫布线:按网类构建障碍图,单调 radix-heap A* 搜索、走廊式障碍
-  栅格化、障碍图复用与 rayon 并行工作线程,通过过孔换层,`fromto`
-  与 MST 连接规划,拆线重布,以及路径拉直。
+- 确定性网格迷宫布线:按网类构建障碍图,带有限反向可达性剪枝的单调
+  radix-heap A* 搜索、走廊式障碍栅格化、障碍图复用与 rayon 并行工作线程,
+  通过过孔换层,`fromto` 与 MST 连接规划,拆线重布,状态循环/轮内停滞提前
+  结束,自适应细网格重试,以及路径拉直。
 - 设计规则检查(JSON 报告)与 Specctra SES 写出。
 - 可选的 GPU 障碍图栅格化:启用 `gpu` Cargo feature
   (`cargo build --release --features gpu`) 后,通过 `wgpu` 31 与精确 64 位
@@ -97,7 +98,7 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `--router.max_threads <n>`:推测式并行布线线程数;0 使用全部可用核心
   (默认)。
 - `--router.autorouter.ignore_net_classes <a,b>`:跳过这些网类的网络。
-- `--router.grid_pitch_um <um>`:覆盖自适应网格间距。
+- `--router.grid_pitch_um <um>`:覆盖自适应网格间距(同时禁用自动细网格重试)。
 - `--router.copper_to_edge_clearance_um <um>`:板边间距(默认 250 um)。
 - `--router.plane_as_obstacle <true|false>`:把平面作为其他网络的障碍
   (默认 false)。
@@ -123,9 +124,10 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 
 已实现:DSN structure/placement/library/network/wiring 解析、网类与间距矩阵
 (按项类型与类对)、焊盘与过孔几何、已有走线与平面连通、带单调 radix-heap、
-走廊式障碍栅格化、障碍图复用和 rayon 并行建图/搜索工作线程的网格 A* 布线、
-过孔换层、`fromto` 与 MST 连接规划、拆线重布、协商拥塞历史轮、优先网类、
-确定性搜索步数上限、布线后优化器、确定性推测式多线程、DRC 与 SES 输出、
+有限反向可达性剪枝、走廊式障碍栅格化、障碍图复用和 rayon 并行建图/搜索
+工作线程的网格 A* 布线、过孔换层、`fromto` 与 MST 连接规划、拆线重布、
+协商拥塞历史轮、优先网类、确定性搜索步数上限、状态循环/轮内停滞提前结束、
+自适应细网格重试、布线后优化器、确定性推测式多线程、DRC 与 SES 输出、
 Specctra `.rules` 与 `KiCad` `.kicad_dru`/`.kicad_pro`/`.kicad_pcb`/JSON
 输入、可选的 fanout 与 teardrop 阶段。
 

@@ -91,6 +91,15 @@ order. Each search counts popped states and stops at
 The router is deterministic: nets and pins are sorted and parallel batches
 merge in connection-index order.
 
+Before a search (except plane-target searches), a bounded reverse reachability
+BFS starts from the target states and mirrors the forward orthogonal,
+diagonal-side and via passability rules. If it exhausts the target component
+without reaching a source, the search returns `None` without popping an A*
+state; if it reaches its 2048-cell budget, it assumes the target may be
+reachable and falls back to A*. It therefore never prunes a budget-exceeded or
+plane-target search, while trapped pads and keepout pockets fail in a few
+hundred cell visits instead of millions of A* expansions.
+
 A failed connection falls back to a soft search that may cross foreign nets at
 a high cost. The crossed nets are ripped up, the maps are rebuilt, and the
 pass loop retries them. `--router.autorouter.max_passes` bounds the passes in
@@ -109,6 +118,17 @@ improvement stop the loop early. `--router.autorouter.negotiation_rounds` sets
 the round cap (default 2; `1` disables negotiation).
 `--router.autorouter.priority_net_classes` lists net class names, matched
 case-insensitively, that are routed before other classes in every round.
+
+Within a negotiation round, a pass that leaves pending connections ends the
+round when it removed no copper through rip-up and deferred no speculative
+candidate because of a conflict with copper accepted earlier in its parallel
+batch; with no removed copper, further passes can only add obstacles, while a
+conflict-deferred candidate must re-search against the updated batch map. The
+pass loop also hashes the deterministic routed trace/via geometry plus the
+sorted pending set after each pass and ends the round when a hash repeats,
+preventing rip-up/reroute oscillation from consuming every pass attempt. The
+next negotiation round still starts from a fresh map with corridor history and
+failed-first order.
 
 The post-route optimizer runs after the routing passes. A connection with vias
 or a route more than 50% longer than its pin-to-pin Manhattan distance is
@@ -141,6 +161,15 @@ The grid pitch is adaptive: by default it is one quarter of the smallest
 clearance, clamped to 25-100 um. A grid with more than four million cells per
 layer is coarsened automatically.
 
+When no explicit `--router.grid_pitch_um` is given and all negotiation rounds
+leave connections unrouted, `route_board` makes one finer-grid retry at half
+the adaptive pitch (still auto-coarsened to at most four million cells per
+layer) provided the coarse attempt's A* node count is no larger than the fine
+grid's total layer-cells. The fine result replaces the coarse one only when it
+routes more connections. A successful retry sums coarse and fine A* nodes,
+passes and GPU map counts, reports the finer grid geometry and sets
+`grid_refinements = 1`. Explicit grid pitch disables this retry.
+
 ## GPU obstacle rasterization
 
 The `gpu` Cargo feature (off by default) adds an optional `wgpu` 31 + WGSL
@@ -153,8 +182,8 @@ The GPU path enumerates Vulkan and DX12 adapters, ignores CPU/software
 adapters, requires `SHADER_INT64` and enough storage-buffer capacity, prefers
 discrete GPUs and prefers Vulkan among equally ranked devices. Linux therefore
 needs the NVIDIA driver and Vulkan ICD plus the Vulkan loader (`libvulkan1`);
-slim containers also need
-the GLVND runtime (`libegl1`) for the NVIDIA ICD to load. Windows uses the
+slim containers also need the GLVND runtime (`libegl1`) for the NVIDIA ICD to
+load. Windows uses the
 NVIDIA Vulkan driver; the DX12 backend is selected only when that adapter
 exposes `SHADER_INT64` (otherwise execution falls back to CPU).
 
@@ -215,8 +244,11 @@ rurouting -de design.dsn+board.kicad_pro -do design.ses [-drc report.json] [opti
 
 The full option list is in the [README](../README.md#cli).
 `--router.gpu.enabled <true|false>` enables the optional GPU rasterizer when
-the binary was built with the `gpu` feature (default false). The GUI and REST
-API switches are accepted only with `false`; enabling them is an error.
+the binary was built with the `gpu` feature (default false). With adaptation
+enabled, a successful finer-grid retry prints
+`refinement: N finer-grid retry(s) improved the route`; an explicit
+`--router.grid_pitch_um` disables the automatic retry. The GUI and REST API
+switches are accepted only with `false`; enabling them is an error.
 
 ## MCP server
 
@@ -262,8 +294,8 @@ results.
 
 - `route`: load a DSN/KiCad file or inline `design_text`, route with optional
   overrides, write `output`/`drc_output` if given, and return board/routing
-  statistics, unrouted connections, the DRC report, written paths and
-  optionally the SES text.
+  statistics (including `gpu_maps` and `grid_refinements`), unrouted
+  connections, the DRC report, written paths and optionally the SES text.
 - `drc`: run clearance checking on an existing design, optionally write the
   report to `output`, and return the JSON report.
 - `inspect`: parse a design and return layers, nets, classes, planes and
@@ -331,18 +363,50 @@ build was rechecked against those 55 and 18 fixtures with identical exit
 status, routed count and DRC count; repeated runs with fixed thread count
 produce identical SES output.
 
+A follow-up algorithm pass measured against commit `8bcf306` on the same
+container (one representative run; default is the 20-thread pool):
+
+| Fixture | Baseline 1T | New 1T | Baseline default | New default | Routed baseline -> new |
+|---------|-------------|--------|------------------|-------------|------------------------|
+| `Issue027-zMRETestFixture.dsn` | 3.6 s | 3.6 s | 2.1 s | 2.2 s | 188/188 -> 188/188 |
+| `PCBench-SMDBreakouts-smd-breakout-quad.dsn` | 7.0 s | 2.0 s | 5.8 s | 2.2 s | 64/64 -> 64/64 |
+| `Issue508-DAC2020_bm07.dsn` | 1.4 s | 0.6 s | 0.3 s | 0.3 s | 30/30 -> 30/30 |
+| `Issue508-DAC2020_bm06.dsn` | 6.1 s | 0.8 s | 6.7 s | 0.9 s | 52/57 -> 57/57 |
+| `Issue558-dev-board.dsn` | 6.4 s | 2.0 s | 6.9 s | 6.9 s | 53/59 (1T), 53/59 -> 59/59 (default) |
+| `Issue035-ReadPlaceScope.dsn` | 7.3 s | 7.1 s | 19.0 s | 9.7 s | 225/225 (1T), 219/225 (default) |
+| `Issue034-Green14SegLED.dsn` | 18.9 s | 18.8 s | 9.2 s | 9.1 s | 113/113 -> 113/113 |
+
+The single-thread `Issue027` and `Issue034` runs, and the optimizer-heavy
+`Issue035`, are dominated by exact optimizer/A* work that the reachability and
+negotiation changes do not remove. In a local 233-fixture corpus run of the
+pruning/cycle build (single-thread, 20 s timeout), no fixture that completed in the baseline
+changed exit code, routed count or DRC count; 33 baseline-timeout fixtures
+completed within 20 s (baseline timeouts 57 -> 24 over the same run) and total
+wall time on the 176 fixtures completed by both fell about 21.5%. On the 100
+fixtures still unrouted or timed out after that pruning/cycle pass, the final
+refinement/conflict-guard build had zero regressions, completed 28 baseline
+timeouts, and improved all four `DAC2020_bm06` variants from 52/57 to 57/57. A
+20-fixture default-thread comparison also had zero regressions, including the
+`bm06` and `Issue558` completion gains above.
+
 ## Prior art
 
 The batch pipeline follows Freerouting. The negotiated-congestion loop with
 per-cell history cost and failed-first ordering adapts the PathFinder-style
-loop from [ecto/vcad#357](https://github.com/ecto/vcad/pull/357);
-deterministic search step caps and stagnation guards follow Freerouting's
-upstream work
+loop from [ecto/vcad#357](https://github.com/ecto/vcad/pull/357) and
+McMurchie/Ebeling's PathFinder formulation (FPGA 1995); deterministic search
+step caps and stagnation guards follow Freerouting's upstream work
 ([#1340](https://github.com/freerouting/freerouting/pull/1340),
 [#1352](https://github.com/freerouting/freerouting/pull/1352),
-[#1335](https://github.com/freerouting/freerouting/pull/1335)). Gridless
-topological routers such as Topor and pcb-rnd use different search structures
-and were reviewed but not ported.
+[#1335](https://github.com/freerouting/freerouting/pull/1335)). The follow-up
+algorithm pass adopts bounded reverse reachability pruning (classic
+bidirectional maze-search pruning), deterministic route-state cycle detection
+and no-ripup early termination (informed by Freerouting's rip-up costs,
+rip-up memory and board-history stagnation logic in the local reference
+checkout), and a single adaptive half-pitch retry (multi-resolution grid
+routing) but implements them directly in this integer grid model rather than
+porting code. Gridless topological routers such as Topor and pcb-rnd use
+different search structures and were reviewed but not ported.
 
 The MCP layer follows the MCP 2025-06-18
 [lifecycle](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle),
@@ -371,7 +435,14 @@ optional bearer authentication.
 - Negotiated congestion is a coarse grid-cell history heuristic, not a full
   PathFinder per-resource occupancy negotiation, so dense boards can still
   leave connections unrouted. A per-search `max_steps` limit can also make a
-  large search give up early.
+  large search give up early. Reverse reachability pruning has a 2048-cell
+  budget and no cross-connection cache; larger disconnected components still
+  fall back to A*. Adaptive grid refinement is a single half-pitch retry only
+  for the adaptive default pitch and only replaces the coarse result when it
+  routes more connections; physically inaccessible pads still need an explicit
+  finer `--router.grid_pitch_um`, fanout or necked-width support (for example
+  the SMD demo stays at 4/6 and CONGFLOCK at 5/10, while `Issue558` routes
+  58/59 at 25 um at much higher cost).
 - GPU acceleration is an opt-in `gpu` feature, not part of the default build
   or default-release command, and requires a Vulkan/DX12 adapter with
   `SHADER_INT64`; GPU rasterization covers obstacle maps only. A*, rip-up,
@@ -389,9 +460,10 @@ optional bearer authentication.
 `just check` runs the strict lint, docs-alignment, dependency and test gates
 on the default CPU build. The repository tests cover S-expression parsing,
 geometry, DSN parsing, the grid, routing on one and two layers, negotiated
-rounds, priority classes and step limits, DRC, SES output, the CLI, MCP
-JSON-RPC validation, tool schemas and structured results, stdio and HTTP
-behavior, `KiCad` JSON boards, supplemental
+rounds, priority classes and step limits, bounded reachability pruning,
+no-ripup/cycle pass termination, adaptive refinement gating, DRC, SES output,
+the CLI, MCP JSON-RPC validation, tool schemas and structured results, stdio
+and HTTP behavior, `KiCad` JSON boards, supplemental
 `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` files, fanout and teardrops.
 `cargo test --features gpu` additionally runs the GPU-vs-CPU map equivalence
 test when a suitable adapter exists, and the CLI test accepts

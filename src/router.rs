@@ -27,6 +27,7 @@ const FOREIGN_PENALTY: u32 = 200;
 const MAX_RIPUPS: u32 = 200;
 const HISTORY_STEP: u32 = 10;
 const HISTORY_BAND_PITCHES: i64 = 8;
+const REACHABILITY_BUDGET: usize = 2048;
 
 type SearchKey = Reverse<u64>;
 type SearchHeap = RadixHeapMap<SearchKey, usize>;
@@ -136,6 +137,8 @@ pub struct RouteStats {
     pub grid_height: usize,
     /// Net-class obstacle maps rasterized on the GPU.
     pub gpu_maps: usize,
+    /// Number of finer-grid retries that improved the routing result.
+    pub grid_refinements: u32,
 }
 
 /// A connection that could not be routed.
@@ -212,13 +215,67 @@ pub struct RoutingResult {
     pub unrouted: Vec<Unrouted>,
 }
 
+/// Routes a board with the grid maze router, retrying on a finer grid once when
+/// the adaptive default grid leaves connections unrouted and the coarse search
+/// was cheap enough that the finer attempt is expected to be affordable.
+#[must_use]
+pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
+    let coarse = route_board_once(board, options);
+    if coarse.stats.unrouted == 0 || options.map.pitch.is_some() {
+        return coarse;
+    }
+    let Some(fine_options) = refined_options(board, options, &coarse) else {
+        return coarse;
+    };
+    let mut fine = route_board_once(board, &fine_options);
+    if fine.stats.routed <= coarse.stats.routed {
+        return coarse;
+    }
+    fine.stats.nodes = fine.stats.nodes.saturating_add(coarse.stats.nodes);
+    fine.stats.passes = fine.stats.passes.saturating_add(coarse.stats.passes);
+    fine.stats.gpu_maps = fine.stats.gpu_maps.saturating_add(coarse.stats.gpu_maps);
+    fine.stats.negotiation_rounds = fine
+        .stats
+        .negotiation_rounds
+        .max(coarse.stats.negotiation_rounds);
+    fine.stats.grid_refinements = coarse.stats.grid_refinements.saturating_add(1);
+    fine
+}
+
+fn refined_options(
+    board: &Board,
+    options: &RouterOptions,
+    coarse: &RoutingResult,
+) -> Option<RouterOptions> {
+    if options.map.pitch.is_some() {
+        return None;
+    }
+    let coarse_grid = build_grid(board, &options.map);
+    let fine_pitch = (coarse_grid.pitch / 2).max(1);
+    if fine_pitch >= coarse_grid.pitch {
+        return None;
+    }
+    let mut fine_options = options.clone();
+    fine_options.map.pitch = Some(fine_pitch);
+    let fine_grid = build_grid(board, &fine_options.map);
+    if fine_grid.pitch >= coarse_grid.pitch {
+        return None;
+    }
+    let layers = board.layers.len().max(1);
+    let fine_elements = u64::try_from(fine_grid.cells().saturating_mul(layers)).ok()?;
+    if coarse.stats.nodes > fine_elements {
+        return None;
+    }
+    Some(fine_options)
+}
+
 /// Routes a board with the grid maze router.
 #[must_use]
 #[expect(
     clippy::too_many_lines,
     reason = "the negotiation loop keeps the state machine in one place"
 )]
-pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
+fn route_board_once(board: &Board, options: &RouterOptions) -> RoutingResult {
     let pin_pads = board.pin_pads();
     let connections = build_connections(board, &pin_pads, &options.ignore_net_classes);
     let direct_lengths = direct_lengths(board, &pin_pads, &connections);
@@ -405,6 +462,7 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
         grid_width: grid.width,
         grid_height: grid.height,
         gpu_maps,
+        grid_refinements: 0,
     };
     RoutingResult {
         traces,
@@ -474,10 +532,13 @@ impl RoundContext<'_> {
             history,
             workers: self.workers,
         };
+        let mut seen_states: Vec<u64> = Vec::new();
         while !pending.is_empty() && passes < options.max_passes.max(1) {
             passes += 1;
+            let ripups_before = ripups;
             let mut next_pending = Vec::new();
             let mut progress = false;
+            let mut conflict_deferred = false;
             if let Some(workers) = self.workers
                 && threads > 1
                 && pending.len() > 1
@@ -503,17 +564,20 @@ impl RoundContext<'_> {
                             &connections[connection_index],
                             options.optimizer,
                         );
-                        if let Some(copper) = candidate
-                            && !route_conflicts(
+                        if let Some(copper) = candidate {
+                            if route_conflicts(
                                 board,
                                 &maps,
                                 connections[connection_index].net,
                                 &copper,
-                            )
-                        {
-                            maps.add_copper(board, &copper.traces, &copper.vias);
-                            routes[connection_index] = Some(copper);
-                            progress = true;
+                            ) {
+                                conflict_deferred = true;
+                                retry.push(connection_index);
+                            } else {
+                                maps.add_copper(board, &copper.traces, &copper.vias);
+                                routes[connection_index] = Some(copper);
+                                progress = true;
+                            }
                         } else {
                             retry.push(connection_index);
                         }
@@ -537,17 +601,20 @@ impl RoundContext<'_> {
                     } in results
                     {
                         searcher.nodes = searcher.nodes.saturating_add(nodes);
-                        if let Some(copper) = candidate
-                            && !route_conflicts(
+                        if let Some(copper) = candidate {
+                            if route_conflicts(
                                 board,
                                 &maps,
                                 connections[connection_index].net,
                                 &copper,
-                            )
-                        {
-                            maps.add_copper(board, &copper.traces, &copper.vias);
-                            routes[connection_index] = Some(copper);
-                            progress = true;
+                            ) {
+                                conflict_deferred = true;
+                                retry.push(connection_index);
+                            } else {
+                                maps.add_copper(board, &copper.traces, &copper.vias);
+                                routes[connection_index] = Some(copper);
+                                progress = true;
+                            }
                         } else {
                             retry.push(connection_index);
                         }
@@ -610,9 +677,14 @@ impl RoundContext<'_> {
             if next_pending.is_empty() {
                 break;
             }
-            if !progress {
+            if !progress || (ripups == ripups_before && !conflict_deferred) {
                 break;
             }
+            let state = route_state_hash(&routes, &next_pending);
+            if seen_states.contains(&state) {
+                break;
+            }
+            seen_states.push(state);
             pending = next_pending;
         }
         RoundOutcome {
@@ -1072,6 +1144,58 @@ fn total_route_cost(routes: &[Option<RouteCopper>], via_penalty: i64) -> i64 {
         .flatten()
         .map(|route| route_cost(route, via_penalty))
         .fold(0_i64, i64::saturating_add)
+}
+
+fn route_state_hash(routes: &[Option<RouteCopper>], pending: &[usize]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mix = |state: &mut u64, value: u64| {
+        *state ^= value;
+        *state = state.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let mix_i64 = |state: &mut u64, value: i64| {
+        mix(state, u64::from_ne_bytes(value.to_ne_bytes()));
+    };
+    for (index, route) in routes.iter().enumerate() {
+        mix(&mut hash, u64::try_from(index).unwrap_or(u64::MAX));
+        let Some(route) = route else {
+            mix(&mut hash, 0);
+            continue;
+        };
+        mix(&mut hash, 1);
+        mix(
+            &mut hash,
+            u64::try_from(route.traces.len()).unwrap_or(u64::MAX),
+        );
+        for trace in &route.traces {
+            mix(&mut hash, u64::try_from(trace.net).unwrap_or(u64::MAX));
+            mix(&mut hash, u64::try_from(trace.layer).unwrap_or(u64::MAX));
+            mix_i64(&mut hash, trace.width);
+            mix(
+                &mut hash,
+                u64::try_from(trace.points.len()).unwrap_or(u64::MAX),
+            );
+            for point in &trace.points {
+                mix_i64(&mut hash, point.x);
+                mix_i64(&mut hash, point.y);
+            }
+        }
+        mix(
+            &mut hash,
+            u64::try_from(route.vias.len()).unwrap_or(u64::MAX),
+        );
+        for via in &route.vias {
+            mix(&mut hash, u64::try_from(via.net).unwrap_or(u64::MAX));
+            mix(&mut hash, u64::try_from(via.def).unwrap_or(u64::MAX));
+            mix_i64(&mut hash, via.center.x);
+            mix_i64(&mut hash, via.center.y);
+        }
+    }
+    mix(&mut hash, u64::MAX);
+    mix(&mut hash, u64::try_from(pending.len()).unwrap_or(u64::MAX));
+    for &index in pending {
+        mix(&mut hash, u64::try_from(index).unwrap_or(u64::MAX));
+    }
+    hash
 }
 
 #[derive(Clone)]
@@ -1843,6 +1967,7 @@ struct Searcher {
     data: Vec<u64>,
     parent: Vec<usize>,
     heap: SearchHeap,
+    reach_queue: Vec<usize>,
     generation: u32,
     nodes: u64,
     max_steps: u64,
@@ -1858,6 +1983,7 @@ impl Searcher {
             data: vec![0; size],
             parent: vec![0; size],
             heap: RadixHeapMap::new(),
+            reach_queue: Vec::new(),
             generation: 0,
             nodes: 0,
             max_steps: 0,
@@ -1928,6 +2054,11 @@ impl Searcher {
         via_links: &[Vec<ViaLink>],
         heap: &mut SearchHeap,
     ) -> Option<Vec<usize>> {
+        if target_planes.is_empty()
+            && !self.target_reachable(map, board, net, sources, targets, soft, via_links)
+        {
+            return None;
+        }
         let plane_targets: Vec<(usize, &Shape)> = target_planes
             .iter()
             .filter_map(|index| {
@@ -2064,6 +2195,118 @@ impl Searcher {
             }
         }
         None
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reverse reachability mirrors the forward neighbor rules"
+    )]
+    fn target_reachable(
+        &mut self,
+        map: &ObstacleMap,
+        board: &Board,
+        net: usize,
+        sources: &[usize],
+        targets: &[usize],
+        soft: bool,
+        via_links: &[Vec<ViaLink>],
+    ) -> bool {
+        if targets.is_empty() || sources.is_empty() {
+            return true;
+        }
+        if targets.len() > REACHABILITY_BUDGET {
+            return true;
+        }
+        let own = net_value(net);
+        let cells = self.cells;
+        let width = self.grid.width;
+        let height = self.grid.height;
+        self.begin();
+        let generation = self.generation;
+        let mut queue = std::mem::take(&mut self.reach_queue);
+        queue.clear();
+        for &target in targets {
+            if self.data[target] >> 32 != u64::from(generation) {
+                self.data[target] = u64::from(generation) << 32;
+                queue.push(target);
+            }
+        }
+        let mut head = 0_usize;
+        let mut expanded = 0_usize;
+        let mut reachable = false;
+        while head < queue.len() {
+            let state = queue[head];
+            head += 1;
+            if sources.contains(&state) {
+                reachable = true;
+                break;
+            }
+            if expanded >= REACHABILITY_BUDGET {
+                reachable = true;
+                break;
+            }
+            expanded += 1;
+            let layer = state / cells;
+            let cell = state % cells;
+            let layer_base = layer * cells;
+            let (x, y) = self.grid.cell_xy(cell);
+            if passable(map.blocked[layer_base + cell], own, soft) {
+                for &(dx, dy, _) in &DIRECTIONS {
+                    let prev_x = match dx {
+                        -1 => x.checked_add(1),
+                        1 => x.checked_sub(1),
+                        _ => Some(x),
+                    };
+                    let prev_y = match dy {
+                        -1 => y.checked_add(1),
+                        1 => y.checked_sub(1),
+                        _ => Some(y),
+                    };
+                    let (Some(prev_x), Some(prev_y)) = (prev_x, prev_y) else {
+                        continue;
+                    };
+                    if prev_x >= width || prev_y >= height {
+                        continue;
+                    }
+                    if dx != 0 && dy != 0 {
+                        let side_x = y * width + prev_x;
+                        let side_y = prev_y * width + x;
+                        if !passable(map.blocked[layer_base + side_x], own, soft)
+                            || !passable(map.blocked[layer_base + side_y], own, soft)
+                        {
+                            continue;
+                        }
+                    }
+                    let prev_cell = prev_y * width + prev_x;
+                    let prev_state = layer_base + prev_cell;
+                    if self.data[prev_state] >> 32 != u64::from(generation) {
+                        self.data[prev_state] = u64::from(generation) << 32;
+                        queue.push(prev_state);
+                    }
+                }
+            }
+            for link in via_links.get(layer).map_or(&[][..], Vec::as_slice) {
+                let Some(definition) = board.vias.get(link.definition) else {
+                    continue;
+                };
+                if !definition
+                    .shapes
+                    .iter()
+                    .all(|(via_layer, _)| via_passable_at(map, cells, *via_layer, cell, own))
+                {
+                    continue;
+                }
+                for &other_layer in &link.other_layers {
+                    let prev_state = other_layer * cells + cell;
+                    if self.data[prev_state] >> 32 != u64::from(generation) {
+                        self.data[prev_state] = u64::from(generation) << 32;
+                        queue.push(prev_state);
+                    }
+                }
+            }
+        }
+        self.reach_queue = queue;
+        reachable
     }
 
     fn relax(
@@ -2212,10 +2455,13 @@ fn f64_from_i64(value: i64) -> f64 {
 mod tests {
     use crate::geom::{Point, Shape};
     use crate::model::{
-        Board, Layer, Net, NetClass, Pad, PinKey, Plane, Resolution, Trace, Unit, ViaDef,
+        Board, Keepout, Layer, Net, NetClass, Pad, PinKey, Plane, Resolution, Trace, Unit, ViaDef,
     };
 
-    use super::{Connection, ConnectionTarget, RouterOptions, connection_priority, route_board};
+    use super::{
+        Connection, ConnectionTarget, RouteCopper, RouterOptions, connection_priority, route_board,
+        route_state_hash,
+    };
 
     fn two_pin_board() -> Board {
         let first = PinKey {
@@ -2563,6 +2809,182 @@ mod tests {
         );
         assert_eq!(result.stats.routed, 0);
         assert_eq!(result.stats.unrouted, 1);
+    }
+
+    #[test]
+    fn unreachable_target_is_pruned_quickly() {
+        let mut board = two_pin_board();
+        board.keepouts.push(Keepout {
+            layers: vec![0],
+            shape: Shape::Polygon {
+                points: vec![
+                    Point::new(14_000, 2_000),
+                    Point::new(20_000, 2_000),
+                    Point::new(20_000, 8_000),
+                    Point::new(14_000, 8_000),
+                ],
+            },
+        });
+        let result = route_board(
+            &board,
+            &RouterOptions {
+                map: crate::grid::MapOptions {
+                    gpu: false,
+                    pitch: Some(100),
+                    copper_to_edge: 0,
+                    plane_as_obstacle: false,
+                },
+                max_threads: 1,
+                negotiation_rounds: 1,
+                ..RouterOptions::default()
+            },
+        );
+        assert_eq!(result.stats.routed, 0);
+        assert_eq!(result.stats.unrouted, 1);
+        assert!(
+            result.stats.nodes < 100,
+            "reachability precheck should avoid exploring the open source component: {} nodes",
+            result.stats.nodes
+        );
+    }
+
+    #[test]
+    fn round_stops_after_no_ripup_pass() {
+        let mut board = two_pin_board();
+        let from = PinKey {
+            component: "U3".to_string(),
+            pin: "1".to_string(),
+        };
+        let to = PinKey {
+            component: "U4".to_string(),
+            pin: "1".to_string(),
+        };
+        board.pads.push(Pad {
+            net: Some(1),
+            pin: from.clone(),
+            layer: 0,
+            is_smd: true,
+            shape: Shape::Circle {
+                center: Point::new(3_000, 15_000),
+                radius: 500,
+            },
+        });
+        board.pads.push(Pad {
+            net: Some(1),
+            pin: to.clone(),
+            layer: 0,
+            is_smd: true,
+            shape: Shape::Circle {
+                center: Point::new(17_000, 15_000),
+                radius: 500,
+            },
+        });
+        board.nets.push(Net {
+            name: "BLOCKED".to_string(),
+            class: 0,
+            pins: vec![from, to],
+            fromto: Vec::new(),
+        });
+        board.classes[0].nets = vec![0, 1];
+        board.keepouts.push(Keepout {
+            layers: vec![0],
+            shape: Shape::Polygon {
+                points: vec![
+                    Point::new(14_000, 12_000),
+                    Point::new(20_000, 12_000),
+                    Point::new(20_000, 18_000),
+                    Point::new(14_000, 18_000),
+                ],
+            },
+        });
+        let result = route_board(
+            &board,
+            &RouterOptions {
+                map: crate::grid::MapOptions {
+                    gpu: false,
+                    pitch: Some(100),
+                    copper_to_edge: 0,
+                    plane_as_obstacle: false,
+                },
+                optimizer: false,
+                max_threads: 1,
+                negotiation_rounds: 2,
+                max_passes: 10,
+                ..RouterOptions::default()
+            },
+        );
+        assert_eq!(result.stats.routed, 1);
+        assert_eq!(result.stats.unrouted, 1);
+        assert_eq!(result.stats.passes, 2);
+    }
+
+    #[test]
+    fn route_state_hash_tracks_routes_and_pending() {
+        let empty = vec![None, None];
+        assert_eq!(
+            route_state_hash(&empty, &[0]),
+            route_state_hash(&empty, &[0])
+        );
+        assert_ne!(
+            route_state_hash(&empty, &[0]),
+            route_state_hash(&empty, &[1])
+        );
+        let route = RouteCopper {
+            traces: vec![Trace {
+                net: 0,
+                layer: 0,
+                width: 250,
+                points: vec![Point::new(0, 0), Point::new(100, 0)],
+            }],
+            vias: Vec::new(),
+        };
+        let routed = vec![Some(route.clone()), None];
+        assert_eq!(
+            route_state_hash(&routed, &[1]),
+            route_state_hash(&routed, &[1])
+        );
+        let mut other = routed.clone();
+        other[0] = Some(RouteCopper {
+            traces: vec![Trace {
+                net: 0,
+                layer: 0,
+                width: 250,
+                points: vec![Point::new(0, 0), Point::new(200, 0)],
+            }],
+            vias: Vec::new(),
+        });
+        assert_ne!(
+            route_state_hash(&routed, &[1]),
+            route_state_hash(&other, &[1])
+        );
+    }
+
+    #[test]
+    fn refined_options_halves_only_adaptively_sized_and_cheap_runs() {
+        let board = two_pin_board();
+        let options = RouterOptions::default();
+        let coarse = super::route_board_once(&board, &options);
+        let fine = super::refined_options(&board, &options, &coarse);
+        assert!(
+            fine.is_some(),
+            "two-pin board should allow one refinement step"
+        );
+        if let Some(fine) = fine {
+            assert!(fine.map.pitch.is_some());
+        }
+        let explicit = RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: false,
+                pitch: Some(100),
+                copper_to_edge: 0,
+                plane_as_obstacle: false,
+            },
+            ..options.clone()
+        };
+        assert!(super::refined_options(&board, &explicit, &coarse).is_none());
+        let mut expensive = coarse.clone();
+        expensive.stats.nodes = u64::MAX;
+        assert!(super::refined_options(&board, &options, &expensive).is_none());
     }
 
     #[test]
