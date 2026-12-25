@@ -24,6 +24,7 @@ struct Cli {
     ignore_classes: Vec<String>,
     grid_pitch_um: Option<f64>,
     copper_to_edge_um: Option<f64>,
+    plane_as_obstacle: Option<bool>,
     help: bool,
     version: bool,
 }
@@ -102,6 +103,7 @@ pub fn run(args: &[String]) -> ExitCode {
         map: MapOptions {
             pitch,
             copper_to_edge,
+            plane_as_obstacle: cli.plane_as_obstacle.unwrap_or(false),
         },
         optimizer: cli.optimizer.unwrap_or(true),
         ignore_net_classes: cli.ignore_classes.clone(),
@@ -139,12 +141,8 @@ pub fn run(args: &[String]) -> ExitCode {
         );
         for unrouted in result.unrouted.iter().take(20) {
             eprintln!(
-                "unrouted: net {} {}-{} -> {}-{}",
-                unrouted.net,
-                unrouted.from.component,
-                unrouted.from.pin,
-                unrouted.to.component,
-                unrouted.to.pin
+                "unrouted: net {} {}-{} -> {}",
+                unrouted.net, unrouted.from.component, unrouted.from.pin, unrouted.to
             );
         }
         if stats.unrouted > 0 {
@@ -249,6 +247,10 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 "router.copper_to_edge_clearance_um" => {
                     cli.copper_to_edge_um =
                         Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.plane_as_obstacle" => {
+                    cli.plane_as_obstacle =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
                 }
                 "gui.enabled" => {
                     if parse_bool(&take_value(args, &mut index, inline, name)?)? {
@@ -416,6 +418,7 @@ OPTIONS:
   --router.optimizer.enabled <true|false>   straighten routed paths (default true)
   --router.grid_pitch_um <um>               grid pitch (default 100 um)
   --router.copper_to_edge_clearance_um <um> board-edge clearance (default 250 um)
+  --router.plane_as_obstacle <true|false>   treat planes as obstacles (default false)
   --gui.enabled=false         accepted; the GUI is not supported
   --api_server.enabled=false  accepted; the API server is not supported
   --mcp_server.enabled=false  accepted; the MCP server is not implemented

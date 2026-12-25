@@ -6,6 +6,7 @@
 //! result. The command-line entry point is [`run`].
 
 mod cli;
+mod connectivity;
 mod drc;
 mod dsn;
 mod geom;

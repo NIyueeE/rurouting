@@ -23,6 +23,8 @@ pub struct MapOptions {
     pub pitch: Option<i64>,
     /// Copper-to-board-edge clearance in board units.
     pub copper_to_edge: i64,
+    /// Treat planes as obstacles for foreign nets.
+    pub plane_as_obstacle: bool,
 }
 
 /// A regular grid covering the board.
@@ -276,6 +278,22 @@ impl ObstacleMap {
             force,
         );
     }
+
+    fn mark_trace_preserve(&mut self, layer: usize, shape: &Shape, inflate: i64, value: u32) {
+        let inflate = inflate.saturating_add(self.grid.pitch);
+        mark_buffer_preserve(&mut self.blocked, &self.grid, layer, shape, inflate, value);
+    }
+
+    fn mark_via_preserve(&mut self, layer: usize, shape: &Shape, inflate: i64, value: u32) {
+        mark_buffer_preserve(
+            &mut self.via_blocked,
+            &self.grid,
+            layer,
+            shape,
+            inflate,
+            value,
+        );
+    }
 }
 
 /// The obstacle maps for every net class.
@@ -394,6 +412,9 @@ pub fn build_mapset(board: &Board, options: &MapOptions) -> MapSet {
         add_keepouts(&mut map, board, class, via_radius);
         add_pads(&mut map, board, class, via_radius);
         add_existing_copper(&mut map, board, class, via_radius);
+        if options.plane_as_obstacle {
+            add_planes(&mut map, board, class, via_radius);
+        }
         maps.push(map);
     }
     MapSet {
@@ -598,6 +619,28 @@ fn add_existing_copper(map: &mut ObstacleMap, board: &Board, class: usize, via_r
     }
 }
 
+fn add_planes(map: &mut ObstacleMap, board: &Board, class: usize, via_radius: i64) {
+    let width = board.class_width(class);
+    for plane in &board.planes {
+        let plane_item = board.plane_clearance_item(plane);
+        let trace_clearance = board.clearance_to_item(class, plane_item);
+        let via_clearance =
+            board.clearance_between(board.via_clearance_for_class(class), plane_item);
+        map.mark_trace_preserve(
+            plane.layer,
+            &plane.shape,
+            trace_clearance + width / 2,
+            net_value(plane.net),
+        );
+        map.mark_via_preserve(
+            plane.layer,
+            &plane.shape,
+            via_clearance + via_radius,
+            net_value(plane.net),
+        );
+    }
+}
+
 fn mark_buffer(
     buffer: &mut [u32],
     grid: &Grid,
@@ -620,6 +663,35 @@ fn mark_buffer(
                 let index = base.saturating_add(cell);
                 if let Some(slot) = buffer.get_mut(index) {
                     *slot = next_value(*slot, value, force);
+                }
+            }
+        }
+    }
+}
+
+fn mark_buffer_preserve(
+    buffer: &mut [u32],
+    grid: &Grid,
+    layer: usize,
+    shape: &Shape,
+    inflate: i64,
+    value: u32,
+) {
+    let Some((x0, x1, y0, y1)) = grid.bbox_cells(shape.bbox().expanded(inflate)) else {
+        return;
+    };
+    let cells = grid.cells();
+    let base = layer.saturating_mul(cells);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let cell = y * grid.width + x;
+            let center = grid.center(cell);
+            if shape.contains_inflated(center, inflate) {
+                let index = base.saturating_add(cell);
+                if let Some(slot) = buffer.get_mut(index)
+                    && (*slot == 0 || *slot == value)
+                {
+                    *slot = value;
                 }
             }
         }
@@ -729,6 +801,7 @@ mod tests {
             &MapOptions {
                 pitch: Some(100),
                 copper_to_edge: 0,
+                plane_as_obstacle: false,
             },
         );
         let grid = maps.grid;
@@ -777,6 +850,7 @@ mod tests {
             &MapOptions {
                 pitch: Some(100),
                 copper_to_edge: 0,
+                plane_as_obstacle: false,
             },
         );
         let cell = maps

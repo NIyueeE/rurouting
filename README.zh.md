@@ -74,6 +74,8 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `--router.autorouter.ignore_net_classes <a,b>`:跳过这些网类的网络。
 - `--router.grid_pitch_um <um>`:覆盖自适应网格间距。
 - `--router.copper_to_edge_clearance_um <um>`:板边间距(默认 250 um)。
+- `--router.plane_as_obstacle <true|false>`:把平面作为其他网络的障碍
+  (默认 false)。
 - 为兼容性接受 `--gui.enabled=false`、`--api_server.enabled=false` 与
   `--mcp_server.enabled=false`。
 - `rurouting mcp`:预留的 MCP 入口,当前以退出码 3 结束。
@@ -84,12 +86,12 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 ## 实现状态
 
 已实现:DSN structure/placement/library/network/wiring 解析、网类与间距矩阵
-(按项类型与类对)、焊盘与过孔几何、已有走线、网格 A* 布线、过孔换层、
+(按项类型与类对)、焊盘与过孔几何、已有走线与平面连通、网格 A* 布线、过孔换层、
 `fromto` 与 MST 连接规划、
 拆线重布、路径拉直、DRC 与 SES 输出。
 
-尚未实现:GUI 与 REST API、MCP 服务、平面/铜皮连通、fanout/BGA 布线、
-shove 与 teardrop、完整的 Freerouting 优化器,以及
+尚未实现:GUI 与 REST API、MCP 服务、fanout/BGA 布线、shove 与 teardrop、
+完整的 Freerouting 优化器,以及
 多线程布线。当前布线器是确定性单线程的。
 
 ## 文档

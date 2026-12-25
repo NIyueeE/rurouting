@@ -481,6 +481,23 @@ impl Board {
         self.via_clearance_for_class(class)
     }
 
+    /// Returns the clearance item class of a copper area in a net class.
+    #[must_use]
+    pub fn area_clearance_for_class(&self, class: usize) -> ClearanceItem {
+        if self.class_uses_own_clearance(class) {
+            ClearanceItem::Trace(class)
+        } else {
+            ClearanceItem::Area
+        }
+    }
+
+    /// Returns the clearance item class of a plane.
+    #[must_use]
+    pub fn plane_clearance_item(&self, plane: &Plane) -> ClearanceItem {
+        let class = self.nets.get(plane.net).map_or(0, |entry| entry.class);
+        self.area_clearance_for_class(class)
+    }
+
     /// Returns true when a non-default net class owns its clearance class.
     #[must_use]
     pub fn class_uses_own_clearance(&self, class: usize) -> bool {

@@ -10,6 +10,7 @@
 | `src/sexpr.rs` | S-expression 词法与语法解析,包括 `string_quote` |
 | `src/dsn.rs` | Specctra DSN 读取器:structure、placement、library、network、wiring |
 | `src/model.rs` | 板、网络、网类、焊盘、过孔与禁布区模型 |
+| `src/connectivity.rs` | 对已有焊盘、走线、过孔和平面的并查集分析 |
 | `src/geom.rs` | 整数点/线段/多边形几何与形状距离 |
 | `src/grid.rs` | 自适应布线网格与按网类的障碍图 |
 | `src/router.rs` | A* 迷宫布线、过孔换层、拆线重布与路径拉直 |

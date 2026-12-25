@@ -26,7 +26,7 @@
 
 | 作用域 | 支持内容 |
 |--------|----------|
-| `structure` | 层、板框路径、过孔名、无类型的 width/clearance 规则、禁布区、平面 |
+| `structure` | 层、板框路径、过孔名、width/clearance 规则、禁布区、平面 |
 | `placement` | 元件、放置、旋转、正反面、`place_control` 翻转风格 |
 | `library` | 封装与引脚、焊盘栈(circle、rect、polygon、path 形状) |
 | `network` | 带 pins/fromto 的网络、带 width/clearance 规则的网类 |
@@ -34,11 +34,15 @@
 
 `(clearance 50 (type smd_smd))` 这类带类型的规则和 `class_class` 作用域会
 填充一张覆盖走线、SMD、通孔、过孔、区域和板边间距类的间距矩阵;布线器和
-DRC 按项类别查询。平面会被解析进模型,但尚未用于连通或作为障碍。
+DRC 按项类别查询。平面参与连通(接触平面的焊盘或过孔视为已连接),
+并可通过 `--router.plane_as_obstacle` 标记为其他网络的障碍。
 
 ## 布线算法
 
 连接来自显式的 `fromto` 对;没有 `fromto` 时,对网络的焊盘做最小生成树。
+每个网络的并查集会合并焊盘、已有走线、已有过孔和平面,从而跳过已经连通的
+连接。对于带平面的网络,未接触平面的连通分量会被布线到平面;`(type ...)`
+不是 `signal` 的层只用于过孔落点,不做水平走线。
 
 `src/grid.rs` 为每个网类栅格化板边、禁布区、焊盘、已有走线、已有过孔和
 板框。单元存 `0`(空闲)、`1 + net`(已知网络的铜)或硬障碍标记。板边间距
@@ -102,7 +106,6 @@ rurouting -de design.dsn -do design.ses [-drc report.json] [options]
 
 ## 限制
 
-- 平面会被解析,但尚未用于连通或作为障碍。
 - 没有 fanout、BGA 逃逸、shove、teardrop 或完整的 Freerouting 优化器;
   优化阶段只做路径拉直。
 - 布线器是确定性单线程的。`--router.max_threads` 会被接受但不使用。

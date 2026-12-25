@@ -7,9 +7,10 @@
 //! and rerouted in later passes.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
-use crate::geom::Point;
+use crate::connectivity::analyze_net;
+use crate::geom::{Point, Shape};
 use crate::grid::{
     EDGE_BLOCK, HARD_BLOCK, MapOptions, MapSet, ObstacleMap, build_mapset, net_value, value_net,
 };
@@ -49,6 +50,7 @@ impl Default for RouterOptions {
             map: MapOptions {
                 pitch: None,
                 copper_to_edge: 0,
+                plane_as_obstacle: false,
             },
             optimizer: true,
             ignore_net_classes: Vec::new(),
@@ -84,8 +86,8 @@ pub struct Unrouted {
     pub net: String,
     /// Source pin.
     pub from: PinKey,
-    /// Target pin.
-    pub to: PinKey,
+    /// Target pin reference or `plane`.
+    pub to: String,
 }
 
 /// Result of one autorouter run.
@@ -113,10 +115,14 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
     let mut maps = build_mapset(board, &options.map);
     let grid = maps.grid;
     let via_links = build_via_links(board);
+    let planes_by_net = plane_indices_by_net(board);
     let mut searcher = Searcher::new(grid, board.layers.len().max(1));
     let mut pin_states: HashMap<PinKey, Vec<usize>> = HashMap::new();
     for connection in &connections {
-        for pin in [&connection.from, &connection.to] {
+        pin_states
+            .entry(connection.from.clone())
+            .or_insert_with(|| pin_cells(board, &pin_pads, grid, &connection.from));
+        if let ConnectionTarget::Pin(pin) = &connection.to {
             pin_states
                 .entry(pin.clone())
                 .or_insert_with(|| pin_cells(board, &pin_pads, grid, pin));
@@ -132,11 +138,14 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
         let mut progress = false;
         for connection_index in pending {
             if let Some(copper) = route_connection(
-                board,
-                &maps,
+                &RouteEnv {
+                    board,
+                    maps: &maps,
+                    via_links: &via_links,
+                    pin_states: &pin_states,
+                    planes_by_net: &planes_by_net,
+                },
                 &mut searcher,
-                &via_links,
-                &pin_states,
                 &connections[connection_index],
                 options.optimizer,
             ) {
@@ -148,11 +157,14 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
             if options.max_passes > 1
                 && ripups < MAX_RIPUPS
                 && let Some(foreign) = soft_foreign_nets(
-                    board,
-                    &maps,
+                    &RouteEnv {
+                        board,
+                        maps: &maps,
+                        via_links: &via_links,
+                        pin_states: &pin_states,
+                        planes_by_net: &planes_by_net,
+                    },
                     &mut searcher,
-                    &via_links,
-                    &pin_states,
                     &connections[connection_index],
                 )
             {
@@ -172,11 +184,14 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
                         }
                     }
                     if let Some(copper) = route_connection(
-                        board,
-                        &maps,
+                        &RouteEnv {
+                            board,
+                            maps: &maps,
+                            via_links: &via_links,
+                            pin_states: &pin_states,
+                            planes_by_net: &planes_by_net,
+                        },
                         &mut searcher,
-                        &via_links,
-                        &pin_states,
                         &connections[connection_index],
                         options.optimizer,
                     ) {
@@ -217,7 +232,12 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
                     .get(connection.net)
                     .map_or_else(String::new, |net| net.name.clone()),
                 from: connection.from.clone(),
-                to: connection.to.clone(),
+                to: match &connection.to {
+                    ConnectionTarget::Pin(pin) => {
+                        format!("{}-{}", pin.component, pin.pin)
+                    }
+                    ConnectionTarget::Plane => "plane".to_string(),
+                },
             });
         }
     }
@@ -242,7 +262,21 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
 struct Connection {
     net: usize,
     from: PinKey,
-    to: PinKey,
+    to: ConnectionTarget,
+}
+
+#[derive(Debug, Clone)]
+enum ConnectionTarget {
+    Pin(PinKey),
+    Plane,
+}
+
+struct RouteEnv<'a> {
+    board: &'a Board,
+    maps: &'a MapSet,
+    via_links: &'a [Vec<(usize, usize)>],
+    pin_states: &'a HashMap<PinKey, Vec<usize>>,
+    planes_by_net: &'a HashMap<usize, Vec<usize>>,
 }
 
 #[derive(Clone)]
@@ -281,59 +315,137 @@ fn build_connections(
         pins.retain(|pin| has_pads(pin_pads, pin));
         pins.sort();
         pins.dedup();
+        if pins.is_empty() {
+            continue;
+        }
+        let analysis = analyze_net(board, net_index);
+        if analysis.has_planes() {
+            result.extend(plane_connections(net_index, &analysis, pins));
+            continue;
+        }
         if pins.len() < 2 {
             continue;
         }
         if !net.fromto.is_empty() {
-            for (from, to) in &net.fromto {
-                if has_pads(pin_pads, from) && has_pads(pin_pads, to) {
-                    result.push(Connection {
-                        net: net_index,
-                        from: from.clone(),
-                        to: to.clone(),
-                    });
-                }
-            }
+            result.extend(fromto_connections(net_index, net, pin_pads, &analysis));
             continue;
         }
-        let centers: Vec<Option<Point>> = pins
-            .iter()
-            .map(|pin| pin_center(board, pin_pads, pin))
-            .collect();
-        let mut in_tree = vec![false; pins.len()];
-        in_tree[0] = true;
-        for _ in 1..pins.len() {
-            let mut best: Option<(usize, usize, i128)> = None;
-            for (from_index, from_center) in centers.iter().enumerate() {
-                if in_tree[from_index] {
-                    continue;
-                }
-                let Some(from_center) = from_center else {
-                    continue;
-                };
-                for (to_index, to_center) in centers.iter().enumerate() {
-                    if !in_tree[to_index] {
-                        continue;
-                    }
-                    let Some(to_center) = to_center else {
-                        continue;
-                    };
-                    let distance = from_center.distance_sq(*to_center);
-                    if best.is_none_or(|(_, _, current)| distance < current) {
-                        best = Some((from_index, to_index, distance));
-                    }
-                }
-            }
-            let Some((from_index, to_index, _)) = best else {
-                break;
-            };
-            in_tree[from_index] = true;
+        result.extend(mst_connections(board, net_index, pin_pads, &analysis, pins));
+    }
+    result
+}
+
+fn plane_connections(
+    net_index: usize,
+    analysis: &crate::connectivity::NetAnalysis,
+    pins: Vec<PinKey>,
+) -> Vec<Connection> {
+    let mut groups: BTreeMap<usize, Vec<PinKey>> = BTreeMap::new();
+    for pin in pins {
+        if let Some(root) = analysis.root(&pin) {
+            groups.entry(root).or_default().push(pin);
+        }
+    }
+    let mut result = Vec::new();
+    for (root, group) in groups {
+        if analysis.is_plane_root(root) {
+            continue;
+        }
+        if let Some(from) = group.into_iter().next() {
             result.push(Connection {
                 net: net_index,
-                from: pins[to_index].clone(),
-                to: pins[from_index].clone(),
+                from,
+                to: ConnectionTarget::Plane,
             });
         }
+    }
+    result
+}
+
+fn fromto_connections(
+    net_index: usize,
+    net: &crate::model::Net,
+    pin_pads: &HashMap<PinKey, Vec<usize>>,
+    analysis: &crate::connectivity::NetAnalysis,
+) -> Vec<Connection> {
+    let mut result = Vec::new();
+    for (from, to) in &net.fromto {
+        if !has_pads(pin_pads, from) || !has_pads(pin_pads, to) {
+            continue;
+        }
+        let already_connected = match (analysis.root(from), analysis.root(to)) {
+            (Some(first), Some(second)) => first == second,
+            _ => false,
+        };
+        if !already_connected {
+            result.push(Connection {
+                net: net_index,
+                from: from.clone(),
+                to: ConnectionTarget::Pin(to.clone()),
+            });
+        }
+    }
+    result
+}
+
+fn mst_connections(
+    board: &Board,
+    net_index: usize,
+    pin_pads: &HashMap<PinKey, Vec<usize>>,
+    analysis: &crate::connectivity::NetAnalysis,
+    pins: Vec<PinKey>,
+) -> Vec<Connection> {
+    let mut groups: BTreeMap<usize, Vec<PinKey>> = BTreeMap::new();
+    for pin in pins {
+        if let Some(root) = analysis.root(&pin) {
+            groups.entry(root).or_default().push(pin);
+        }
+    }
+    let representatives: Vec<PinKey> = groups
+        .into_values()
+        .filter_map(|group| group.into_iter().next())
+        .collect();
+    if representatives.len() < 2 {
+        return Vec::new();
+    }
+    let centers: Vec<Option<Point>> = representatives
+        .iter()
+        .map(|pin| pin_center(board, pin_pads, pin))
+        .collect();
+    let mut result = Vec::new();
+    let mut in_tree = vec![false; representatives.len()];
+    in_tree[0] = true;
+    for _ in 1..representatives.len() {
+        let mut best: Option<(usize, usize, i128)> = None;
+        for (from_index, from_center) in centers.iter().enumerate() {
+            if in_tree[from_index] {
+                continue;
+            }
+            let Some(from_center) = from_center else {
+                continue;
+            };
+            for (to_index, to_center) in centers.iter().enumerate() {
+                if !in_tree[to_index] {
+                    continue;
+                }
+                let Some(to_center) = to_center else {
+                    continue;
+                };
+                let distance = from_center.distance_sq(*to_center);
+                if best.is_none_or(|(_, _, current)| distance < current) {
+                    best = Some((from_index, to_index, distance));
+                }
+            }
+        }
+        let Some((from_index, to_index, _)) = best else {
+            break;
+        };
+        in_tree[from_index] = true;
+        result.push(Connection {
+            net: net_index,
+            from: representatives[to_index].clone(),
+            to: ConnectionTarget::Pin(representatives[from_index].clone()),
+        });
     }
     result
 }
@@ -403,53 +515,77 @@ fn build_via_links(board: &Board) -> Vec<Vec<(usize, usize)>> {
     links
 }
 
+fn plane_indices_by_net(board: &Board) -> HashMap<usize, Vec<usize>> {
+    let mut result: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (index, plane) in board.planes.iter().enumerate() {
+        result.entry(plane.net).or_default().push(index);
+    }
+    result
+}
+
 fn route_connection(
-    board: &Board,
-    maps: &MapSet,
+    env: &RouteEnv<'_>,
     searcher: &mut Searcher,
-    via_links: &[Vec<(usize, usize)>],
-    pin_states: &HashMap<PinKey, Vec<usize>>,
     connection: &Connection,
     optimizer: bool,
 ) -> Option<RouteCopper> {
+    let board = env.board;
     let net = board.nets.get(connection.net)?;
-    let map = maps.for_class(net.class);
-    let sources = pin_states.get(&connection.from)?;
-    let targets = pin_states.get(&connection.to)?;
+    let map = env.maps.for_class(net.class);
+    let sources = env.pin_states.get(&connection.from)?;
+    let empty: [usize; 0] = [];
+    let (target_cells, target_planes): (&[usize], &[usize]) = match &connection.to {
+        ConnectionTarget::Pin(pin) => (env.pin_states.get(pin)?, &empty),
+        ConnectionTarget::Plane => (
+            &empty,
+            env.planes_by_net
+                .get(&connection.net)
+                .map_or(&empty, Vec::as_slice),
+        ),
+    };
     let path = searcher.find_path(
         map,
         board,
         connection.net,
         sources,
-        targets,
+        target_cells,
+        target_planes,
         false,
-        via_links,
+        env.via_links,
     )?;
-    path_to_copper(board, &maps.grid, &path, connection.net, map, optimizer)
+    path_to_copper(board, &env.maps.grid, &path, connection.net, map, optimizer)
 }
 
 fn soft_foreign_nets(
-    board: &Board,
-    maps: &MapSet,
+    env: &RouteEnv<'_>,
     searcher: &mut Searcher,
-    via_links: &[Vec<(usize, usize)>],
-    pin_states: &HashMap<PinKey, Vec<usize>>,
     connection: &Connection,
 ) -> Option<HashSet<usize>> {
+    let board = env.board;
     let net = board.nets.get(connection.net)?;
-    let map = maps.for_class(net.class);
-    let sources = pin_states.get(&connection.from)?;
-    let targets = pin_states.get(&connection.to)?;
+    let map = env.maps.for_class(net.class);
+    let sources = env.pin_states.get(&connection.from)?;
+    let empty: [usize; 0] = [];
+    let (target_cells, target_planes): (&[usize], &[usize]) = match &connection.to {
+        ConnectionTarget::Pin(pin) => (env.pin_states.get(pin)?, &empty),
+        ConnectionTarget::Plane => (
+            &empty,
+            env.planes_by_net
+                .get(&connection.net)
+                .map_or(&empty, Vec::as_slice),
+        ),
+    };
     let path = searcher.find_path(
         map,
         board,
         connection.net,
         sources,
-        targets,
+        target_cells,
+        target_planes,
         true,
-        via_links,
+        env.via_links,
     )?;
-    let cells = maps.grid.cells();
+    let cells = env.maps.grid.cells();
     let mut foreign = HashSet::new();
     for state in path {
         let layer = state / cells;
@@ -702,17 +838,26 @@ impl Searcher {
         net: usize,
         sources: &[usize],
         targets: &[usize],
+        target_planes: &[usize],
         soft: bool,
         via_links: &[Vec<(usize, usize)>],
     ) -> Option<Vec<usize>> {
-        if sources.is_empty() || targets.is_empty() {
+        if sources.is_empty() || (targets.is_empty() && target_planes.is_empty()) {
             return None;
         }
         let target_set: HashSet<usize> = targets.iter().copied().collect();
-        if let Some(source) = sources.iter().find(|source| target_set.contains(source)) {
-            return Some(vec![*source]);
-        }
-        let target_boxes = target_boxes(&self.grid, self.cells, targets, board.layers.len().max(1));
+        let plane_targets: Vec<(usize, &Shape)> = target_planes
+            .iter()
+            .filter_map(|index| {
+                board
+                    .planes
+                    .get(*index)
+                    .map(|plane| (plane.layer, &plane.shape))
+            })
+            .collect();
+        let mut target_boxes =
+            target_boxes(&self.grid, self.cells, targets, board.layers.len().max(1));
+        target_boxes.extend(plane_target_boxes(&self.grid, board, target_planes));
         self.begin();
         let mut heap: BinaryHeap<Reverse<(u32, u32, usize)>> = BinaryHeap::new();
         for &source in sources {
@@ -729,41 +874,46 @@ impl Searcher {
                 continue;
             }
             self.nodes += 1;
-            if target_set.contains(&state) {
-                return Some(self.reconstruct(state));
-            }
             let layer = state / self.cells;
             let cell = state % self.cells;
+            if target_set.contains(&state)
+                || plane_target_hit(&self.grid, &plane_targets, layer, cell)
+            {
+                return Some(self.reconstruct(state));
+            }
             let (cell_x, cell_y) = self.grid.cell_xy(cell);
-            for &(step_x, step_y, step_cost) in &DIRECTIONS {
-                let Some(next_x) = add_step(cell_x, step_x) else {
-                    continue;
-                };
-                let Some(next_y) = add_step(cell_y, step_y) else {
-                    continue;
-                };
-                if next_x >= self.grid.width || next_y >= self.grid.height {
-                    continue;
-                }
-                let next_cell = next_y * self.grid.width + next_x;
-                let value = map.value(layer, next_cell);
-                if !passable(value, net, soft) {
-                    continue;
-                }
-                if step_x != 0 && step_y != 0 {
-                    let side_x = cell_y * self.grid.width + next_x;
-                    let side_y = next_y * self.grid.width + cell_x;
-                    if !passable(map.value(layer, side_x), net, soft)
-                        || !passable(map.value(layer, side_y), net, soft)
-                    {
+            let routable_layer = board.layers.get(layer).is_none_or(|entry| entry.signal);
+            if routable_layer {
+                for &(step_x, step_y, step_cost) in &DIRECTIONS {
+                    let Some(next_x) = add_step(cell_x, step_x) else {
+                        continue;
+                    };
+                    let Some(next_y) = add_step(cell_y, step_y) else {
+                        continue;
+                    };
+                    if next_x >= self.grid.width || next_y >= self.grid.height {
                         continue;
                     }
+                    let next_cell = next_y * self.grid.width + next_x;
+                    let value = map.value(layer, next_cell);
+                    if !passable(value, net, soft) {
+                        continue;
+                    }
+                    if step_x != 0 && step_y != 0 {
+                        let side_x = cell_y * self.grid.width + next_x;
+                        let side_y = next_y * self.grid.width + cell_x;
+                        if !passable(map.value(layer, side_x), net, soft)
+                            || !passable(map.value(layer, side_y), net, soft)
+                        {
+                            continue;
+                        }
+                    }
+                    let extra = foreign_penalty(value, net, soft);
+                    let next_g = g_cost.saturating_add(step_cost).saturating_add(extra);
+                    let next_state = layer * self.cells + next_cell;
+                    let heuristic = heuristic(next_x, next_y, &target_boxes);
+                    self.relax(&mut heap, next_state, next_g, heuristic, state);
                 }
-                let extra = foreign_penalty(value, net, soft);
-                let next_g = g_cost.saturating_add(step_cost).saturating_add(extra);
-                let next_state = layer * self.cells + next_cell;
-                let heuristic = heuristic(next_x, next_y, &target_boxes);
-                self.relax(&mut heap, next_state, next_g, heuristic, state);
             }
             for &(other_layer, definition) in &via_links[layer] {
                 let Some(definition) = board.vias.get(definition) else {
@@ -861,6 +1011,38 @@ fn target_boxes(
     result
 }
 
+fn plane_target_boxes(
+    grid: &crate::grid::Grid,
+    board: &Board,
+    target_planes: &[usize],
+) -> Vec<(usize, usize, usize, usize)> {
+    let mut result = Vec::new();
+    for &index in target_planes {
+        let Some(plane) = board.planes.get(index) else {
+            continue;
+        };
+        if let Some((x0, x1, y0, y1)) = grid.bbox_cells(plane.shape.bbox()) {
+            result.push((x0, y0, x1, y1));
+        }
+    }
+    result
+}
+
+fn plane_target_hit(
+    grid: &crate::grid::Grid,
+    target_planes: &[(usize, &Shape)],
+    layer: usize,
+    cell: usize,
+) -> bool {
+    if target_planes.is_empty() {
+        return false;
+    }
+    let center = grid.center(cell);
+    target_planes
+        .iter()
+        .any(|&(plane_layer, shape)| plane_layer == layer && shape.contains_point(center))
+}
+
 fn heuristic(cell_x: usize, cell_y: usize, boxes: &[(usize, usize, usize, usize)]) -> u32 {
     let mut best = u32::MAX;
     for &(min_x, min_y, max_x, max_y) in boxes {
@@ -888,7 +1070,7 @@ fn add_step(value: usize, step: i64) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use crate::geom::{Point, Shape};
-    use crate::model::{Board, Layer, Net, NetClass, Pad, PinKey, Resolution, Unit};
+    use crate::model::{Board, Layer, Net, NetClass, Pad, PinKey, Plane, Resolution, Trace, Unit};
 
     use super::{RouterOptions, route_board};
 
@@ -973,6 +1155,7 @@ mod tests {
                 map: crate::grid::MapOptions {
                     pitch: Some(100),
                     copper_to_edge: 0,
+                    plane_as_obstacle: false,
                 },
                 ..RouterOptions::default()
             },
@@ -980,5 +1163,59 @@ mod tests {
         assert_eq!(result.stats.routed, 1, "unrouted: {:?}", result.unrouted);
         assert_ne!(result.traces.len(), 0);
         assert_eq!(result.vias.len(), 0);
+    }
+
+    #[test]
+    fn routes_unconnected_pin_to_plane() {
+        let mut board = two_pin_board();
+        board.planes.push(Plane {
+            net: 0,
+            layer: 0,
+            shape: Shape::Polygon {
+                points: vec![
+                    Point::new(0, 0),
+                    Point::new(6_000, 0),
+                    Point::new(6_000, 10_000),
+                    Point::new(0, 10_000),
+                ],
+            },
+        });
+        let result = route_board(
+            &board,
+            &RouterOptions {
+                map: crate::grid::MapOptions {
+                    pitch: Some(100),
+                    copper_to_edge: 0,
+                    plane_as_obstacle: false,
+                },
+                ..RouterOptions::default()
+            },
+        );
+        assert_eq!(result.stats.connections, 1);
+        assert_eq!(result.stats.routed, 1, "unrouted: {:?}", result.unrouted);
+        assert!(result.traces.iter().any(|trace| trace.net == 0));
+    }
+
+    #[test]
+    fn skips_pins_already_connected_by_existing_copper() {
+        let mut board = two_pin_board();
+        board.traces.push(Trace {
+            net: 0,
+            layer: 0,
+            width: 250,
+            points: vec![Point::new(3_000, 5_000), Point::new(17_000, 5_000)],
+        });
+        let result = route_board(
+            &board,
+            &RouterOptions {
+                map: crate::grid::MapOptions {
+                    pitch: Some(100),
+                    copper_to_edge: 0,
+                    plane_as_obstacle: false,
+                },
+                ..RouterOptions::default()
+            },
+        );
+        assert_eq!(result.stats.connections, 0);
     }
 }

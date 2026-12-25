@@ -29,7 +29,7 @@ shape distances.
 
 | Scope | Supported |
 |-------|-----------|
-| `structure` | layers, boundary paths, via names, untyped width/clearance rules, keepouts, planes |
+| `structure` | layers, boundary paths, via names, width/clearance rules, keepouts, planes |
 | `placement` | components, placements, rotation, front/back, `place_control` flip style |
 | `library` | images and pins, padstacks with circle, rect, polygon and path shapes |
 | `network` | nets with pins and `fromto`, net classes with width/clearance rules |
@@ -37,13 +37,18 @@ shape distances.
 
 Typed rules such as `(clearance 50 (type smd_smd))` and `class_class` scopes
 populate a clearance matrix over trace, SMD, pin, via, area and boundary
-classes; the router and DRC query it by item class. Planes are parsed into the
-model but are not yet used for connectivity or as obstacles.
+classes; the router and DRC query it by item class. Planes participate in
+connectivity (a pad or via touching a plane is connected) and can be marked
+as obstacles for foreign nets with `--router.plane_as_obstacle`.
 
 ## Routing algorithm
 
 Connections come from explicit `fromto` pairs, or from a minimum spanning tree
-over the pads of a net when no `fromto` is present.
+over the pads of a net when no `fromto` is present. A union-find over each
+net's pads, existing traces, existing vias and planes removes connections that
+already exist. For a net with a plane, components not touching the plane are
+routed to the plane; layers whose `(type ...)` is not `signal` are only used
+for via landings, not for horizontal traces.
 
 For every net class, `src/grid.rs` rasterizes board edges, keepouts, pads,
 existing traces, existing vias and the outline into a map. A cell stores `0`
@@ -120,7 +125,6 @@ green.
 
 ## Limitations
 
-- Planes are parsed but not used for connectivity or as obstacles.
 - No fanout, BGA escape, shove, teardrop or full Freerouting optimizer; the
   optimizer stage is path straightening.
 - The router is deterministic and single-threaded. `--router.max_threads` is

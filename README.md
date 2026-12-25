@@ -79,6 +79,8 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `--router.grid_pitch_um <um>`: override the adaptive grid pitch.
 - `--router.copper_to_edge_clearance_um <um>`: board-edge clearance
   (default 250 um).
+- `--router.plane_as_obstacle <true|false>`: treat planes as obstacles for
+  foreign nets (default false).
 - `--gui.enabled=false`, `--api_server.enabled=false` and
   `--mcp_server.enabled=false` are accepted for compatibility.
 - `rurouting mcp`: reserved MCP entry point; currently exits with code 3.
@@ -91,13 +93,12 @@ current limitations.
 
 Implemented: DSN structure/placement/library/network/wiring parsing, net
 classes and the clearance matrix (typed item classes and class pairs), pad and
-via geometry, existing wiring, grid A*
+via geometry, existing-wiring and plane connectivity, grid A*
 routing, via transitions, `fromto` and MST connection planning, rip-up and
 reroute, path straightening, DRC and SES output.
 
-Not implemented yet: GUI and REST API, the MCP server, plane/conduction-area
-connectivity, fanout/BGA routing, shove and teardrop operations, the full
-Freerouting optimizer and
+Not implemented yet: GUI and REST API, the MCP server, fanout/BGA routing,
+shove and teardrop operations, the full Freerouting optimizer and
 multi-threaded routing. The router is deterministic and single-threaded.
 
 ## Documentation
