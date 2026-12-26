@@ -7,6 +7,10 @@ pipeline (`DSN -> board and rule model -> autorouter -> DRC -> SES`) while
 keeping the implementation small, deterministic and free of GUI or server
 code.
 
+For installation, input formats, the CLI and the MCP server, see
+[Usage](usage.md). For benchmark results and local performance data, see
+[Benchmarks and performance](benchmarks.md).
+
 ## Pipeline
 
 1. `src/sexpr.rs` tokenizes the S-expression grammar, including the DSN
@@ -26,46 +30,6 @@ Coordinates are exact integers: a DSN coordinate is multiplied by the file
 resolution, so a `(resolution um 10)` coordinate `100` becomes `1000` board
 units. `src/geom.rs` uses integer arithmetic for point, segment, polygon and
 shape distances.
-
-## DSN support
-
-| Scope | Supported |
-|-------|-----------|
-| `structure` | layers, boundary paths, via names, width/clearance rules, keepouts, planes |
-| `placement` | components, placements, rotation, front/back, `lock_type position`, `place_control` flip style |
-| `library` | images, pins (including pin-local rotation) and image keepouts; padstacks with circle, rect, polygon and path shapes |
-| `network` | nets with pins and `fromto`, net classes with width/clearance rules |
-| `wiring` | existing wires and vias |
-
-Typed rules such as `(clearance 50 (type smd_smd))` and `class_class` scopes
-populate a clearance matrix over trace, SMD, pin, via, area and boundary
-classes; the router and DRC query it by item class. Planes participate in
-connectivity (a pad or via touching a plane is connected) and can be marked
-as obstacles for foreign nets with `--router.plane_as_obstacle`.
-
-KiCad-exported DSNs commonly put a pin-local `(rotate ...)` scope before the
-pin name and quote component references that contain spaces, producing pin
-references such as `"From Stimlator"-1`; both forms are parsed, as are image
-keepouts (mounting holes and connector shield areas) instantiated per
-placement. Supplemental `.kicad_pcb` files map canonical `F.Cu`/`B.Cu`/`InN.Cu`
-layers onto DSN aliases and turn top-level copper `gr_text` graphics into
-conservative rectangular keepouts. A `.kicad_pro` `min_copper_edge_clearance`
-of `0` is honored as an explicit zero override of the default 250 um edge rule.
-
-## Input formats
-
-| Input | Role |
-|-------|------|
-| `.dsn` | primary Specctra design |
-| `.json` | primary `KiCad` JSON board (the schema used by Freerouting) |
-| `.rules` | supplemental Specctra width/clearance/class/padstack rules |
-| `.kicad_dru` | supplemental `KiCad` clearance/creepage rules |
-| `.kicad_pro` | minimum track/connection width and copper-to-edge clearance (including explicit zero) |
-| `.kicad_pcb` | setup trace minima, zone clearance floors and copper `gr_text` keepouts |
-
-Supplemental files are joined with `+` after the primary input, for example
-`-de board.dsn+board.rules+board.kicad_dru+board.kicad_pro+board.kicad_pcb`.
-An initial `.ses` session is not accepted as input.
 
 ## Routing algorithm
 
@@ -277,165 +241,6 @@ clearance violations, as they are in a full DRC. Pass
 `network_out` net entry with `wire` paths and `via` entries. Coordinates and
 widths are in board units, using the resolution of the input file.
 
-## CLI
-
-The CLI mirrors the headless Freerouting entry points that matter for
-batch routing:
-
-```text
-rurouting -de design.dsn+board.kicad_pro -do design.ses [-drc report.json] [options]
-```
-
-The full option list is in the [README](../README.md#cli).
-`--router.gpu.enabled <true|false>` enables the optional GPU rasterizer when
-the binary was built with the `gpu` feature (default false). With adaptation
-enabled, successful finer-grid retries print
-`refinement: N finer-grid retry(s) improved the route`; an explicit
-`--router.grid_pitch_um` disables the automatic retries. With
-`--router.octilinear_style.enabled=true`, a changed result prints
-`style: N trace(s) rewritten with octilinear segments`. The GUI and REST API
-switches are accepted only with `false`; enabling them is an error.
-
-## MCP server
-
-`rurouting mcp` speaks newline-delimited JSON-RPC 2.0 over stdio.
-`rurouting mcp --http <address>` serves a stateless, JSON-only MCP 2025-06-18
-Streamable HTTP endpoint at `POST /mcp` (alias `POST /v1/mcp`), plus
-`GET /health` and `GET /.well-known/agent.json`. Supported methods are
-`initialize`, `ping`, `tools/list` and `tools/call`; notifications are accepted
-without a response, client responses are ignored, and JSON-RPC batches are
-rejected as required by protocol revision 2025-06-18. `initialize` validates
-`protocolVersion`, `capabilities` and `clientInfo`, returns `2025-06-18`
-(falling back to that version when another is requested) and advertises only
-the `tools` capability. The HTTP transport is stateless: it issues no
-`Mcp-Session-Id`, offers no SSE stream, and returns `405 Method Not Allowed`
-for `GET` or `DELETE` on the MCP endpoint.
-
-POST requests must use `Content-Type: application/json`; `Accept` must allow
-JSON when present. `MCP-Protocol-Version` is validated against `2025-06-18`
-when supplied. HTTP errors use standard status codes (`400` parse/invalid
-request or unsupported protocol version, `401` bearer auth, `403` disallowed
-Origin, `405` unsupported method, `406` incompatible Accept, `411` missing
-Content-Length, `413` body too large, `415` unsupported media type, `431`
-headers too large, `501` Transfer-Encoding); JSON payload parse errors and
-invalid JSON-RPC requests carry a JSON-RPC error body, while HTTP framing
-errors use a small JSON error object. Accepted notifications and client
-responses return `202 Accepted` with no body. Requests are limited to 64 KiB of headers, 32 MiB
-of body and 32 concurrent connections with 30 s socket timeouts. `Origin`
-headers are restricted to loopback hosts (`localhost`, `127.0.0.1`, `[::1]`);
-CORS echoes only the validated origin and never sends `*`. When
-`RURUTING_MCP_TOKEN` is set, MCP endpoint requests require
-`Authorization: Bearer <token>` (constant-time comparison; preflight `OPTIONS`
-remains unauthenticated); binding a non-loopback address without a token logs
-a warning. `/health` and the agent card remain public metadata.
-
-The three tools declare JSON Schema 2020-12 `inputSchema`/`outputSchema`
-contracts, titles, descriptions and behavior annotations. Input schemas forbid
-unknown properties, require exactly one of `design`/`design_text`, and encode
-type/range constraints. Successful `tools/call` results include a pretty JSON
-text block for backward compatibility and a `structuredContent` object that
-matches the output schema; invalid arguments return protocol error `-32602`,
-while design parsing, I/O and routing failures return `isError: true` tool
-results.
-
-- `route`: load a DSN/KiCad file or inline `design_text`, route with optional
-  overrides, write `output`/`drc_output` if given, and return board/routing
-  statistics (including `gpu_maps`, `grid_refinements` and `style_traces`),
-  unrouted connections, the DRC report, written paths and optionally the SES
-  text.
-- `drc`: run clearance checking on an existing design, optionally write the
-  report to `output`, and return the JSON report.
-- `inspect`: parse a design and return layers, nets, classes, planes and
-  counts.
-
-## Performance
-
-The implementation uses integer geometry, precomputed per-class obstacle maps,
-reused A* buffers, a sweep-line DRC and the release profile from the template
-(thin LTO, one codegen unit, abort on panic, stripped symbols). Obstacle maps
-are rasterized with row-wise segment corridors, reused by the optimizer and
-fanout stage, and built per class on the `rayon` worker pool. A* uses a
-reusable monotone `radix-heap` queue with packed 64-bit keys, packed search
-state and grouped via links. The initial round skips history-cost lookups.
-Default builds add only `radix-heap` and `rayon`; JSON parsing uses
-`serde_json`. The optional `gpu` feature adds `wgpu` 31.0.1 and `pollster`
-1.0.3, with no CUDA toolkit. `smallvec`/`arrayvec`, `rustc-hash`/`foldhash`/
-`ahash`, indexed priority-queue crates and `mimalloc`/jemalloc were evaluated
-but not added: after buffer and map reuse, per-search small allocations and
-hash lookups are not hot, and C allocators complicate static musl and
-cross-platform builds.
-
-Representative release-build wall-clock results on this 20-logical-CPU
-container (default uses available parallelism; single-thread uses
-`--router.max_threads=1`):
-
-| Fixture | Baseline 1 thread | Optimized 1 thread | Baseline default | Optimized default |
-|---------|-------------------|--------------------|------------------|-------------------|
-| `Issue026-J2_reference.dsn` | 0.29 s | 0.18 s | 0.34 s | 0.20 s |
-| `Issue508-DAC2020_bm09.dsn` | 6.03 s | 2.43 s | 6.38 s | 1.80 s |
-| `Issue027-zMRETestFixture.dsn` | 9.00 s | 3.65 s | 10.10 s | 2.15 s |
-| `PCBench-SMDBreakouts-smd-breakout-quad.dsn` | 9.85 s | 7.08 s | 7.46 s | 5.13 s |
-
-`Issue026-J2_reference.dsn` (2 layers, 24 nets, 65 pads, 33 connections)
-routes 33/33 connections with 0 DRC violations in about 180 ms with one worker
-and about 200 ms with the default pool (about 727,000 A* nodes, 942 x 511 grid
-at a 50 um pitch). These are spot measurements, not a formal benchmark suite;
-`just check` keeps the correctness gates green.
-
-On the container's NVIDIA GeForce RTX 2060 (driver 620.70.06, Vulkan 1.4.357),
-the optional `gpu` feature with `--router.gpu.enabled=true` and
-`--router.max_threads=1` reduced `Issue027-zMRETestFixture.dsn` wall time from
-about 3.4-3.6 s to 2.4-2.6 s (roughly 25% lower; 10 obstacle maps rasterized
-on the GPU) with byte-identical SES output. Its map build fell from
-about 1.55 s on one CPU thread to about 0.30 s warm, plus 0.18-0.31 s one-time
-device and pipeline initialization. That cold startup cannot beat the 20-core
-CPU path for this board, and small boards gain nothing, so the built-in
-cold/warm thresholds kept `Issue508-DAC2020_bm09.dsn`,
-`PCBench-SMDBreakouts-smd-breakout-quad.dsn` and the default 20-thread
-`Issue027` run on CPU with unchanged timing. The GPU path targets CPU-limited
-or single-thread map building, very class/shape-heavy boards and long-lived
-processes (such as MCP) after initialization; A* and DRC still run on the CPU.
-
-In a local single-threaded corpus run over 167 DSN fixtures (15 s timeout),
-all 55 baseline exit-0 fixtures kept the same exit status, routed count and
-DRC count. Among the 18 fixtures that left connections unrouted in the
-one-round baseline, two negotiated rounds fully route the four `DAC2020_bm07`
-variants (29/30 -> 30/30), `SMDBreakouts-smd-breakout-quad` (58/64 -> 64/64)
-and `Issue035-ReadPlaceScope` (218/225 -> 225/225; its DRC report still has
-the same 28 pre-existing violations), and improve
-`Issue508-SMD-routing-issue-demo` (3/6 -> 4/6). Boards that cannot improve pay
-for the extra round: `DAC2020_bm06` goes from about 4.8 s to 9.1 s and
-`Issue558-dev-board` from 4.1 s to 9.4 s in the same container. The optimized
-build was rechecked against those 55 and 18 fixtures with identical exit
-status, routed count and DRC count; repeated runs with fixed thread count
-produce identical SES output.
-
-A follow-up algorithm pass measured against commit `8bcf306` on the same
-container (one representative run; default is the 20-thread pool):
-
-| Fixture | Baseline 1T | New 1T | Baseline default | New default | Routed baseline -> new |
-|---------|-------------|--------|------------------|-------------|------------------------|
-| `Issue027-zMRETestFixture.dsn` | 3.6 s | 3.6 s | 2.1 s | 2.2 s | 188/188 -> 188/188 |
-| `PCBench-SMDBreakouts-smd-breakout-quad.dsn` | 7.0 s | 2.0 s | 5.8 s | 2.2 s | 64/64 -> 64/64 |
-| `Issue508-DAC2020_bm07.dsn` | 1.4 s | 0.6 s | 0.3 s | 0.3 s | 30/30 -> 30/30 |
-| `Issue508-DAC2020_bm06.dsn` | 6.1 s | 0.8 s | 6.7 s | 0.9 s | 52/57 -> 57/57 |
-| `Issue558-dev-board.dsn` | 6.4 s | 2.0 s | 6.9 s | 6.9 s | 53/59 (1T), 53/59 -> 59/59 (default) |
-| `Issue035-ReadPlaceScope.dsn` | 7.3 s | 7.1 s | 19.0 s | 9.7 s | 225/225 (1T), 219/225 (default) |
-| `Issue034-Green14SegLED.dsn` | 18.9 s | 18.8 s | 9.2 s | 9.1 s | 113/113 -> 113/113 |
-
-The single-thread `Issue027` and `Issue034` runs, and the optimizer-heavy
-`Issue035`, are dominated by exact optimizer/A* work that the reachability and
-negotiation changes do not remove. In a local 233-fixture corpus run of the
-pruning/cycle build (single-thread, 20 s timeout), no fixture that completed in the baseline
-changed exit code, routed count or DRC count; 33 baseline-timeout fixtures
-completed within 20 s (baseline timeouts 57 -> 24 over the same run) and total
-wall time on the 176 fixtures completed by both fell about 21.5%. On the 100
-fixtures still unrouted or timed out after that pruning/cycle pass, the final
-refinement/conflict-guard build had zero regressions, completed 28 baseline
-timeouts, and improved all four `DAC2020_bm06` variants from 52/57 to 57/57. A
-20-fixture default-thread comparison also had zero regressions, including the
-`bm06` and `Issue558` completion gains above.
-
 ## Prior art
 
 The batch pipeline follows Freerouting. The negotiated-congestion loop with
@@ -462,15 +267,6 @@ study were also reviewed as design references for the two-level refinement,
 the parallel-conflict re-search and the four-round negotiation cap. Those
 ideas are implemented independently here; no external router source is
 vendored.
-
-The MCP layer follows the MCP 2025-06-18
-[lifecycle](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle),
-[transport](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
-and [tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)
-specifications and the schema/structured-result conventions of the official
-Rust SDK (`rmcp`) and MCP security guidance: JSON Schema 2020-12 tool
-contracts, structured results with text fallback, loopback Origin checks and
-optional bearer authentication.
 
 ## Limitations
 
@@ -517,34 +313,3 @@ optional bearer authentication.
   server-initiated requests, OAuth/OIDC or built-in TLS. Use a TLS reverse
   proxy for remote exposure and set `RURUTING_MCP_TOKEN`; only protocol
   revision 2025-06-18 is supported (other requested versions negotiate to it).
-
-## Validation
-
-`just check` runs the strict lint, docs-alignment, dependency and test gates
-on the default CPU build. The repository tests cover S-expression parsing,
-geometry, DSN parsing, the grid, routing on one and two layers, negotiated
-rounds, priority classes and step limits, bounded reachability pruning,
-no-ripup/cycle pass termination, two-level adaptive refinement, DRC, SES output,
-octilinear style cleanup, locked placement round-trips, rotated/quoted DSN
-pin parsing, image keepouts, copper-text keepouts and project edge overrides,
-the CLI, MCP JSON-RPC validation, tool schemas and structured results, stdio
-and HTTP behavior, `KiCad` JSON boards, supplemental
-`.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` files, fanout and teardrops.
-`cargo test --features gpu` additionally runs the GPU-vs-CPU map equivalence
-test when a suitable adapter exists, and the CLI test accepts
-`--router.gpu.enabled` in both feature configurations. The reference fixtures
-are used only for local validation and are not committed.
-
-The separate harness under `bench/pcbworld/` covers the three PCBWorld-Bench
-splits with the official SES converter, KiCad 9 DRC and the paper-era
-`drc_dense_promoted` reward. The local 2026-12-26 run routed all 237 boards
-(D2 128, D3-A 99, D3-B 10) with zero error-level KiCad DRC violations; the
-summary and full Table 3 comparison are in `README.md`.
-
-## Licensing and reference
-
-[Freerouting](https://github.com/freerouting/freerouting) (GPLv3) is the
-reference implementation for the pipeline, board and rule model and routing
-stages. This is an independent Rust implementation; Freerouting source code
-and fixtures are not vendored. The local `reference/freerouting` checkout is
-ignored by git.

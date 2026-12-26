@@ -16,7 +16,7 @@ grep -rn "rust-agents-template" . --exclude-dir={.git,target}
 | 1 | `Cargo.toml` | `name`、`description`、`repository`;`version` 想重置就重置 |
 | 2 | `Cargo.lock` | 无需手动改:用 `cargo build` 重新生成(也可以先删掉) |
 | 3 | `README.md` / `README.zh.md` | 标题、徽章 URL、克隆 URL、简介文案 |
-| 4 | `LICENSE` / `LICENSE-MIT` / `LICENSE-APACHE` | 版权持有人与年份 |
+| 4 | `LICENSE` | 版权持有人与年份;模板使用 GPL-3.0-only,如果改用其他许可证,还要更新 `Cargo.toml` 与 README 徽章 |
 | 5 | `SECURITY.md`、`CONTRIBUTING.md`、`AGENTS.md` | 可选:调整联系方式或措辞 |
 | 6 | `src/main.rs` | crate 级文档注释(missing_docs 强制) |
 | 7 | `justfile` | 顶部注释(仅文案) |

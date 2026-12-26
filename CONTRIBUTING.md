@@ -53,6 +53,13 @@ changes do not need an entry. `githooks/check-docs` validates the file skeleton,
 and the release review (`just tag-check`) validates the dated section before
 tagging.
 
+## License
+
+rurouting is licensed under GPL-3.0-only. By submitting a contribution, you
+agree to license it under the same terms. If a contribution includes code from
+another project, check that its license is compatible with GPL-3.0-only and
+note the source in the pull request.
+
 ## Pull requests
 
 - Keep CI green; a failing `full check chain` job blocks merge.

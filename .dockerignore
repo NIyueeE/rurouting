@@ -1,5 +1,6 @@
-# The image only needs the pre-built binary and this Containerfile.
+# The image needs the pre-built binary, the license and this Containerfile.
 *
 !Containerfile
+!LICENSE
 !bin/
 !bin/**

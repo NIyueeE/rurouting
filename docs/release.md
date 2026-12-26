@@ -50,8 +50,8 @@ depend on the runner's glibc. The release also builds a `linux/amd64` image
 from the same static musl target. `just image` is the recipe used locally, in
 CI and by the release image job: it builds the musl binary, builds the scratch
 image and smoke-tests it. [Containerfile](../Containerfile) is the recipe; the
-build context contains only the binary under `bin/amd64` plus that file. CI
-runs `just image` on every code change, so a broken Containerfile is caught
+build context contains the binary under `bin/amd64`, `LICENSE` and that file.
+CI runs `just image` on every code change, so a broken Containerfile is caught
 before a release.
 
 The image is pushed to `ghcr.io/<owner>/<repo>` with the release tag and, for
@@ -96,6 +96,8 @@ published as a Release. Releases stay tag-driven.
   SHA-256 checksums and the container image are attached while it is still a
   draft, and only the final `publish` job makes it public. A failed platform
   or image leaves a draft, not a partial public release.
+- Release archives include `LICENSE`, `README.md` and `CHANGELOG.md`. The
+  container image also carries `LICENSE` at `/LICENSE`.
 - The workflow checks the changelog rules again. A local tag created with
   `git tag` instead of `just tag` is still reviewed on push, and a missing or
   malformed section fails the release rather than publishing empty notes.

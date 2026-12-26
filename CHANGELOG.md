@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Documentation is now split by task. The README is the landing page; `usage`
+  covers install, inputs, CLI and MCP; `benchmarks` covers results, scoring
+  and data preparation; `router` covers design and algorithm. The other
+  development pages keep their own scope, and `HANDOFF.md` points there
+  instead of copying their content.
+- The repository license is now GPL-3.0-only. Published releases up to and
+  including v0.1.1 remain available under MIT OR Apache-2.0.
+- Release archives and the GHCR image now include `LICENSE`.
+
 ## [0.1.1] - 2026-12-26
 
 ### Added

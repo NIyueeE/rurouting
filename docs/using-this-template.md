@@ -17,7 +17,7 @@ grep -rn "rust-agents-template" . --exclude-dir={.git,target}
 | 1 | `Cargo.toml` | `name`, `description`, `repository`; reset `version` if you like |
 | 2 | `Cargo.lock` | no manual edit: regenerate with `cargo build` (or delete it first) |
 | 3 | `README.md` / `README.zh.md` | title, badge URLs, clone URL, intro text |
-| 4 | `LICENSE` / `LICENSE-MIT` / `LICENSE-APACHE` | copyright holder and year |
+| 4 | `LICENSE` | copyright holder and year; the template ships GPL-3.0-only, so update `Cargo.toml` and the README badges if you choose another license |
 | 5 | `SECURITY.md`, `CONTRIBUTING.md`, `AGENTS.md` | optional: adjust contact or wording |
 | 6 | `src/main.rs` | crate-level doc comment (missing_docs is enforced) |
 | 7 | `justfile` | top comment (cosmetic) |

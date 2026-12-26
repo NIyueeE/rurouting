@@ -42,6 +42,13 @@ The image recipe (`just image`) additionally needs `musl-gcc` (the
 `musl-tools` package on Debian/Ubuntu), `rustup`, and `docker` or `podman`;
 it is Linux-only. CI and the release image job install `musl-tools`.
 
+## Setup
+
+`just setup` runs the one-time contributor setup: it sets
+`git config core.hooksPath githooks` and installs missing tools. `just check`
+runs the local hook chain. The project uses Rust 2024 edition and pins
+`channel = "stable"` in `rust-toolchain.toml`.
+
 ## The docs-only path (both `pre-commit` and `pre-push`)
 
 A change whose paths are all markdown, `docs/**` or `assets/**` cannot move the
@@ -153,6 +160,23 @@ dispatch. It re-checks the unchanged tree with `cargo audit` and
 `cargo deny check`, so an advisory published after the last PR still surfaces.
 `cargo outdated --root-deps-only` runs as an advisory step with
 `continue-on-error`, never as a blocking gate.
+
+## Test coverage
+
+`just check` runs the strict lint, docs-alignment, dependency and test gates on
+the default CPU build. The repository tests cover S-expression parsing,
+geometry, DSN parsing, the grid, routing on one and two layers, negotiated
+rounds, priority classes and step limits, bounded reachability pruning,
+no-ripup/cycle pass termination, two-level adaptive refinement, DRC, SES
+output, octilinear style cleanup, locked placement round-trips, rotated and
+quoted DSN pin parsing, image keepouts, copper-text keepouts and project edge
+overrides, the CLI, MCP JSON-RPC validation, tool schemas and structured
+results, stdio and HTTP behavior, `KiCad` JSON boards, supplemental
+`.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` files, fanout and teardrops.
+`cargo test --features gpu` also runs the GPU-vs-CPU map equivalence test when
+a suitable adapter exists, and the CLI tests accept `--router.gpu.enabled` in
+both feature configurations. Reference fixtures are used for local validation
+and are not committed.
 
 ## One-shot run
 

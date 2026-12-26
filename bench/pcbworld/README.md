@@ -1,7 +1,7 @@
 # PCBWorld-Bench reproduction harness
 
 This directory runs rurouting over prepared PCBWorld-Bench splits and scores
-the result without building PCBWorld's private GPL Engine:
+the result without building PCBWorld's GPL Engine:
 
 - `run.py` routes each board with the released rurouting defaults, converts
   the SES with PCBWorld's own
@@ -16,9 +16,9 @@ the result without building PCBWorld's private GPL Engine:
   `invalid_outline`; removing them lets the official preprocessing chain keep
   all 99 D3-A boards.
 
-The reported Table 3 comparison uses the paper's reward, not the newer
-`configs/reward/pcbworld_reward.yaml` shipped in PCBWorld v1.2.2. The harness
-defaults to the former; pass `--reward-config` to score with another rule.
+The benchmark results, scoring method, dataset preparation and caveats are
+documented in [Benchmarks and performance](../../docs/benchmarks.md). This
+page covers how to run the harness.
 
 ## Requirements
 
@@ -75,50 +75,8 @@ Each output directory contains `ses/`, `routed/`, `results.json`,
 `results.tsv` and `summary.json`. Routing time is the rurouting child-process
 wall time, excluding conversion and DRC scoring.
 
-## What `score.py` mirrors
+## Scoring and data preparation
 
-For each board it:
-
-1. Runs `kicad-cli pcb drc --format json --severity-all` on the routed board and
-   on the bare input board with the matching project rules.
-2. Treats KiCad's `unconnected_items` as error-severity "Missing connection
-   between items" records and promotes `track_dangling`, `via_dangling` and
-   `net_conflict` warnings, matching `drc_severity_mode: errors_and_promoted`.
-3. Counts a DRC record against every net it mentions (or `<orphan>` when it
-   names none), exactly as `DRCUtils` does for the reward's log-per-net term.
-4. Reads board metadata from KiCad: Edge.Cuts bbox, pad-net
-   count, board net count, track/via counts and wirelength.
-5. Evaluates the potential terms in `PotentialReward.potential` order:
-   completion log/pad-group bonus, unconnected penalty, DRC penalty, optional
-   net completion/clean terms, clean-completion bonus, wirelength and via.
-
-The local DRC kernel is stock KiCad 9.0.2 rather than PCBWorld Engine's patched
-KiCad 9.0.8. The official Engine lifts KiCad's per-type DRC report caps and
-patches PNS determinism; this harness records no board where the caps matter
-and the final reported runs all contain zero error-level DRC records. Treat the
-numbers as a reproducible local comparison, not as an official leaderboard
-submission made by the PCBWorld authors.
-
-## Reproducing the prepared datasets
-
-The harness consumes already-prepared datasets; it does not fetch PCBench or
-build the Engine. The local setup followed the official scripts:
-
-- **D2**: `tools/datagen/synthetic_generator/generate_synthetic_boards.py`
-  with `--n 128 --seed 9999 --mode grid` and the official `generate_2layer_v2.sh`
-  task flags (`c+w` pitch, 80-120 mm boards, 0.3 mm clearance/trace, 2.4 mm
-  pads, 1.2/0.6 mm vias, two layers, 4-6 nets, 2-5 pads/net, four-pitch
-  separation, legacy seed). Each board was loaded and saved once with KiCad 9
-  `pcbnew` to obtain the v9 `.kicad_pcb` and sibling `.kicad_pro`, then
-  `engine/pcbnew_prep/make_dsn_orp_synth.py` produced the DSN/ORP files.
-- **D3-A / D3-B**: the official `tools/datagen/pcbench_prep/` chain
-  (`convert_v9.py`, `drc_fix_v9.py`, `make_guide.py --stem processed_v9
-  --suffix _guide_v3`, `sort_prefix.py`, `make_dsn_orp.py`) over the PCBench
-  `PCBs/` directories named by `configs/datasets/d3.json`. Three source boards
-  had duplicate `Edge.Cuts` segments and were repaired with
-  `dedupe_outline.py` before `drc_fix_v9.py`; the resulting D3-A set is all 99
-  boards. D3-B was processed in a separate root so its local numbering starts
-  at `0001`.
-
-Because the data roots are large and generated from external repositories,
-they are intentionally kept out of Git.
+For the exact scoring method, KiCad DRC caveats and dataset preparation steps,
+see [Benchmarks and performance](../../docs/benchmarks.md). This README stays
+focused on running the harness and reading its output.
