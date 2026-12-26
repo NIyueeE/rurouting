@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-26
+
 ### Added
 
 - Initial project scaffold derived from
@@ -107,6 +109,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   regressions, 57 -> 24 timeouts at 20 s and 33 newly completed fixtures;
   `DAC2020_bm06` improved 52/57 -> 57/57, while default-thread `PCBench quad`
   fell 5.8 s -> 2.2 s and `Issue035` 19.0 s -> 9.7 s.
+- `just verify` now runs both the default test suite and `cargo test --locked
+  --features gpu`; CI and release preflight therefore exercise the optional
+  GPU feature and its CPU fallback.
+- README reports local PCBWorld-Bench D2/D3-A/D3-B results alongside the
+  published PCBWorld paper Table 3 peer values.
 - The optional GPU rasterizer reproduces the CPU obstacle-map values bit for
   bit (planes still applied on the CPU), falls back on unsupported adapters,
   limits or out-of-range coordinates, and scales its cold/warm startup

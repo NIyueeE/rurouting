@@ -105,8 +105,8 @@ commit 在 `main` 上,重跑确定性门与依赖策略,然后才构建产物。
 
 ## CI:一个必需的检查门
 
-`ci.yml` 在每次 PR 和每次推送到 `main` 时运行。`changes` job 用
-`githooks/docs-only` 分类 diff 并发布 commit range。代码改动时:
+`ci.yml` 在每次 PR、每次推送到 `main` 以及手动 `workflow_dispatch` 时运行。
+`changes` job 用 `githooks/docs-only` 分类 diff 并发布 commit range。代码改动时:
 
 - `rust gates` 扫描 range 里的密钥,然后运行 `.github/actions/rust-gates`:
   `just verify`、`just build-release`、`just deps`,并用 `just image` 构建
@@ -128,7 +128,8 @@ workflow 级 `paths-ignore`:必需的 context 必须在每个 PR 上存在。
 
 `just check` 是本地 hook 入口(pre-commit + pre-push)。`just verify` 是 CI 与
 release preflight 使用的、无 Git 上下文的子集:fmt、docs、clippy、带锁文件的
-测试。它不包含依赖网络的审计与新鲜度门。
+默认测试与 GPU feature 测试(没有合适适配器时干净跳过)。它不包含依赖网络的
+审计与新鲜度门。
 
 ## 定时安全
 

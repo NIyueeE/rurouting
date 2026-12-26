@@ -164,6 +164,23 @@ something the next session needs to know.
   that rewrote traces without updating the map produced trace-trace clearance
   violations on Issue155/157/297; adding each accepted trace to all class maps
   fixed them (old plus new copper is conservative).
+- PCBWorld-Bench local validation (2026-12-26): generated the official D2
+  synthetic `synth_2L_v2` test split (128 boards, seed 9999), and preprocessed
+  the official D3-A/D3-B PCBench splits with stock KiCad 9.0.2 (96 of 99 D3-A
+  boards accepted; three rejected with `invalid_outline`; official PCBWorld
+  uses its KiCad 9.0.8 engine; all 10 D3-B accepted). Routing each board from
+  its DSN with matching unrouted `.kicad_pcb` and `.kicad_pro` supplements
+  under default settings gave: D2 128/128 Clean Pass (100%), 1096/1096
+  connections, 0 DRC errors, mean 1.11 s, 325.0 mm wirelength, 3.71 vias;
+  D3-A 90/96 Clean Pass (93.8%), 1265/1287 connections (98.3%), 0 DRC errors,
+  mean 0.236 s, 114.7 mm, 2.89 vias; D3-B 8/10 Clean Pass (80%), 440/445
+  connections (98.9%), 0 DRC errors, mean 1.46 s, 411.1 mm, 17.9 vias.
+  Remaining boards are DRC-clean but partially unrouted: six D3-A boards
+  (five `MySRaspiGW` variants and `DustSensorShield`, 22 open connections) and
+  two D3-B boards (`MOD-MPU9150`, 3; `kicad-workshop_fancyboard`, 2). Full
+  published PCBWorld paper Table 3 peer values for all three splits and the
+  local rows are in `README.md`. `just verify` also runs
+  `cargo test --locked --features gpu`.
 - `reference/freerouting/` is a local, git-ignored checkout used for
   validation. No Freerouting source code or fixtures are committed. A local
   `reference/` survey covered Freerouting upstream PRs (#1325, #1328, #1335,
@@ -172,8 +189,8 @@ something the next session needs to know.
   speed, blocker report, remembered soft searches), `ranzbak/ranz-topor` and
   `pcb-rnd`; only the applicable ideas were ported and cited in
   `docs/router.md`.
-- The repository is local-only: `main` has the commits and no remote has been
-  created.
+- GitHub remote: `origin` is `https://github.com/NIyueeE/rurouting`; releases
+  are tag-driven via `just tag` / `v*` push (current release: `v0.1.0`).
 
 ## Decisions
 

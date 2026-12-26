@@ -58,6 +58,7 @@ verify:
     githooks/check-docs
     cargo clippy --all-targets --all-features -- -D warnings
     cargo test --locked
+    cargo test --locked --features gpu
 
 # Build the release profile (LTO/panic=abort/strip are exercised here).
 build-release:

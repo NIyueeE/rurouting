@@ -163,6 +163,58 @@ feature-gated `wgpu`/WGSL GPU obstacle-map rasterization with CPU fallback.
 Not implemented yet: GUI and REST API, geometric push-and-shove, initial `.ses`
 session input, and full `KiCad` thermal/antipad/topology modeling.
 
+## PCBWorld benchmark
+
+Local runs on all three PCBWorld-Bench splits are kept as an external routing
+check: D2 (128 synthetic two-layer boards, official `generate_2layer_v2`
+parameters, seed 9999), D3-A (99 small real `PCBench` boards) and D3-B (10
+medium real `PCBench` boards). Three D3-A boards are rejected by the stock
+KiCad 9.0.2 `invalid_outline` check during preprocessing (the official
+PCBWorld KiCad 9.0.8 engine build includes them), so D3-A below covers the 96
+boards that pass that chain; D2 and D3-B cover all official test boards. Each
+board was generated or preprocessed with the official chain, routed from its
+DSN with the matching unrouted `.kicad_pcb` and `.kicad_pro` supplements and
+default router settings (optimizer and two negotiation rounds, 20 logical CPUs,
+octilinear style off), converted back with PCBWorld's `ses_to_kicadpcb.py` and
+scored with KiCad 9.0.2 `kicad-cli pcb drc --severity-error`. Clean Pass means
+every connection is routed and no error-level DRC violation remains;
+Routability is routed two-pin connections divided by required connections
+(matching the KiCad unconnected count in this run).
+
+| Split | Boards | Clean Pass | DRC errors | Routability | Mean WL | Mean vias | Mean time |
+|-------|--------|------------|------------|-------------|---------|-----------|-----------|
+| D2, synthetic | 128 | 128/128 (100%) | 0 | 1096/1096 (100%) | 325.0 mm | 3.71 | 1.11 s |
+| D3-A, real | 96/99 | 90/96 (93.8%) | 0 | 1265/1287 (98.3%) | 114.7 mm | 2.89 | 0.236 s |
+| D3-B, real | 10 | 8/10 (80%) | 0 | 440/445 (98.9%) | 411.1 mm | 17.9 | 1.46 s |
+
+Published peer rows below are from PCBWorld v1.2.2 / arXiv:2607.05915 Table 3
+(not rerun locally); each cell is `CP / Pot. / Rout. / Time (s)` for the D2,
+D3-A and D3-B columns. The paper reports the same table; `—` means not
+reported or not measured. The D3-A local row is the 96-board subset while
+peer D3-A values cover 99 boards; D2 and D3-B are the full official splits.
+Local Potential gain is not measured because it needs PCBWorld's engine
+reward. Remaining local failures are DRC-clean but partially unrouted: six
+D3-A boards (five `MySRaspiGW` variants and `DustSensorShield`, 22
+connections) and two D3-B boards (`MOD-MPU9150`, 3; `kicad-workshop_fancyboard`,
+2). Local times are measured on the 20-logical-CPU container and are not
+directly comparable to the paper's engine/GPU setup.
+
+| Method | D2 (CP / Pot. / Rout. / Time) | D3-A (CP / Pot. / Rout. / Time) | D3-B (CP / Pot. / Rout. / Time) |
+|--------|-------------------------------|----------------------------------|----------------------------------|
+| Reference | — / — / — / — | 1.00 / 23.16 / 1.00 / — | 1.00 / 63.96 / 1.00 / — |
+| Freerouting (rule-based) | 1.00 / 15.47 / 1.00 / 2.69 | 0.80 / 22.71 / 0.91 / 7.09 | 0.78 / 61.06 / 1.00 / 9.94 |
+| OrthoRoute (rule-based) | 0.01 / 0.38 / 0.34 / 2.54 | 0.02 / -6.16 / 0.53 / 2.20 | 0.00 / -10.25 / 0.44 / 9.30 |
+| KiCadRoutingTools (rule-based) | 1.00 / 15.52 / 1.00 / 0.82 | 0.74 / 20.00 / 0.94 / 0.65 | 0.20 / 40.94 / 0.86 / 3.27 |
+| GPT-5.4 (LLM) | 0.96 / 16.05 / 1.00 / 94.04 | 0.65 / 19.42 / 0.91 / 231.15 | 0.00 / 34.72 / 0.62 / 865.83 |
+| GPT-5.4-mini (LLM) | 0.58 / 12.45 / 0.86 / 33.93 | 0.28 / 14.22 / 0.72 / 56.85 | 0.00 / 30.84 / 0.61 / 422.06 |
+| GPT-5.4-nano (LLM) | 0.55 / 12.23 / 0.85 / 63.39 | 0.30 / 14.16 / 0.73 / 100.76 | 0.00 / 30.66 / 0.59 / 510.25 |
+| Qwen3.5-397B (LLM) | 0.33 / 9.77 / 0.74 / 47.58 | 0.34 / 14.88 / 0.75 / 81.82 | 0.00 / 25.99 / 0.51 / 222.29 |
+| PPO (RL) | 1.00 / 16.24 / 1.00 / 0.43 | 0.86 / 21.46 / 0.95 / 1.83 | 0.45 / 50.20 / 0.85 / 10.77 |
+| GRPO (RL) | 1.00 / 14.03 / 1.00 / 1.16 | 0.85 / 18.83 / 0.98 / 3.54 | 0.10 / 30.00 / 0.69 / 11.20 |
+| PPO terminal (RL) | 0.92 / 15.61 / 0.98 / 1.37 | 0.82 / 21.02 / 0.95 / 2.58 | 0.38 / 44.33 / 0.81 / 12.60 |
+| PPO w/o finish (RL) | 1.00 / 16.21 / 1.00 / 0.88 | 0.94 / 21.78 / 0.99 / 3.05 | 0.42 / 46.45 / 0.87 / 14.44 |
+| **rurouting 0.1.0 (local)** | **1.00 / — / 1.00 / 1.11** | **0.94 / — / 0.98 / 0.24** | **0.80 / — / 0.99 / 1.46** |
+
 ## Documentation
 
 | Document | Content |

@@ -118,9 +118,9 @@ deterministic gates and dependency policy, and only then builds artifacts.
 
 ## CI: one required gate
 
-`ci.yml` runs on every PR and every push to `main`. A `changes` job classifies
-the diff with `githooks/docs-only` and publishes the commit range. For code
-changes:
+`ci.yml` runs on every PR, every push to `main`, and manual `workflow_dispatch`.
+A `changes` job classifies the diff with `githooks/docs-only` and publishes
+the commit range. For code changes:
 
 - `rust gates` scans the range for secrets, then runs `.github/actions/rust-gates`:
   `just verify`, `just build-release`, `just deps`, and a static musl GHCR
@@ -142,8 +142,9 @@ appears. For the same reason the workflow does not use workflow-level
 
 `just check` is the local hook entry point (pre-commit + pre-push).
 `just verify` is the context-free subset CI and release preflight use: fmt,
-docs, clippy, and tests with the lockfile. It leaves out the network-dependent
-audit and freshness gates.
+docs, clippy, default tests and GPU-feature tests (which skip cleanly when no
+suitable adapter is present) with the lockfile. It leaves out the
+network-dependent audit and freshness gates.
 
 ## Scheduled security
 
