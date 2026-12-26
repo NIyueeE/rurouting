@@ -1,8 +1,9 @@
 # rurouting
 
-> A headless Rust PCB autorouter.
+> A deterministic Rust PCB autorouter for Specctra DSN designs.
 
 [![CI](https://github.com/NIyueeE/rurouting/actions/workflows/ci.yml/badge.svg)](https://github.com/NIyueeE/rurouting/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/NIyueeE/rurouting)](https://github.com/NIyueeE/rurouting/releases)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 
 [English](README.md) | [简体中文](README.zh.md)
@@ -11,7 +12,7 @@ A headless autorouter for PCB designs that speak the Specctra DSN interface.
 It reads a `.dsn` design, builds the board and rule model, routes nets with a
 deterministic grid maze router, checks clearances and writes a `.ses` session.
 
-**PCBWorld-Bench (local reproduction):** 100% Clean Pass on D2 (128/128),
+**PCBWorld-Bench (v0.1.1, local reproduction):** 100% Clean Pass on D2 (128/128),
 D3-A (99/99) and D3-B (10/10), with zero KiCad DRC errors. See the
 [benchmark results](#pcbworld-benchmark).
 
@@ -24,6 +25,8 @@ pre-commit, pre-push and CI.
 
 - Headless CLI: `rurouting -de design.dsn -do design.ses`; no GUI and no REST
   API server. The MCP server runs over stdio or HTTP.
+- Single headless Rust binary; no JVM or Python runtime. The CLI and MCP
+  server share the same routing engine.
 - Specctra DSN reader for structure, placement, library, network and wiring
   scopes, including net classes, vias, keepouts, existing copper and locked
   component placements. It accepts KiCad-exported rotated image pins, quoted
@@ -199,14 +202,14 @@ violations. The harness and exact reproduction commands are in
 
 Published peer rows below are from PCBWorld v1.2.2 / arXiv:2607.05915 Table 3
 (not rerun locally); each cell is `CP / Pot. / Rout. / Time (s)` for the D2,
-D3-A and D3-B columns. The local row describes the current tree, uses the
+D3-A and D3-B columns. The local row is the v0.1.1 release, uses the
 paper's reward, and is not an official leaderboard submission. Local times are
 process wall time on the 20-logical-CPU container and not directly comparable
 to the paper's engine/hardware setup.
 
 | Method | D2 (CP / Pot. / Rout. / Time) | D3-A (CP / Pot. / Rout. / Time) | D3-B (CP / Pot. / Rout. / Time) |
 |--------|-------------------------------|----------------------------------|----------------------------------|
-| Reference | — / — / — / — | 1.00 / 23.16 / 1.00 / — | 1.00 / 63.96 / 1.00 / — |
+| Reference | n/a / n/a / n/a / n/a | 1.00 / 23.16 / 1.00 / n/a | 1.00 / 63.96 / 1.00 / n/a |
 | Freerouting (rule-based) | 1.00 / 15.47 / 1.00 / 2.69 | 0.80 / 22.71 / 0.91 / 7.09 | 0.78 / 61.06 / 1.00 / 9.94 |
 | OrthoRoute (rule-based) | 0.01 / 0.38 / 0.34 / 2.54 | 0.02 / -6.16 / 0.53 / 2.20 | 0.00 / -10.25 / 0.44 / 9.30 |
 | KiCadRoutingTools (rule-based) | 1.00 / 15.52 / 1.00 / 0.82 | 0.74 / 20.00 / 0.94 / 0.65 | 0.20 / 40.94 / 0.86 / 3.27 |
@@ -218,12 +221,12 @@ to the paper's engine/hardware setup.
 | GRPO (RL) | 1.00 / 14.03 / 1.00 / 1.16 | 0.85 / 18.83 / 0.98 / 3.54 | 0.10 / 30.00 / 0.69 / 11.20 |
 | PPO terminal (RL) | 0.92 / 15.61 / 0.98 / 1.37 | 0.82 / 21.02 / 0.95 / 2.58 | 0.38 / 44.33 / 0.81 / 12.60 |
 | PPO w/o finish (RL) | 1.00 / 16.21 / 1.00 / 0.88 | 0.94 / 21.78 / 0.99 / 3.05 | 0.42 / 46.45 / 0.87 / 14.44 |
-| **rurouting (local, current tree)** | **1.00 / 17.25 / 1.00 / 1.09** | **1.00 / 23.73 / 1.00 / 0.52** | **1.00 / 66.05 / 1.00 / 2.72** |
+| **rurouting v0.1.1 (local)** | **1.00 / 17.25 / 1.00 / 1.09** | **1.00 / 23.73 / 1.00 / 0.52** | **1.00 / 66.05 / 1.00 / 2.72** |
 
-On this local reproduction, rurouting's Clean Pass and Potential gain are at or
-above the published best in every split. Its D2 runtime is still slower than
-the fastest published D2 baselines; local times are not directly comparable
-across implementations.
+In this local reproduction, the v0.1.1 release matches or beats the published
+best Clean Pass and Potential gain in every split. Its D2 runtime is still
+slower than the fastest published D2 baselines, and local times are not
+directly comparable across implementations.
 
 ## Documentation
 

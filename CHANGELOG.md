@@ -7,22 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-26
+
 ### Added
 
-- PCBWorld-Bench reproduction harness under `bench/pcbworld/`: a uv-driven
-  runner using PCBWorld's SES converter, an independent implementation of the
-  paper-era `drc_dense_promoted` potential with stock KiCad DRC, the PCBench
-  outline-duplicate repair helper, and English/Chinese reproduction notes.
-- README benchmark coverage for D2, D3-A and D3-B, including local Clean Pass,
-  Routability, Potential Gain, wirelength, via count and runtime.
+- `bench/pcbworld/` reproduces the PCBWorld-Bench D2, D3-A and D3-B splits
+  with PCBWorld's own SES converter, stock KiCad 9 DRC and an independent
+  implementation of the paper-era `drc_dense_promoted` potential. It includes
+  English and Chinese instructions and a helper for the PCBench boards whose
+  duplicated `Edge.Cuts` segments stock KiCad rejects.
+- README results for all three benchmark splits, the published Table 3 peer
+  comparison and the scoring caveats.
 
 ### Changed
 
-- Routing quality on fine-pitch boards: automatic refinement now tries up to
-  two finer pure-micrometre grids, multithreaded conflicts are re-searched
-  sequentially, and a stalled grid is retried single-threaded before
-  refinement. The default negotiation-round cap rises from 2 to 4
-  (`--router.autorouter.negotiation_rounds`).
+- Fine-pitch routing: when the adaptive grid leaves connections unrouted, the
+  router tries two finer grids, each snapped down to a whole micrometre.
+  Speculative parallel conflicts are re-searched sequentially, and an
+  unfinished multithreaded run is retried with one worker before refinement.
+  `--router.autorouter.negotiation_rounds` now defaults to 4 instead of 2.
+
+### Fixed
+
+- Fine-pitch PCBench boards that used to end with a few DRC-clean but
+  unrouted connections now complete. The local D2/D3-A/D3-B run reaches
+  128/128, 99/99 and 10/10 Clean Pass with zero error-level KiCad DRC
+  violations. These are local numbers produced by the stock KiCad 9 flow, not
+  an official PCBWorld Engine leaderboard submission.
 
 ## [0.1.0] - 2026-12-26
 

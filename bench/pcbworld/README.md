@@ -106,8 +106,8 @@ build the Engine. The local setup followed the official scripts:
 
 - **D2**: `tools/datagen/synthetic_generator/generate_synthetic_boards.py`
   with `--n 128 --seed 9999 --mode grid` and the official `generate_2layer_v2.sh`
-  task flags (`c+w` pitch, 80–120 mm boards, 0.3 mm clearance/trace, 2.4 mm
-  pads, 1.2/0.6 mm vias, two layers, 4–6 nets, 2–5 pads/net, four-pitch
+  task flags (`c+w` pitch, 80-120 mm boards, 0.3 mm clearance/trace, 2.4 mm
+  pads, 1.2/0.6 mm vias, two layers, 4-6 nets, 2-5 pads/net, four-pitch
   separation, legacy seed). Each board was loaded and saved once with KiCad 9
   `pcbnew` to obtain the v9 `.kicad_pcb` and sibling `.kicad_pro`, then
   `engine/pcbnew_prep/make_dsn_orp_synth.py` produced the DSN/ORP files.

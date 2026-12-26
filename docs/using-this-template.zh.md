@@ -34,7 +34,7 @@ grep -rn "rust-agents-template" . --exclude-dir={.git,target}
 
 ```bash
 just setup        # 激活 hook + 安装工具
-just check        # 全链检查 —— 会帮你抓出漏改的地方
+just check        # 全链检查:会抓出漏改的地方
 git add -A && git commit -m "chore: rename project"   # pre-commit 在此自动运行
 ```
 

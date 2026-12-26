@@ -2,7 +2,7 @@
 
 > [English](release.md) | 简体中文
 
-当前发布版本是 `v0.1.0`。发布下一个版本 = 一次审查 + 一次标签推送:
+当前发布版本是 `v0.1.1`。发布下一个版本时,先跑审查,再推送标签:
 
 ```bash
 just tag                 # 发布审查,然后创建本地 vX.Y.Z 标签
@@ -93,9 +93,9 @@ Release 会保持 draft。
   `id-token: write` 与 `attestations: write`。
 - SBOM job 用 CycloneDX 生成 `sbom.cdx.json`,并上传到 draft。attestation
   job 下载全部发布产物,为归档、校验和与 SBOM 生成 GitHub build provenance。
-- `publish` job 在 release environment(名为 `release`)中运行。该
-  environment 要求人工批准后才能公开 release;在仓库设置里调整 reviewer
-  列表。job 开始前,draft 与所有产物已经就绪。
+- `publish` job 在 release environment(名为 `release`)中运行。如果你希望
+  公开 release 等待人工批准,可以在那里配置 required reviewers。job 开始前,
+  draft 与所有产物已经就绪。
 - 构建失败重跑:在 Actions 页面直接 re-run。`create-release` 会复用已有的
   draft,上传 action 会替换同名产物;已经公开的 release 不会被 re-run 修改。
   如果 draft 已经不存在,再删除并重推标签(`git push origin :vX.Y.Z`)。

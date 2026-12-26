@@ -35,7 +35,7 @@ Files that need no change: `rust-toolchain.toml`, `deny.toml`, `githooks/*`,
 
 ```bash
 just setup        # activate hooks + install tools
-just check        # full chain — will catch anything you missed
+just check        # full chain; catches anything you missed
 git add -A && git commit -m "chore: rename project"   # pre-commit runs here
 ```
 

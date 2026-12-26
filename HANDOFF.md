@@ -1,4 +1,4 @@
-# HANDOFF.md — working state for agents
+# HANDOFF.md: working state for agents
 
 Agent-facing handoff notes. AGENTS.md owns the **rules**; this file owns the
 **state**: where the project stands, which decisions were made and why, and
@@ -7,7 +7,7 @@ something the next session needs to know.
 
 ## Quick orientation
 
-- What this repo is: `rurouting` — a headless Specctra DSN / KiCad JSON
+- What this repo is: `rurouting`, a headless Specctra DSN / KiCad JSON
   autorouter with a CLI and an MCP server.
 - Read order: AGENTS.md (rules) → this file (state) → docs/ (topic pages).
 - Pipeline: `sexpr` → `dsn`/`kicad` → `model`/`geom` → `connectivity`/`grid`/
@@ -194,7 +194,7 @@ something the next session needs to know.
   `pcb-rnd`; only the applicable ideas were ported and cited in
   `docs/router.md`.
 - GitHub remote: `origin` is `https://github.com/NIyueeE/rurouting`; releases
-  are tag-driven via `just tag` / `v*` push (current release: `v0.1.0`).
+  are tag-driven via `just tag` / `v*` push (current release: `v0.1.1`).
 
 ## Decisions
 
