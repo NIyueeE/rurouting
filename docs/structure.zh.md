@@ -18,7 +18,7 @@
 | `src/grid.rs` | 自适应布线网格、走廊式栅格化与按网类的障碍图 |
 | `src/gpu.rs` | 可选 `wgpu` 适配器选择、tile/job 编码、调度与障碍图 CPU 回退 |
 | `src/gpu.wgsl` | 用于 GPU 障碍图栅格化的精确 64 位 WGSL compute kernel |
-| `src/router.rs` | 带可达性剪枝、状态循环/停滞早停与自适应细网格重试的 radix-heap A* 布线、过孔换层、拆线重布、优化器与 rayon 工作线程池 |
+| `src/router.rs` | 带可达性剪枝、状态循环/停滞早停、自适应细网格重试、过孔换层、拆线重布、优化器与可选正交/45 度风格清理的 radix-heap A* 布线及 rayon 工作线程池 |
 | `src/drc.rs` | 间距检查与 JSON 报告 |
 | `src/ses.rs` | Specctra SES 写出 |
 | `src/mcp.rs` | MCP 2025-06-18 服务:stdio 与无状态 Streamable HTTP、JSON Schema 工具契约、`route`/`drc`/`inspect` |

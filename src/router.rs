@@ -52,6 +52,10 @@ const DIRECTIONS: [(i8, i8, u32); 8] = [
 
 /// Options for the autorouter.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent opt-in routing stages map directly to boolean options"
+)]
 pub struct RouterOptions {
     /// Maximum number of routing passes.
     pub max_passes: u32,
@@ -79,6 +83,8 @@ pub struct RouterOptions {
     pub max_steps: u64,
     /// Net class names routed before other connections.
     pub priority_net_classes: Vec<String>,
+    /// Rewrite final traces into clearance-checked octilinear segments.
+    pub octilinear_style: bool,
 }
 
 impl Default for RouterOptions {
@@ -102,6 +108,7 @@ impl Default for RouterOptions {
             negotiation_rounds: 2,
             max_steps: 10_000_000,
             priority_net_classes: Vec::new(),
+            octilinear_style: false,
         }
     }
 }
@@ -139,6 +146,8 @@ pub struct RouteStats {
     pub gpu_maps: usize,
     /// Number of finer-grid retries that improved the routing result.
     pub grid_refinements: u32,
+    /// Traces rewritten into octilinear style segments.
+    pub style_traces: usize,
 }
 
 /// A connection that could not be routed.
@@ -239,6 +248,10 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
         .negotiation_rounds
         .max(coarse.stats.negotiation_rounds);
     fine.stats.grid_refinements = coarse.stats.grid_refinements.saturating_add(1);
+    fine.stats.style_traces = fine
+        .stats
+        .style_traces
+        .saturating_add(coarse.stats.style_traces);
     fine
 }
 
@@ -396,6 +409,7 @@ fn route_board_once(board: &Board, options: &RouterOptions) -> RoutingResult {
         }
     }
     let mut routes = best_routes.unwrap_or_else(|| vec![None; connections.len()]);
+    let mut style_maps = best_maps;
     let optimizer_summary = if options.optimizer && options.optimizer_passes > 0 {
         let context = OptimizerContext {
             board,
@@ -410,11 +424,17 @@ fn route_board_once(board: &Board, options: &RouterOptions) -> RoutingResult {
             extra_vias: &fanout_vias,
             workers: workers.as_ref(),
         };
-        let summary = context.optimize(&mut routes, &mut searcher, best_maps);
+        let (summary, maps) = context.optimize(&mut routes, &mut searcher, style_maps.take());
         gpu_maps = gpu_maps.saturating_add(summary.gpu_maps);
+        style_maps = maps;
         summary
     } else {
         OptimizerSummary::default()
+    };
+    let style_traces = if options.octilinear_style {
+        octilinear_style_cleanup(board, &mut routes, style_maps.as_mut())
+    } else {
+        0
     };
     let mut traces = fanout_traces.clone();
     let mut vias = fanout_vias.clone();
@@ -463,6 +483,7 @@ fn route_board_once(board: &Board, options: &RouterOptions) -> RoutingResult {
         grid_height: grid.height,
         gpu_maps,
         grid_refinements: 0,
+        style_traces,
     };
     RoutingResult {
         traces,
@@ -1019,9 +1040,10 @@ impl OptimizerContext<'_> {
         routes: &mut [Option<RouteCopper>],
         searcher: &mut Searcher,
         mut initial_maps: Option<MapSet>,
-    ) -> OptimizerSummary {
+    ) -> (OptimizerSummary, Option<MapSet>) {
         let via_penalty = self.pitch.saturating_mul(10);
         let mut summary = OptimizerSummary::default();
+        let mut final_maps = None;
         for _ in 0..self.options.optimizer_passes.max(1) {
             let before = total_route_cost(routes, via_penalty);
             let mut maps = if let Some(maps) = initial_maps.take() {
@@ -1095,6 +1117,7 @@ impl OptimizerContext<'_> {
                 }
             }
             let after = total_route_cost(routes, via_penalty);
+            final_maps = Some(maps);
             if pass_improved == 0 {
                 break;
             }
@@ -1105,8 +1128,48 @@ impl OptimizerContext<'_> {
                 }
             }
         }
-        summary
+        (summary, final_maps)
     }
+}
+
+fn octilinear_style_cleanup(
+    board: &Board,
+    routes: &mut [Option<RouteCopper>],
+    maps: Option<&mut MapSet>,
+) -> usize {
+    let Some(maps) = maps else {
+        return 0;
+    };
+    let mut changed = 0_usize;
+    for route in routes.iter_mut().flatten() {
+        for trace in &mut route.traces {
+            let Some(net) = board.nets.get(trace.net) else {
+                continue;
+            };
+            let map = maps.for_class(net.class);
+            let mut points = trace.points.clone();
+            for _ in 0..3 {
+                let simplified = simplify_path_octilinear(
+                    points.clone(),
+                    &maps.grid,
+                    map,
+                    trace.layer,
+                    trace.net,
+                );
+                if simplified == points {
+                    break;
+                }
+                points = simplified;
+            }
+            if points != trace.points {
+                changed += 1;
+                trace.points = points;
+                let updated = trace.clone();
+                maps.add_copper(board, std::slice::from_ref(&updated), &[]);
+            }
+        }
+    }
+    changed
 }
 
 fn route_length(route: &RouteCopper) -> i64 {
@@ -1873,6 +1936,108 @@ fn simplify_path(
     remove_collinear(result)
 }
 
+fn simplify_path_octilinear(
+    points: Vec<Point>,
+    grid: &crate::grid::Grid,
+    map: &ObstacleMap,
+    layer: usize,
+    net: usize,
+) -> Vec<Point> {
+    let points = deduplicate_points(points);
+    if points.len() <= 1 {
+        return points;
+    }
+    let mut result = vec![points[0]];
+    let mut index = 0;
+    while index + 1 < points.len() {
+        let mut candidate = points.len() - 1;
+        let shortcut = loop {
+            let shortcut =
+                octilinear_shortcut(grid, map, layer, net, points[index], points[candidate]);
+            if shortcut.is_some() || candidate == index + 1 {
+                break shortcut;
+            }
+            candidate -= 1;
+        };
+        if let Some(OctilinearShortcut::Corner(corner)) = shortcut {
+            result.push(corner);
+        }
+        result.push(points[candidate]);
+        index = candidate;
+    }
+    remove_collinear(result)
+}
+
+fn octilinear(start: Point, end: Point) -> bool {
+    let dx = (end.x - start.x).abs();
+    let dy = (end.y - start.y).abs();
+    dx == 0 || dy == 0 || dx == dy
+}
+
+enum OctilinearShortcut {
+    Direct,
+    Corner(Point),
+}
+
+/// Returns the shape of a clear one- or two-segment octilinear connection, or
+/// `None` when no such connection exists.
+fn octilinear_shortcut(
+    grid: &crate::grid::Grid,
+    map: &ObstacleMap,
+    layer: usize,
+    net: usize,
+    start: Point,
+    end: Point,
+) -> Option<OctilinearShortcut> {
+    if octilinear(start, end) && line_clear(grid, map, layer, net, start, end) {
+        return Some(OctilinearShortcut::Direct);
+    }
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let ax = dx.abs();
+    let ay = dy.abs();
+    let sx = dx.signum();
+    let sy = dy.signum();
+    let mut candidates = Vec::with_capacity(4);
+    if ax > ay {
+        candidates.push(Point::new(start.x + sx * ay, start.y + sy * ay));
+        candidates.push(Point::new(start.x + sx * (ax - ay), start.y));
+    } else if ay > ax {
+        candidates.push(Point::new(start.x + sx * ax, start.y + sy * ax));
+        candidates.push(Point::new(start.x, start.y + sy * (ay - ax)));
+    }
+    candidates.push(Point::new(end.x, start.y));
+    candidates.push(Point::new(start.x, end.y));
+    let mut best = None;
+    let mut best_cost = i64::MAX;
+    for corner in candidates {
+        if corner == start || corner == end {
+            continue;
+        }
+        if !line_clear(grid, map, layer, net, start, corner)
+            || !line_clear(grid, map, layer, net, corner, end)
+        {
+            continue;
+        }
+        let cost = octilinear_cost(start, corner).saturating_add(octilinear_cost(corner, end));
+        if cost < best_cost {
+            best_cost = cost;
+            best = Some(corner);
+        }
+    }
+    best.map(OctilinearShortcut::Corner)
+}
+
+fn octilinear_cost(start: Point, end: Point) -> i64 {
+    let dx = (end.x - start.x).abs();
+    let dy = (end.y - start.y).abs();
+    let diagonal = dx.min(dy);
+    let straight = dx.max(dy) - diagonal;
+    diagonal
+        .saturating_mul(14)
+        .saturating_add(straight.saturating_mul(10))
+}
+
 fn remove_collinear(points: Vec<Point>) -> Vec<Point> {
     let mut result: Vec<Point> = Vec::with_capacity(points.len());
     for point in points {
@@ -2459,8 +2624,8 @@ mod tests {
     };
 
     use super::{
-        Connection, ConnectionTarget, RouteCopper, RouterOptions, connection_priority, route_board,
-        route_state_hash,
+        Connection, ConnectionTarget, RouteCopper, RouterOptions, connection_priority, octilinear,
+        route_board, route_state_hash,
     };
 
     fn two_pin_board() -> Board {
@@ -2957,6 +3122,41 @@ mod tests {
             route_state_hash(&routed, &[1]),
             route_state_hash(&other, &[1])
         );
+    }
+
+    #[test]
+    fn routed_traces_are_rewritten_to_octilinear_segments() {
+        let mut board = two_pin_board();
+        board.pads[1].shape = Shape::Circle {
+            center: Point::new(17_000, 11_000),
+            radius: 500,
+        };
+        let result = route_board(
+            &board,
+            &RouterOptions {
+                map: crate::grid::MapOptions {
+                    gpu: false,
+                    pitch: Some(100),
+                    copper_to_edge: 0,
+                    plane_as_obstacle: false,
+                },
+                max_threads: 1,
+                octilinear_style: true,
+                ..RouterOptions::default()
+            },
+        );
+        assert_eq!(result.stats.routed, 1);
+        assert_ne!(result.traces, []);
+        for trace in &result.traces {
+            for pair in trace.points.windows(2) {
+                if let [start, end] = pair {
+                    assert!(
+                        octilinear(*start, *end),
+                        "trace segment {start:?} -> {end:?} is not octilinear"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

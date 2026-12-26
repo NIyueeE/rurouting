@@ -18,7 +18,7 @@
 | `src/grid.rs` | adaptive routing grid, corridor rasterization and per-class obstacle maps |
 | `src/gpu.rs` | optional `wgpu` adapter selection, tile/job encoding, dispatch and CPU fallback for obstacle maps |
 | `src/gpu.wgsl` | exact 64-bit WGSL compute kernels for GPU obstacle rasterization |
-| `src/router.rs` | radix-heap A* router with reachability pruning, cycle/stagnation stops, adaptive grid refinement, via transitions, rip-up/reroute, optimizer and rayon worker pool |
+| `src/router.rs` | radix-heap A* router with reachability pruning, cycle/stagnation stops, adaptive grid refinement, via transitions, rip-up/reroute, optimizer, optional octilinear style cleanup and rayon worker pool |
 | `src/drc.rs` | clearance checking and JSON report |
 | `src/ses.rs` | Specctra SES writer |
 | `src/mcp.rs` | MCP 2025-06-18 server: stdio and stateless Streamable HTTP, JSON Schema tool contracts, `route`/`drc`/`inspect` |

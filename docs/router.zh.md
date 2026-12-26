@@ -133,6 +133,18 @@ A* 扩展。
 GPU 建图数,报告最终细网格几何并设置 `grid_refinements = 1`。显式网格间距会
 禁用这次重试。
 
+启用 `--router.octilinear_style.enabled`(MCP 为 `octilinear_style_enabled`)时,
+优化器之后的一遍处理会在存在清晰的一段或两段连接时,把最终走线改写为
+正交/45 度线段(水平、垂直或 45 度)。
+确定性的贪心扫描从每个拐点出发,尝试最远的后续折线点和斜线+直线、直线+斜线、
+L 形连接的候选拐点,按最低正交/45 度步进代价选择,并用网格的间距感知直线检查
+验证两段。没有清晰正交/45 度连接的分段保留原几何,因此不会强行引入额外阶梯。
+每接受一条走线,立即把它与旧铜一起加入所有网类障碍图,使后续走线的间距检查
+保持保守;该处理复用胜出轮/优化器障碍图,不额外建图。它可能增加线长,并在
+45 度连接需要额外拐点时增加弯折,所以默认关闭。CLI 输出
+`style: N trace(s) rewritten with octilinear segments`,CLI 与 MCP 统计都包含
+`style_traces`。
+
 ## GPU 障碍图栅格化
 
 `gpu` Cargo feature(默认关闭)为带间距的障碍图增加可选的 `wgpu` 31 + WGSL
@@ -195,8 +207,10 @@ rurouting -de design.dsn+board.kicad_pro -do design.ses [-drc report.json] [opti
 `--router.gpu.enabled <true|false>` 可启用可选 GPU 栅格化(默认 false)。
 启用自适应间距时,成功的细网格重试会打印
 `refinement: N finer-grid retry(s) improved the route`;显式
-`--router.grid_pitch_um` 会禁用自动重试。GUI 与 REST API 开关只接受
-`false`;启用它们会报错。
+`--router.grid_pitch_um` 会禁用自动重试。启用
+`--router.octilinear_style.enabled=true` 且结果有改写时输出
+`style: N trace(s) rewritten with octilinear segments`。GUI 与 REST API
+开关只接受 `false`;启用它们会报错。
 
 ## MCP 服务
 
@@ -234,7 +248,8 @@ POST 请求必须使用 `Content-Type: application/json`;若提供 `Accept`,它�
 
 - `route`:读取 DSN/KiCad 文件或内联 `design_text`,按可选覆盖参数布线,按需写出
   `output`/`drc_output`,返回板级/布线统计(包含 `gpu_maps` 与
-  `grid_refinements`)、未布通连接、DRC 报告、已写路径以及可选的 SES 文本。
+  `grid_refinements`、`style_traces`)、未布通连接、DRC 报告、已写路径以及
+  可选的 SES 文本。
 - `drc`:对已有设计运行间距检查,可按需把报告写到 `output`,并返回 JSON 报告。
 - `inspect`:解析设计并返回层、网络、网类、平面与计数。
 
@@ -345,6 +360,8 @@ JSON Schema 2020-12 工具契约、带文本回退的结构化结果、本地回
   建模热焊盘或反焊盘拓扑。`.json` 读取器期望 Freerouting 的 `KiCad` JSON
   模式,不是把 `.kicad_pcb` 改名为 `.json`。
 - 已有走线被视为固定铜;布线器不会优化已有走线。
+- 正交/45 度风格清理是可选的纯几何处理:只在一段或两段正交/45 度捷径清晰时
+  改写走线,可能增加线长或弯折,不改变布线决策与过孔数量。
 - 禁布区间距被简化为禁布形状加半个走线宽度。
 - 协商拥塞是基于网格单元历史代价的粗粒度启发式,不是完整的 PathFinder
   按资源占用协商,因此高密度板仍可能留下未布通连接。单次搜索的
@@ -368,8 +385,8 @@ JSON Schema 2020-12 工具契约、带文本回退的结构化结果、本地回
 `just check` 在默认 CPU 构建上运行严格 lint、文档对齐、依赖和测试门禁。仓库
 测试覆盖 S-expression 解析、几何、DSN 解析、网格、单层与双层布线、协商轮、
 优先网类与步数上限、有界可达性剪枝、无拆线/循环 pass 提前结束、自适应细网格
-重试门控、DRC、SES 输出、CLI、MCP JSON-RPC 校验、工具 schema 与结构化结果、
-stdio 与 HTTP 行为、`KiCad` JSON 板、补充
+重试门控、DRC、SES 输出、正交/45 度风格清理、CLI、MCP JSON-RPC 校验、
+工具 schema 与结构化结果、stdio 与 HTTP 行为、`KiCad` JSON 板、补充
 `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` 文件、fanout 与 teardrop。
 `cargo test --features gpu` 会在存在合适适配器时额外运行 GPU 与 CPU 障碍图
 等价测试,CLI 测试在两种 feature 配置下都接受 `--router.gpu.enabled`。参考夹具

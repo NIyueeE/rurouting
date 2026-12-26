@@ -31,6 +31,7 @@ struct Cli {
     max_steps: Option<u64>,
     priority_net_classes: Vec<String>,
     gpu: Option<bool>,
+    octilinear_style: Option<bool>,
     help: bool,
     version: bool,
 }
@@ -107,6 +108,7 @@ pub fn run(args: &[String]) -> ExitCode {
         max_steps: cli.max_steps.unwrap_or(10_000_000),
         priority_net_classes: cli.priority_net_classes.clone(),
         gpu: cli.gpu.unwrap_or(false),
+        octilinear_style: cli.octilinear_style.unwrap_or(false),
     };
     let router_options = config.to_router_options(&board);
     let copper_to_edge = router_options.map.copper_to_edge;
@@ -153,6 +155,12 @@ pub fn run(args: &[String]) -> ExitCode {
             println!(
                 "refinement: {} finer-grid retry(s) improved the route",
                 stats.grid_refinements
+            );
+        }
+        if stats.style_traces > 0 {
+            println!(
+                "style: {} trace(s) rewritten with octilinear segments",
+                stats.style_traces
             );
         }
         if stats.gpu_maps > 0 {
@@ -301,6 +309,10 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 }
                 "router.gpu.enabled" => {
                     cli.gpu = Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.octilinear_style.enabled" => {
+                    cli.octilinear_style =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
                 }
                 "gui.enabled" => {
                     if parse_bool(&take_value(args, &mut index, inline, name)?)? {

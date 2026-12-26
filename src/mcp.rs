@@ -1120,6 +1120,10 @@ fn routing_options_schema() -> Value {
             "type": "boolean",
             "description": "Use GPU obstacle-map rasterization when the build has the gpu feature (default false)."
         },
+        "octilinear_style_enabled": {
+            "type": "boolean",
+            "description": "Rewrite final traces into clearance-checked octilinear segments (default false)."
+        },
     })
 }
 
@@ -1248,7 +1252,7 @@ fn route_output_schema() -> Value {
                     "connections", "routed", "unrouted", "passes", "nodes",
                     "optimizer_improved", "optimizer_vias_saved", "fanout_vias",
                     "teardrops", "negotiation_rounds", "grid_pitch", "grid_width",
-                    "grid_height", "gpu_maps", "grid_refinements"
+                    "grid_height", "gpu_maps", "grid_refinements", "style_traces"
                 ],
                 "properties": {
                     "connections": {"type": "integer"},
@@ -1266,6 +1270,7 @@ fn route_output_schema() -> Value {
                     "grid_height": {"type": "integer"},
                     "gpu_maps": {"type": "integer"},
                     "grid_refinements": {"type": "integer"},
+                    "style_traces": {"type": "integer"},
                 },
             },
             "unrouted": {
@@ -1602,6 +1607,9 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_bool(args, "gpu_enabled")? {
         config.gpu = value;
     }
+    if let Some(value) = arg_bool(args, "octilinear_style_enabled")? {
+        config.octilinear_style = value;
+    }
     if let Some(value) = arg_string_list(args, "ignore_net_classes")? {
         config.ignore_net_classes = value;
     }
@@ -1676,6 +1684,7 @@ fn run_route_tool(args: &Value) -> Result<Value, String> {
             "grid_height": stats.grid_height,
             "gpu_maps": stats.gpu_maps,
             "grid_refinements": stats.grid_refinements,
+            "style_traces": stats.style_traces,
         },
         "unrouted": unrouted,
         "drc": drc_json,
@@ -2148,6 +2157,10 @@ mod tests {
         assert!(
             required.iter().any(|value| value == "grid_refinements"),
             "route output schema missing grid_refinements"
+        );
+        assert!(
+            required.iter().any(|value| value == "style_traces"),
+            "route output schema missing style_traces"
         );
         assert_eq!(
             route

@@ -53,6 +53,8 @@ pub struct RouteConfig {
     pub priority_net_classes: Vec<String>,
     /// Try GPU obstacle-map rasterization when built with the `gpu` feature.
     pub gpu: bool,
+    /// Rewrite final traces into clearance-checked octilinear segments.
+    pub octilinear_style: bool,
 }
 
 impl Default for RouteConfig {
@@ -74,6 +76,7 @@ impl Default for RouteConfig {
             max_steps: 10_000_000,
             priority_net_classes: Vec::new(),
             gpu: false,
+            octilinear_style: false,
         }
     }
 }
@@ -106,6 +109,7 @@ impl RouteConfig {
             negotiation_rounds: self.negotiation_rounds,
             max_steps: self.max_steps,
             priority_net_classes: self.priority_net_classes.clone(),
+            octilinear_style: self.octilinear_style,
         }
     }
 }

@@ -50,6 +50,14 @@ something the next session needs to know.
   keeps the finer result only if it routes more connections; successful stats
   sum coarse+fine nodes/passes/GPU maps and report `grid_refinements = 1`
   (CLI `refinement:` line, MCP field).
+- Optional style and placement groundwork: with
+  `--router.octilinear_style.enabled=true` (MCP `octilinear_style_enabled`),
+  after the optimizer each final trace is greedily rewritten into clear
+  one- or two-segment octilinear joins (axis/45-degree plus L candidates,
+  lowest octilinear step cost, clearance-checked on the reused winning or
+  optimizer maps); every accepted rewrite adds its new copper to all class
+  maps beside the old copper, and CLI/MCP report `style_traces`. It is off by
+  default because it can lengthen traces or add bends.
 - Optional GPU rasterization: the `gpu` Cargo feature adds `wgpu` 31.0.1 +
   `pollster` 1.0.3 and `src/gpu.rs`/`src/gpu.wgsl`. With
   `--router.gpu.enabled=true` (MCP `gpu_enabled`), hardware Vulkan/DX12 adapters
@@ -84,11 +92,12 @@ something the next session needs to know.
   step limits, optimizer, fanout, teardrops, DRC, SES, MCP
   JSON-RPC/schema/HTTP/stdio handlers, `KiCad` files and rules; CLI tests cover
   routing, DRC, negotiated flags, GPU-option fallback, MCP stdio/HTTP and
-  combined supplemental inputs. Default `cargo test` has 44 lib + 10 CLI tests
-  (including reverse reachability pruning, no-ripup early stop, state hash and
-  refinement gating). `cargo test --features gpu` adds three GPU tests:
-  coordinate-range boundary, threshold calibration and a synthetic
-  multi-layer/multi-class CPU-vs-GPU map equivalence check (47 lib + 10 CLI;
+  combined supplemental inputs. Default `cargo test` has 45 lib + 10 CLI tests
+  (including reverse reachability pruning, no-ripup early stop, state hash,
+  refinement gating and octilinear style cleanup). `cargo test --features gpu`
+  adds three GPU tests: coordinate-range boundary, threshold calibration and a
+  synthetic multi-layer/multi-class CPU-vs-GPU map equivalence check (48 lib +
+  10 CLI;
   skipped cleanly when no suitable adapter exists; passed on the RTX 2060
   validation host).
 - Real-fixture validation after the earlier performance pass:
@@ -137,6 +146,14 @@ something the next session needs to know.
   7.0 s -> 2.0 s, `Issue508 bm07` 1.4 s -> 0.6 s, `Issue508 bm06` 6.1 s ->
   0.8 s (57/57), `Issue558` 6.4 s -> 2.0 s (53/59), `Issue035` 7.3 s -> 7.1 s,
   `Issue034` 18.9 s -> 18.8 s (113/113, unchanged routed count).
+- Octilinear style validation (233-fixture local corpus, single thread, 20 s
+  timeout, opt-in flag on): zero DRC increases and zero routed/exit
+  regressions; `Issue433-my-board` DRC 1 -> 0; two fixtures that sat at the
+  20 s limit completed within noise. Representative wall times stayed within
+  measurement noise since the pass reuses existing maps. An earlier prototype
+  that rewrote traces without updating the map produced trace-trace clearance
+  violations on Issue155/157/297; adding each accepted trace to all class maps
+  fixed them (old plus new copper is conservative).
 - `reference/freerouting/` is a local, git-ignored checkout used for
   validation. No Freerouting source code or fixtures are committed. A local
   `reference/` survey covered Freerouting upstream PRs (#1325, #1328, #1335,
@@ -297,6 +314,16 @@ something the next session needs to know.
   `libvulkan1` + NVIDIA ICD are required on Linux; slim containers also need
   GLVND `libegl1` for ICD loading. DX12 selection is limited to adapters that
   expose `SHADER_INT64` (no `static-dxc` feature was added).
+- Style cleanup is opt-in: enforcing 45-degree geometry where possible
+  reduces non-standard angles but increases trace length by roughly 1-3% and
+  can add bends when an extra corner is required, so the default keeps the
+  shorter arbitrary-angle simplification. Accepted rewrites must be added to
+  the obstacle maps immediately because later rewrites are clearance-checked
+  against them; the pass reuses the optimizer/winning map and never reroutes.
+  Placement movement is left as a future direction: `route_board` takes an
+  immutable `Board` and returns only traces/vias, so moving unlocked components
+  requires carrying translated pads and placements through routing, DRC, SES
+  and MCP output, plus legalization and a bounded negative-feedback loop.
 - Freerouting is a GPLv3 reference for requirements and algorithms; this
   implementation is independent and does not vendor its code or fixtures.
 
@@ -326,6 +353,20 @@ something the next session needs to know.
   state counts), bound/prioritize optimizer candidates or parallelize
   optimizer trials; after this pass, large-board time is dominated by the
   optimizer (Issue027/Issue035) and remaining dense failed searches.
+- Routing style beyond the optional octilinear cleanup:
+  bend/via/length-aware scoring in the optimizer and A* tie-breaking,
+  perpendicular pad exits, preferred layer directions, parallel bus spacing
+  and necked-width/fanout pad escapes are open. The current style pass only
+  changes final trace geometry when a clear 1/2-segment 45-degree join exists;
+  it leaves blocked arbitrary-angle segments untouched and does not optimize
+  via placement.
+- Placement micro-adjustment (negative feedback): a future opt-in pass needs a
+  mutable board result, legalization (pad clearances, outline, keepouts,
+  locked components and existing copper), deterministic small-offset candidate
+  trials driven by unrouted/long/high-via connections, and acceptance only on
+  objective improvement (routed count, DRC, route length/via cost and
+  displacement penalty). Locked placement metadata and an opt-in trial loop
+  would be the first pieces.
 - Reverse reachability pruning has a 2048-cell budget and no cross-connection
   cache; larger disconnected components fall back to A*. Negotiation is still
   a grid-cell history heuristic rather than full PathFinder occupancy.

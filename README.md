@@ -29,7 +29,8 @@ pre-commit, pre-push and CI.
   obstacle rasterization, map reuse and rayon-backed parallel workers,
   layer changes through vias, `fromto` and MST connection planning,
   rip-up/reroute passes, state-cycle/pass-stagnation termination, adaptive
-  finer-grid retry and path straightening.
+  finer-grid retry, path straightening and an optional clearance-checked
+  octilinear style rewrite.
 - Design-rule checking with a JSON report, and a Specctra SES writer.
 - Optional GPU obstacle-map rasterization behind the `gpu` Cargo feature
   (`cargo build --release --features gpu`): `wgpu` 31 + exact 64-bit WGSL
@@ -113,6 +114,10 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   with at least `--router.fanout.min_pins` pins (default false, 12).
 - `--router.teardrops.enabled <true|false>`: add widened teardrop stubs at
   pad-to-trace junctions (default false).
+- `--router.octilinear_style.enabled <true|false>`: rewrite final traces into
+  clearance-checked octilinear segments where a clear 45-degree join exists
+  (default false; MCP `octilinear_style_enabled`; may lengthen traces or add
+  bends).
 - `--router.gpu.enabled <true|false>`: try GPU obstacle-map rasterization
   when built with `--features gpu` (default false; CPU fallback otherwise).
 - `--gui.enabled=false`, `--api_server.enabled=false` and
@@ -139,8 +144,8 @@ rasterization, map reuse and rayon-backed parallel map/search workers, via
 transitions, `fromto` and MST connection planning, rip-up and reroute,
 negotiated-congestion history rounds, priority net classes, deterministic
 search step limits, state-cycle/pass-stagnation termination, adaptive
-finer-grid retry, the post-route optimizer and deterministic speculative
-multithreading, DRC and SES output,
+finer-grid retry, the post-route optimizer, optional octilinear style rewrite
+and deterministic speculative multithreading, DRC and SES output,
 Specctra `.rules` and `KiCad`
 `.kicad_dru`/`.kicad_pro`/`.kicad_pcb`/JSON input, opt-in fanout and teardrop
 stages.

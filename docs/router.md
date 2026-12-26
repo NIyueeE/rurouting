@@ -170,6 +170,23 @@ routes more connections. A successful retry sums coarse and fine A* nodes,
 passes and GPU map counts, reports the finer grid geometry and sets
 `grid_refinements = 1`. Explicit grid pitch disables this retry.
 
+With `--router.octilinear_style.enabled` (MCP `octilinear_style_enabled`), a
+post-optimizer pass rewrites each final route trace into octilinear segments
+(horizontal, vertical or 45-degree) wherever a clear one- or two-segment join
+exists. A deterministic greedy scan
+from each corner tries the farthest later polyline point and the candidate
+corners for diagonal+straight, straight+diagonal and L-shaped joins, chooses
+the lowest octilinear step cost and checks both segments with the grid's
+clearance-aware line check. A segment with no clear octilinear join keeps its
+original geometry, so the pass never forces an extra staircase. Each accepted
+trace is immediately added to every class obstacle map alongside the old
+copper, keeping clearance checks conservative for traces rewritten later; the
+pass reuses the winning/optimizer map and adds no map build. It can lengthen
+traces and, when a 45-degree join needs another corner, add bends, so it is
+off by default. The CLI reports
+`style: N trace(s) rewritten with octilinear segments` and both CLI and MCP
+statistics expose `style_traces`.
+
 ## GPU obstacle rasterization
 
 The `gpu` Cargo feature (off by default) adds an optional `wgpu` 31 + WGSL
@@ -247,7 +264,9 @@ The full option list is in the [README](../README.md#cli).
 the binary was built with the `gpu` feature (default false). With adaptation
 enabled, a successful finer-grid retry prints
 `refinement: N finer-grid retry(s) improved the route`; an explicit
-`--router.grid_pitch_um` disables the automatic retry. The GUI and REST API
+`--router.grid_pitch_um` disables the automatic retry. With
+`--router.octilinear_style.enabled=true`, a changed result prints
+`style: N trace(s) rewritten with octilinear segments`. The GUI and REST API
 switches are accepted only with `false`; enabling them is an error.
 
 ## MCP server
@@ -294,8 +313,9 @@ results.
 
 - `route`: load a DSN/KiCad file or inline `design_text`, route with optional
   overrides, write `output`/`drc_output` if given, and return board/routing
-  statistics (including `gpu_maps` and `grid_refinements`), unrouted
-  connections, the DRC report, written paths and optionally the SES text.
+  statistics (including `gpu_maps`, `grid_refinements` and `style_traces`),
+  unrouted connections, the DRC report, written paths and optionally the SES
+  text.
 - `drc`: run clearance checking on an existing design, optionally write the
   report to `output`, and return the JSON report.
 - `inspect`: parse a design and return layers, nets, classes, planes and
@@ -430,6 +450,9 @@ optional bearer authentication.
   schema, not a `.kicad_pcb` file renamed to `.json`.
 - Existing wiring is treated as fixed copper; the router does not optimize
   pre-existing traces.
+- Octilinear style cleanup is opt-in and geometric only: it rewrites a trace
+  only where a one- or two-segment octilinear shortcut is clear, can increase
+  length or bend count, and does not change routing decisions or via count.
 - Keepout clearances are simplified to the keepout shape plus half a trace
   width.
 - Negotiated congestion is a coarse grid-cell history heuristic, not a full
@@ -462,7 +485,8 @@ on the default CPU build. The repository tests cover S-expression parsing,
 geometry, DSN parsing, the grid, routing on one and two layers, negotiated
 rounds, priority classes and step limits, bounded reachability pruning,
 no-ripup/cycle pass termination, adaptive refinement gating, DRC, SES output,
-the CLI, MCP JSON-RPC validation, tool schemas and structured results, stdio
+octilinear style cleanup, the CLI, MCP JSON-RPC validation, tool schemas and
+structured results, stdio
 and HTTP behavior, `KiCad` JSON boards, supplemental
 `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` files, fanout and teardrops.
 `cargo test --features gpu` additionally runs the GPU-vs-CPU map equivalence

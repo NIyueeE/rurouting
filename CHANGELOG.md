@@ -62,6 +62,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `wgpu` 31.0.1 + pollster 1.0.3 with exact signed 64-bit WGSL compute on
   Vulkan/DX12 (Windows/Linux), CPU/rayon fallback, CLI
   `--router.gpu.enabled`, MCP `gpu_enabled`, and `gpu_maps` statistics.
+- Optional octilinear style cleanup (`--router.octilinear_style.enabled`,
+  MCP `octilinear_style_enabled`): rewrites final traces into
+  clearance-checked horizontal/vertical/45-degree segments where a clear
+  one- or two-segment join exists, updates obstacle maps after each accepted
+  trace, and reports `style_traces`. It can lengthen traces or add bends and
+  is disabled by default.
 
 ### Changed
 

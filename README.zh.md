@@ -26,7 +26,7 @@
 - 确定性网格迷宫布线:按网类构建障碍图,带有限反向可达性剪枝的单调
   radix-heap A* 搜索、走廊式障碍栅格化、障碍图复用与 rayon 并行工作线程,
   通过过孔换层,`fromto` 与 MST 连接规划,拆线重布,状态循环/轮内停滞提前
-  结束,自适应细网格重试,以及路径拉直。
+  结束,自适应细网格重试,路径拉直,以及可选的正交/45 度风格重写。
 - 设计规则检查(JSON 报告)与 Specctra SES 写出。
 - 可选的 GPU 障碍图栅格化:启用 `gpu` Cargo feature
   (`cargo build --release --features gpu`) 后,通过 `wgpu` 31 与精确 64 位
@@ -106,6 +106,9 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   `--router.fanout.min_pins` 的元件预放过孔(默认 false,12)。
 - `--router.teardrops.enabled <true|false>`:在焊盘与走线交界添加加宽的
   teardrop 短线段(默认 false)。
+- `--router.octilinear_style.enabled <true|false>`:在存在清晰 45 度连接时
+  把最终走线重写为经间距检查的正交/45 度线段(默认 false;MCP 为
+  `octilinear_style_enabled`;可能略增线长或弯折)。
 - `--router.gpu.enabled <true|false>`:在以 `--features gpu` 构建时尝试
   GPU 障碍图栅格化(默认 false;否则回退 CPU)。
 - 为兼容性接受 `--gui.enabled=false`、`--api_server.enabled=false` 与
@@ -127,7 +130,8 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 有限反向可达性剪枝、走廊式障碍栅格化、障碍图复用和 rayon 并行建图/搜索
 工作线程的网格 A* 布线、过孔换层、`fromto` 与 MST 连接规划、拆线重布、
 协商拥塞历史轮、优先网类、确定性搜索步数上限、状态循环/轮内停滞提前结束、
-自适应细网格重试、布线后优化器、确定性推测式多线程、DRC 与 SES 输出、
+自适应细网格重试、布线后优化器、可选的正交/45 度风格重写、
+确定性推测式多线程、DRC 与 SES 输出、
 Specctra `.rules` 与 `KiCad` `.kicad_dru`/`.kicad_pro`/`.kicad_pcb`/JSON
 输入、可选的 fanout 与 teardrop 阶段。
 
