@@ -1,8 +1,9 @@
 # rurouting
 
-> 一个无头的 Rust PCB 自动布线器。
+> 面向 Specctra DSN 的确定性 Rust PCB 自动布线器。
 
 [![CI](https://github.com/NIyueeE/rurouting/actions/workflows/ci.yml/badge.svg)](https://github.com/NIyueeE/rurouting/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/NIyueeE/rurouting)](https://github.com/NIyueeE/rurouting/releases)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 
 [English](README.md) | [简体中文](README.zh.md)
@@ -11,7 +12,7 @@
 板级与规则模型,用确定性的网格迷宫布线器连接网络,检查间距并写出 `.ses`
 会话文件。
 
-**PCBWorld-Bench 本地复现:** D2(128/128)、D3-A(99/99)、D3-B(10/10)全部
+**PCBWorld-Bench(v0.1.1,本地复现):** D2(128/128)、D3-A(99/99)、D3-B(10/10)全部
 100% Clean Pass,且 KiCad DRC 为 0。见[基准结果](#pcbworld-基准)。
 
 仓库从
@@ -22,6 +23,8 @@
 
 - 无头 CLI:`rurouting -de design.dsn -do design.ses`;没有 GUI,也没有 REST
   API 服务。MCP 服务支持 stdio 与 HTTP。
+- 单个无头 Rust 二进制,不需要 JVM 或 Python 运行时;CLI 与 MCP 服务共用同一
+  布线引擎。
 - Specctra DSN 读取器:支持 structure、placement、library、network、wiring,
   包括网类、过孔、禁布区、已有铜以及锁定的器件布局。
   它接受 KiCad 导出的带旋转 image pin、带 `-pin` 后缀的引号引脚引用、
@@ -176,13 +179,13 @@ Clean Pass 表示所有连接布通且无 error 级 DRC 违规;Routability 为�
 
 下面的已发表 peer 行取自 PCBWorld v1.2.2 / arXiv:2607.05915 Table 3
 (未在本地重跑);每个单元格为 D2、D3-A、D3-B 三列对应的
-`CP / Pot. / Rout. / Time (s)`。本地行描述当前工作树,使用论文奖励,不是
+`CP / Pot. / Rout. / Time (s)`。本地行是 v0.1.1 发布,使用论文奖励,不是
 官方排行榜提交。本地时间是 20 逻辑 CPU 容器上的进程墙钟时间,不能与论文的
 引擎/硬件环境直接比较。
 
 | 方法 | D2 (CP / Pot. / Rout. / Time) | D3-A (CP / Pot. / Rout. / Time) | D3-B (CP / Pot. / Rout. / Time) |
 |------|-------------------------------|----------------------------------|----------------------------------|
-| Reference | — / — / — / — | 1.00 / 23.16 / 1.00 / — | 1.00 / 63.96 / 1.00 / — |
+| Reference | n/a / n/a / n/a / n/a | 1.00 / 23.16 / 1.00 / n/a | 1.00 / 63.96 / 1.00 / n/a |
 | Freerouting(规则布线) | 1.00 / 15.47 / 1.00 / 2.69 | 0.80 / 22.71 / 0.91 / 7.09 | 0.78 / 61.06 / 1.00 / 9.94 |
 | OrthoRoute(规则布线) | 0.01 / 0.38 / 0.34 / 2.54 | 0.02 / -6.16 / 0.53 / 2.20 | 0.00 / -10.25 / 0.44 / 9.30 |
 | KiCadRoutingTools(规则布线) | 1.00 / 15.52 / 1.00 / 0.82 | 0.74 / 20.00 / 0.94 / 0.65 | 0.20 / 40.94 / 0.86 / 3.27 |
@@ -194,10 +197,10 @@ Clean Pass 表示所有连接布通且无 error 级 DRC 违规;Routability 为�
 | GRPO(RL) | 1.00 / 14.03 / 1.00 / 1.16 | 0.85 / 18.83 / 0.98 / 3.54 | 0.10 / 30.00 / 0.69 / 11.20 |
 | PPO terminal(RL) | 0.92 / 15.61 / 0.98 / 1.37 | 0.82 / 21.02 / 0.95 / 2.58 | 0.38 / 44.33 / 0.81 / 12.60 |
 | PPO w/o finish(RL) | 1.00 / 16.21 / 1.00 / 0.88 | 0.94 / 21.78 / 0.99 / 3.05 | 0.42 / 46.45 / 0.87 / 14.44 |
-| **rurouting(本地,当前工作树)** | **1.00 / 17.25 / 1.00 / 1.09** | **1.00 / 23.73 / 1.00 / 0.52** | **1.00 / 66.05 / 1.00 / 2.72** |
+| **rurouting v0.1.1(本地)** | **1.00 / 17.25 / 1.00 / 1.09** | **1.00 / 23.73 / 1.00 / 0.52** | **1.00 / 66.05 / 1.00 / 2.72** |
 
-在这次本地复现中,rurouting 的 Clean Pass 与 Potential gain 在三个 split 上
-均达到或超过已发表最佳值。D2 耗时仍慢于最快的已发表 D2 基线;不同实现的本地
+在这次本地复现中,v0.1.1 的 Clean Pass 与 Potential gain 在每个 split 上
+都达到或超过已发表最佳值。D2 耗时仍慢于最快的已发表 D2 基线,不同实现的本地
 耗时不能直接横向比较。
 
 ## 文档

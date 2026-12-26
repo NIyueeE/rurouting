@@ -100,8 +100,8 @@ potential,而不是论文口径。
 
 - **D2**:`tools/datagen/synthetic_generator/generate_synthetic_boards.py`
   使用 `--n 128 --seed 9999 --mode grid` 及官方 `generate_2layer_v2.sh` 的任务
-  参数(`c+w` pitch、80–120 mm 板、0.3 mm 间距/线宽、2.4 mm 焊盘、
-  1.2/0.6 mm 过孔、两层、4–6 个网络、每网 2–5 个焊盘、four-pitch 分隔、
+  参数(`c+w` pitch、80-120 mm 板、0.3 mm 间距/线宽、2.4 mm 焊盘、
+  1.2/0.6 mm 过孔、两层、4-6 个网络、每网 2-5 个焊盘、four-pitch 分隔、
   legacy seed)。每个板用 KiCad 9 `pcbnew` 加载并保存一次,得到 v9
   `.kicad_pcb` 与同目录 `.kicad_pro`;随后由
   `engine/pcbnew_prep/make_dsn_orp_synth.py` 生成 DSN/ORP。
