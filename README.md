@@ -11,6 +11,10 @@ A headless autorouter for PCB designs that speak the Specctra DSN interface.
 It reads a `.dsn` design, builds the board and rule model, routes nets with a
 deterministic grid maze router, checks clearances and writes a `.ses` session.
 
+**PCBWorld-Bench (local reproduction):** 100% Clean Pass on D2 (128/128),
+D3-A (99/99) and D3-B (10/10), with zero KiCad DRC errors. See the
+[benchmark results](#pcbworld-benchmark).
+
 The repository starts from the
 [rust-agents-template](https://github.com/NIyueeE/rust-agents-template)
 scaffold and keeps its strict lint policy and layered check pipeline:
@@ -33,8 +37,8 @@ pre-commit, pre-push and CI.
   obstacle rasterization, map reuse and rayon-backed parallel workers,
   layer changes through vias, `fromto` and MST connection planning,
   rip-up/reroute passes, state-cycle/pass-stagnation termination, adaptive
-  finer-grid retry, path straightening and an optional clearance-checked
-  octilinear style rewrite.
+  two-level finer-grid refinement, path straightening and an optional
+  clearance-checked octilinear style rewrite.
 - Design-rule checking with a JSON report, and a Specctra SES writer.
 - Optional GPU obstacle-map rasterization behind the `gpu` Cargo feature
   (`cargo build --release --features gpu`): `wgpu` 31 + exact 64-bit WGSL
@@ -95,7 +99,7 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `-mp`, `--router.autorouter.max_passes <n>`: routing passes per negotiation
   round (default 10).
 - `--router.autorouter.negotiation_rounds <n>`: negotiated-congestion rounds;
-  1 disables negotiation (default 2).
+  1 disables negotiation (default 4).
 - `--router.autorouter.max_steps <n>`: deterministic per-search A* step limit
   (default 10000000; 0 disables the limit).
 - `--router.autorouter.priority_net_classes <a,b>`: comma-separated net class
@@ -109,7 +113,7 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   available cores (default).
 - `--router.autorouter.ignore_net_classes <a,b>`: skip nets in these classes.
 - `--router.grid_pitch_um <um>`: override the adaptive grid pitch (also
-  disables the automatic finer-grid retry).
+  disables the automatic finer-grid retries).
 - `--router.copper_to_edge_clearance_um <um>`: board-edge clearance
   (default 250 um).
 - `--router.plane_as_obstacle <true|false>`: treat planes as obstacles for

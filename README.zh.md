@@ -11,6 +11,9 @@
 板级与规则模型,用确定性的网格迷宫布线器连接网络,检查间距并写出 `.ses`
 会话文件。
 
+**PCBWorld-Bench 本地复现:** D2(128/128)、D3-A(99/99)、D3-B(10/10)全部
+100% Clean Pass,且 KiCad DRC 为 0。见[基准结果](#pcbworld-基准)。
+
 仓库从
 [rust-agents-template](https://github.com/NIyueeE/rust-agents-template)
 脚手架派生,沿用其严格 lint 策略与分层检查流水线:pre-commit、pre-push 与 CI。
@@ -29,7 +32,7 @@
 - 确定性网格迷宫布线:按网类构建障碍图,带有限反向可达性剪枝的单调
   radix-heap A* 搜索、走廊式障碍栅格化、障碍图复用与 rayon 并行工作线程,
   通过过孔换层,`fromto` 与 MST 连接规划,拆线重布,状态循环/轮内停滞提前
-  结束,自适应细网格重试,路径拉直,以及可选的正交/45 度风格重写。
+  结束,两级自适应细网格细化,路径拉直,以及可选的正交/45 度风格重写。
 - 设计规则检查(JSON 报告)与 Specctra SES 写出。
 - 可选的 GPU 障碍图栅格化:启用 `gpu` Cargo feature
   (`cargo build --release --features gpu`) 后,通过 `wgpu` 31 与精确 64 位
@@ -88,7 +91,7 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `-mp`、`--router.autorouter.max_passes <n>`:每个协商轮内的布线轮数
   (默认 10)。
 - `--router.autorouter.negotiation_rounds <n>`:协商拥塞轮数;1 表示关闭
-  (默认 2)。
+  (默认 4)。
 - `--router.autorouter.max_steps <n>`:每次 A* 搜索的确定性步数上限
   (默认 10000000;0 表示不限)。
 - `--router.autorouter.priority_net_classes <a,b>`:优先布线的网类名,

@@ -166,20 +166,20 @@ something the next session needs to know.
   fixed them (old plus new copper is conservative).
 - PCBWorld-Bench local validation (2026-12-26): generated the official D2
   synthetic `synth_2L_v2` test split (128 boards, seed 9999), and preprocessed
-  the official D3-A/D3-B PCBench splits with stock KiCad 9.0.2 (96 of 99 D3-A
-  boards accepted; three rejected with `invalid_outline`; official PCBWorld
-  uses its KiCad 9.0.8 engine; all 10 D3-B accepted). Routing each board from
-  its DSN with matching unrouted `.kicad_pcb` and `.kicad_pro` supplements
-  under default settings gave: D2 128/128 Clean Pass (100%), 1096/1096
-  connections, 0 DRC errors, mean 1.11 s, 325.0 mm wirelength, 3.71 vias;
-  D3-A 90/96 Clean Pass (93.8%), 1265/1287 connections (98.3%), 0 DRC errors,
-  mean 0.236 s, 114.7 mm, 2.89 vias; D3-B 8/10 Clean Pass (80%), 440/445
-  connections (98.9%), 0 DRC errors, mean 1.46 s, 411.1 mm, 17.9 vias.
-  Remaining boards are DRC-clean but partially unrouted: six D3-A boards
-  (five `MySRaspiGW` variants and `DustSensorShield`, 22 open connections) and
-  two D3-B boards (`MOD-MPU9150`, 3; `kicad-workshop_fancyboard`, 2). Full
-  published PCBWorld paper Table 3 peer values for all three splits and the
-  local rows are in `README.md`. `just verify` also runs
+  the official D3-A/D3-B PCBench splits with stock KiCad 9.0.2. Three D3-A
+  boards had duplicate `Edge.Cuts` segments and were repaired with
+  `bench/pcbworld/dedupe_outline.py`, yielding all 99 D3-A boards and 10 D3-B
+  boards. Routing each board from its DSN with matching unrouted `.kicad_pcb`
+  and `.kicad_pro` supplements under default settings now gives: D2 128/128
+  Clean Pass, 0 DRC, Routability 1.00, paper-reward Pot. 17.25, mean 1.09 s,
+  325.0 mm, 3.70 vias; D3-A 99/99 Clean Pass, 0 DRC, Routability 1.00, Pot.
+  23.73, mean 0.52 s, 116.5 mm, 3.05 vias; D3-B 10/10 Clean Pass, 0 DRC,
+  Routability 1.00, Pot. 66.05, mean 2.72 s, 418.2 mm, 17.6 vias. Potential
+  uses the paper-era `drc_dense_promoted` rule through the independent
+  equivalent scorer in `bench/pcbworld/score.py` (stock KiCad DRC, no Engine
+  build). The full published Table 3 peer values and local rows are in
+  `README.md`; the harness and reproduction commands are in
+  `bench/pcbworld/README.md`. `just verify` also runs
   `cargo test --locked --features gpu`.
 - `reference/freerouting/` is a local, git-ignored checkout used for
   validation. No Freerouting source code or fixtures are committed. A local
@@ -237,9 +237,10 @@ something the next session needs to know.
   connections are reordered first (priority classes still first, then failure
   count, direct length and index). The best round by routed count is kept.
   Two consecutive non-improving rounds stop the loop. Default
-  `negotiation_rounds = 2` (1 disables) was chosen from A/B runs: fully routed
-  boards stop after round 0 and dense boards gain most of the benefit by round
-  2. A soft-search-based early stop was tried and rejected: boards such as
+  `negotiation_rounds = 4` (1 disables) was raised from the earlier A/B-chosen
+  2 after the D3-B `kicad-workshop_fancyboard` GND pair only closed on the
+  third round; fully routed boards still stop after round 0. A
+  soft-search-based early stop was tried and rejected: boards such as
   `DAC2020_bm07` and the SMD demo can improve in round 2 through reordering
   and history even when the soft search found no removable foreign copper.
 - Correlation with upstream research: negotiation follows the PathFinder
@@ -325,11 +326,11 @@ something the next session needs to know.
   allowed only when a pass has pending work, removed no copper by rip-up and
   deferred no speculative batch conflict, because a conflict-deferred candidate
   can find a different route against the updated map (parallel runs regressed
-  before this guard). Adaptive refinement is limited to default pitch, one
-  half-pitch step, coarse A* nodes <= fine grid total layer-cells, and accepts
-  only a result with more routed connections; explicit `--router.grid_pitch_um`
-  disables it. `grid_refinements` reports the accepted retry and summed
-  nodes/passes/GPU maps.
+  before this guard). Adaptive refinement is limited to the default pitch,
+  runs two finer levels (half and quarter, snapped to whole micrometres) and
+  accepts a level only with more routed connections; explicit
+  `--router.grid_pitch_um` disables it. `grid_refinements` counts improving
+  retries and the stats sum all attempted nodes/passes/GPU maps.
 - GPU acceleration is an optional `gpu` Cargo feature (not in default builds
   or the release command). `wgpu` + WGSL was chosen over CUDA-only `cudarc`
   and CubeCL for Windows/Linux portability without a CUDA toolkit; exact

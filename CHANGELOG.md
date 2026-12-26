@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Routing quality on fine-pitch boards: automatic refinement now tries up to
+  two finer pure-micrometre grids, multithreaded conflicts are re-searched
+  sequentially, and a stalled grid is retried single-threaded before
+  refinement. The default negotiation-round cap rises from 2 to 4
+  (`--router.autorouter.negotiation_rounds`).
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

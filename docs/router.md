@@ -124,7 +124,7 @@ index. The A* step cost includes the history cost of the entered cell, so
 later routes prefer to avoid repeatedly contested corridors. The router keeps
 the round with the most routed connections; two consecutive rounds without an
 improvement stop the loop early. `--router.autorouter.negotiation_rounds` sets
-the round cap (default 2; `1` disables negotiation).
+the round cap (default 4; `1` disables negotiation).
 `--router.autorouter.priority_net_classes` lists net class names, matched
 case-insensitively, that are routed before other classes in every round.
 
@@ -154,9 +154,16 @@ With `--router.max_threads` above one (or `0`, the default, for all available
 cores), a `rayon` worker pool sized to the worker count evaluates batches of
 pending connections with distinct nets against an immutable map snapshot.
 Results merge in connection-index order; a candidate that conflicts with copper
-accepted earlier in the batch is deferred. Worker search buffers are reused
-across batches and rounds, and the same pool builds per-class obstacle maps in
-parallel. For a fixed thread count and input the output is deterministic.
+accepted earlier in the batch is deferred, then re-searched sequentially
+against the settled maps before falling back to the soft (foreign-net) search.
+Worker search buffers are reused across batches and rounds, and the same pool
+builds per-class obstacle maps in parallel. For a fixed thread count and input
+the output is deterministic.
+
+If a multithreaded routing round still leaves connections unrouted, the same
+grid is retried once with one worker and the result with more routed
+connections is kept; the finer-grid levels below also run single-threaded.
+This keeps speculative batch conflicts from turning into a quality loss.
 
 With `--router.fanout.enabled`, SMD pads of components with at least
 `--router.fanout.min_pins` unique pins receive a short stub to a via on the
@@ -171,13 +178,14 @@ clearance, clamped to 25-100 um. A grid with more than four million cells per
 layer is coarsened automatically.
 
 When no explicit `--router.grid_pitch_um` is given and all negotiation rounds
-leave connections unrouted, `route_board` makes one finer-grid retry at half
-the adaptive pitch (still auto-coarsened to at most four million cells per
-layer) provided the coarse attempt's A* node count is no larger than the fine
-grid's total layer-cells. The fine result replaces the coarse one only when it
-routes more connections. A successful retry sums coarse and fine A* nodes,
-passes and GPU map counts, reports the finer grid geometry and sets
-`grid_refinements = 1`. Explicit grid pitch disables this retry.
+leave connections unrouted, `route_board` retries at up to two finer levels
+(half and quarter of the adaptive pitch, each snapped down to a whole
+micrometre, still auto-coarsened to at most four million cells per layer and
+skipping a level whose effective pitch repeats the previous one). A finer
+result replaces the current best only when it routes more connections. All
+attempts' A* nodes, passes and GPU map counts are summed, the winning grid
+geometry is reported, and `grid_refinements` counts the retries that improved
+the route. Explicit grid pitch disables these retries.
 
 With `--router.octilinear_style.enabled` (MCP `octilinear_style_enabled`), a
 post-optimizer pass rewrites each final route trace into octilinear segments
@@ -281,9 +289,9 @@ rurouting -de design.dsn+board.kicad_pro -do design.ses [-drc report.json] [opti
 The full option list is in the [README](../README.md#cli).
 `--router.gpu.enabled <true|false>` enables the optional GPU rasterizer when
 the binary was built with the `gpu` feature (default false). With adaptation
-enabled, a successful finer-grid retry prints
+enabled, successful finer-grid retries print
 `refinement: N finer-grid retry(s) improved the route`; an explicit
-`--router.grid_pitch_um` disables the automatic retry. With
+`--router.grid_pitch_um` disables the automatic retries. With
 `--router.octilinear_style.enabled=true`, a changed result prints
 `style: N trace(s) rewritten with octilinear segments`. The GUI and REST API
 switches are accepted only with `false`; enabling them is an error.
@@ -442,10 +450,18 @@ algorithm pass adopts bounded reverse reachability pruning (classic
 bidirectional maze-search pruning), deterministic route-state cycle detection
 and no-ripup early termination (informed by Freerouting's rip-up costs,
 rip-up memory and board-history stagnation logic in the local reference
-checkout), and a single adaptive half-pitch retry (multi-resolution grid
-routing) but implements them directly in this integer grid model rather than
-porting code. Gridless topological routers such as Topor and pcb-rnd use
-different search structures and were reviewed but not ported.
+checkout), and two adaptive finer-grid retries (multi-resolution grid routing)
+but implements them directly in this integer grid model rather than porting
+code. Gridless topological routers such as Topor and pcb-rnd use different
+search structures and were reviewed but not ported.
+
+[KRT's](https://github.com/drandyhaas/KiCadRoutingTools) finer-grid-rung,
+history-congestion and last-mile notes, and
+[OrthoRoute's](https://github.com/bbenchoff/OrthoRoute) adaptive parameter
+study were also reviewed as design references for the two-level refinement,
+the parallel-conflict re-search and the four-round negotiation cap. Those
+ideas are implemented independently here; no external router source is
+vendored.
 
 The MCP layer follows the MCP 2025-06-18
 [lifecycle](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle),
@@ -483,12 +499,13 @@ optional bearer authentication.
   leave connections unrouted. A per-search `max_steps` limit can also make a
   large search give up early. Reverse reachability pruning has a 2048-cell
   budget and no cross-connection cache; larger disconnected components still
-  fall back to A*. Adaptive grid refinement is a single half-pitch retry only
-  for the adaptive default pitch and only replaces the coarse result when it
-  routes more connections; physically inaccessible pads still need an explicit
-  finer `--router.grid_pitch_um`, fanout or necked-width support (for example
-  the SMD demo stays at 4/6 and CONGFLOCK at 5/10, while `Issue558` routes
-  58/59 at 25 um at much higher cost).
+  fall back to A*. Adaptive grid refinement uses up to two finer levels only
+  for the adaptive default pitch and replaces the current result only when a
+  level routes more connections; physically inaccessible pads still need an
+  explicit finer `--router.grid_pitch_um`, fanout or necked-width support (for
+  example the SMD demo stays at 4/6 and CONGFLOCK at 5/10 at default settings,
+  while `Issue558` reaches 94/94 after two refinement levels but takes about a
+  minute single-threaded on the validation container).
 - GPU acceleration is an opt-in `gpu` feature, not part of the default build
   or default-release command, and requires a Vulkan/DX12 adapter with
   `SHADER_INT64`; GPU rasterization covers obstacle maps only. A*, rip-up,

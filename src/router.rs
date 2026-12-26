@@ -28,6 +28,7 @@ const MAX_RIPUPS: u32 = 200;
 const HISTORY_STEP: u32 = 10;
 const HISTORY_BAND_PITCHES: i64 = 8;
 const REACHABILITY_BUDGET: usize = 2048;
+const MAX_GRID_REFINEMENTS: u32 = 2;
 
 type SearchKey = Reverse<u64>;
 type SearchHeap = RadixHeapMap<SearchKey, usize>;
@@ -105,7 +106,7 @@ impl Default for RouterOptions {
             fanout: false,
             fanout_min_pins: 12,
             teardrops: false,
-            negotiation_rounds: 2,
+            negotiation_rounds: 4,
             max_steps: 10_000_000,
             priority_net_classes: Vec::new(),
             octilinear_style: false,
@@ -229,54 +230,92 @@ pub struct RoutingResult {
 /// was cheap enough that the finer attempt is expected to be affordable.
 #[must_use]
 pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
-    let coarse = route_board_once(board, options);
-    if coarse.stats.unrouted == 0 || options.map.pitch.is_some() {
-        return coarse;
+    let mut best = route_board_once(board, options);
+    if best.stats.unrouted == 0 || options.map.pitch.is_some() {
+        return best;
     }
-    let Some(fine_options) = refined_options(board, options, &coarse) else {
-        return coarse;
-    };
-    let mut fine = route_board_once(board, &fine_options);
-    if fine.stats.routed <= coarse.stats.routed {
-        return coarse;
+    let base_pitch = build_grid(board, &options.map).pitch;
+    let mut total_nodes = best.stats.nodes;
+    let mut total_passes = best.stats.passes;
+    let mut total_gpu_maps = best.stats.gpu_maps;
+    let mut total_style_traces = best.stats.style_traces;
+    let mut total_rounds = best.stats.negotiation_rounds;
+    let mut refinements = 0_u32;
+    let mut last_pitch = base_pitch;
+    let mut refinement_options = options.clone();
+    if best.stats.unrouted > 0 && effective_threads(options) > 1 {
+        // A multithreaded first pass can lose a connection to a speculative
+        // batch conflict that a single worker would not have created. Retry
+        // the same grid sequentially and keep it when it routes more; all
+        // subsequent refinement levels also run sequentially so the deep
+        // search is not exposed to another batch race.
+        refinement_options.max_threads = 1;
+        let sequential = route_board_once(board, &refinement_options);
+        total_nodes = total_nodes.saturating_add(sequential.stats.nodes);
+        total_passes = total_passes.saturating_add(sequential.stats.passes);
+        total_gpu_maps = total_gpu_maps.saturating_add(sequential.stats.gpu_maps);
+        total_style_traces = total_style_traces.saturating_add(sequential.stats.style_traces);
+        total_rounds = total_rounds.max(sequential.stats.negotiation_rounds);
+        if sequential.stats.routed > best.stats.routed {
+            best = sequential;
+        }
     }
-    fine.stats.nodes = fine.stats.nodes.saturating_add(coarse.stats.nodes);
-    fine.stats.passes = fine.stats.passes.saturating_add(coarse.stats.passes);
-    fine.stats.gpu_maps = fine.stats.gpu_maps.saturating_add(coarse.stats.gpu_maps);
-    fine.stats.negotiation_rounds = fine
-        .stats
-        .negotiation_rounds
-        .max(coarse.stats.negotiation_rounds);
-    fine.stats.grid_refinements = coarse.stats.grid_refinements.saturating_add(1);
-    fine.stats.style_traces = fine
-        .stats
-        .style_traces
-        .saturating_add(coarse.stats.style_traces);
-    fine
+    for level in 0..MAX_GRID_REFINEMENTS {
+        let Some(refined) = refined_options(board, &refinement_options, base_pitch, level) else {
+            continue;
+        };
+        let refined_pitch = build_grid(board, &refined.map).pitch;
+        if refined_pitch == last_pitch {
+            continue;
+        }
+        last_pitch = refined_pitch;
+        let candidate = route_board_once(board, &refined);
+        total_nodes = total_nodes.saturating_add(candidate.stats.nodes);
+        total_passes = total_passes.saturating_add(candidate.stats.passes);
+        total_gpu_maps = total_gpu_maps.saturating_add(candidate.stats.gpu_maps);
+        total_style_traces = total_style_traces.saturating_add(candidate.stats.style_traces);
+        total_rounds = total_rounds.max(candidate.stats.negotiation_rounds);
+        if candidate.stats.routed > best.stats.routed {
+            best = candidate;
+            refinements = refinements.saturating_add(1);
+            if best.stats.unrouted == 0 {
+                break;
+            }
+        }
+    }
+    best.stats.nodes = total_nodes;
+    best.stats.passes = total_passes;
+    best.stats.gpu_maps = total_gpu_maps;
+    best.stats.style_traces = total_style_traces;
+    best.stats.negotiation_rounds = total_rounds;
+    best.stats.grid_refinements = refinements;
+    best
 }
 
 fn refined_options(
     board: &Board,
     options: &RouterOptions,
-    coarse: &RoutingResult,
+    base_pitch: i64,
+    level: u32,
 ) -> Option<RouterOptions> {
-    if options.map.pitch.is_some() {
+    if options.map.pitch.is_some() || level >= MAX_GRID_REFINEMENTS {
         return None;
     }
-    let coarse_grid = build_grid(board, &options.map);
-    let fine_pitch = (coarse_grid.pitch / 2).max(1);
-    if fine_pitch >= coarse_grid.pitch {
+    let divisor = 1_i64.checked_shl(level.saturating_add(1))?;
+    let fine_pitch = base_pitch / divisor;
+    // Refinement grids are conventionally requested in whole micrometres.
+    // Snapping down avoids sub-micrometre round-off deciding whether a
+    // corridor between fine-pitch pads contains a usable cell.
+    let per_micrometre = board.resolution.units_per_micrometer();
+    let fine_micrometres = (f64_from_i64(fine_pitch) / per_micrometre).floor();
+    let fine_pitch = i64_from_f64(fine_micrometres * per_micrometre).max(1);
+    if fine_pitch >= base_pitch {
         return None;
     }
     let mut fine_options = options.clone();
     fine_options.map.pitch = Some(fine_pitch);
     let fine_grid = build_grid(board, &fine_options.map);
-    if fine_grid.pitch >= coarse_grid.pitch {
-        return None;
-    }
-    let layers = board.layers.len().max(1);
-    let fine_elements = u64::try_from(fine_grid.cells().saturating_mul(layers)).ok()?;
-    if coarse.stats.nodes > fine_elements {
+    if fine_grid.pitch >= base_pitch {
         return None;
     }
     Some(fine_options)
@@ -643,7 +682,46 @@ impl RoundContext<'_> {
                 }
                 retry.sort_unstable();
                 retry.dedup();
+                // A connection deferred from a parallel batch may only have
+                // conflicted with another candidate accepted earlier in that
+                // batch. Retry it once against the settled maps before
+                // resorting to a soft (foreign-net crossing) search; treating
+                // every batch conflict as a blockage used to rip up unrelated
+                // nets and made multithreaded runs route fewer connections
+                // than the same board single-threaded.
+                let mut blocked = Vec::new();
                 for connection_index in retry {
+                    let env = RouteEnv {
+                        board,
+                        maps: &maps,
+                        via_links,
+                        pin_states,
+                        planes_by_net,
+                        history,
+                        max_steps: options.max_steps,
+                    };
+                    let candidate = route_connection(
+                        &env,
+                        searcher,
+                        &connections[connection_index],
+                        options.optimizer,
+                    );
+                    if let Some(copper) = candidate
+                        && !route_conflicts(
+                            board,
+                            &maps,
+                            connections[connection_index].net,
+                            &copper,
+                        )
+                    {
+                        maps.add_copper(board, &copper.traces, &copper.vias);
+                        routes[connection_index] = Some(copper);
+                        progress = true;
+                    } else {
+                        blocked.push(connection_index);
+                    }
+                }
+                for connection_index in blocked {
                     if soft_retry(
                         &ripup_args,
                         connection_index,
@@ -2616,6 +2694,14 @@ fn f64_from_i64(value: i64) -> f64 {
     value as f64
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "grid pitches are small positive board-unit lengths that fit in i64"
+)]
+fn i64_from_f64(value: f64) -> i64 {
+    value.round() as i64
+}
+
 #[cfg(test)]
 mod tests {
     use crate::geom::{Point, Shape};
@@ -3160,18 +3246,29 @@ mod tests {
     }
 
     #[test]
-    fn refined_options_halves_only_adaptively_sized_and_cheap_runs() {
+    fn refined_options_tries_two_adaptive_finer_levels() {
         let board = two_pin_board();
         let options = RouterOptions::default();
-        let coarse = super::route_board_once(&board, &options);
-        let fine = super::refined_options(&board, &options, &coarse);
+        let base_pitch = crate::grid::build_grid(&board, &options.map).pitch;
+        let fine = super::refined_options(&board, &options, base_pitch, 0);
         assert!(
             fine.is_some(),
             "two-pin board should allow one refinement step"
         );
         if let Some(fine) = fine {
             assert!(fine.map.pitch.is_some());
+            assert!(fine.map.pitch.unwrap_or(base_pitch) < base_pitch);
+            assert_eq!(
+                fine.map.pitch.unwrap_or(base_pitch) % 10,
+                0,
+                "refinement pitches snap down to whole micrometres"
+            );
         }
+        assert!(
+            super::refined_options(&board, &options, base_pitch, 1).is_some(),
+            "a second, quarter-pitch level should remain available"
+        );
+        assert!(super::refined_options(&board, &options, base_pitch, 2).is_none());
         let explicit = RouterOptions {
             map: crate::grid::MapOptions {
                 gpu: false,
@@ -3181,10 +3278,7 @@ mod tests {
             },
             ..options.clone()
         };
-        assert!(super::refined_options(&board, &explicit, &coarse).is_none());
-        let mut expensive = coarse.clone();
-        expensive.stats.nodes = u64::MAX;
-        assert!(super::refined_options(&board, &options, &expensive).is_none());
+        assert!(super::refined_options(&board, &explicit, base_pitch, 0).is_none());
     }
 
     #[test]
