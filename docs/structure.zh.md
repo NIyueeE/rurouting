@@ -24,6 +24,7 @@
 | `src/mcp.rs` | MCP 2025-06-18 服务:stdio 与无状态 Streamable HTTP、JSON Schema 工具契约、`route`/`drc`/`inspect` |
 | `tests/cli.rs` | 端到端 CLI 测试,包括布线、GPU 选项回退、MCP stdio 与 HTTP |
 | `tests/fixtures/` | CLI 测试使用的自建 DSN 夹具 |
+| `bench/pcbworld/` | PCBWorld-Bench 布线/评分工具、论文 reward potential 与 PCBench 轮廓去重辅助脚本 |
 | `Cargo.toml` | 清单:严格 `[lints]`、调优后的 release profile、运行时依赖(`radix-heap`、`rayon`、`serde_json`)与可选 `gpu` feature 依赖(`wgpu`、`pollster`)、包元数据 |
 | `Cargo.lock` | 入库提交(二进制模板惯例) |
 | `rust-toolchain.toml` | `channel = "stable"` + clippy/rustfmt 组件 |

@@ -45,11 +45,15 @@ something the next session needs to know.
   pending connections that neither ripped copper nor deferred a parallel
   conflict candidate, and deterministic route-state cycle detection ends a
   round when the routed trace/via geometry plus sorted pending set repeats.
-  With adaptive default pitch, a cheap coarse failure (coarse A* nodes <= fine
-  layer-cells) retries once at half pitch up to the four-million-cell cap and
-  keeps the finer result only if it routes more connections; successful stats
-  sum coarse+fine nodes/passes/GPU maps and report `grid_refinements = 1`
-  (CLI `refinement:` line, MCP field).
+  Negotiation defaults to four rounds. A speculative batch conflict is
+  re-searched sequentially on the settled maps before soft rip-up; if a
+  multithreaded grid still leaves connections unrouted, the same grid is
+  retried single-threaded and the better routed count is kept. With adaptive
+  default pitch, two finer levels (half and quarter, snapped down to whole
+  micrometres, duplicate effective pitches skipped, four-million-cell cap per
+  layer) are tried and the level with more routed connections wins. All
+  attempts' nodes/passes/GPU maps are summed; `grid_refinements` counts the
+  improving retries (CLI `refinement:` line, MCP field).
 - Optional style and placement groundwork: with
   `--router.octilinear_style.enabled=true` (MCP `octilinear_style_enabled`),
   after the optimizer each final trace is greedily rewritten into clear
@@ -404,10 +408,11 @@ something the next session needs to know.
 - Reverse reachability pruning has a 2048-cell budget and no cross-connection
   cache; larger disconnected components fall back to A*. Negotiation is still
   a grid-cell history heuristic rather than full PathFinder occupancy.
-  Adaptive refinement does one half-pitch retry and cannot enter pads that are
-  physically inaccessible at the current width/clearance (SMD demo 4/6,
-  CONGFLOCK 5/10; explicit 25 um on Issue558 routes 58/59 but is much slower).
-  Necked-width routing/fanout for fine-pitch pads remains open.
+  Adaptive refinement runs two finer levels and cannot enter pads that are
+  physically inaccessible at the current width/clearance (SMD demo 4/6 and
+  CONGFLOCK 5/10 at default settings; Issue558 reaches 94/94 after two levels
+  but takes about a minute single-threaded). Necked-width routing/fanout for
+  fine-pitch pads remains open.
 - GPU work is limited to base obstacle-map rasterization. A*, soft/rip-up
   searches, optimizer and DRC remain CPU. Cold init hurts one-shot small
   boards and default high-core runs, so thresholds skip GPU there; the warm

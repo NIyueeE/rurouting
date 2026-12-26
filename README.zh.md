@@ -136,7 +136,7 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 有限反向可达性剪枝、走廊式障碍栅格化、障碍图复用和 rayon 并行建图/搜索
 工作线程的网格 A* 布线、过孔换层、`fromto` 与 MST 连接规划、拆线重布、
 协商拥塞历史轮、优先网类、确定性搜索步数上限、状态循环/轮内停滞提前结束、
-自适应细网格重试、布线后优化器、可选的正交/45 度风格重写、锁定布局保留、
+两级自适应细网格细化、布线后优化器、可选的正交/45 度风格重写、锁定布局保留、
 确定性推测式多线程、DRC 与 SES 输出、
 Specctra `.rules` 与 `KiCad` `.kicad_dru`/`.kicad_pro`/`.kicad_pcb`/JSON
 输入、可选的 fanout 与 teardrop 阶段。
@@ -151,34 +151,34 @@ Origin/CORS 校验与可选 Bearer 认证),以及可选、按 feature 开关的
 
 ## PCBWorld 基准
 
-这里保留了一次覆盖 PCBWorld-Bench 全部三个 split 的本地运行作为外部布线
-验证:D2(128 个合成 2 层板,官方 `generate_2layer_v2` 参数,seed 9999)、
-D3-A(99 个小型真实 `PCBench` 板)和 D3-B(10 个中型真实 `PCBench` 板)。
-99 个 D3-A 板中有 3 个在预处理阶段被本容器的 KiCad 9.0.2 `invalid_outline`
-检查拒绝(官方 PCBWorld 使用 9.0.8 引擎,包含这 3 个板),因此下面的 D3-A
-统计通过该链路的 96 个板;D2 与 D3-B 覆盖全部官方测试板。每个板都由官方链路
-生成或预处理,路由时使用其 DSN 并附加匹配的无走线 `.kicad_pcb` 与
-`.kicad_pro`,采用默认布线配置(优化器与两轮协商、20 个逻辑 CPU、正交/45 度
-风格关闭),再通过 PCBWorld 的 `ses_to_kicadpcb.py` 转回 KiCad 板,并用
-KiCad 9.0.2 `kicad-cli pcb drc --severity-error` 评分。Clean Pass 表示所有
-连接布通且无 error 级 DRC 违规;Routability 为已布通二端连接除以所需连接
-(与本次 KiCad 未连接计数一致)。
+这里保留了覆盖 PCBWorld-Bench 全部三个官方 split 的本地运行:D2(128 个合成
+2 层板,官方 `generate_2layer_v2` 任务参数,seed 9999)、D3-A(全部 99 个小型
+真实 `PCBench` 板)和 D3-B(全部 10 个中型真实 `PCBench` 板)。数据由官方链路
+生成或预处理;D3-A 中有 3 个板的 `Edge.Cuts` 含重复线段,使用
+`bench/pcbworld/` 的辅助脚本去重后通过预处理(stock KiCad 9.0.2 会以
+`invalid_outline` 拒绝它们,官方 9.0.8 Engine 包含这 3 个板)。每个板都用匹配
+的无走线 `.kicad_pcb` 与 `.kicad_pro` 补充文件从 DSN 布线,采用默认配置
+(优化器、四轮协商、自动网格细化、20 个逻辑 CPU、正交/45 度风格关闭),再用
+PCBWorld 的 `ses_to_kicadpcb.py` 转回 KiCad 板,并用 stock KiCad 9.0.2 评分。
+Clean Pass 表示所有连接布通且无 error 级 DRC 违规;Routability 为已布通必需
+连接比例。Potential gain 按论文时期的 `drc_dense_promoted` 奖励,由
+`bench/pcbworld/score.py` 的独立等效评分器计算(官方公式、stock KiCad DRC,
+不构建 PCBWorld Engine)。
 
-| Split | 板数 | Clean Pass | DRC 错误 | Routability | 平均线长 | 平均过孔 | 平均时间 |
-|-------|------|------------|----------|-------------|----------|----------|----------|
-| D2,合成 | 128 | 128/128 (100%) | 0 | 1096/1096 (100%) | 325.0 mm | 3.71 | 1.11 s |
-| D3-A,真实 | 96/99 | 90/96 (93.8%) | 0 | 1265/1287 (98.3%) | 114.7 mm | 2.89 | 0.236 s |
-| D3-B,真实 | 10 | 8/10 (80%) | 0 | 440/445 (98.9%) | 411.1 mm | 17.9 | 1.46 s |
+| Split | 板数 | Clean Pass | DRC 错误 | Routability | Pot. | 平均线长 | 平均过孔 | 平均时间 |
+|-------|------|------------|----------|-------------|------|----------|----------|----------|
+| D2,合成 | 128 | 128/128 (100%) | 0 | 1.00 | 17.25 | 325.0 mm | 3.70 | 1.09 s |
+| D3-A,真实 | 99 | 99/99 (100%) | 0 | 1.00 | 23.73 | 116.5 mm | 3.05 | 0.52 s |
+| D3-B,真实 | 10 | 10/10 (100%) | 0 | 1.00 | 66.05 | 418.2 mm | 17.6 | 2.72 s |
+
+全部 237 个板的所有连接都已布通,且 error 级 KiCad DRC 违规为 0。复现工具与
+精确命令见 [`bench/pcbworld/README.zh.md`](bench/pcbworld/README.zh.md)。
 
 下面的已发表 peer 行取自 PCBWorld v1.2.2 / arXiv:2607.05915 Table 3
 (未在本地重跑);每个单元格为 D2、D3-A、D3-B 三列对应的
-`CP / Pot. / Rout. / Time (s)`。`—` 表示未报告或未测量。本地 D3-A 行为
-96 板子集,而 peer 的 D3-A 值为 99 板;D2 与 D3-B 为完整官方 split。本地
-Potential gain 需要 PCBWorld 引擎奖励,未测量。剩余本地失败均为已布通部分
-连接的板且 DRC 为 0:D3-A 有 6 个板(5 个 `MySRaspiGW` 变体与
-`DustSensorShield`,共 22 个连接),D3-B 有 2 个板(`MOD-MPU9150`,3 个;
-`kicad-workshop_fancyboard`,2 个)。本地时间在 20 逻辑 CPU 容器上测得,
-不能与论文的引擎/GPU 环境直接比较。
+`CP / Pot. / Rout. / Time (s)`。本地行描述当前工作树,使用论文奖励,不是
+官方排行榜提交。本地时间是 20 逻辑 CPU 容器上的进程墙钟时间,不能与论文的
+引擎/硬件环境直接比较。
 
 | 方法 | D2 (CP / Pot. / Rout. / Time) | D3-A (CP / Pot. / Rout. / Time) | D3-B (CP / Pot. / Rout. / Time) |
 |------|-------------------------------|----------------------------------|----------------------------------|
@@ -194,7 +194,11 @@ Potential gain 需要 PCBWorld 引擎奖励,未测量。剩余本地失败均为
 | GRPO(RL) | 1.00 / 14.03 / 1.00 / 1.16 | 0.85 / 18.83 / 0.98 / 3.54 | 0.10 / 30.00 / 0.69 / 11.20 |
 | PPO terminal(RL) | 0.92 / 15.61 / 0.98 / 1.37 | 0.82 / 21.02 / 0.95 / 2.58 | 0.38 / 44.33 / 0.81 / 12.60 |
 | PPO w/o finish(RL) | 1.00 / 16.21 / 1.00 / 0.88 | 0.94 / 21.78 / 0.99 / 3.05 | 0.42 / 46.45 / 0.87 / 14.44 |
-| **rurouting 0.1.0(本地)** | **1.00 / — / 1.00 / 1.11** | **0.94 / — / 0.98 / 0.24** | **0.80 / — / 0.99 / 1.46** |
+| **rurouting(本地,当前工作树)** | **1.00 / 17.25 / 1.00 / 1.09** | **1.00 / 23.73 / 1.00 / 0.52** | **1.00 / 66.05 / 1.00 / 2.72** |
+
+在这次本地复现中,rurouting 的 Clean Pass 与 Potential gain 在三个 split 上
+均达到或超过已发表最佳值。D2 耗时仍慢于最快的已发表 D2 基线;不同实现的本地
+耗时不能直接横向比较。
 
 ## 文档
 

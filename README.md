@@ -151,8 +151,8 @@ monotone radix heap, bounded reverse reachability pruning, corridor obstacle
 rasterization, map reuse and rayon-backed parallel map/search workers, via
 transitions, `fromto` and MST connection planning, rip-up and reroute,
 negotiated-congestion history rounds, priority net classes, deterministic
-search step limits, state-cycle/pass-stagnation termination, adaptive
-finer-grid retry, the post-route optimizer, optional octilinear style rewrite,
+search step limits, state-cycle/pass-stagnation termination, two-level adaptive
+finer-grid refinement, the post-route optimizer, optional octilinear style rewrite,
 locked placement preservation and deterministic speculative multithreading,
 DRC and SES output,
 Specctra `.rules` and `KiCad`
@@ -169,39 +169,40 @@ session input, and full `KiCad` thermal/antipad/topology modeling.
 
 ## PCBWorld benchmark
 
-Local runs on all three PCBWorld-Bench splits are kept as an external routing
-check: D2 (128 synthetic two-layer boards, official `generate_2layer_v2`
-parameters, seed 9999), D3-A (99 small real `PCBench` boards) and D3-B (10
-medium real `PCBench` boards). Three D3-A boards are rejected by the stock
-KiCad 9.0.2 `invalid_outline` check during preprocessing (the official
-PCBWorld KiCad 9.0.8 engine build includes them), so D3-A below covers the 96
-boards that pass that chain; D2 and D3-B cover all official test boards. Each
-board was generated or preprocessed with the official chain, routed from its
-DSN with the matching unrouted `.kicad_pcb` and `.kicad_pro` supplements and
-default router settings (optimizer and two negotiation rounds, 20 logical CPUs,
-octilinear style off), converted back with PCBWorld's `ses_to_kicadpcb.py` and
-scored with KiCad 9.0.2 `kicad-cli pcb drc --severity-error`. Clean Pass means
-every connection is routed and no error-level DRC violation remains;
-Routability is routed two-pin connections divided by required connections
-(matching the KiCad unconnected count in this run).
+Local runs cover all three official PCBWorld-Bench splits: D2 (128 synthetic
+two-layer boards, official `generate_2layer_v2` task parameters, seed 9999),
+D3-A (all 99 small real `PCBench` boards) and D3-B (all 10 medium real
+`PCBench` boards). Boards were generated or preprocessed with the official
+chain; three D3-A boards whose `Edge.Cuts` layer contained duplicate segments
+were repaired with the helper in `bench/pcbworld/` (stock KiCad 9.0.2 rejects
+them as `invalid_outline`, while the official 9.0.8 Engine includes them).
+Each board was routed from its DSN with the matching unrouted `.kicad_pcb` and
+`.kicad_pro` supplements under default router settings (optimizer, four
+negotiation rounds, automatic grid refinement, 20 logical CPUs, octilinear
+style off), converted with PCBWorld's `ses_to_kicadpcb.py` and scored with
+stock KiCad 9.0.2. Clean Pass means every connection is routed and no
+error-level DRC violation remains; Routability is the routed share of required
+connections. Potential gain is computed from the paper-era
+`drc_dense_promoted` reward by the independent equivalent scorer in
+`bench/pcbworld/score.py` (official formula and stock KiCad DRC; no PCBWorld
+Engine build).
 
-| Split | Boards | Clean Pass | DRC errors | Routability | Mean WL | Mean vias | Mean time |
-|-------|--------|------------|------------|-------------|---------|-----------|-----------|
-| D2, synthetic | 128 | 128/128 (100%) | 0 | 1096/1096 (100%) | 325.0 mm | 3.71 | 1.11 s |
-| D3-A, real | 96/99 | 90/96 (93.8%) | 0 | 1265/1287 (98.3%) | 114.7 mm | 2.89 | 0.236 s |
-| D3-B, real | 10 | 8/10 (80%) | 0 | 440/445 (98.9%) | 411.1 mm | 17.9 | 1.46 s |
+| Split | Boards | Clean Pass | DRC errors | Routability | Pot. | Mean WL | Mean vias | Mean time |
+|-------|--------|------------|------------|-------------|------|---------|-----------|-----------|
+| D2, synthetic | 128 | 128/128 (100%) | 0 | 1.00 | 17.25 | 325.0 mm | 3.70 | 1.09 s |
+| D3-A, real | 99 | 99/99 (100%) | 0 | 1.00 | 23.73 | 116.5 mm | 3.05 | 0.52 s |
+| D3-B, real | 10 | 10/10 (100%) | 0 | 1.00 | 66.05 | 418.2 mm | 17.6 | 2.72 s |
+
+All 237 boards route every connection with zero error-level KiCad DRC
+violations. The harness and exact reproduction commands are in
+[`bench/pcbworld/README.md`](bench/pcbworld/README.md).
 
 Published peer rows below are from PCBWorld v1.2.2 / arXiv:2607.05915 Table 3
 (not rerun locally); each cell is `CP / Pot. / Rout. / Time (s)` for the D2,
-D3-A and D3-B columns. The paper reports the same table; `—` means not
-reported or not measured. The D3-A local row is the 96-board subset while
-peer D3-A values cover 99 boards; D2 and D3-B are the full official splits.
-Local Potential gain is not measured because it needs PCBWorld's engine
-reward. Remaining local failures are DRC-clean but partially unrouted: six
-D3-A boards (five `MySRaspiGW` variants and `DustSensorShield`, 22
-connections) and two D3-B boards (`MOD-MPU9150`, 3; `kicad-workshop_fancyboard`,
-2). Local times are measured on the 20-logical-CPU container and are not
-directly comparable to the paper's engine/GPU setup.
+D3-A and D3-B columns. The local row describes the current tree, uses the
+paper's reward, and is not an official leaderboard submission. Local times are
+process wall time on the 20-logical-CPU container and not directly comparable
+to the paper's engine/hardware setup.
 
 | Method | D2 (CP / Pot. / Rout. / Time) | D3-A (CP / Pot. / Rout. / Time) | D3-B (CP / Pot. / Rout. / Time) |
 |--------|-------------------------------|----------------------------------|----------------------------------|
@@ -217,7 +218,12 @@ directly comparable to the paper's engine/GPU setup.
 | GRPO (RL) | 1.00 / 14.03 / 1.00 / 1.16 | 0.85 / 18.83 / 0.98 / 3.54 | 0.10 / 30.00 / 0.69 / 11.20 |
 | PPO terminal (RL) | 0.92 / 15.61 / 0.98 / 1.37 | 0.82 / 21.02 / 0.95 / 2.58 | 0.38 / 44.33 / 0.81 / 12.60 |
 | PPO w/o finish (RL) | 1.00 / 16.21 / 1.00 / 0.88 | 0.94 / 21.78 / 0.99 / 3.05 | 0.42 / 46.45 / 0.87 / 14.44 |
-| **rurouting 0.1.0 (local)** | **1.00 / — / 1.00 / 1.11** | **0.94 / — / 0.98 / 0.24** | **0.80 / — / 0.99 / 1.46** |
+| **rurouting (local, current tree)** | **1.00 / 17.25 / 1.00 / 1.09** | **1.00 / 23.73 / 1.00 / 0.52** | **1.00 / 66.05 / 1.00 / 2.72** |
+
+On this local reproduction, rurouting's Clean Pass and Potential gain are at or
+above the published best in every split. Its D2 runtime is still slower than
+the fastest published D2 baselines; local times are not directly comparable
+across implementations.
 
 ## Documentation
 

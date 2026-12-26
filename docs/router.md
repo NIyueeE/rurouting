@@ -524,7 +524,7 @@ optional bearer authentication.
 on the default CPU build. The repository tests cover S-expression parsing,
 geometry, DSN parsing, the grid, routing on one and two layers, negotiated
 rounds, priority classes and step limits, bounded reachability pruning,
-no-ripup/cycle pass termination, adaptive refinement gating, DRC, SES output,
+no-ripup/cycle pass termination, two-level adaptive refinement, DRC, SES output,
 octilinear style cleanup, locked placement round-trips, rotated/quoted DSN
 pin parsing, image keepouts, copper-text keepouts and project edge overrides,
 the CLI, MCP JSON-RPC validation, tool schemas and structured results, stdio
@@ -534,6 +534,12 @@ and HTTP behavior, `KiCad` JSON boards, supplemental
 test when a suitable adapter exists, and the CLI test accepts
 `--router.gpu.enabled` in both feature configurations. The reference fixtures
 are used only for local validation and are not committed.
+
+The separate harness under `bench/pcbworld/` covers the three PCBWorld-Bench
+splits with the official SES converter, KiCad 9 DRC and the paper-era
+`drc_dense_promoted` reward. The local 2026-12-26 run routed all 237 boards
+(D2 128, D3-A 99, D3-B 10) with zero error-level KiCad DRC violations; the
+summary and full Table 3 comparison are in `README.md`.
 
 ## Licensing and reference
 

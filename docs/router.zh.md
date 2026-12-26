@@ -413,13 +413,18 @@ JSON Schema 2020-12 工具契约、带文本回退的结构化结果、本地回
 `just check` 在默认 CPU 构建上运行严格 lint、文档对齐、依赖和测试门禁。仓库
 测试覆盖 S-expression 解析、几何、DSN 解析、网格、单层与双层布线、协商轮、
 优先网类与步数上限、有界可达性剪枝、无拆线/循环 pass 提前结束、自适应细网格
-重试门控、DRC、SES 输出、正交/45 度风格清理、锁定布局往返、旋转/引号 DSN
+细化、DRC、SES 输出、正交/45 度风格清理、锁定布局往返、旋转/引号 DSN
 引脚解析、image keepout、铜文字 keepout 与项目板边间距覆盖、CLI、MCP
 JSON-RPC 校验、工具 schema 与结构化结果、stdio 与 HTTP 行为、`KiCad` JSON 板、补充
 `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` 文件、fanout 与 teardrop。
 `cargo test --features gpu` 会在存在合适适配器时额外运行 GPU 与 CPU 障碍图
 等价测试,CLI 测试在两种 feature 配置下都接受 `--router.gpu.enabled`。参考夹具
 只用于本地验证,不会提交。
+
+`bench/pcbworld/` 下的独立工具使用官方 SES 转换器、KiCad 9 DRC 与论文时期的
+`drc_dense_promoted` 奖励覆盖三个 PCBWorld-Bench split。本地 2026-12-26 运行
+布通了全部 237 个板(D2 128、D3-A 99、D3-B 10),error 级 KiCad DRC 违规为 0;
+汇总与完整 Table 3 对照见 `README.md`。
 
 ## 许可与参考
 

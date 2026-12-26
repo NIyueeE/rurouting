@@ -8,3 +8,7 @@
 
 # local reference checkout (freerouting), not part of this repository
 /reference/
+
+# Python caches from the benchmark harness
+__pycache__/
+*.pyc
