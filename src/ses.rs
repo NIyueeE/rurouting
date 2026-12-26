@@ -53,12 +53,17 @@ fn write_placement(output: &mut String, board: &Board) {
 fn write_place(output: &mut String, place: &Place) {
     let _ = writeln!(
         output,
-        "      (place {} {} {} {} {})",
+        "      (place {} {} {} {} {}{})",
         write_name(&place.reference),
         place.x,
         place.y,
         if place.front { "front" } else { "back" },
-        format_number(place.rotation)
+        format_number(place.rotation),
+        if place.fixed {
+            " (lock_type position)"
+        } else {
+            ""
+        }
     );
 }
 
@@ -199,7 +204,10 @@ fn write_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use crate::geom::{Point, Shape};
-    use crate::model::{Board, Layer, Net, NetClass, Pad, PinKey, Resolution, Trace, Unit};
+    use crate::model::{
+        Board, ComponentPlacement, Layer, Net, NetClass, Pad, PinKey, Place, Resolution, Trace,
+        Unit,
+    };
 
     use super::write_ses;
 
@@ -253,7 +261,17 @@ mod tests {
             planes: Vec::new(),
             traces: Vec::new(),
             placed_vias: Vec::new(),
-            components: Vec::new(),
+            components: vec![ComponentPlacement {
+                image: "Pkg".to_string(),
+                places: vec![Place {
+                    reference: "U1".to_string(),
+                    x: 100,
+                    y: 200,
+                    front: true,
+                    rotation: 0.0,
+                    fixed: true,
+                }],
+            }],
             default_width: 20,
             default_clearance: 10,
         };
@@ -267,5 +285,6 @@ mod tests {
         assert!(text.contains("(session demo"));
         assert!(text.contains("(net SIG"));
         assert!(text.contains("(wire (path F.Cu 20 100 100 900 100))"));
+        assert!(text.contains("(place U1 100 200 front 0 (lock_type position))"));
     }
 }

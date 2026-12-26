@@ -68,6 +68,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one- or two-segment join exists, updates obstacle maps after each accepted
   trace, and reports `style_traces`. It can lengthen traces or add bends and
   is disabled by default.
+- DSN placement locks `(lock_type position)` are parsed into the placement
+  model and preserved in SES placement output as groundwork for future
+  non-fixed component adjustment.
 
 ### Changed
 

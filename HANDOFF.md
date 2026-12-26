@@ -57,7 +57,9 @@ something the next session needs to know.
   lowest octilinear step cost, clearance-checked on the reused winning or
   optimizer maps); every accepted rewrite adds its new copper to all class
   maps beside the old copper, and CLI/MCP report `style_traces`. It is off by
-  default because it can lengthen traces or add bends.
+  default because it can lengthen traces or add bends. DSN
+  `(lock_type position)` is parsed into `Place.fixed` and preserved by SES
+  output; no component movement is performed yet.
 - Optional GPU rasterization: the `gpu` Cargo feature adds `wgpu` 31.0.1 +
   `pollster` 1.0.3 and `src/gpu.rs`/`src/gpu.wgsl`. With
   `--router.gpu.enabled=true` (MCP `gpu_enabled`), hardware Vulkan/DX12 adapters
@@ -92,12 +94,12 @@ something the next session needs to know.
   step limits, optimizer, fanout, teardrops, DRC, SES, MCP
   JSON-RPC/schema/HTTP/stdio handlers, `KiCad` files and rules; CLI tests cover
   routing, DRC, negotiated flags, GPU-option fallback, MCP stdio/HTTP and
-  combined supplemental inputs. Default `cargo test` has 45 lib + 10 CLI tests
+  combined supplemental inputs. Default `cargo test` has 46 lib + 10 CLI tests
   (including reverse reachability pruning, no-ripup early stop, state hash,
-  refinement gating and octilinear style cleanup). `cargo test --features gpu`
-  adds three GPU tests: coordinate-range boundary, threshold calibration and a
-  synthetic multi-layer/multi-class CPU-vs-GPU map equivalence check (48 lib +
-  10 CLI;
+  refinement gating, octilinear style cleanup and lock round-tripping).
+  `cargo test --features gpu` adds three GPU tests:
+  coordinate-range boundary, threshold calibration and a synthetic
+  multi-layer/multi-class CPU-vs-GPU map equivalence check (49 lib + 10 CLI;
   skipped cleanly when no suitable adapter exists; passed on the RTX 2060
   validation host).
 - Real-fixture validation after the earlier performance pass:
@@ -320,10 +322,17 @@ something the next session needs to know.
   shorter arbitrary-angle simplification. Accepted rewrites must be added to
   the obstacle maps immediately because later rewrites are clearance-checked
   against them; the pass reuses the optimizer/winning map and never reroutes.
-  Placement movement is left as a future direction: `route_board` takes an
-  immutable `Board` and returns only traces/vias, so moving unlocked components
-  requires carrying translated pads and placements through routing, DRC, SES
-  and MCP output, plus legalization and a bounded negative-feedback loop.
+  Placement movement is deliberately left as metadata groundwork: `route_board`
+  takes an immutable `Board` and returns only traces/vias, so moving unlocked
+  components requires carrying translated pads and placements through routing,
+  DRC, SES and MCP output. The intended negative-feedback pass is deterministic
+  coordinate descent: after a route attempt, rank failed/long/high-via
+  connections, try small grid-aligned translations of their unlocked endpoint
+  components, reject pad-overlap/outline/keepout conflicts before routing,
+  reroute, and accept only if routed count improves, DRC does not worsen and
+  route length + via cost + displacement penalty decreases; lock
+  `(lock_type position)` and any component with existing copper attached.
+  Start opt-in with a bounded trial count/displacement radius for determinism.
 - Freerouting is a GPLv3 reference for requirements and algorithms; this
   implementation is independent and does not vendor its code or fixtures.
 
@@ -360,13 +369,12 @@ something the next session needs to know.
   changes final trace geometry when a clear 1/2-segment 45-degree join exists;
   it leaves blocked arbitrary-angle segments untouched and does not optimize
   via placement.
-- Placement micro-adjustment (negative feedback): a future opt-in pass needs a
-  mutable board result, legalization (pad clearances, outline, keepouts,
-  locked components and existing copper), deterministic small-offset candidate
-  trials driven by unrouted/long/high-via connections, and acceptance only on
-  objective improvement (routed count, DRC, route length/via cost and
-  displacement penalty). Locked placement metadata and an opt-in trial loop
-  would be the first pieces.
+- Placement micro-adjustment (negative feedback): only locked metadata is
+  implemented so far. A future opt-in pass needs a mutable board result,
+  legalization (pad clearances, outline, keepouts, fixed/locked components and
+  existing copper), deterministic small-offset candidate trials driven by
+  unrouted/long/high-via connections, and acceptance only on objective
+  improvement; see the decision note above for the intended objective.
 - Reverse reachability pruning has a 2048-cell budget and no cross-connection
   cache; larger disconnected components fall back to A*. Negotiation is still
   a grid-cell history heuristic rather than full PathFinder occupancy.

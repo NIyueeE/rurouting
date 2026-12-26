@@ -28,7 +28,7 @@
 | 作用域 | 支持内容 |
 |--------|----------|
 | `structure` | 层、板框路径、过孔名、width/clearance 规则、禁布区、平面 |
-| `placement` | 元件、放置、旋转、正反面、`place_control` 翻转风格 |
+| `placement` | 元件、放置、旋转、正反面、`lock_type position`、`place_control` 翻转风格 |
 | `library` | 封装与引脚、焊盘栈(circle、rect、polygon、path 形状) |
 | `network` | 带 pins/fromto 的网络、带 width/clearance 规则的网类 |
 | `wiring` | 已有走线和过孔 |
@@ -144,6 +144,13 @@ L 形连接的候选拐点,按最低正交/45 度步进代价选择,并用网格
 45 度连接需要额外拐点时增加弯折,所以默认关闭。CLI 输出
 `style: N trace(s) rewritten with octilinear segments`,CLI 与 MCP 统计都包含
 `style_traces`。
+
+`(lock_type position)` 会被解析进布局模型,并由 SES 写出器原样写回;其他锁定
+类型忽略。它记录哪些元件不可移动,是后续可选布局微调处理的前提:只按小网格
+偏移平移未锁定元件,布线前拒绝焊盘重叠、板框和禁布区冲突,整板重布,并在
+加入位移惩罚后只接受布通数、DRC 与加权路径代价改善的方案。该处理还需要把
+移动后的焊盘和布局贯穿布线、DRC 与 SES/MCP 输出。当前尚未执行任何器件布局
+调整。
 
 ## GPU 障碍图栅格化
 
@@ -360,6 +367,8 @@ JSON Schema 2020-12 工具契约、带文本回退的结构化结果、本地回
   建模热焊盘或反焊盘拓扑。`.json` 读取器期望 Freerouting 的 `KiCad` JSON
   模式,不是把 `.kicad_pcb` 改名为 `.json`。
 - 已有走线被视为固定铜;布线器不会优化已有走线。
+- 布线期间器件布局固定。锁定的元件位置会在解析与 SES 输出中保留,但尚未实现
+  自动的器件微调。
 - 正交/45 度风格清理是可选的纯几何处理:只在一段或两段正交/45 度捷径清晰时
   改写走线,可能增加线长或弯折,不改变布线决策与过孔数量。
 - 禁布区间距被简化为禁布形状加半个走线宽度。
@@ -385,8 +394,8 @@ JSON Schema 2020-12 工具契约、带文本回退的结构化结果、本地回
 `just check` 在默认 CPU 构建上运行严格 lint、文档对齐、依赖和测试门禁。仓库
 测试覆盖 S-expression 解析、几何、DSN 解析、网格、单层与双层布线、协商轮、
 优先网类与步数上限、有界可达性剪枝、无拆线/循环 pass 提前结束、自适应细网格
-重试门控、DRC、SES 输出、正交/45 度风格清理、CLI、MCP JSON-RPC 校验、
-工具 schema 与结构化结果、stdio 与 HTTP 行为、`KiCad` JSON 板、补充
+重试门控、DRC、SES 输出、正交/45 度风格清理、锁定布局往返、CLI、MCP
+JSON-RPC 校验、工具 schema 与结构化结果、stdio 与 HTTP 行为、`KiCad` JSON 板、补充
 `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` 文件、fanout 与 teardrop。
 `cargo test --features gpu` 会在存在合适适配器时额外运行 GPU 与 CPU 障碍图
 等价测试,CLI 测试在两种 feature 配置下都接受 `--router.gpu.enabled`。参考夹具

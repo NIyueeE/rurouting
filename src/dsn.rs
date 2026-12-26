@@ -415,12 +415,19 @@ fn parse_place(parts: &[Sexp], scale: i64) -> Result<Option<Place>, String> {
         .and_then(Sexp::atom)
         .and_then(|value| parse_f64(value).ok())
         .unwrap_or(0.0);
+    let fixed = parts.iter().skip(6).any(|part| {
+        part.head() == Some("lock_type")
+            && part
+                .list()
+                .is_some_and(|items| items.iter().any(|item| item.atom() == Some("position")))
+    });
     Ok(Some(Place {
         reference: reference.to_string(),
         x: scale_value(parse_f64(x)?, scale),
         y: scale_value(parse_f64(y)?, scale),
         front: side.eq_ignore_ascii_case("front"),
         rotation,
+        fixed,
     }))
 }
 
@@ -1431,6 +1438,36 @@ mod tests {
         );
         assert_eq!(board.trace_class_name(1), "fast");
         assert!(board.class_uses_own_clearance(1));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_locked_component_placement() -> Result<(), String> {
+        let dsn = r"(pcb lock_test
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu (type signal) (property (index 0)))
+    (boundary (path pcb 0 0 0 10000 0 10000 10000 0 10000 0 0))
+  )
+  (placement
+    (component Pkg
+      (place U1 1000 2000 front 0 (lock_type position))
+      (place U2 3000 4000 back 90)
+    )
+  )
+  (library
+    (image Pkg (pin 1 0 0))
+  )
+)";
+        let board = parse_dsn(dsn, "lock_test")?;
+        let places = &board.components[0].places;
+        assert_eq!(places.len(), 2);
+        assert!(places[0].fixed);
+        assert!(!places[1].fixed);
+        assert_eq!(places[0].x, 10_000);
+        assert_eq!(places[0].y, 20_000);
+        assert_eq!(places[1].rotation, 90.0);
         Ok(())
     }
 }

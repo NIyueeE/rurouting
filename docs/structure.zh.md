@@ -8,7 +8,7 @@
 | `src/lib.rs` | 库入口与模块接线 |
 | `src/cli.rs` | 无头 CLI 解析与 DSN → 布线 → SES/DRC 流水线 |
 | `src/sexpr.rs` | S-expression 词法与语法解析,包括 `string_quote` |
-| `src/dsn.rs` | Specctra DSN 读取器:structure、placement、library、network、wiring |
+| `src/dsn.rs` | Specctra DSN 读取器:structure、placement(含锁定)、library、network、wiring |
 | `src/model.rs` | 板、网络、网类、焊盘、过孔与禁布区模型 |
 | `src/connectivity.rs` | 对已有焊盘、走线、过孔和平面的并查集分析 |
 | `src/engine.rs` | 共享的布线/DRC 流水线与布线配置 |
@@ -20,7 +20,7 @@
 | `src/gpu.wgsl` | 用于 GPU 障碍图栅格化的精确 64 位 WGSL compute kernel |
 | `src/router.rs` | 带可达性剪枝、状态循环/停滞早停、自适应细网格重试、过孔换层、拆线重布、优化器与可选正交/45 度风格清理的 radix-heap A* 布线及 rayon 工作线程池 |
 | `src/drc.rs` | 间距检查与 JSON 报告 |
-| `src/ses.rs` | Specctra SES 写出 |
+| `src/ses.rs` | 保留布局锁定信息的 Specctra SES 写出 |
 | `src/mcp.rs` | MCP 2025-06-18 服务:stdio 与无状态 Streamable HTTP、JSON Schema 工具契约、`route`/`drc`/`inspect` |
 | `tests/cli.rs` | 端到端 CLI 测试,包括布线、GPU 选项回退、MCP stdio 与 HTTP |
 | `tests/fixtures/` | CLI 测试使用的自建 DSN 夹具 |

@@ -21,7 +21,8 @@ pre-commit, pre-push and CI.
 - Headless CLI: `rurouting -de design.dsn -do design.ses`; no GUI and no REST
   API server. The MCP server runs over stdio or HTTP.
 - Specctra DSN reader for structure, placement, library, network and wiring
-  scopes, including net classes, vias, keepouts and existing copper.
+  scopes, including net classes, vias, keepouts, existing copper and locked
+  component placements.
 - Supplemental input: Specctra `.rules`, `KiCad` `.kicad_dru`/`.kicad_pro`/
   `.kicad_pcb`, and primary `KiCad` JSON boards.
 - Deterministic grid maze router: per-net-class obstacle maps, monotone
@@ -144,8 +145,9 @@ rasterization, map reuse and rayon-backed parallel map/search workers, via
 transitions, `fromto` and MST connection planning, rip-up and reroute,
 negotiated-congestion history rounds, priority net classes, deterministic
 search step limits, state-cycle/pass-stagnation termination, adaptive
-finer-grid retry, the post-route optimizer, optional octilinear style rewrite
-and deterministic speculative multithreading, DRC and SES output,
+finer-grid retry, the post-route optimizer, optional octilinear style rewrite,
+locked placement preservation and deterministic speculative multithreading,
+DRC and SES output,
 Specctra `.rules` and `KiCad`
 `.kicad_dru`/`.kicad_pro`/`.kicad_pcb`/JSON input, opt-in fanout and teardrop
 stages.

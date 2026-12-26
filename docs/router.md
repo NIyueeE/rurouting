@@ -32,7 +32,7 @@ shape distances.
 | Scope | Supported |
 |-------|-----------|
 | `structure` | layers, boundary paths, via names, width/clearance rules, keepouts, planes |
-| `placement` | components, placements, rotation, front/back, `place_control` flip style |
+| `placement` | components, placements, rotation, front/back, `lock_type position`, `place_control` flip style |
 | `library` | images and pins, padstacks with circle, rect, polygon and path shapes |
 | `network` | nets with pins and `fromto`, net classes with width/clearance rules |
 | `wiring` | existing wires and vias |
@@ -186,6 +186,16 @@ traces and, when a 45-degree join needs another corner, add bends, so it is
 off by default. The CLI reports
 `style: N trace(s) rewritten with octilinear segments` and both CLI and MCP
 statistics expose `style_traces`.
+
+`(lock_type position)` is parsed into the placement model and written back by
+the SES writer; other lock types are ignored. This records which components
+are immovable and is the precondition for a future opt-in placement-adjust
+pass: translate only unlocked components by small grid offsets, reject
+pad-overlap, outline and keepout conflicts before routing, reroute the board
+and accept only a move that improves routed count, DRC and weighted route cost
+after a displacement penalty. Such a pass would also need to carry the moved
+pads and placement through routing, DRC and SES/MCP output. No placement
+adjustment is performed yet.
 
 ## GPU obstacle rasterization
 
@@ -450,6 +460,9 @@ optional bearer authentication.
   schema, not a `.kicad_pcb` file renamed to `.json`.
 - Existing wiring is treated as fixed copper; the router does not optimize
   pre-existing traces.
+- Placement is fixed during routing. Locked component positions survive
+  parsing and SES output, but no automatic component micro-adjustment is
+  implemented.
 - Octilinear style cleanup is opt-in and geometric only: it rewrites a trace
   only where a one- or two-segment octilinear shortcut is clear, can increase
   length or bend count, and does not change routing decisions or via count.
@@ -485,8 +498,8 @@ on the default CPU build. The repository tests cover S-expression parsing,
 geometry, DSN parsing, the grid, routing on one and two layers, negotiated
 rounds, priority classes and step limits, bounded reachability pruning,
 no-ripup/cycle pass termination, adaptive refinement gating, DRC, SES output,
-octilinear style cleanup, the CLI, MCP JSON-RPC validation, tool schemas and
-structured results, stdio
+octilinear style cleanup, locked placement round-trips,
+the CLI, MCP JSON-RPC validation, tool schemas and structured results, stdio
 and HTTP behavior, `KiCad` JSON boards, supplemental
 `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` files, fanout and teardrops.
 `cargo test --features gpu` additionally runs the GPU-vs-CPU map equivalence

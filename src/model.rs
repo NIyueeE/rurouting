@@ -372,6 +372,8 @@ pub struct Place {
     pub front: bool,
     /// Rotation in degrees.
     pub rotation: f64,
+    /// True when the placement is locked at its position.
+    pub fixed: bool,
 }
 
 /// A library image and its placements, retained for SES output.

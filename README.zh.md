@@ -20,7 +20,7 @@
 - 无头 CLI:`rurouting -de design.dsn -do design.ses`;没有 GUI,也没有 REST
   API 服务。MCP 服务支持 stdio 与 HTTP。
 - Specctra DSN 读取器:支持 structure、placement、library、network、wiring,
-  包括网类、过孔、禁布区和已有铜。
+  包括网类、过孔、禁布区、已有铜以及锁定的器件布局。
 - 补充输入:Specctra `.rules`、`KiCad` `.kicad_dru`/`.kicad_pro`/
   `.kicad_pcb`,以及作为主输入的 `KiCad` JSON 板。
 - 确定性网格迷宫布线:按网类构建障碍图,带有限反向可达性剪枝的单调
@@ -130,7 +130,7 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 有限反向可达性剪枝、走廊式障碍栅格化、障碍图复用和 rayon 并行建图/搜索
 工作线程的网格 A* 布线、过孔换层、`fromto` 与 MST 连接规划、拆线重布、
 协商拥塞历史轮、优先网类、确定性搜索步数上限、状态循环/轮内停滞提前结束、
-自适应细网格重试、布线后优化器、可选的正交/45 度风格重写、
+自适应细网格重试、布线后优化器、可选的正交/45 度风格重写、锁定布局保留、
 确定性推测式多线程、DRC 与 SES 输出、
 Specctra `.rules` 与 `KiCad` `.kicad_dru`/`.kicad_pro`/`.kicad_pcb`/JSON
 输入、可选的 fanout 与 teardrop 阶段。

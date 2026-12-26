@@ -8,7 +8,7 @@
 | `src/lib.rs` | library entry and module wiring |
 | `src/cli.rs` | headless CLI parsing and the DSN → route → SES/DRC pipeline |
 | `src/sexpr.rs` | S-expression tokenizer and parser, including `string_quote` |
-| `src/dsn.rs` | Specctra DSN reader: structure, placement, library, network, wiring |
+| `src/dsn.rs` | Specctra DSN reader: structure, placement (including locks), library, network, wiring |
 | `src/model.rs` | board, net, net-class, pad, via and keepout model |
 | `src/connectivity.rs` | union-find over existing pads, traces, vias and planes |
 | `src/engine.rs` | shared route/DRC pipeline and route configuration |
@@ -20,7 +20,7 @@
 | `src/gpu.wgsl` | exact 64-bit WGSL compute kernels for GPU obstacle rasterization |
 | `src/router.rs` | radix-heap A* router with reachability pruning, cycle/stagnation stops, adaptive grid refinement, via transitions, rip-up/reroute, optimizer, optional octilinear style cleanup and rayon worker pool |
 | `src/drc.rs` | clearance checking and JSON report |
-| `src/ses.rs` | Specctra SES writer |
+| `src/ses.rs` | Specctra SES writer with preserved placement locks |
 | `src/mcp.rs` | MCP 2025-06-18 server: stdio and stateless Streamable HTTP, JSON Schema tool contracts, `route`/`drc`/`inspect` |
 | `tests/cli.rs` | end-to-end CLI tests, including routing, GPU-option fallback, MCP stdio and HTTP |
 | `tests/fixtures/` | self-authored DSN fixtures used by the CLI tests |

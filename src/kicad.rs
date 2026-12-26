@@ -211,6 +211,7 @@ pub fn parse_kicad_json(text: &str, fallback_name: &str) -> Result<Board, String
                 y: component_board_position.y,
                 front: is_front,
                 rotation,
+                fixed: false,
             });
         } else {
             components_placements.push(ComponentPlacement {
@@ -221,6 +222,7 @@ pub fn parse_kicad_json(text: &str, fallback_name: &str) -> Result<Board, String
                     y: component_board_position.y,
                     front: is_front,
                     rotation,
+                    fixed: false,
                 }],
             });
         }
