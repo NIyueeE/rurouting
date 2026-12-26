@@ -4,7 +4,8 @@
 
 This page records measured results. The router design is in
 [Router architecture](router.md), and the harness commands are in
-[bench/pcbworld/README.md](../bench/pcbworld/README.md).
+[bench/pcbworld/README.md](../bench/pcbworld/README.md). For the mechanisms
+behind the numbers, see [Performance notes](performance-notes.md).
 
 ## PCBWorld-Bench
 

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A bilingual performance note explaining the mechanisms behind the local
+  PCBWorld-Bench results, the role of grid resolution and negotiation, and the
+  boundary between algorithmic causes and measurement differences.
+
 ### Changed
 
 - Documentation is now split by task. The README is the landing page; `usage`

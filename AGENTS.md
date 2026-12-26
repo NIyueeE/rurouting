@@ -101,7 +101,8 @@ code-level.**
 - **Page ownership.** The README is the landing page. `docs/usage.md` owns
   installation, input formats, the CLI and the MCP server;
   `docs/benchmarks.md` owns measurements, scoring and dataset preparation;
-  `docs/router.md` owns design and algorithm; `docs/checks.md`,
+  `docs/performance-notes.md` owns the causal explanation behind those
+  measurements; `docs/router.md` owns design and algorithm; `docs/checks.md`,
   `docs/lint-policy.md`, `docs/release.md`, `docs/structure.md` and
   `docs/using-this-template.md` cover development. State a fact in one page
   and link to it from others instead of copying it.
@@ -291,6 +292,7 @@ code-level.**
 | How do I install, configure the CLI or use MCP? | docs/usage.md |
 | What are the benchmark results and how are they scored? | docs/benchmarks.md |
 | How does the router work? | docs/router.md |
+| Why are the benchmark results strong? | docs/performance-notes.md |
 | How do I run the benchmark harness? | bench/pcbworld/README.md |
 | How to derive and rename a new project | docs/using-this-template.md |
 | What each gate runs, how to handle a block | docs/checks.md |

@@ -12,6 +12,7 @@ what is still open.
   landing page -> the specific page under `docs/`.
 - Durable behaviour lives in the docs, not here. Use
   [usage](docs/usage.md), [benchmarks](docs/benchmarks.md),
+  [performance notes](docs/performance-notes.md),
   [router architecture](docs/router.md), [checks](docs/checks.md),
   [release](docs/release.md) and [structure](docs/structure.md) as the
   reference.
@@ -26,9 +27,10 @@ what is still open.
 
 - Documentation is split by task. The README is the entry point; `usage` owns
   install, inputs, CLI and MCP; `benchmarks` owns measured results and scoring;
-  `router` owns design and algorithm; `checks`, `release`, `structure` and
-  `using-this-template` cover development. Do not copy benchmark numbers or
-  architecture details back into the README or this file.
+  `performance-notes` owns the causal analysis; `router` owns design and
+  algorithm; `checks`, `release`, `structure` and `using-this-template` cover
+  development. Do not copy benchmark numbers or architecture details back
+  into the README or this file.
 - The project is licensed under GPL-3.0-only. Published releases up to and
   including `v0.1.1` remain under MIT OR Apache-2.0. Release archives and the
   GHCR image now include `LICENSE`.

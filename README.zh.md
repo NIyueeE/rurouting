@@ -58,6 +58,8 @@ cargo build --release
 
 - [布线器架构](docs/router.zh.md):流水线、布线算法、GPU 障碍图栅格化、
   DRC、SES 输出、先前工作与限制。
+- [性能说明](docs/performance-notes.zh.md):为什么本地基准能完成;输入兼容、
+  网格分辨率、协商机制与评分公式之间的相互作用。
 
 ### 开发
 

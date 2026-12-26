@@ -63,6 +63,9 @@ input format and MCP reference is in [Usage](docs/usage.md).
 
 - [Router architecture](docs/router.md): pipeline, routing algorithm, GPU
   obstacle rasterization, DRC, SES output, prior art and limitations.
+- [Performance notes](docs/performance-notes.md): why the local benchmark
+  completes; the interaction of input compatibility, grid resolution,
+  negotiation and the scoring formula.
 
 ### Develop
 
