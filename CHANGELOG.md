@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- PCBWorld-Bench reproduction harness under `bench/pcbworld/`: a uv-driven
+  runner using PCBWorld's SES converter, an independent implementation of the
+  paper-era `drc_dense_promoted` potential with stock KiCad DRC, the PCBench
+  outline-duplicate repair helper, and English/Chinese reproduction notes.
+- README benchmark coverage for D2, D3-A and D3-B, including local Clean Pass,
+  Routability, Potential Gain, wirelength, via count and runtime.
+
+### Changed
+
+- Routing quality on fine-pitch boards: automatic refinement now tries up to
+  two finer pure-micrometre grids, multithreaded conflicts are re-searched
+  sequentially, and a stalled grid is retried single-threaded before
+  refinement. The default negotiation-round cap rises from 2 to 4
+  (`--router.autorouter.negotiation_rounds`).
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

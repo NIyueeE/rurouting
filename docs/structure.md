@@ -24,6 +24,7 @@
 | `src/mcp.rs` | MCP 2025-06-18 server: stdio and stateless Streamable HTTP, JSON Schema tool contracts, `route`/`drc`/`inspect` |
 | `tests/cli.rs` | end-to-end CLI tests, including routing, GPU-option fallback, MCP stdio and HTTP |
 | `tests/fixtures/` | self-authored DSN fixtures used by the CLI tests |
+| `bench/pcbworld/` | PCBWorld-Bench route/score harness, paper-reward potential, and the PCBench outline-duplicate repair helper |
 | `Cargo.toml` | manifest: strict `[lints]`, tuned release profile, runtime dependencies (`radix-heap`, `rayon`, `serde_json`) and optional `gpu`-feature dependencies (`wgpu`, `pollster`), package metadata |
 | `Cargo.lock` | committed (binary template convention) |
 | `rust-toolchain.toml` | `channel = "stable"` + clippy/rustfmt components |

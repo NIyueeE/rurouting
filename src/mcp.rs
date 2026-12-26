@@ -1109,7 +1109,7 @@ fn routing_options_schema() -> Value {
         "negotiation_rounds": {
             "type": "integer",
             "minimum": 1,
-            "description": "Negotiated-congestion rounds; 1 disables negotiation (default 2)."
+            "description": "Negotiated-congestion rounds; 1 disables negotiation (default 4)."
         },
         "max_steps": {
             "type": "integer",

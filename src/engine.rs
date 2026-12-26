@@ -72,7 +72,7 @@ impl Default for RouteConfig {
             fanout: false,
             fanout_min_pins: 12,
             teardrops: false,
-            negotiation_rounds: 2,
+            negotiation_rounds: 4,
             max_steps: 10_000_000,
             priority_net_classes: Vec::new(),
             gpu: false,

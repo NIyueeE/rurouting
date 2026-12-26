@@ -104,7 +104,7 @@ pub fn run(args: &[String]) -> ExitCode {
         fanout: cli.fanout.unwrap_or(false),
         fanout_min_pins: cli.fanout_min_pins.unwrap_or(12),
         teardrops: cli.teardrops.unwrap_or(false),
-        negotiation_rounds: cli.negotiation_rounds.unwrap_or(2),
+        negotiation_rounds: cli.negotiation_rounds.unwrap_or(4),
         max_steps: cli.max_steps.unwrap_or(10_000_000),
         priority_net_classes: cli.priority_net_classes.clone(),
         gpu: cli.gpu.unwrap_or(false),
@@ -482,7 +482,7 @@ OPTIONS:
   --router.fanout.enabled <true|false>      fanout vias for high-pin-count parts (default false)
   --router.fanout.min_pins <n>              minimum pins for fanout (default 12)
   --router.teardrops.enabled <true|false>   add teardrop stubs at pad junctions (default false)
-  --router.autorouter.negotiation_rounds <n> negotiated congestion rounds (default 2; 1 = off)
+  --router.autorouter.negotiation_rounds <n> negotiated congestion rounds (default 4; 1 = off)
   --router.autorouter.max_steps <n>         deterministic per-search step limit (default 10000000; 0 = unlimited)
   --router.autorouter.priority_net_classes <a,b>
                                             net classes routed first
