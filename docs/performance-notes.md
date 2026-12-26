@@ -1,0 +1,140 @@
+# Performance notes
+
+> English | [简体中文](performance-notes.zh.md)
+
+This page explains the mechanisms behind the local numbers in
+[Benchmarks and performance](benchmarks.md). It is an analysis page, not a
+second results table.
+
+## What the result covers
+
+The local run uses the same defaults for all 237 boards. It reaches 100%
+Clean Pass on D2, D3-A and D3-B, with zero error-level KiCad DRC violations.
+The main comparison is:
+
+| Split | Best published CP | Best published Pot. (non-reference) | Local CP | Local Pot. |
+|-------|-------------------|-------------------------------------|----------|------------|
+| D2 | 1.00 | 16.24 | 1.00 | 17.25 |
+| D3-A | 0.94 | 22.71 | 1.00 | 23.73 |
+| D3-B | 0.78 | 61.06 | 1.00 | 66.05 |
+
+The local row is the v0.1.1 release. The published rows come from PCBWorld
+v1.2.2, Table 3. The local potential uses the paper-era `drc_dense_promoted`
+reward and the independent scorer in `bench/pcbworld/score.py`.
+
+## Why completion comes first
+
+Clean Pass needs two things: every connection routed and no error-level DRC
+violation. The paper-era reward has an unconnected penalty, a DRC penalty and a
+completion bonus; its wirelength and via terms are zero. Optimizing copper
+length or via count at the cost of one open connection therefore makes the
+benchmark result worse, not better.
+
+rurouting keeps the round with the most routed connections, then runs the
+optimizer as a secondary stage. The optimizer can shorten copper and remove
+vias, but it does not decide the benchmark score. That ordering is the main
+reason the local Potential is high: the router is judged on closing nets and
+staying DRC-clean, which is what this metric rewards.
+
+## The board model is described in enough detail
+
+The router does not use a simplified board. It builds a net-class-aware
+obstacle map from the real pad shapes, trace widths, typed clearances, planes,
+existing copper and keepouts. The DSN and KiCad readers also handle details
+that commonly appear in real exports:
+
+- KiCad pin-local `(rotate ...)` scopes and quoted references with `-pin`
+  suffixes;
+- image keepouts for mounting holes and connector shields;
+- copper `gr_text` keepouts and canonical KiCad copper-layer names;
+- explicit zero copper-to-edge clearance from `.kicad_pro`.
+
+All of these change what a legal route is. A router that drops a keepout, a
+pad layer or a rule can produce a route that looks complete but fails DRC, or
+can miss an escape that is actually available. These compatibility paths are
+generic input handling; there is no board-specific routing rule.
+
+See [Usage](usage.md#input-formats) for the supported syntax and
+[Router architecture](router.md) for the routing model.
+
+## Negotiation keeps working on the last connections
+
+A single left-to-right pass can block itself on dense boards: an early net
+takes the only gap that a later net needs. The router therefore keeps a
+history cost on contested grid cells, rips up blocking copper and tries again.
+The next round starts with failed connections first, while still respecting
+priority net classes.
+
+The default round cap is four. Some boards that route all but one or two
+connections after the first pass only close on a later round. Increasing the
+cap to 4 and adding the finer grids closed the last D3-A and D3-B connections
+in the local run. No board-specific rule was added and DRC rules were not
+loosened; the only source-board change was the duplicate-outline repair that
+leaves the physical geometry unchanged.
+
+The round loop also stops on a repeated route state or a pass that neither
+ripped copper nor deferred a conflict. This keeps a hard board from spending
+its whole budget on a state cycle. Reverse reachability pruning shortens
+searches that cannot reach their target, without changing the set of legal
+paths.
+
+## Fine pitch is a resolution problem
+
+Multi-pin SMD packages can leave a corridor between pads that is narrower than
+one coarse grid cell. When that happens, the problem is not a bad rip-up
+order; there is no legal cell to route through. Adding passes alone will not
+help.
+
+rurouting starts at an adaptive pitch and, when connections remain open,
+retries with half and then quarter pitch. Each finer pitch is snapped down to
+a whole micrometre, duplicate effective pitches are skipped, and the
+four-million-cell-per-layer cap still applies. The result with more routed
+connections wins. This is the mechanism that closes the dense fine-pitch
+boards in the local set.
+
+The fine-grid retry also runs after lower-level failures in the same generic
+way as the first pass. It does not add per-board rules or hard-code package
+names.
+
+## Parallel search does not decide the result
+
+The default multi-threaded pass evaluates distinct-net batches against one
+obstacle snapshot. When a candidate conflicts with copper accepted earlier in
+the batch, the router re-searches it sequentially on the settled maps before
+it falls back to a soft rip-up search. If a multi-threaded grid still leaves
+connections open, the same grid is retried with one worker and the better
+routed count is kept.
+
+This matters because a faster search that loses one connection is a worse
+benchmark result. The code treats speculative parallelism as a speed tool, not
+as a change to the output objective.
+
+## The measurement boundary
+
+The local comparison is not an official PCBWorld Engine leaderboard run.
+Three details differ from the published protocol and are kept in view:
+
+- The D3-A set includes 99 boards. Three PCBench boards with duplicate
+  `Edge.Cuts` segments were repaired so stock KiCad 9.0.2 accepts them; the
+  official PCBWorld Engine uses its patched KiCad 9.0.8.
+- The scorer uses stock KiCad 9.0.2 DRC and the paper-era reward formula. It
+  does not load the GPL Engine or use its patched DRC reporting.
+- The local router is deterministic and was run once per board. Stochastic
+  baselines in the paper report an @5 selection. Local times are process wall
+  time on a 20-logical-CPU container, not an engine measurement.
+
+These differences can move Potential by a small amount. That is why this page
+separates algorithmic causes from measurement causes, and why the reported
+claim stays "local reproduction". The local D2 runtime is also slower than the
+fastest published D2 baselines; this is a completion and quality result, not a
+speed claim across the board.
+
+## What would strengthen the claim
+
+The next step is to run the same router and the rule-based baselines through
+the official PCBWorld Engine, on the official 99 D3-A, 128 D2 and 10 D3-B
+sets, with the official DRC and reward path. A stronger comparison would also
+rerun at least Freerouting, KRT and one RL checkpoint on this host and report
+per-board failures, CP, Potential, Routability, wirelength, via count and time
+together. The local harness and the caveats are already in
+[Benchmarks and performance](benchmarks.md).

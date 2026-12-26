@@ -60,5 +60,6 @@ scaffold and kept its lint policy and release pipeline.
 | `docs/` | documentation for use, benchmarks, design and development |
 
 See also: [Usage](usage.md) · [Benchmarks](benchmarks.md) ·
-[Router](router.md) · [Checks](checks.md) · [Lint policy](lint-policy.md) ·
-[Release](release.md) · [Using this template](using-this-template.md)
+[Performance notes](performance-notes.md) · [Router](router.md) ·
+[Checks](checks.md) · [Lint policy](lint-policy.md) · [Release](release.md) ·
+[Using this template](using-this-template.md)

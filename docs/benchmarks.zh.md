@@ -3,7 +3,8 @@
 > [English](benchmarks.md) | 简体中文
 
 本页记录测量结果。内部布线设计见[布线器架构](router.zh.md),工具命令见
-[bench/pcbworld/README.zh.md](../bench/pcbworld/README.zh.md)。
+[bench/pcbworld/README.zh.md](../bench/pcbworld/README.zh.md)。这些数字背后的
+机制见[性能说明](performance-notes.zh.md)。
 
 ## PCBWorld-Bench
 

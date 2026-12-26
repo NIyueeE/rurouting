@@ -60,5 +60,6 @@
 | `docs/` | 使用、基准、设计与开发文档 |
 
 延伸阅读:[使用指南](usage.zh.md) · [基准与性能](benchmarks.zh.md) ·
-[布线器](router.zh.md) · [检查](checks.zh.md) · [Lint 策略](lint-policy.zh.md) ·
-[发布](release.zh.md) · [从本模板派生](using-this-template.zh.md)
+[性能说明](performance-notes.zh.md) · [布线器](router.zh.md) ·
+[检查](checks.zh.md) · [Lint 策略](lint-policy.zh.md) · [发布](release.zh.md) ·
+[从本模板派生](using-this-template.zh.md)
