@@ -60,6 +60,13 @@ something the next session needs to know.
   default because it can lengthen traces or add bends. DSN
   `(lock_type position)` is parsed into `Place.fixed` and preserved by SES
   output; no component movement is performed yet.
+- KiCad/EasyEDA Pro DSN compatibility: pin-local `(rotate ...)` scopes before
+  pin names, quoted component references followed directly by `-pin` suffixes
+  (including names with spaces), and image keepouts (mounting holes/connector
+  shields) are parsed; supplemental `.kicad_pcb` files map canonical
+  `F.Cu`/`B.Cu`/`InN.Cu` names onto DSN layer aliases and turn top-level
+  copper `gr_text` into conservative rectangular keepouts; `.kicad_pro`
+  `min_copper_edge_clearance: 0` is honored as an explicit zero override.
 - Optional GPU rasterization: the `gpu` Cargo feature adds `wgpu` 31.0.1 +
   `pollster` 1.0.3 and `src/gpu.rs`/`src/gpu.wgsl`. With
   `--router.gpu.enabled=true` (MCP `gpu_enabled`), hardware Vulkan/DX12 adapters
@@ -94,12 +101,13 @@ something the next session needs to know.
   step limits, optimizer, fanout, teardrops, DRC, SES, MCP
   JSON-RPC/schema/HTTP/stdio handlers, `KiCad` files and rules; CLI tests cover
   routing, DRC, negotiated flags, GPU-option fallback, MCP stdio/HTTP and
-  combined supplemental inputs. Default `cargo test` has 46 lib + 10 CLI tests
+  combined supplemental inputs. Default `cargo test` has 48 lib + 10 CLI tests
   (including reverse reachability pruning, no-ripup early stop, state hash,
-  refinement gating, octilinear style cleanup and lock round-tripping).
-  `cargo test --features gpu` adds three GPU tests:
+  refinement gating, octilinear style cleanup, lock round-tripping, rotated
+  and quoted DSN pin parsing, image keepouts, copper-text keepouts and
+  project edge overrides). `cargo test --features gpu` adds three GPU tests:
   coordinate-range boundary, threshold calibration and a synthetic
-  multi-layer/multi-class CPU-vs-GPU map equivalence check (49 lib + 10 CLI;
+  multi-layer/multi-class CPU-vs-GPU map equivalence check (51 lib + 10 CLI;
   skipped cleanly when no suitable adapter exists; passed on the RTX 2060
   validation host).
 - Real-fixture validation after the earlier performance pass:

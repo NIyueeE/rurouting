@@ -5,11 +5,12 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use crate::dsn::parse_document;
-use crate::geom::{BBox, Point, Shape};
+use crate::geom::{BBox, Point, Shape, rotate_point};
 use crate::model::{
-    Board, ClearanceMatrix, ComponentPlacement, Layer, Net, NetClass, Pad, PinKey, Place, Plane,
-    Resolution, Trace, Unit, Via, ViaDef,
+    Board, ClearanceMatrix, ComponentPlacement, Keepout, Layer, Net, NetClass, Pad, PinKey, Place,
+    Plane, Resolution, Trace, Unit, Via, ViaDef,
 };
+use crate::sexpr::Sexp;
 
 /// Settings overridden by a `.kicad_pro` project file.
 #[derive(Debug, Clone, Default)]
@@ -671,9 +672,8 @@ pub fn apply_kicad_pro(board: &mut Board, text: &str) -> Result<ProjectOverrides
         let min_width = round_i64(min_width_mm * 1000.0 * units_per_micrometer).max(1);
         apply_width_floor(board, min_width);
     }
-    let copper_to_edge_um = f64_field(rules, "min_copper_edge_clearance")
-        .filter(|value| *value > 0.0)
-        .map(|value| value * 1000.0);
+    let copper_to_edge_um =
+        f64_field(rules, "min_copper_edge_clearance").map(|value| value.max(0.0) * 1000.0);
     Ok(ProjectOverrides { copper_to_edge_um })
 }
 
@@ -935,10 +935,102 @@ pub fn apply_kicad_pcb(board: &mut Board, text: &str) -> Result<(), String> {
                     }
                 }
             }
+            Some("gr_text") => {
+                if let Some(keepout) = copper_text_keepout(board, parts, units_per_micrometer) {
+                    board.keepouts.push(keepout);
+                }
+            }
             _ => {}
         }
     }
     Ok(())
+}
+
+fn copper_text_keepout(
+    board: &Board,
+    parts: &[Sexp],
+    units_per_micrometer: f64,
+) -> Option<Keepout> {
+    if parts.iter().any(|part| part.head() == Some("hide")) {
+        return None;
+    }
+    let text = parts.get(1)?.atom()?;
+    let layer_name = sexp_child(parts, "layer")?.atom_at(1)?;
+    if !layer_name.ends_with(".Cu") {
+        return None;
+    }
+    let layer = kicad_layer_index(board, layer_name)?;
+    let at = sexp_child(parts, "at")?;
+    let x_mm = at.atom_at(1)?.parse::<f64>().ok()?;
+    let y_mm = at.atom_at(2)?.parse::<f64>().ok()?;
+    let angle = at
+        .atom_at(3)
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let font = sexp_child(parts, "effects").and_then(|effects| sexp_child(effects.list()?, "font"));
+    let size = font.and_then(|font| sexp_child(font.list()?, "size"));
+    let size_x = size
+        .and_then(|size| size.atom_at(1))
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(1.0);
+    let size_y = size
+        .and_then(|size| size.atom_at(2))
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(size_x);
+    let thickness = font
+        .and_then(|font| sexp_child(font.list()?, "thickness"))
+        .and_then(|thickness| thickness.atom_at(1))
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(0.15);
+    let characters = f64::from(u32::try_from(text.chars().count()).unwrap_or(1).max(1));
+    let half_width_mm = (characters * size_x + thickness).max(0.0) / 2.0;
+    let half_height_mm = (size_y + thickness).max(0.0) / 2.0;
+    let half_width = round_i64(half_width_mm * 1000.0 * units_per_micrometer);
+    let half_height = round_i64(half_height_mm * 1000.0 * units_per_micrometer);
+    let center = Point::new(
+        round_i64(x_mm * 1000.0 * units_per_micrometer),
+        -round_i64(y_mm * 1000.0 * units_per_micrometer),
+    );
+    let corners = [
+        Point::new(-half_width, -half_height),
+        Point::new(half_width, -half_height),
+        Point::new(half_width, half_height),
+        Point::new(-half_width, half_height),
+    ];
+    let points = corners
+        .into_iter()
+        .map(|corner| {
+            let rotated = rotate_point(Point::new(corner.x, -corner.y), -angle);
+            Point::new(
+                center.x.saturating_add(rotated.x),
+                center.y.saturating_add(rotated.y),
+            )
+        })
+        .collect();
+    Some(Keepout {
+        layers: vec![layer],
+        shape: Shape::Polygon { points },
+    })
+}
+
+fn sexp_child<'a>(parts: &'a [Sexp], name: &str) -> Option<&'a Sexp> {
+    parts.iter().skip(1).find(|part| part.head() == Some(name))
+}
+
+fn kicad_layer_index(board: &Board, name: &str) -> Option<usize> {
+    if let Some(index) = board.layers.iter().position(|entry| entry.name == name) {
+        return Some(index);
+    }
+    if name == "F.Cu" {
+        return Some(0);
+    }
+    if name == "B.Cu" {
+        return board.layers.len().checked_sub(1);
+    }
+    name.strip_prefix("In")
+        .and_then(|rest| rest.strip_suffix(".Cu"))
+        .and_then(|index| index.parse::<usize>().ok())
+        .filter(|index| *index > 0 && *index + 1 < board.layers.len())
 }
 
 fn apply_width_floor(board: &mut Board, min_width: i64) {
@@ -1062,12 +1154,18 @@ mod tests {
         let overrides = apply_kicad_pro(&mut board, pro)?;
         assert_eq!(board.classes[0].width, 3000);
         assert_eq!(overrides.copper_to_edge_um, Some(500.0));
+        let zero_edge =
+            r#"{"board":{"design_settings":{"rules":{"min_copper_edge_clearance":0.0}}}}"#;
+        let overrides = apply_kicad_pro(&mut board, zero_edge)?;
+        assert_eq!(overrides.copper_to_edge_um, Some(0.0));
         apply_kicad_pcb(
             &mut board,
-            "(kicad_pcb (setup (trace_min 0.4) (trace_clearance 0.35)) (zone (net_name \"HV_A\") (clearance 0.5)))",
+            "(kicad_pcb (setup (trace_min 0.4) (trace_clearance 0.35)) (zone (net_name \"HV_A\") (clearance 0.5)) (gr_text \"D5\" (at 5 6 0) (layer \"F.Cu\") (effects (font (size 1.5 1.5) (thickness 0.3)))))",
         )?;
         assert_eq!(board.classes[0].width, 4000);
         assert!(board.clearance(0, 0) >= 5000);
+        assert_eq!(board.keepouts.len(), 1);
+        assert_eq!(board.keepouts[0].layers, vec![0]);
         let _ = ClearanceItem::Trace(0);
         Ok(())
     }

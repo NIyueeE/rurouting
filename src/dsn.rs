@@ -156,6 +156,12 @@ struct RawClassPair {
 #[derive(Default)]
 struct Image {
     pins: Vec<ImagePin>,
+    keepouts: Vec<ImageKeepout>,
+}
+
+struct ImageKeepout {
+    layer: String,
+    shape: Shape,
 }
 
 struct ImagePin {
@@ -457,31 +463,42 @@ fn parse_image(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), Strin
         let Some(pin_parts) = item.list() else {
             continue;
         };
+        if item.head() == Some("keepout") {
+            for node in pin_parts.iter().skip(1) {
+                if node.list().is_some() {
+                    let info = parse_shape_scope(node, scale)?;
+                    image.keepouts.push(ImageKeepout {
+                        layer: info.layer,
+                        shape: info.shape,
+                    });
+                }
+            }
+            continue;
+        }
         if item.head() != Some("pin") {
             continue;
         }
         let Some(padstack) = pin_parts.get(1).and_then(Sexp::atom) else {
             continue;
         };
-        let Some(pin_name) = pin_parts.get(2).and_then(Sexp::atom) else {
+        let mut atoms = Vec::new();
+        let mut rotation = 0.0;
+        for part in pin_parts.iter().skip(2) {
+            if part.head() == Some("rotate") {
+                rotation = part
+                    .atom_at(1)
+                    .and_then(|value| parse_f64(value).ok())
+                    .unwrap_or(0.0);
+            } else if let Some(atom) = part.atom() {
+                atoms.push(atom);
+            }
+        }
+        let [pin_name, x, y, ..] = atoms.as_slice() else {
             continue;
         };
-        let Some(x) = pin_parts.get(3).and_then(Sexp::atom) else {
-            continue;
-        };
-        let Some(y) = pin_parts.get(4).and_then(Sexp::atom) else {
-            continue;
-        };
-        let rotation = pin_parts
-            .iter()
-            .skip(5)
-            .find(|part| part.head() == Some("rotate"))
-            .and_then(|part| part.atom_at(1))
-            .and_then(|value| parse_f64(value).ok())
-            .unwrap_or(0.0);
         image.pins.push(ImagePin {
             padstack: padstack.to_string(),
-            name: pin_name.to_string(),
+            name: (*pin_name).to_string(),
             x: scale_value(parse_f64(x)?, scale),
             y: scale_value(parse_f64(y)?, scale),
             rotation,
@@ -984,6 +1001,8 @@ fn build_board(name: String, resolution: Resolution, raw: RawDsn) -> Result<Boar
         })
         .collect();
     let components = build_components(&raw.places);
+    let mut keepouts = build_image_keepouts(&raw);
+    keepouts.extend(raw.keepouts);
     Ok(Board {
         name,
         resolution,
@@ -994,7 +1013,7 @@ fn build_board(name: String, resolution: Resolution, raw: RawDsn) -> Result<Boar
         classes,
         clearance_matrix,
         vias: via_defs,
-        keepouts: raw.keepouts,
+        keepouts,
         planes,
         traces,
         placed_vias,
@@ -1002,6 +1021,48 @@ fn build_board(name: String, resolution: Resolution, raw: RawDsn) -> Result<Boar
         default_width: raw.default_width,
         default_clearance: raw.default_clearance,
     })
+}
+
+fn build_image_keepouts(raw: &RawDsn) -> Vec<Keepout> {
+    let layer_count = raw.layers.len();
+    let origin = ImagePin {
+        padstack: String::new(),
+        name: String::new(),
+        x: 0,
+        y: 0,
+        rotation: 0.0,
+    };
+    let mut result = Vec::new();
+    for raw_place in &raw.places {
+        let Some(image) = raw.images.get(&raw_place.image) else {
+            continue;
+        };
+        for keepout in &image.keepouts {
+            let Some(original_layer) = raw
+                .layers
+                .iter()
+                .position(|layer| layer.name == keepout.layer)
+            else {
+                continue;
+            };
+            let layer = if raw_place.place.front {
+                original_layer
+            } else {
+                layer_count - 1 - original_layer
+            };
+            let shape = transform_shape(
+                &keepout.shape,
+                &origin,
+                &raw_place.place,
+                raw.flip_style_rotate_first,
+            );
+            result.push(Keepout {
+                layers: vec![layer],
+                shape,
+            });
+        }
+    }
+    result
 }
 
 fn build_classes(raw: &RawDsn, nets: &mut [Net]) -> Vec<NetClass> {
@@ -1468,6 +1529,41 @@ mod tests {
         assert_eq!(places[0].x, 10_000);
         assert_eq!(places[0].y, 20_000);
         assert_eq!(places[1].rotation, 90.0);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_rotated_image_pins_before_pin_name() -> Result<(), String> {
+        let dsn = r#"(pcb rotated_pins
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu (type signal) (property (index 0)))
+    (boundary (path pcb 0 0 0 10000 0 10000 10000 0 10000 0 0))
+  )
+  (placement
+    (component Pkg (place U1 5000 5000 front 0))
+  )
+  (library
+    (image Pkg
+      (pin Pad (rotate 90) 1 -100 0)
+      (pin Pad 2 100 0)
+      (keepout "" (circle F.Cu 0 0 50))
+    )
+    (padstack Pad (shape (rect F.Cu -50 -25 50 25)))
+  )
+  (network
+    (net N (pins U1-1 U1-2))
+    (class default N (rule (width 10) (clearance 10)))
+  )
+)"#;
+        let board = parse_dsn(dsn, "rotated_pins")?;
+        assert_eq!(board.pads.len(), 2);
+        assert!(board.pads.iter().all(|pad| pad.net == Some(0)));
+        assert!(board.pads.iter().any(|pad| pad.pin.pin == "1"));
+        assert!(board.pads.iter().any(|pad| pad.pin.pin == "2"));
+        assert_eq!(board.keepouts.len(), 1);
+        assert_eq!(board.keepouts[0].layers, vec![0]);
         Ok(())
     }
 }

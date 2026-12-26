@@ -33,7 +33,7 @@ shape distances.
 |-------|-----------|
 | `structure` | layers, boundary paths, via names, width/clearance rules, keepouts, planes |
 | `placement` | components, placements, rotation, front/back, `lock_type position`, `place_control` flip style |
-| `library` | images and pins, padstacks with circle, rect, polygon and path shapes |
+| `library` | images, pins (including pin-local rotation) and image keepouts; padstacks with circle, rect, polygon and path shapes |
 | `network` | nets with pins and `fromto`, net classes with width/clearance rules |
 | `wiring` | existing wires and vias |
 
@@ -43,6 +43,15 @@ classes; the router and DRC query it by item class. Planes participate in
 connectivity (a pad or via touching a plane is connected) and can be marked
 as obstacles for foreign nets with `--router.plane_as_obstacle`.
 
+KiCad-exported DSNs commonly put a pin-local `(rotate ...)` scope before the
+pin name and quote component references that contain spaces, producing pin
+references such as `"From Stimlator"-1`; both forms are parsed, as are image
+keepouts (mounting holes and connector shield areas) instantiated per
+placement. Supplemental `.kicad_pcb` files map canonical `F.Cu`/`B.Cu`/`InN.Cu`
+layers onto DSN aliases and turn top-level copper `gr_text` graphics into
+conservative rectangular keepouts. A `.kicad_pro` `min_copper_edge_clearance`
+of `0` is honored as an explicit zero override of the default 250 um edge rule.
+
 ## Input formats
 
 | Input | Role |
@@ -51,8 +60,8 @@ as obstacles for foreign nets with `--router.plane_as_obstacle`.
 | `.json` | primary `KiCad` JSON board (the schema used by Freerouting) |
 | `.rules` | supplemental Specctra width/clearance/class/padstack rules |
 | `.kicad_dru` | supplemental `KiCad` clearance/creepage rules |
-| `.kicad_pro` | minimum track/connection width and copper-to-edge clearance |
-| `.kicad_pcb` | setup trace minima and zone clearance floors |
+| `.kicad_pro` | minimum track/connection width and copper-to-edge clearance (including explicit zero) |
+| `.kicad_pcb` | setup trace minima, zone clearance floors and copper `gr_text` keepouts |
 
 Supplemental files are joined with `+` after the primary input, for example
 `-de board.dsn+board.rules+board.kicad_dru+board.kicad_pro+board.kicad_pcb`.
@@ -455,9 +464,10 @@ optional bearer authentication.
   straight stubs rather than tapered polygons.
 - No initial `.ses` session input. `.kicad_dru` evaluates `NetName`/`NetClass`
   conditions and applies other condition terms conservatively; `.kicad_pcb`
-  reads setup minima and zone clearance floors but not thermal relief or
-  antipad topology. The `.json` reader expects the Freerouting `KiCad` JSON
-  schema, not a `.kicad_pcb` file renamed to `.json`.
+  reads setup minima, zone clearance floors and top-level copper `gr_text`
+  keepouts but not thermal relief, antipad topology, copper zones or footprint
+  text. The `.json` reader expects the Freerouting `KiCad` JSON schema, not a
+  `.kicad_pcb` file renamed to `.json`.
 - Existing wiring is treated as fixed copper; the router does not optimize
   pre-existing traces.
 - Placement is fixed during routing. Locked component positions survive
@@ -498,7 +508,8 @@ on the default CPU build. The repository tests cover S-expression parsing,
 geometry, DSN parsing, the grid, routing on one and two layers, negotiated
 rounds, priority classes and step limits, bounded reachability pruning,
 no-ripup/cycle pass termination, adaptive refinement gating, DRC, SES output,
-octilinear style cleanup, locked placement round-trips,
+octilinear style cleanup, locked placement round-trips, rotated/quoted DSN
+pin parsing, image keepouts, copper-text keepouts and project edge overrides,
 the CLI, MCP JSON-RPC validation, tool schemas and structured results, stdio
 and HTTP behavior, `KiCad` JSON boards, supplemental
 `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` files, fanout and teardrops.

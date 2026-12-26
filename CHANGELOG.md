@@ -126,6 +126,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- KiCad-exported DSN pin-local `(rotate ...)` scopes, quoted component
+  references followed by `-pin` suffixes, and image keepouts are now parsed;
+  `.kicad_pcb` supplements map copper `gr_text` to conservative keepouts and
+  canonical KiCad layer names to DSN aliases, while `.kicad_pro` honors an
+  explicit zero copper-to-edge clearance. This fixes missing pads, image
+  keepouts and copper-text DRC issues seen on PCBWorld/EasyEDA Pro boards.
 - DSN files with `(string_quote ")` parse correctly.
 - Nets that only declare `fromto` connections still assign pads to the net.
 - Polygon clearance checks include the closing edge, and pads can override

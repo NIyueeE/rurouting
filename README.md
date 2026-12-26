@@ -22,7 +22,10 @@ pre-commit, pre-push and CI.
   API server. The MCP server runs over stdio or HTTP.
 - Specctra DSN reader for structure, placement, library, network and wiring
   scopes, including net classes, vias, keepouts, existing copper and locked
-  component placements.
+  component placements. It accepts KiCad-exported rotated image pins, quoted
+  pin references with `-pin` suffixes, image keepouts and layer aliases;
+  `.kicad_pcb`/`.kicad_pro` supplements add copper-text keepouts and
+  board-rule edge clearances.
 - Supplemental input: Specctra `.rules`, `KiCad` `.kicad_dru`/`.kicad_pro`/
   `.kicad_pcb`, and primary `KiCad` JSON boards.
 - Deterministic grid maze router: per-net-class obstacle maps, monotone

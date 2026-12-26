@@ -29,7 +29,7 @@
 |--------|----------|
 | `structure` | 层、板框路径、过孔名、width/clearance 规则、禁布区、平面 |
 | `placement` | 元件、放置、旋转、正反面、`lock_type position`、`place_control` 翻转风格 |
-| `library` | 封装与引脚、焊盘栈(circle、rect、polygon、path 形状) |
+| `library` | 封装、引脚(含 pin 局部旋转)与 image keepout;焊盘栈(circle、rect、polygon、path 形状) |
 | `network` | 带 pins/fromto 的网络、带 width/clearance 规则的网类 |
 | `wiring` | 已有走线和过孔 |
 
@@ -37,6 +37,13 @@
 填充一张覆盖走线、SMD、通孔、过孔、区域和板边间距类的间距矩阵;布线器和
 DRC 按项类别查询。平面参与连通(接触平面的焊盘或过孔视为已连接),
 并可通过 `--router.plane_as_obstacle` 标记为其他网络的障碍。
+
+KiCad 导出的 DSN 常把 pin 局部的 `(rotate ...)` 作用域放在引脚名之前,并用
+引号包裹含空格的元件名,从而产生 `"From Stimlator"-1` 这样的 pin 引用;两种
+形式都会被解析。image 内嵌的 keepout(安装孔与连接器屏蔽区)也会按 placement
+实例化。补充 `.kicad_pcb` 会把规范的 `F.Cu`/`B.Cu`/`InN.Cu` 层映射到 DSN 的
+层别名,并把顶层铜层 `gr_text` 转换为保守的矩形 keepout。`.kicad_pro` 中
+`min_copper_edge_clearance` 的 `0` 会作为显式零值覆盖默认 250 um 板边规则。
 
 ## 输入格式
 
@@ -46,8 +53,8 @@ DRC 按项类别查询。平面参与连通(接触平面的焊盘或过孔视为
 | `.json` | 主输入:`KiCad` JSON 板(Freerouting 使用的模式) |
 | `.rules` | 补充:Specctra 宽度/间距/网类/焊盘栈规则 |
 | `.kicad_dru` | 补充:`KiCad` 间距/爬电规则 |
-| `.kicad_pro` | 最小走线/连接宽度与铜到板边间距 |
-| `.kicad_pcb` | setup 走线下限与铜皮间距下限 |
+| `.kicad_pro` | 最小走线/连接宽度与铜到板边间距(含显式 0) |
+| `.kicad_pcb` | setup 走线下限、铜皮间距下限与铜层 `gr_text` keepout |
 
 补充文件用 `+` 接在主输入之后,例如
 `-de board.dsn+board.rules+board.kicad_dru+board.kicad_pro+board.kicad_pcb`。
@@ -363,9 +370,10 @@ JSON Schema 2020-12 工具契约、带文本回退的结构化结果、本地回
   启发式环形搜索,不是完整的 BGA 逃逸逻辑;teardrop 是加宽直线段,不是渐缩
   多边形。
 - 不支持初始 `.ses` 会话输入。`.kicad_dru` 会解析 `NetName`/`NetClass` 条件,
-  其他条件项保守地应用规则;`.kicad_pcb` 读取 setup 下限与铜皮间距下限,但不
-  建模热焊盘或反焊盘拓扑。`.json` 读取器期望 Freerouting 的 `KiCad` JSON
-  模式,不是把 `.kicad_pcb` 改名为 `.json`。
+  其他条件项保守地应用规则;`.kicad_pcb` 读取 setup 下限、铜皮间距下限与顶层
+  铜层 `gr_text` keepout,但不建模热焊盘、反焊盘拓扑、铜皮区域或封装内文字。
+  `.json` 读取器期望 Freerouting 的 `KiCad` JSON 模式,不是把 `.kicad_pcb`
+  改名为 `.json`。
 - 已有走线被视为固定铜;布线器不会优化已有走线。
 - 布线期间器件布局固定。锁定的元件位置会在解析与 SES 输出中保留,但尚未实现
   自动的器件微调。
@@ -394,7 +402,8 @@ JSON Schema 2020-12 工具契约、带文本回退的结构化结果、本地回
 `just check` 在默认 CPU 构建上运行严格 lint、文档对齐、依赖和测试门禁。仓库
 测试覆盖 S-expression 解析、几何、DSN 解析、网格、单层与双层布线、协商轮、
 优先网类与步数上限、有界可达性剪枝、无拆线/循环 pass 提前结束、自适应细网格
-重试门控、DRC、SES 输出、正交/45 度风格清理、锁定布局往返、CLI、MCP
+重试门控、DRC、SES 输出、正交/45 度风格清理、锁定布局往返、旋转/引号 DSN
+引脚解析、image keepout、铜文字 keepout 与项目板边间距覆盖、CLI、MCP
 JSON-RPC 校验、工具 schema 与结构化结果、stdio 与 HTTP 行为、`KiCad` JSON 板、补充
 `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` 文件、fanout 与 teardrop。
 `cargo test --features gpu` 会在存在合适适配器时额外运行 GPU 与 CPU 障碍图

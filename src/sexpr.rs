@@ -117,7 +117,16 @@ impl<'a> Reader<'a> {
             None => Err(ParseError::new("unexpected end of input", self.position)),
             Some(b'(') => self.read_list(),
             Some(b')') => Err(ParseError::new("unexpected ')'", self.position)),
-            Some(byte) if *byte == self.quote => self.read_quoted().map(Sexp::Atom),
+            Some(byte) if *byte == self.quote => {
+                let mut text = self.read_quoted()?;
+                while let Some(&next) = self.bytes.get(self.position) {
+                    if next.is_ascii_whitespace() || next == b'(' || next == b')' {
+                        break;
+                    }
+                    text.push_str(&self.read_atom()?);
+                }
+                Ok(Sexp::Atom(text))
+            }
             Some(_) => self.read_atom().map(Sexp::Atom),
         }
     }
@@ -198,6 +207,14 @@ mod tests {
     fn parses_quoted_strings() -> Result<(), String> {
         let parsed = parse(r#"(place "U 1" 0 0 front 90)"#).map_err(|e| e.to_string())?;
         assert_eq!(parsed.atom_at(1), Some("U 1"));
+        Ok(())
+    }
+
+    #[test]
+    fn joins_quoted_identifier_suffix_without_whitespace() -> Result<(), String> {
+        let parsed = parse(r#"(pins "From Stimlator"-1 "LED 1"-3)"#).map_err(|e| e.to_string())?;
+        assert_eq!(parsed.atom_at(1), Some("From Stimlator-1"));
+        assert_eq!(parsed.atom_at(2), Some("LED 1-3"));
         Ok(())
     }
 

@@ -21,6 +21,9 @@
   API 服务。MCP 服务支持 stdio 与 HTTP。
 - Specctra DSN 读取器:支持 structure、placement、library、network、wiring,
   包括网类、过孔、禁布区、已有铜以及锁定的器件布局。
+  它接受 KiCad 导出的带旋转 image pin、带 `-pin` 后缀的引号引脚引用、
+  image keepout 与层别名;`.kicad_pcb`/`.kicad_pro` 补充文件会加入铜文字
+  keepout 与板级规则中的板边间距。
 - 补充输入:Specctra `.rules`、`KiCad` `.kicad_dru`/`.kicad_pro`/
   `.kicad_pcb`,以及作为主输入的 `KiCad` JSON 板。
 - 确定性网格迷宫布线:按网类构建障碍图,带有限反向可达性剪枝的单调
