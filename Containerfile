@@ -7,8 +7,10 @@ ARG BIN
 # Links the GHCR package to its repository when the release job passes the URL.
 ARG SOURCE_URL=""
 LABEL org.opencontainers.image.source=$SOURCE_URL
+LABEL org.opencontainers.image.licenses=GPL-3.0-only
 
 WORKDIR /app
+COPY LICENSE /LICENSE
 COPY bin/${TARGETARCH}/${BIN} /app/app
 USER 1000:1000
 ENTRYPOINT ["/app/app"]

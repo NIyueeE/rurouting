@@ -2,6 +2,10 @@
 
 > [English](structure.md) | 简体中文
 
+仓库从
+[rust-agents-template](https://github.com/NIyueeE/rust-agents-template)
+脚手架派生,沿用其 lint 策略与发布流水线。
+
 | 路径 | 用途 |
 |------|------|
 | `src/main.rs` | 二进制入口 |
@@ -47,12 +51,14 @@
 | `AGENTS.md` | AI 编码代理(以及人类)的守则 |
 | `CONTRIBUTING.md` | 贡献指南 |
 | `SECURITY.md` | 漏洞报告政策 |
-| `LICENSE`(+ `LICENSE-MIT` / `LICENSE-APACHE`)| MIT OR Apache-2.0 |
-| `Containerfile` | scratch 镜像;`BIN` build arg 由 `just image` 传入 |
-| `.dockerignore` | 镜像构建上下文:只含二进制和 `Containerfile` |
+| `LICENSE` | GPL-3.0-only |
+| `Containerfile` | scratch 镜像;`BIN` build arg 由 `just image` 传入;包含 `LICENSE` |
+| `.dockerignore` | 镜像构建上下文:二进制、`LICENSE` 和 `Containerfile` |
 | `tests/check-docs.sh` | 自测:坏掉的文档镜像必须失败 |
 | `.editorconfig` | 跨编辑器基础格式约定 |
 | `.agents/skills/` | 项目级 skill 根目录:每个 `<name>/SKILL.md`(或 `<name>.md`)会被本仓库会话发现;`.gitkeep` 用于跟踪空目录 |
-| `docs/` | 模块化文档(本目录) |
+| `docs/` | 使用、基准、设计与开发文档 |
 
-延伸阅读:[布线器](router.zh.md) · [检查](checks.zh.md) · [Lint 策略](lint-policy.zh.md) · [发布](release.zh.md)
+延伸阅读:[使用指南](usage.zh.md) · [基准与性能](benchmarks.zh.md) ·
+[布线器](router.zh.md) · [检查](checks.zh.md) · [Lint 策略](lint-policy.zh.md) ·
+[发布](release.zh.md) · [从本模板派生](using-this-template.zh.md)

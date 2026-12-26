@@ -2,6 +2,10 @@
 
 > English | [简体中文](structure.zh.md)
 
+The repository started from the
+[rust-agents-template](https://github.com/NIyueeE/rust-agents-template)
+scaffold and kept its lint policy and release pipeline.
+
 | Path | Purpose |
 |------|---------|
 | `src/main.rs` | binary entry point |
@@ -47,12 +51,14 @@
 | `AGENTS.md` | rules for AI coding agents (and humans) |
 | `CONTRIBUTING.md` | how to contribute |
 | `SECURITY.md` | vulnerability reporting policy |
-| `LICENSE` (+ `LICENSE-MIT` / `LICENSE-APACHE`) | MIT OR Apache-2.0 |
-| `Containerfile` | scratch image; the `BIN` build arg comes from `just image` |
-| `.dockerignore` | image build context: only the binary and `Containerfile` |
+| `LICENSE` | GPL-3.0-only |
+| `Containerfile` | scratch image; the `BIN` build arg comes from `just image`; includes `LICENSE` |
+| `.dockerignore` | image build context: the binary, `LICENSE` and `Containerfile` |
 | `tests/check-docs.sh` | self-test: a broken docs mirror must fail |
 | `.editorconfig` | cross-editor formatting basics |
 | `.agents/skills/` | project-level skill root: each `<name>/SKILL.md` (or `<name>.md`) is discovered for sessions in this repo; `.gitkeep` keeps the empty directory tracked |
-| `docs/` | modular documentation (this directory) |
+| `docs/` | documentation for use, benchmarks, design and development |
 
-See also: [Router](router.md) · [Checks](checks.md) · [Lint policy](lint-policy.md) · [Release](release.md)
+See also: [Usage](usage.md) · [Benchmarks](benchmarks.md) ·
+[Router](router.md) · [Checks](checks.md) · [Lint policy](lint-policy.md) ·
+[Release](release.md) · [Using this template](using-this-template.md)

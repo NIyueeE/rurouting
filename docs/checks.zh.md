@@ -36,6 +36,13 @@ cargo install cargo-machete cargo-audit cargo-outdated cargo-deny --locked
 `musl-tools` 包)、`rustup`,以及 `docker` 或 `podman`;它只能在 Linux 上运行。
 CI 与 release 的镜像 job 会安装 `musl-tools`。
 
+## 初始设置
+
+`just setup` 执行一次性的贡献者设置:运行
+`git config core.hooksPath githooks` 并安装缺失工具。`just check` 运行本地
+hook 链。项目使用 Rust 2024 edition,并在 `rust-toolchain.toml` 中固定
+`channel = "stable"`。
+
 ## 仅文档改动的快车道(`pre-commit` / `pre-push`)
 
 当一次改动的所有路径都是 markdown、`docs/**` 或 `assets/**` 时,它动不了代码
@@ -137,6 +144,19 @@ release preflight 使用的、无 Git 上下文的子集:fmt、docs、clippy、�
 树上重跑 `cargo audit` 和 `cargo deny check`,所以最后一次 PR 之后发布的通告
 仍会浮现。`cargo outdated --root-deps-only` 作为 `continue-on-error` 的建议
 步骤运行,不阻塞。
+
+## 测试覆盖
+
+`just check` 在默认 CPU 构建上运行严格 lint、文档对齐、依赖与测试门禁。仓库
+测试覆盖 S-expression 解析、几何、DSN 解析、网格、单层与双层布线、协商轮、
+优先网类与步数上限、有界可达性剪枝、无拆线/循环 pass 提前结束、两层自适应
+细化、DRC、SES 输出、正交/45 度风格清理、锁定布局往返、旋转/引号 DSN 引脚
+解析、image keepout、铜文字 keepout 与项目板边间距覆盖、CLI、MCP JSON-RPC
+校验、工具 schema 与结构化结果、stdio 与 HTTP 行为、`KiCad` JSON 板、补充
+`.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` 文件、fanout 与 teardrop。
+`cargo test --features gpu` 还会在存在合适适配器时运行 GPU 与 CPU 障碍图
+等价测试;CLI 测试在两种 feature 配置下都接受 `--router.gpu.enabled`。参考夹具
+只用于本地验证,不会提交。
 
 ## 一键运行
 

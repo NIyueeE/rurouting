@@ -46,8 +46,8 @@ Linux 发布归档从静态 musl 二进制构建,因此不依赖 runner 的 glib
 用同一个静态 musl target 构建 `linux/amd64` 镜像。`just image` 是本地、CI 和
 release 镜像 job 共用的 recipe:构建 musl 二进制、构建 scratch 镜像、做
 smoke test。[Containerfile](../Containerfile) 是镜像配方;构建上下文只包含
-`bin/amd64` 下的二进制和这个文件。CI 在每次代码改动上运行 `just image`,
-所以坏掉的 Containerfile 会在发布前暴露。
+`bin/amd64` 下的二进制、`LICENSE` 和这个文件。CI 在每次代码改动上运行
+`just image`,所以坏掉的 Containerfile 会在发布前暴露。
 
 镜像推送到 `ghcr.io/<owner>/<repo>`,带发布标签;只有稳定版发布才额外推
 `latest`。预发布标签(`vX.Y.Z-rc.N`)会标记为 GitHub prerelease,且不移动
@@ -85,6 +85,8 @@ Release 会保持 draft。
 - 发布是 draft 优先。打标签先创建 draft release;二进制、SHA-256 校验和与
   容器镜像都挂在 draft 上,最后才由 `publish` job 公开发布。平台或镜像失败
   只会留下 draft,不会出现残缺的公开 release。
+- 发布归档包含 `LICENSE`、`README.md` 与 `CHANGELOG.md`;容器镜像也把
+  `LICENSE` 放在 `/LICENSE`。
 - 工作流会再次校验 changelog 规则。用 `git tag` 而不是 `just tag` 创建的
   本地标签,在推送时仍会被审查;缺失或形态不对的小节会让发布失败,而不是
   发布空说明。

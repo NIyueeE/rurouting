@@ -98,6 +98,13 @@ code-level.**
   language only. Repository meta files (`AGENTS.md`, `HANDOFF.md`,
   `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`) are English-only by
   decision — do not create `*.zh.md` for them.
+- **Page ownership.** The README is the landing page. `docs/usage.md` owns
+  installation, input formats, the CLI and the MCP server;
+  `docs/benchmarks.md` owns measurements, scoring and dataset preparation;
+  `docs/router.md` owns design and algorithm; `docs/checks.md`,
+  `docs/lint-policy.md`, `docs/release.md`, `docs/structure.md` and
+  `docs/using-this-template.md` cover development. State a fact in one page
+  and link to it from others instead of copying it.
 - Changing lint config or the check chain requires syncing the affected docs
   pages, both READMEs, and this file **in the same commit**.
 - The mechanical part is automated in `githooks/check-docs`, wired into the
@@ -281,6 +288,10 @@ code-level.**
 
 | Question | Where |
 |----------|-------|
+| How do I install, configure the CLI or use MCP? | docs/usage.md |
+| What are the benchmark results and how are they scored? | docs/benchmarks.md |
+| How does the router work? | docs/router.md |
+| How do I run the benchmark harness? | bench/pcbworld/README.md |
 | How to derive and rename a new project | docs/using-this-template.md |
 | What each gate runs, how to handle a block | docs/checks.md |
 | Lint levels and waiver rules | docs/lint-policy.md |
