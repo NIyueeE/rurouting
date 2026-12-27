@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-27
+
 ### Added
 
 - `stagnation_round_limit` router/MCP/job option (default 2; 0 disables the
@@ -27,7 +29,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automatic grid refinement now selects the finest feasible whole-micrometre
   pitch below the current pitch when the nominal halved or quartered pitch
   exceeds the per-layer cell cap, instead of skipping the level.
-
 - Explicit `grid_pitch_um` now disables only automatic finer-grid refinement;
   the same-grid sequential retry still runs when a multithreaded attempt
   leaves connections unrouted.
