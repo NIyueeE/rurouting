@@ -49,6 +49,7 @@ Input and paths:
 Route behavior:
 - route is synchronous and long-running; avoid starting overlapping routes for the same board. stdio clients can send notifications/cancelled; HTTP clients can use the async /jobs contract with status and cancel endpoints. HTTP /mcp itself is stateless synchronous JSON only.
 - Omit grid_pitch_um to keep adaptive grid refinement. max_threads=0 requests all available logical processors, bounded by server limits.
+- stagnation_round_limit defaults to 2 consecutive non-improving negotiation rounds; 0 disables that early stop so negotiation_rounds and time_budget_ms bound the run.
 - The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. GPU obstacle-map rasterization is enabled by default when built with the gpu feature and falls back to CPU; it accelerates obstacle maps only.
 - time_budget_ms is a cooperative wall-clock budget; when it expires route returns status partial with the best complete snapshot. memory_budget_mb is a soft admission/preflight budget.
 - Routing is deterministic; prefer changing placement or options over repeating identical runs.
@@ -2024,6 +2025,11 @@ fn routing_options_schema() -> Value {
             "minimum": 1,
             "description": "Negotiated-congestion rounds; 1 disables negotiation (default 4)."
         },
+        "stagnation_round_limit": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Consecutive negotiation rounds without improvement that stop the loop; 0 disables the early stop (default 2)."
+        },
         "max_steps": {
             "type": "integer",
             "minimum": 0,
@@ -2209,8 +2215,9 @@ fn route_output_schema() -> Value {
                 "required": [
                     "connections", "routed", "unrouted", "passes", "nodes",
                     "optimizer_improved", "optimizer_vias_saved", "fanout_vias",
-                    "teardrops", "negotiation_rounds", "grid_pitch", "grid_width",
-                    "grid_height", "gpu_maps", "grid_refinements", "style_traces"
+                    "teardrops", "negotiation_rounds", "negotiation_stopped",
+                    "grid_pitch", "grid_width", "grid_height", "gpu_maps",
+                    "grid_refinements", "style_traces"
                 ],
                 "properties": {
                     "connections": {"type": "integer"},
@@ -2223,6 +2230,7 @@ fn route_output_schema() -> Value {
                     "fanout_vias": {"type": "integer"},
                     "teardrops": {"type": "integer"},
                     "negotiation_rounds": {"type": "integer"},
+                    "negotiation_stopped": {"type": ["string", "null"]},
                     "grid_pitch": {"type": "integer"},
                     "grid_width": {"type": "integer"},
                     "grid_height": {"type": "integer"},
@@ -2611,6 +2619,9 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_u32(args, "negotiation_rounds")? {
         config.negotiation_rounds = value;
     }
+    if let Some(value) = arg_u32(args, "stagnation_round_limit")? {
+        config.stagnation_round_limit = value;
+    }
     if let Some(value) = args.get("max_steps")
         && !value.is_null()
     {
@@ -2776,6 +2787,7 @@ fn requested_options_json(
         "fanout_min_pins": config.fanout_min_pins,
         "teardrops_enabled": config.teardrops,
         "negotiation_rounds": config.negotiation_rounds,
+        "stagnation_round_limit": config.stagnation_round_limit,
         "max_steps": config.max_steps,
         "priority_net_classes": config.priority_net_classes,
         "ignore_net_classes": config.ignore_net_classes,
@@ -2821,6 +2833,7 @@ fn effective_options_json(
         "fanout_min_pins": config.fanout_min_pins,
         "teardrops_enabled": config.teardrops,
         "negotiation_rounds": config.negotiation_rounds,
+        "stagnation_round_limit": config.stagnation_round_limit,
         "max_steps": config.max_steps,
         "priority_net_classes": config.priority_net_classes,
         "ignore_net_classes": config.ignore_net_classes,
@@ -3011,6 +3024,19 @@ fn run_route_with_prepared(args: &Value, context: &ToolContext) -> Result<Value,
         RouteStatus::TimeBudgetExceeded => "partial",
         RouteStatus::Cancelled => "cancelled",
     };
+    if routing.stats.negotiation_stopped.as_deref() == Some("stagnation") {
+        diagnostics.push(Diagnostic {
+            code: "negotiation_stagnated".to_string(),
+            severity: "info".to_string(),
+            message: format!(
+                "negotiation stopped after {} round(s) at best routed {}/{} due to stagnation_round_limit={}",
+                routing.stats.negotiation_rounds,
+                routing.stats.routed,
+                routing.stats.connections,
+                effective_config.stagnation_round_limit
+            ),
+        });
+    }
     if routing.status == RouteStatus::TimeBudgetExceeded {
         diagnostics.push(Diagnostic::warning(
             "time_budget_exhausted",
@@ -3110,6 +3136,7 @@ fn run_route_with_prepared(args: &Value, context: &ToolContext) -> Result<Value,
             "fanout_vias": routing_stats.fanout_vias,
             "teardrops": routing_stats.teardrops,
             "negotiation_rounds": routing_stats.negotiation_rounds,
+            "negotiation_stopped": routing_stats.negotiation_stopped,
             "grid_pitch": routing_stats.grid_pitch,
             "grid_width": routing_stats.grid_width,
             "grid_height": routing_stats.grid_height,
@@ -3180,6 +3207,7 @@ fn cancelled_summary(board: &Board, config: &RouteConfig) -> Value {
             "fanout_vias": 0,
             "teardrops": 0,
             "negotiation_rounds": 0,
+            "negotiation_stopped": null,
             "grid_pitch": 0,
             "grid_width": 0,
             "grid_height": 0,
@@ -4318,6 +4346,77 @@ mod tests {
             .cloned()
             .ok_or_else(|| "inspect tool missing outputSchema".to_string())?;
         validate_schema(&schema, structured, "inspect")?;
+        Ok(())
+    }
+
+    #[test]
+    fn route_reports_stagnation_stop_and_can_disable_it() -> Result<(), String> {
+        let stopped = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "max_steps": 1,
+                "negotiation_rounds": 4,
+                "gpu_enabled": false,
+            }),
+        )?;
+        let structured = stopped
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        assert_eq!(
+            structured
+                .pointer("/routing/negotiation_rounds")
+                .and_then(Value::as_u64),
+            Some(3)
+        );
+        assert_eq!(
+            structured
+                .pointer("/routing/negotiation_stopped")
+                .and_then(Value::as_str),
+            Some("stagnation")
+        );
+        let diagnostics = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?;
+        assert!(diagnostics.iter().any(|entry| {
+            entry.get("code").and_then(Value::as_str) == Some("negotiation_stagnated")
+        }));
+
+        let disabled = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "max_steps": 1,
+                "negotiation_rounds": 4,
+                "stagnation_round_limit": 0,
+                "gpu_enabled": false,
+            }),
+        )?;
+        let structured = disabled
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        assert_eq!(
+            structured
+                .pointer("/routing/negotiation_rounds")
+                .and_then(Value::as_u64),
+            Some(4)
+        );
+        assert_eq!(
+            structured.pointer("/routing/negotiation_stopped"),
+            Some(&Value::Null)
+        );
+        let diagnostics = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?;
+        assert!(!diagnostics.iter().any(|entry| {
+            entry.get("code").and_then(Value::as_str) == Some("negotiation_stagnated")
+        }));
         Ok(())
     }
 

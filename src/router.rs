@@ -237,6 +237,8 @@ pub struct RouterOptions {
     pub teardrops: bool,
     /// Negotiated-congestion rounds after the first routing pass (1 = off).
     pub negotiation_rounds: u32,
+    /// Consecutive rounds without improvement that stop negotiation (0 = off).
+    pub stagnation_round_limit: u32,
     /// Deterministic per-search step limit (0 = unlimited).
     pub max_steps: u64,
     /// Net class names routed before other connections.
@@ -264,6 +266,7 @@ impl Default for RouterOptions {
             fanout_min_pins: 12,
             teardrops: false,
             negotiation_rounds: 4,
+            stagnation_round_limit: 2,
             max_steps: 10_000_000,
             priority_net_classes: Vec::new(),
             octilinear_style: false,
@@ -294,6 +297,8 @@ pub struct RouteStats {
     pub teardrops: usize,
     /// Negotiation rounds performed.
     pub negotiation_rounds: u32,
+    /// Structured reason negotiation stopped early, when one was recorded.
+    pub negotiation_stopped: Option<String>,
     /// Grid pitch in board units.
     pub grid_pitch: i64,
     /// Grid width in cells.
@@ -585,6 +590,7 @@ fn stopped_before_maps(
             fanout_vias: 0,
             teardrops: 0,
             negotiation_rounds: 0,
+            negotiation_stopped: None,
             grid_pitch: options.map.pitch.unwrap_or(0),
             grid_width: 0,
             grid_height: 0,
@@ -681,6 +687,7 @@ fn route_board_once(
     let mut best_routed_count = 0_usize;
     let mut total_passes = 0_u32;
     let mut rounds_used = 0_u32;
+    let mut negotiation_stopped: Option<String> = None;
     let mut stagnant_rounds = 0_u32;
     let mut gpu_maps = 0_usize;
     let mut status = control.check_stop().unwrap_or(RouteStatus::Completed);
@@ -726,7 +733,13 @@ fn route_board_once(
             if status != RouteStatus::Completed {
                 break;
             }
-            if routed == connections.len() || round + 1 >= rounds || stagnant_rounds >= 2 {
+            if routed == connections.len() || round + 1 >= rounds {
+                break;
+            }
+            if options.stagnation_round_limit > 0
+                && stagnant_rounds >= options.stagnation_round_limit
+            {
+                negotiation_stopped = Some("stagnation".to_string());
                 break;
             }
             for &index in &failed {
@@ -827,6 +840,7 @@ fn route_board_once(
         fanout_vias: fanout_vias.len(),
         teardrops: teardrop_traces.len(),
         negotiation_rounds: rounds_used,
+        negotiation_stopped,
         grid_pitch: grid.pitch,
         grid_width: grid.width,
         grid_height: grid.height,
@@ -3782,6 +3796,34 @@ mod tests {
         );
         assert_eq!(result.stats.routed, 0);
         assert_eq!(result.stats.negotiation_rounds, 3);
+        assert_eq!(
+            result.stats.negotiation_stopped.as_deref(),
+            Some("stagnation")
+        );
+    }
+
+    #[test]
+    fn zero_stagnation_limit_uses_all_negotiation_rounds() {
+        let board = two_pin_board();
+        let result = route_board(
+            &board,
+            &RouterOptions {
+                map: crate::grid::MapOptions {
+                    gpu: false,
+                    pitch: Some(100),
+                    copper_to_edge: 0,
+                    plane_as_obstacle: false,
+                },
+                max_threads: 1,
+                max_steps: 1,
+                negotiation_rounds: 4,
+                stagnation_round_limit: 0,
+                ..RouterOptions::default()
+            },
+        );
+        assert_eq!(result.stats.routed, 0);
+        assert_eq!(result.stats.negotiation_rounds, 4);
+        assert_eq!(result.stats.negotiation_stopped, None);
     }
 
     #[test]

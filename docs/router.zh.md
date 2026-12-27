@@ -69,9 +69,12 @@ A* 扩展。
 走廊向网格单元累加整数历史代价,并用全新的障碍图开始下一轮。下一轮会把
 失败连接排在前面,优先网类仍排在普通网类之前,其后按失败次数、两引脚
 直接距离和序号排序。A* 步进代价包含进入单元的历史代价,因此后续布线会
-尽量避开反复争用的走廊。布线器保留布通连接数最多的一轮;连续两轮没有
-提升时会提前停止。`--router.autorouter.negotiation_rounds` 设置轮数上限
-(默认 4;`1` 表示关闭)。`--router.autorouter.priority_net_classes` 给出
+尽量避开反复争用的走廊。布线器保留布通连接数最多的一轮;连续没有提升的轮数达到
+`--router.autorouter.stagnation_round_limit` 时会提前停止(默认 2;`0`
+表示关闭该提前停止,只受轮数上限与时间预算约束)。
+`--router.autorouter.negotiation_rounds` 设置轮数上限(默认 4;`1` 表示
+关闭)。停滞触发时,`negotiation_stopped` 报告 `"stagnation"`、已用轮数与
+最佳布通数。`--router.autorouter.priority_net_classes` 给出
 网类名列表(逗号分隔,大小写不敏感),这些网类在每一轮都先于其他网类布线。
 
 协商轮内,如果某个 pass 结束后仍有 pending 连接,但该 pass 既没有通过拆线移除

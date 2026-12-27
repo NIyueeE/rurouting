@@ -118,6 +118,9 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   round (default 10).
 - `--router.autorouter.negotiation_rounds <n>`: negotiated-congestion rounds;
   1 disables negotiation (default 4).
+- `--router.autorouter.stagnation_round_limit <n>`: stop when this many
+  consecutive negotiation rounds fail to improve the best routed count;
+  0 disables the early stop (default 2).
 - `--router.autorouter.max_steps <n>`: deterministic per-search A* step limit
   (default 10000000; 0 removes the limit).
 - `--router.autorouter.priority_net_classes <a,b>`: comma-separated net class
@@ -235,6 +238,7 @@ do not belong in the file.
   "memory_budget_mb": 2048,
   "max_passes": 10,
   "negotiation_rounds": 4,
+  "stagnation_round_limit": 2,
   "max_steps": 10000000,
   "optimizer_enabled": true,
   "fanout_enabled": false,
@@ -258,6 +262,10 @@ snapshot. A route is successful only when `status` is `completed`,
 `routing.unrouted` is empty and `drc.violations` is empty; `success` reflects
 that rule. Cancellation returns `status: "cancelled"` with the best snapshot
 and skips DRC/output writing. Failure remains an `isError: true` tool result.
+Negotiation also stops early after `stagnation_round_limit` consecutive rounds
+without improvement (default 2; 0 disables it); that stop is reported as
+`routing.negotiation_stopped: "stagnation"` and a `negotiation_stagnated`
+diagnostic with the rounds used and best routed count.
 
 Over stdio, `tools/call` accepts `_meta.progressToken` and emits standard
 `notifications/progress` for grid, routing passes, refinement, optimizer, DRC
@@ -321,7 +329,8 @@ tool results.
 - `route`: load a DSN/KiCad file or inline `design_text`, route with optional
   overrides or a `job_config` file, write `output`/`drc_output` if given, and
   return `status`, `success`, board/routing statistics (including `gpu_maps`,
-  `grid_refinements` and `style_traces`), unrouted connections, the DRC report,
+  `grid_refinements`, `negotiation_stopped` and `style_traces`), unrouted
+  connections, the DRC report,
   written paths, `requested_options`, `effective_options` (final adaptive
   grid pitch, worker count and fallback diagnostics) and `diagnostics`.
 - `drc`: run clearance checking on an existing design, optionally write the

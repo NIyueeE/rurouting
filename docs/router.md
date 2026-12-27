@@ -92,9 +92,13 @@ round orders failed connections first, keeping priority net classes ahead of
 other classes and then sorting by failure count, direct pin distance and
 index. The A* step cost includes the history cost of the entered cell, so
 later routes prefer to avoid repeatedly contested corridors. The router keeps
-the round with the most routed connections; two consecutive rounds without an
-improvement stop the loop early. `--router.autorouter.negotiation_rounds` sets
-the round cap (default 4; `1` disables negotiation).
+the round with the most routed connections; consecutive rounds without an
+improvement stop the loop early after
+`--router.autorouter.stagnation_round_limit` rounds (default 2; `0` disables
+the early stop and leaves the round cap and time budget in control).
+`--router.autorouter.negotiation_rounds` sets the round cap (default 4; `1`
+disables negotiation). When stagnation stops the loop, `negotiation_stopped`
+reports `"stagnation"` with the rounds used and best routed count.
 `--router.autorouter.priority_net_classes` lists net class names, matched
 case-insensitively, that are routed before other classes in every round.
 

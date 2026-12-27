@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `stagnation_round_limit` router/MCP/job option (default 2; 0 disables the
+  consecutive non-improving-round early stop), `negotiation_stopped` routing
+  statistics and a structured diagnostic when stagnation stops negotiation.
+
 ### Fixed
 
 - Explicit `grid_pitch_um` now disables only automatic finer-grid refinement;

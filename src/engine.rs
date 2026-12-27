@@ -46,6 +46,8 @@ pub struct RouteConfig {
     pub teardrops: bool,
     /// Negotiated-congestion rounds after the first pass (1 = off).
     pub negotiation_rounds: u32,
+    /// Consecutive rounds without improvement that stop negotiation (0 = off).
+    pub stagnation_round_limit: u32,
     /// Deterministic per-search step limit (0 = unlimited).
     pub max_steps: u64,
     /// Net class names routed before other connections.
@@ -72,6 +74,7 @@ impl Default for RouteConfig {
             fanout_min_pins: 12,
             teardrops: false,
             negotiation_rounds: 4,
+            stagnation_round_limit: 2,
             max_steps: 10_000_000,
             priority_net_classes: Vec::new(),
             gpu: cfg!(feature = "gpu"),
@@ -106,6 +109,7 @@ impl RouteConfig {
             fanout_min_pins: self.fanout_min_pins,
             teardrops: self.teardrops,
             negotiation_rounds: self.negotiation_rounds,
+            stagnation_round_limit: self.stagnation_round_limit,
             max_steps: self.max_steps,
             priority_net_classes: self.priority_net_classes.clone(),
             octilinear_style: self.octilinear_style,

@@ -107,6 +107,8 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   (默认 10)。
 - `--router.autorouter.negotiation_rounds <n>`:协商拥塞轮数;1 表示关闭
   (默认 4)。
+- `--router.autorouter.stagnation_round_limit <n>`:连续这么多轮协商没有
+  提升最佳布通数时提前停止;0 表示关闭该提前停止(默认 2)。
 - `--router.autorouter.max_steps <n>`:每次 A* 搜索的确定性步数上限
   (默认 10000000;0 表示不限)。
 - `--router.autorouter.priority_net_classes <a,b>`:优先布线的网类名,
@@ -211,6 +213,7 @@ CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误�
   "memory_budget_mb": 2048,
   "max_passes": 10,
   "negotiation_rounds": 4,
+  "stagnation_round_limit": 2,
   "max_steps": 10000000,
   "optimizer_enabled": true,
   "fanout_enabled": false,
@@ -231,7 +234,10 @@ DRC 信息(未取消时)以及 `requested_options`/`effective_options`;请求的
 输出文件包含该快照。只有 `status` 为 `completed`、`routing.unrouted` 为空
 且 `drc.violations` 为空时布线才算成功;`success` 反映该规则。取消会返回
 `status: "cancelled"` 与最佳快照,并跳过 DRC 与输出写入。失败仍是
-`isError: true` 的工具结果。
+`isError: true` 的工具结果。协商连续 `stagnation_round_limit` 轮没有提升时
+也会提前停止(默认 2;0 表示关闭),并以
+`routing.negotiation_stopped: "stagnation"` 与带已用轮数和最佳布通数的
+`negotiation_stagnated` 诊断报告。
 
 stdio 下,`tools/call` 接受 `_meta.progressToken`,并为网格、布线 pass、
 细网格重试、优化器、DRC 与输出阶段发出标准 `notifications/progress`。事件
@@ -282,8 +288,9 @@ HTTP 传输是无状态的:不发放 `Mcp-Session-Id`,不提供 SSE 流,对 MCP 
 
 - `route`:读取 DSN/KiCad 文件或内联 `design_text`,按可选覆盖参数或
   `job_config` 文件布线,按需写出 `output`/`drc_output`,返回 `status`、
-  `success`、板级/布线统计(含 `gpu_maps`、`grid_refinements` 与
-  `style_traces`)、未布通连接、DRC 报告、已写路径、`requested_options`、
+  `success`、板级/布线统计(含 `gpu_maps`、`grid_refinements`、
+  `negotiation_stopped` 与 `style_traces`)、未布通连接、DRC 报告、已写路径、
+  `requested_options`、
   `effective_options`(最终自适应网格间距、工作线程数与回退信息)以及
   `diagnostics`。
 - `drc`:对已有设计运行间距检查,可按需把报告写到 `output`,并返回 JSON 报告。
