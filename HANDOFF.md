@@ -19,7 +19,7 @@ what is still open.
 - Local loop: `just setup` once, then `just check` before a commit or push.
   `just verify`, `just build-release` and `just deps` are the CI and release
   gates.
-- Current release: `v0.2.0`. `main` is the released state; releases are
+- Current release: `v0.2.1`. `main` is the released state; releases are
   tag-driven.
 - Remote: `https://github.com/NIyueeE/rurouting`; releases are tag-driven.
 
@@ -39,10 +39,11 @@ what is still open.
   caveats are in [benchmarks](docs/benchmarks.md) and
   [bench/pcbworld](bench/pcbworld/README.md).
 - The router has deterministic grid A*, negotiated rip-up with four rounds by
-  default, two finer-grid levels, sequential retry for speculative conflicts,
-  an optimizer, optional octilinear cleanup, fanout and teardrops. It is a
-  single Rust binary with an MCP server and GPU map rasterization enabled in
-  the default build and runtime, with CPU fallback.
+  default, up to two finer-grid levels by default
+  (`max_grid_refinements`), sequential retry for speculative conflicts, an
+  optimizer, optional octilinear cleanup, fanout and teardrops. It is a single
+  Rust binary with an MCP server and GPU map rasterization enabled in the
+  default build and runtime, with CPU fallback.
 - Issue #6 is fixed: duplicate DSN boundaries are normalized, `wire_keepout`
   is parsed, `(type protect)` survives SES output, and per-class `use_via`
   selects the via padstack.
@@ -51,6 +52,11 @@ what is still open.
   cancellation control with partial snapshots, stdio progress/cancel
   notifications, async HTTP `/jobs` plus JSON `/health`, unambiguous `inspect`
   counts, diagnostics/effective options, and workflow instructions in MCP.
+- Issues #15-#19 are implemented and included in `v0.2.1`: explicit
+  `grid_pitch_um` keeps the same-grid sequential retry, job files accept net
+  class options, negotiation stagnation stopping is configurable, refinement
+  selects the finest feasible pitch under the cell cap, and MCP route-job
+  lifecycle logs go to stderr under `log_level`.
 - The full 237-board PCBWorld-Bench run was completed with the default GPU
   release build: 128/128 D2, 99/99 D3-A and 10/10 D3-B Clean Pass, zero DRC
   errors, zero unconnected, and identical split potential/routability scores

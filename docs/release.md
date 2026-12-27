@@ -2,7 +2,7 @@
 
 > English | [简体中文](release.zh.md)
 
-The current release is `v0.2.0`. To cut a new release, run the review and
+The current release is `v0.2.1`. To cut a new release, run the review and
 push the tag:
 
 ```bash

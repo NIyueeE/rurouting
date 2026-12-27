@@ -1,6 +1,6 @@
 [package]
 name = "rurouting"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "A headless Rust PCB autorouter for Specctra DSN designs."
 license = "GPL-3.0-only"
