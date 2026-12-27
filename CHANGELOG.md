@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Explicit `grid_pitch_um` now disables only automatic finer-grid refinement;
   the same-grid sequential retry still runs when a multithreaded attempt
   leaves connections unrouted.
+- `rurouting-job/1` files now accept the documented `ignore_net_classes` and
+  `priority_net_classes` options instead of rejecting them as unknown fields.
 
 ## [0.2.0] - 2026-12-27
 

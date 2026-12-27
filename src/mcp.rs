@@ -2748,7 +2748,8 @@ fn job_file_schema() -> Value {
             "description": "Include generated SES text in the result."
         },
     });
-    let properties = merge_properties(&[job_fields, routing_options_schema()]);
+    let properties =
+        merge_properties(&[job_fields, routing_options_schema(), class_options_schema()]);
     json!({
         "type": "object",
         "additionalProperties": false,
@@ -4342,6 +4343,8 @@ mod tests {
                 "memory_budget_mb": 256,
                 "max_passes": 2,
                 "negotiation_rounds": 1,
+                "ignore_net_classes": ["SKIP"],
+                "priority_net_classes": ["default"],
             }))
             .map_err(|error| error.to_string())?,
         )
@@ -4413,6 +4416,22 @@ mod tests {
                 .pointer("/requested_options/memory_budget_mb")
                 .and_then(Value::as_u64),
             Some(256)
+        );
+        assert_eq!(
+            structured
+                .pointer("/requested_options/ignore_net_classes")
+                .and_then(Value::as_array)
+                .and_then(|values| values.first())
+                .and_then(Value::as_str),
+            Some("SKIP")
+        );
+        assert_eq!(
+            structured
+                .pointer("/requested_options/priority_net_classes")
+                .and_then(Value::as_array)
+                .and_then(|values| values.first())
+                .and_then(Value::as_str),
+            Some("default")
         );
         assert_eq!(
             structured
