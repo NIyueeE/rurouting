@@ -22,8 +22,8 @@ DRC 违规为 0。peer 表、评测方法与边界说明见[基准与性能](doc
   运行时。
 - 读取 Specctra DSN 与 KiCad/EasyEDA 导出,支持网类、过孔、禁布区、平面、
   锁定布局和 KiCad 9 补充规则。
-- 确定性网格迷宫布线器,包含迭代拆线、两层细网格细化、可选优化器和可选
-  octilinear 清理。
+- 确定性网格迷宫布线器,包含迭代拆线、自动细网格细化(默认两层)、可选优化器
+  和可选 octilinear 清理。
 - 写出 Specctra SES 与 JSON DRC 报告,并通过 stdio 或 HTTP 的 MCP 服务提供
   `route`、`drc`、`inspect` 三个工具,并支持有界作业配置、服务器共享资源
   限制、部分结果时间预算以及协作式进度/取消(HTTP 使用异步 `/jobs`)。

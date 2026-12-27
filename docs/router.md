@@ -148,20 +148,25 @@ length); a stub is accepted only after an exact clearance check against
 foreign copper.
 
 The grid pitch is adaptive: by default it is one quarter of the smallest
-clearance, clamped to 25-100 um. A grid with more than four million cells per
-layer is coarsened automatically.
+clearance, clamped to 25-100 um. A grid with more than
+`--router.max_grid_cells_per_layer` cells per layer (default four million) is
+coarsened automatically.
 
 When no explicit `--router.grid_pitch_um` is given and all negotiation rounds
-leave connections unrouted, `route_board` retries at up to two finer levels
-(half and quarter of the adaptive pitch, each snapped down to a whole
-micrometre, still auto-coarsened to at most four million cells per layer and
-skipping a level whose effective pitch repeats the previous one). A finer
-result replaces the current best only when it routes more connections. All
-attempts' A* nodes, passes and GPU map counts are summed, the winning grid
-geometry is reported, and `grid_refinements` counts the retries that improved
-the route. Explicit grid pitch disables these finer-grid retries; the
-same-grid sequential retry still runs when a multithreaded attempt leaves
-connections unrouted.
+leave connections unrouted, `route_board` retries at up to
+`--router.autorouter.max_grid_refinements` finer levels (default two: half and
+quarter of the adaptive pitch). Each nominal target is snapped down to a whole
+micrometre, and when that nominal target exceeds the cell cap the router
+searches upward to the finest whole-micrometre pitch below the current pitch
+that still fits `max_grid_cells_per_layer`, so a feasible intermediate level is
+not silently skipped; a level whose effective pitch repeats the previous one is
+skipped. A finer result replaces the current best only when it routes more
+connections. All attempts' A* nodes, passes and GPU map counts are summed, the
+winning grid geometry is reported, `grid_refinements` counts accepted levels,
+`grid_refinement_attempts` counts levels actually routed and
+`grid_refinement_skipped` counts levels with no feasible finer pitch. Explicit
+grid pitch disables these finer-grid retries; the same-grid sequential retry
+still runs when a multithreaded attempt leaves connections unrouted.
 
 With `--router.octilinear_style.enabled` (MCP `octilinear_style_enabled`), a
 post-optimizer pass rewrites each final route trace into octilinear segments
@@ -309,9 +314,10 @@ vendored.
   leave connections unrouted. A per-search `max_steps` limit can also make a
   large search give up early. Reverse reachability pruning has a 2048-cell
   budget and no cross-connection cache; larger disconnected components still
-  fall back to A*. Adaptive grid refinement uses up to two finer levels only
-  for the adaptive default pitch and replaces the current result only when a
-  level routes more connections; physically inaccessible pads still need an
+  fall back to A*. Adaptive grid refinement uses up to `max_grid_refinements`
+  finer levels (default two) only for the adaptive default pitch and replaces
+  the current result only when a level routes more connections; physically
+  inaccessible pads still need an
   explicit finer `--router.grid_pitch_um`, fanout or necked-width support (for
   example the SMD demo stays at 4/6 and CONGFLOCK at 5/10 at default settings,
   while `Issue558` reaches 94/94 after two refinement levels but takes about a

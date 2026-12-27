@@ -168,7 +168,7 @@ dispatch. It re-checks the unchanged tree with `cargo audit` and
 the default GPU-enabled build. The repository tests cover S-expression parsing,
 geometry, DSN parsing, the grid, routing on one and two layers, negotiated
 rounds, priority classes and step limits, bounded reachability pruning,
-no-ripup/cycle pass termination, two-level adaptive refinement, DRC, SES
+no-ripup/cycle pass termination, configurable adaptive refinement, DRC, SES
 output, octilinear style cleanup, locked placement round-trips, rotated and
 quoted DSN pin parsing, duplicate-boundary normalization, `wire_keepout`,
 protected copper and net-class via round-trips, image keepouts, copper-text

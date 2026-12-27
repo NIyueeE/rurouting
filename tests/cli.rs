@@ -248,6 +248,9 @@ fn negotiated_routing_flags_are_parsed() -> Result<(), Box<dyn Error>> {
         .arg(&ses_path)
         .arg("--router.max_threads=1")
         .arg("--router.autorouter.negotiation_rounds=2")
+        .arg("--router.autorouter.stagnation_round_limit=0")
+        .arg("--router.autorouter.max_grid_refinements=0")
+        .arg("--router.max_grid_cells_per_layer=4000000")
         .arg("--router.autorouter.max_steps=1000000")
         .arg("--router.autorouter.priority_net_classes=default")
         .output()?;

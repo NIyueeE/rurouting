@@ -49,6 +49,7 @@ Input and paths:
 Route behavior:
 - route is synchronous and long-running; avoid starting overlapping routes for the same board. stdio clients can send notifications/cancelled; HTTP clients can use the async /jobs contract with status and cancel endpoints. HTTP /mcp itself is stateless synchronous JSON only.
 - Omit grid_pitch_um to keep adaptive grid refinement. max_threads=0 requests all available logical processors, bounded by server limits.
+- max_grid_refinements bounds automatic finer-grid levels (0 disables them); max_grid_cells_per_layer caps the grid and selects the finest feasible pitch under that cap.
 - stagnation_round_limit defaults to 2 consecutive non-improving negotiation rounds; 0 disables that early stop so negotiation_rounds and time_budget_ms bound the run.
 - The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. GPU obstacle-map rasterization is enabled by default when built with the gpu feature and falls back to CPU; it accelerates obstacle maps only.
 - time_budget_ms is a cooperative wall-clock budget; when it expires route returns status partial with the best complete snapshot. memory_budget_mb is a soft admission/preflight budget.
@@ -1979,6 +1980,16 @@ fn routing_options_schema() -> Value {
             "exclusiveMinimum": 0,
             "description": "Explicit grid pitch in micrometres (default adaptive 25-100 um)."
         },
+        "max_grid_cells_per_layer": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Maximum grid cells per layer before automatic coarsening (default 4000000)."
+        },
+        "max_grid_refinements": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Maximum automatic finer-grid refinement levels; 0 disables them (default 2)."
+        },
         "copper_to_edge_um": {
             "type": "number",
             "minimum": 0,
@@ -2217,7 +2228,8 @@ fn route_output_schema() -> Value {
                     "optimizer_improved", "optimizer_vias_saved", "fanout_vias",
                     "teardrops", "negotiation_rounds", "negotiation_stopped",
                     "grid_pitch", "grid_width", "grid_height", "gpu_maps",
-                    "grid_refinements", "style_traces"
+                    "grid_refinements", "grid_refinement_attempts",
+                    "grid_refinement_skipped", "style_traces"
                 ],
                 "properties": {
                     "connections": {"type": "integer"},
@@ -2236,6 +2248,8 @@ fn route_output_schema() -> Value {
                     "grid_height": {"type": "integer"},
                     "gpu_maps": {"type": "integer"},
                     "grid_refinements": {"type": "integer"},
+                    "grid_refinement_attempts": {"type": "integer"},
+                    "grid_refinement_skipped": {"type": "integer"},
                     "style_traces": {"type": "integer"},
                 },
             },
@@ -2589,6 +2603,13 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_f64(args, "grid_pitch_um")? {
         config.grid_pitch_um = Some(value);
     }
+    if let Some(value) = arg_u32(args, "max_grid_cells_per_layer")? {
+        config.max_grid_cells_per_layer =
+            usize::try_from(value).map_err(|_| "max_grid_cells_per_layer too large")?;
+    }
+    if let Some(value) = arg_u32(args, "max_grid_refinements")? {
+        config.max_grid_refinements = value;
+    }
     if let Some(value) = arg_f64(args, "copper_to_edge_um")? {
         config.copper_to_edge_um = value;
     }
@@ -2777,6 +2798,8 @@ fn requested_options_json(
     json!({
         "max_passes": config.max_passes,
         "grid_pitch_um": config.grid_pitch_um,
+        "max_grid_cells_per_layer": config.max_grid_cells_per_layer,
+        "max_grid_refinements": config.max_grid_refinements,
         "copper_to_edge_um": config.copper_to_edge_um,
         "plane_as_obstacle": config.plane_as_obstacle,
         "optimizer_enabled": config.optimizer,
@@ -3142,6 +3165,8 @@ fn run_route_with_prepared(args: &Value, context: &ToolContext) -> Result<Value,
             "grid_height": routing_stats.grid_height,
             "gpu_maps": routing_stats.gpu_maps,
             "grid_refinements": routing_stats.grid_refinements,
+            "grid_refinement_attempts": routing_stats.grid_refinement_attempts,
+            "grid_refinement_skipped": routing_stats.grid_refinement_skipped,
             "style_traces": routing_stats.style_traces,
         },
         "unrouted": unrouted,
@@ -3213,6 +3238,8 @@ fn cancelled_summary(board: &Board, config: &RouteConfig) -> Value {
             "grid_height": 0,
             "gpu_maps": 0,
             "grid_refinements": 0,
+            "grid_refinement_attempts": 0,
+            "grid_refinement_skipped": 0,
             "style_traces": 0,
         },
         "unrouted": [],
@@ -3769,6 +3796,22 @@ mod tests {
             "route output schema missing grid_refinements"
         );
         assert!(
+            required
+                .iter()
+                .any(|value| value == "grid_refinement_attempts"),
+            "route output schema missing grid_refinement_attempts"
+        );
+        assert!(
+            required
+                .iter()
+                .any(|value| value == "grid_refinement_skipped"),
+            "route output schema missing grid_refinement_skipped"
+        );
+        assert!(
+            required.iter().any(|value| value == "negotiation_stopped"),
+            "route output schema missing negotiation_stopped"
+        );
+        assert!(
             required.iter().any(|value| value == "style_traces"),
             "route output schema missing style_traces"
         );
@@ -3780,6 +3823,18 @@ mod tests {
         );
         let config = super::config_from_args(&json!({"gpu_enabled": true}))?;
         assert!(config.gpu);
+        for property in [
+            "max_grid_cells_per_layer",
+            "max_grid_refinements",
+            "stagnation_round_limit",
+        ] {
+            assert!(
+                route
+                    .pointer(&format!("/inputSchema/properties/{property}"))
+                    .is_some(),
+                "route input schema missing {property}"
+            );
+        }
         Ok(())
     }
 

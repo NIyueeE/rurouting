@@ -12,8 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `stagnation_round_limit` router/MCP/job option (default 2; 0 disables the
   consecutive non-improving-round early stop), `negotiation_stopped` routing
   statistics and a structured diagnostic when stagnation stops negotiation.
+- `max_grid_cells_per_layer` and `max_grid_refinements` route/CLI/MCP/job
+  options, plus `grid_refinement_attempts` and `grid_refinement_skipped`
+  routing statistics so attempted, accepted and skipped refinement levels are
+  reported separately.
 
 ### Fixed
+
+- Automatic grid refinement now selects the finest feasible whole-micrometre
+  pitch below the current pitch when the nominal halved or quartered pitch
+  exceeds the per-layer cell cap, instead of skipping the level.
 
 - Explicit `grid_pitch_um` now disables only automatic finer-grid refinement;
   the same-grid sequential retry still runs when a multithreaded attempt

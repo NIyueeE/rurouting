@@ -124,6 +124,10 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   网络。
 - `--router.grid_pitch_um <um>`:覆盖自适应网格间距,同时禁用自动细网格
   重试;多线程尝试后仍有未布通连接时仍会进行同网格顺序重试。
+- `--router.max_grid_cells_per_layer <n>`:每层网格单元上限,超过后自动变粗
+  (默认 4000000)。
+- `--router.autorouter.max_grid_refinements <n>`:自适应间距以下最多自动
+  尝试的细网格层数;0 表示关闭(默认 2)。
 - `--router.copper_to_edge_clearance_um <um>`:板边间距(默认 250 um)。
 - `--router.plane_as_obstacle <true|false>`:把平面作为其他网络的障碍
   (默认 false)。
@@ -139,10 +143,11 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   `--mcp_server.enabled=false` 为兼容性接受。GUI 与 REST API 未实现。
 - `rurouting hello`:镜像 recipe 使用的冒烟测试命令。
 
-自适应细网格细化成功时会打印
-`refinement: N finer-grid retry(s) improved the route`。显式
-`--router.grid_pitch_um` 会禁用自动细网格重试,但仍保留同网格顺序重试。
-启用 octilinear 清理且结果有改写
+自适应细网格细化有尝试或跳过的层时会打印
+`refinement: A attempted, B accepted, C skipped`。每个目标间距都会向上搜索
+不超过 `max_grid_cells_per_layer` 的最细整数微米间距,因此名义目标超限时仍可
+找到可行的中间层。显式 `--router.grid_pitch_um` 会禁用自动细网格重试,但仍
+保留同网格顺序重试。启用 octilinear 清理且结果有改写
 时会打印 `style: N trace(s) rewritten with octilinear segments`。
 
 ## MCP 服务
@@ -214,6 +219,8 @@ CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误�
   "max_passes": 10,
   "negotiation_rounds": 4,
   "stagnation_round_limit": 2,
+  "max_grid_cells_per_layer": 4000000,
+  "max_grid_refinements": 2,
   "max_steps": 10000000,
   "optimizer_enabled": true,
   "fanout_enabled": false,
@@ -289,6 +296,7 @@ HTTP 传输是无状态的:不发放 `Mcp-Session-Id`,不提供 SSE 流,对 MCP 
 - `route`:读取 DSN/KiCad 文件或内联 `design_text`,按可选覆盖参数或
   `job_config` 文件布线,按需写出 `output`/`drc_output`,返回 `status`、
   `success`、板级/布线统计(含 `gpu_maps`、`grid_refinements`、
+  `grid_refinement_attempts`、`grid_refinement_skipped`、
   `negotiation_stopped` 与 `style_traces`)、未布通连接、DRC 报告、已写路径、
   `requested_options`、
   `effective_options`(最终自适应网格间距、工作线程数与回退信息)以及
@@ -308,7 +316,7 @@ MCP 层遵循 MCP 2025-06-18 的
 ## 当前范围
 
 布线器读取上表中的输入格式,构建带间距的网格,并用确定性 A*、协商拆线、
-两层细网格细化、可选优化器和可选 octilinear 清理进行布线。它写出 SES 与
+可配置的细网格细化(默认两层)、可选优化器和可选 octilinear 清理进行布线。它写出 SES 与
 DRC JSON,并通过 CLI 与 MCP 服务暴露同一引擎。默认构建启用 GPU 栅格化且只
 覆盖障碍图;CPU 是回退路径。
 

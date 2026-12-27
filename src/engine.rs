@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::dsn::parse_dsn_with_diagnostics;
-use crate::grid::{MapOptions, build_grid};
+use crate::grid::{DEFAULT_MAX_CELLS_PER_LAYER, MapOptions, build_grid};
 use crate::kicad;
 use crate::model::{Board, Diagnostic};
 use crate::router::RouterOptions;
@@ -24,6 +24,10 @@ pub struct RouteConfig {
     pub max_passes: u32,
     /// Optional explicit grid pitch in micrometres.
     pub grid_pitch_um: Option<f64>,
+    /// Maximum grid cells on one layer before automatic coarsening.
+    pub max_grid_cells_per_layer: usize,
+    /// Maximum automatic finer-grid refinement levels.
+    pub max_grid_refinements: u32,
     /// Copper-to-edge clearance in micrometres.
     pub copper_to_edge_um: f64,
     /// Treat planes as obstacles for foreign nets.
@@ -63,6 +67,8 @@ impl Default for RouteConfig {
         Self {
             max_passes: 10,
             grid_pitch_um: None,
+            max_grid_cells_per_layer: DEFAULT_MAX_CELLS_PER_LAYER,
+            max_grid_refinements: 2,
             copper_to_edge_um: DEFAULT_COPPER_TO_EDGE_UM,
             plane_as_obstacle: false,
             optimizer: true,
@@ -99,6 +105,7 @@ impl RouteConfig {
                 copper_to_edge,
                 plane_as_obstacle: self.plane_as_obstacle,
                 gpu: self.gpu,
+                max_cells_per_layer: self.max_grid_cells_per_layer,
             },
             optimizer: self.optimizer,
             optimizer_passes: self.optimizer_passes,
@@ -110,6 +117,7 @@ impl RouteConfig {
             teardrops: self.teardrops,
             negotiation_rounds: self.negotiation_rounds,
             stagnation_round_limit: self.stagnation_round_limit,
+            max_grid_refinements: self.max_grid_refinements,
             max_steps: self.max_steps,
             priority_net_classes: self.priority_net_classes.clone(),
             octilinear_style: self.octilinear_style,
