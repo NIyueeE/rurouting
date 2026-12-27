@@ -19,7 +19,7 @@ what is still open.
 - Local loop: `just setup` once, then `just check` before a commit or push.
   `just verify`, `just build-release` and `just deps` are the CI and release
   gates.
-- Current release: `v0.2.1`. `main` is the released state; releases are
+- Current release: `v0.2.2`. `main` is the released state; releases are
   tag-driven.
 - Remote: `https://github.com/NIyueeE/rurouting`; releases are tag-driven.
 
@@ -39,11 +39,14 @@ what is still open.
   caveats are in [benchmarks](docs/benchmarks.md) and
   [bench/pcbworld](bench/pcbworld/README.md).
 - The router has deterministic grid A*, negotiated rip-up with four rounds by
-  default, up to two finer-grid levels by default
-  (`max_grid_refinements`), sequential retry for speculative conflicts, an
-  optimizer, optional octilinear cleanup, fanout and teardrops. It is a single
-  Rust binary with an MCP server and GPU map rasterization enabled in the
-  default build and runtime, with CPU fallback.
+  default, configurable round/pass and rip-up guards, best-pass retention,
+  up to two finer-grid levels by default (`max_grid_refinements`), sequential
+  retry for speculative conflicts, an optimizer, optional octilinear cleanup,
+  fanout and teardrops. Cost-model, optimizer, adaptive-grid/refinement,
+  fanout/teardrop, octilinear, GPU adapter/backend/limit and server
+  job-retention policies are configurable. It is a single Rust binary with an
+  MCP server and GPU map rasterization enabled in the default build and
+  runtime, with CPU fallback.
 - Issue #6 is fixed: duplicate DSN boundaries are normalized, `wire_keepout`
   is parsed, `(type protect)` survives SES output, and per-class `use_via`
   selects the via padstack.
@@ -57,6 +60,14 @@ what is still open.
   class options, negotiation stagnation stopping is configurable, refinement
   selects the finest feasible pitch under the cell cap, and MCP route-job
   lifecycle logs go to stderr under `log_level`.
+- Issues #25-#27 are implemented and included in `v0.2.2`: configurable
+  within-round guards, best-pass retention, per-round diagnostics and
+  bounded MCP logging; configurable cost-model, optimizer, grid/refinement,
+  fanout/teardrop, octilinear, GPU and server retention policies with exact
+  fallback reasons and `/health` diagnostics; and detection of raw EasyEDA
+  fixed copper exported as net-less keepouts.
+- `v0.2.2` adds configuration and observability with unchanged routing
+  defaults; the recorded benchmark results were not rerun.
 - The full 237-board PCBWorld-Bench run was completed with the default GPU
   release build: 128/128 D2, 99/99 D3-A and 10/10 D3-B Clean Pass, zero DRC
   errors, zero unconnected, and identical split potential/routability scores
