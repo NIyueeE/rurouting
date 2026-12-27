@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   GPU limits are unavailable. The cold/warm size thresholds were removed, so
   every eligible map is attempted on the GPU. Only Vulkan/DX12 adapters are
   selected; macOS and other platforms without one fall back to the CPU.
+- The fixed PCBWorld-Bench table and peer row now record the complete
+  237-board run with the default GPU release build. Clean Pass, DRC,
+  routability and potential scores are unchanged; mean wall time includes the
+  one-time GPU initialization cost on small boards.
 - Documentation is now split by task. The README is the landing page; `usage`
   covers install, inputs, CLI and MCP; `benchmarks` covers results, scoring
   and data preparation; `router` covers design and algorithm. The other
