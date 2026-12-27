@@ -147,6 +147,8 @@ GPU 路径会枚举 Vulkan 与 DX12 适配器,忽略 CPU/软件适配器,要求
 Linux 需要 NVIDIA 驱动与 Vulkan ICD,以及 Vulkan loader(`libvulkan1`);精简
 容器还需要 GLVND 运行时(`libegl1`)才能加载 NVIDIA ICD。Windows 使用 NVIDIA
 Vulkan 驱动;只有适配器暴露 `SHADER_INT64` 时才会选择 DX12 后端(否则回退 CPU)。
+macOS 以及其他没有 Vulkan 或 DX12 适配器可选的平台,在默认启用 GPU 的构建
+中也会回退 CPU。
 
 CPU 编码器与 GPU kernel 共用相同的膨胀量与阶段语义。CPU 把每条板框边、
 圆、多边形、路径线段及逐层操作编码为 8x8 单元 tile;`src/gpu.wgsl` 使用精确

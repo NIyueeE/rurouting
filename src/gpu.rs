@@ -1048,4 +1048,12 @@ mod tests {
         assert!(in_range(GPU_RANGE));
         assert!(!in_range(GPU_RANGE + 1));
     }
+
+    #[test]
+    fn compiled_target_has_a_wgpu_backend() {
+        assert!(
+            !wgpu::Instance::enabled_backend_features().is_empty(),
+            "the gpu feature must compile a wgpu backend for this target"
+        );
+    }
 }

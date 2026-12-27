@@ -199,7 +199,9 @@ needs the NVIDIA driver and Vulkan ICD plus the Vulkan loader (`libvulkan1`);
 slim containers also need the GLVND runtime (`libegl1`) for the NVIDIA ICD to
 load. Windows uses the
 NVIDIA Vulkan driver; the DX12 backend is selected only when that adapter
-exposes `SHADER_INT64` (otherwise execution falls back to CPU).
+exposes `SHADER_INT64` (otherwise execution falls back to CPU). macOS and
+other platforms without a Vulkan or DX12 adapter selection also fall back to
+the CPU in the default GPU-enabled build.
 
 The CPU encoder and GPU kernels share the same inflation and phase semantics.
 The CPU turns each outline edge, circle, polygon, path segment and per-layer
