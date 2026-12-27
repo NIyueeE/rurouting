@@ -213,6 +213,20 @@ defaults are 32 connections, 32 MiB bodies, 64 KiB headers and 30 s socket
 timeouts; the corresponding fields override them. HTTP and job CLI options
 are listed by `rurouting mcp --help`.
 
+### Server logging
+
+Server logs are written to stderr, never stdout, so stdio JSON-RPC stays
+clean. `log_level` (default `info`) controls route-job lifecycle messages: at
+`info` the server logs when a job is accepted or queued, when it starts with a
+compact effective-settings summary, phase changes, and the terminal result
+(`completed`, `partial`, `cancelled` or `failed`) with routed/connections,
+unrouted count, DRC violations, GPU use and fallback, elapsed time and output
+paths. `debug` adds bounded per-round and per-pass progress; `trace` logs every
+progress event. Synchronous `/mcp` route calls use a `[route]` label and
+asynchronous `/jobs` jobs use `[job <id>]`; both follow the same level
+thresholds. `error` and `warn` stay quiet for normal lifecycle messages. Logs
+never include authentication tokens or inline design text.
+
 ### Resource limits and jobs
 
 `max_active_jobs` and `max_queue_length` bound running and waiting route jobs.

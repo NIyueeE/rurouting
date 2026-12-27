@@ -190,6 +190,17 @@ CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误�
 30 秒套接字超时;对应字段可覆盖它们。`rurouting mcp --help` 列出 HTTP 与
 作业相关的全部 CLI 参数。
 
+### 服务日志
+
+服务日志写入 stderr,绝不写 stdout,因此 stdio 的 JSON-RPC 保持干净。
+`log_level`(默认 `info`)控制 route 作业生命周期消息:`info` 记录作业被接受
+或排队、带紧凑有效设置摘要的开始、阶段切换,以及终态结果(`completed`、
+`partial`、`cancelled` 或 `failed`)和 routed/connections、未布通数、DRC
+违例数、GPU 使用与回退、耗时和输出路径。`debug` 增加有界的每轮/每 pass
+进度;`trace` 记录每个进度事件。同步 `/mcp` route 调用使用 `[route]` 标签,
+异步 `/jobs` 作业使用 `[job <id>]`;两者遵循相同的级别阈值。`error` 与
+`warn` 对正常生命周期消息保持安静。日志绝不包含认证令牌或内联设计文本。
+
 ### 资源限制与作业
 
 `max_active_jobs` 与 `max_queue_length` 限制运行中和等待中的布线作业。

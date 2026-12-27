@@ -181,6 +181,78 @@ fn mcp_stdio_answers_initialize_and_tool_calls() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn mcp_stdio_logs_route_lifecycle_to_stderr() -> Result<(), Box<dyn Error>> {
+    let mut child = Command::new(binary())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    {
+        let stdin = child.stdin.as_mut().ok_or("missing stdin")?;
+        let requests = [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "rurouting-cli-test", "version": "1.0.0"},
+                },
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "route",
+                    "arguments": {
+                        "design": fixture("two_pin.dsn").display().to_string(),
+                        "max_threads": 1,
+                        "gpu_enabled": false,
+                    },
+                },
+            }),
+        ];
+        for request in requests {
+            stdin.write_all(serde_json::to_string(&request)?.as_bytes())?;
+            stdin.write_all(b"\n")?;
+        }
+    }
+    drop(child.stdin.take());
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for expected in [
+        "[route] started",
+        "phase=grid",
+        "phase=routing",
+        "completed success=true",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "stderr missing '{expected}': {stderr}"
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("[route]"),
+        "logs must not use stdout: {stdout}"
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "stdout: {stdout}");
+    for line in lines {
+        let _: serde_json::Value = serde_json::from_str(line)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn applies_supplemental_rules_and_kicad_files() -> Result<(), Box<dyn Error>> {
     let ses_path = temp_path("supplemental", "ses");
     let drc_path = temp_path("supplemental", "json");

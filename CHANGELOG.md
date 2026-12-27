@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   options, plus `grid_refinement_attempts` and `grid_refinement_skipped`
   routing statistics so attempted, accepted and skipped refinement levels are
   reported separately.
+- MCP server route logging to stderr controlled by `log_level`: `info` reports
+  bounded job acceptance, start, phase changes and terminal results, `debug`
+  adds per-round/per-pass progress and `trace` logs every progress event.
+  Synchronous `/mcp` route calls and asynchronous `/jobs` jobs share the same
+  thresholds and labels.
 
 ### Fixed
 

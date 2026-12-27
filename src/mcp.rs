@@ -457,6 +457,7 @@ struct ToolContext {
     cancel: Arc<AtomicBool>,
     progress: Option<RouteProgressSink>,
     started: Option<Arc<dyn Fn() + Send + Sync>>,
+    job_id: Option<String>,
 }
 
 fn route_progress_json(progress: &RouteProgress) -> Value {
@@ -492,6 +493,191 @@ fn progress_message(progress: &RouteProgress) -> String {
             .map_or_else(String::new, |value| value.to_string()),
         progress.elapsed_ms
     )
+}
+
+type PhaseLogKey = (RoutePhase, Option<u32>);
+type ProgressLogKey = (RoutePhase, Option<u32>, Option<u32>, Option<u32>);
+
+#[derive(Default)]
+struct RouteLogState {
+    last_phase: Option<PhaseLogKey>,
+    last_progress: Option<ProgressLogKey>,
+}
+
+struct RouteLogger {
+    config: Arc<ServerConfig>,
+    label: String,
+    started: Instant,
+    state: Mutex<RouteLogState>,
+    sink: Arc<dyn Fn(&str) + Send + Sync>,
+}
+
+impl RouteLogger {
+    fn new(config: Arc<ServerConfig>, job_id: Option<&str>) -> Self {
+        let label = job_id.map_or_else(|| "route".to_string(), |id| format!("job {id}"));
+        Self {
+            config,
+            label,
+            started: Instant::now(),
+            state: Mutex::new(RouteLogState::default()),
+            sink: Arc::new(|line| eprintln!("{line}")),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_sink(
+        config: Arc<ServerConfig>,
+        job_id: Option<&str>,
+        sink: Arc<dyn Fn(&str) + Send + Sync>,
+    ) -> Self {
+        let mut logger = Self::new(config, job_id);
+        logger.sink = sink;
+        logger
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, RouteLogState> {
+        match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn log(&self, level: LogLevel, message: &str) {
+        if self.config.log_enabled(level) {
+            (self.sink)(&format!("[{}] {message}", self.label));
+        }
+    }
+
+    fn info(&self, message: &str) {
+        self.log(LogLevel::Info, message);
+    }
+
+    fn started(&self, summary: &str) {
+        self.info(&format!("started {summary}"));
+    }
+
+    fn progress(&self, progress: &RouteProgress) {
+        let message = progress_log_message(progress);
+        if self.config.log_enabled(LogLevel::Info) {
+            let key = (progress.phase, progress.refinement_level);
+            let changed = {
+                let mut state = self.lock_state();
+                if state.last_phase == Some(key) {
+                    false
+                } else {
+                    state.last_phase = Some(key);
+                    true
+                }
+            };
+            if changed {
+                self.log(LogLevel::Info, &message);
+            }
+        }
+        if self.config.log_enabled(LogLevel::Trace) {
+            self.log(LogLevel::Trace, &message);
+            return;
+        }
+        if self.config.log_enabled(LogLevel::Debug) {
+            let key = (
+                progress.phase,
+                progress.round,
+                progress.pass,
+                progress.refinement_level,
+            );
+            let changed = {
+                let mut state = self.lock_state();
+                if state.last_progress == Some(key) {
+                    false
+                } else {
+                    state.last_progress = Some(key);
+                    true
+                }
+            };
+            if changed {
+                self.log(LogLevel::Debug, &message);
+            }
+        }
+    }
+
+    fn terminal_value(&self, value: &Value) {
+        let status = value
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("failed");
+        let success = value
+            .get("success")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let routing = value.get("routing");
+        let field = |name: &str| {
+            routing
+                .and_then(|routing| routing.get(name))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        let routed = field("routed");
+        let connections = field("connections");
+        let unrouted = field("unrouted");
+        let violations = value
+            .pointer("/drc/violations")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let gpu_requested = value
+            .pointer("/effective_options/gpu_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let gpu_used = value
+            .pointer("/effective_options/gpu_used")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let output = value
+            .pointer("/wrote/session")
+            .and_then(Value::as_str)
+            .unwrap_or("none");
+        let drc_output = value
+            .pointer("/wrote/drc")
+            .and_then(Value::as_str)
+            .unwrap_or("none");
+        let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.info(&format!(
+            "{status} success={success} routed={routed}/{connections} unrouted={unrouted} drc={violations} gpu_used={gpu_used} gpu_fallback={} output={output} drc_output={drc_output} elapsed={elapsed}ms",
+            gpu_requested && !gpu_used
+        ));
+    }
+
+    fn terminal_error(&self, error: &str) {
+        self.info(&format!("failed error={}", bounded_log_text(error)));
+    }
+}
+
+fn bounded_log_text(text: &str) -> String {
+    let single_line = text.replace(['\r', '\n'], " ");
+    let mut bounded: String = single_line.chars().take(240).collect();
+    if single_line.chars().count() > 240 {
+        bounded.push_str("...");
+    }
+    bounded
+}
+
+fn progress_log_message(progress: &RouteProgress) -> String {
+    let mut parts = vec![format!("phase={}", progress.phase.as_str())];
+    if let Some(level) = progress.refinement_level {
+        parts.push(format!("refinement={level}"));
+    }
+    if let Some(round) = progress.round {
+        parts.push(format!("round={round}"));
+    }
+    if let Some(pass) = progress.pass {
+        parts.push(format!("pass={pass}"));
+    }
+    if let Some(routed) = progress.routed {
+        let connections = progress
+            .connections
+            .map_or_else(|| "?".to_string(), |value| value.to_string());
+        parts.push(format!("routed={routed}/{connections}"));
+    }
+    parts.push(format!("elapsed={}ms", progress.elapsed_ms));
+    parts.join(" ")
 }
 
 struct RpcError {
@@ -1454,6 +1640,7 @@ fn handle_job_submit(
         }
         jobs.insert(job_id.clone(), Arc::clone(&job));
     }
+    RouteLogger::new(Arc::clone(&state.config), Some(&job_id)).info("accepted (queued)");
     let worker_state = Arc::clone(state);
     let worker_job = Arc::clone(&job);
     let spawned = std::thread::Builder::new()
@@ -1465,6 +1652,8 @@ fn handle_job_submit(
             Err(poisoned) => poisoned.into_inner(),
         };
         jobs.remove(&job_id);
+        RouteLogger::new(Arc::clone(&state.config), Some(&job_id))
+            .terminal_error(&format!("cannot start job worker: {error}"));
         return send_http_error(
             stream,
             "500 Internal Server Error",
@@ -1489,6 +1678,7 @@ fn run_async_job(state: &Arc<ServerState>, job: &Arc<AsyncJob>, arguments: &Valu
         cancel: Arc::clone(&job.cancel),
         progress: Some(progress),
         started: Some(started),
+        job_id: Some(job.id.clone()),
     };
     let result = run_route_with_prepared(arguments, &context);
     job.finish(result);
@@ -2441,6 +2631,7 @@ fn call_tool(params: &Value, context: &RequestContext) -> Result<Value, RpcError
         cancel: Arc::clone(&context.cancel),
         progress,
         started: None,
+        job_id: None,
     };
     let result = match name {
         "route" => run_route_tool(arguments, &tool_context),
@@ -2887,11 +3078,28 @@ fn run_route_tool(args: &Value, context: &ToolContext) -> Result<Value, String> 
     run_route_with_prepared(&prepared, context)
 }
 
+fn run_route_with_prepared(args: &Value, context: &ToolContext) -> Result<Value, String> {
+    let logger = Arc::new(RouteLogger::new(
+        Arc::clone(&context.server.config),
+        context.job_id.as_deref(),
+    ));
+    let result = run_route_with_prepared_inner(args, context, &logger);
+    match &result {
+        Ok(value) => logger.terminal_value(value),
+        Err(error) => logger.terminal_error(error),
+    }
+    result
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "bounded job execution keeps admission, routing, DRC and outputs together"
 )]
-fn run_route_with_prepared(args: &Value, context: &ToolContext) -> Result<Value, String> {
+fn run_route_with_prepared_inner(
+    args: &Value,
+    context: &ToolContext,
+    logger: &Arc<RouteLogger>,
+) -> Result<Value, String> {
     let mut config = config_from_args(args)?;
     let requested_config = config.clone();
     let requested_time_budget_ms = arg_u64(args, "time_budget_ms")?;
@@ -3012,6 +3220,22 @@ fn run_route_with_prepared(args: &Value, context: &ToolContext) -> Result<Value,
     if let Some(started) = &context.started {
         started();
     }
+    let grid_summary = effective_config
+        .grid_pitch_um
+        .map_or_else(|| "auto".to_string(), |value| format!("{value}um"));
+    logger.started(&format!(
+        "threads={} max_passes={} negotiation_rounds={} stagnation_round_limit={} grid_pitch={} max_grid_cells_per_layer={} max_grid_refinements={} optimizer={} gpu={} time_budget_ms={}",
+        effective_threads,
+        effective_config.max_passes,
+        effective_config.negotiation_rounds,
+        effective_config.stagnation_round_limit,
+        grid_summary,
+        effective_config.max_grid_cells_per_layer,
+        effective_config.max_grid_refinements,
+        effective_config.optimizer,
+        effective_config.gpu,
+        effective_time_budget_ms.map_or_else(|| "none".to_string(), |value| value.to_string())
+    ));
     let options = effective_config.to_router_options(&board);
     let estimated_memory_mb = if permit.is_some() {
         effective_memory_mb.map(|budget| {
@@ -3036,10 +3260,23 @@ fn run_route_with_prepared(args: &Value, context: &ToolContext) -> Result<Value,
                     .to_string(),
         });
     }
+    let progress_sink: Option<RouteProgressSink> =
+        if context.progress.is_some() || context.server.config.log_enabled(LogLevel::Info) {
+            let logger = Arc::clone(logger);
+            let client_progress = context.progress.clone();
+            Some(Arc::new(move |progress: RouteProgress| {
+                logger.progress(&progress);
+                if let Some(sink) = &client_progress {
+                    sink(progress);
+                }
+            }))
+        } else {
+            None
+        };
     let control = RouteControl::new(
         effective_time_budget_ms.map(Duration::from_millis),
         Some(Arc::clone(&context.cancel)),
-        context.progress.clone(),
+        progress_sink,
     );
     let routing = route_board_with_control(&board, &options, &control);
     let status = match routing.status {
@@ -3467,7 +3704,7 @@ SERVER OPTIONS (CLI values override --config):
   --max-total-memory-mb <n>          soft global memory admission budget
   --max-job-time-budget-ms <n>       hard job wall-clock ceiling
   --default-job-time-budget-ms <n>   default job wall-clock budget
-  --log-level <level>                error, warn, info, debug or trace
+  --log-level <level>                stderr log level: error, warn, info, debug or trace
 
 TOOLS:
   route     route a DSN/KiCad design, optionally write SES/DRC files
@@ -3497,9 +3734,9 @@ mod tests {
 
     use super::{
         JobAcquireError, JobLimiter, JobResources, JobTicket, NotificationSink, PROTOCOL_VERSION,
-        RequestContext, ServerConfig, ServerState, cancellation_request_id, handle_http,
-        handle_payload, handle_payload_with_context, route_output_schema, route_request_id,
-        validate_schema,
+        RequestContext, RouteLogger, ServerConfig, ServerState, cancellation_request_id,
+        handle_http, handle_payload, handle_payload_with_context, route_output_schema,
+        route_request_id, validate_schema,
     };
 
     fn fixture(name: &str) -> String {
@@ -4472,6 +4709,98 @@ mod tests {
         assert!(!diagnostics.iter().any(|entry| {
             entry.get("code").and_then(Value::as_str) == Some("negotiation_stagnated")
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn route_logger_bounds_progress_by_level() -> Result<(), String> {
+        use std::sync::Arc;
+
+        use crate::mcp_config::LogLevel;
+        use crate::router::{RoutePhase, RouteProgress};
+
+        fn capture(
+            level: LogLevel,
+            job_id: Option<&str>,
+        ) -> (RouteLogger, Arc<Mutex<Vec<String>>>) {
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let captured = Arc::clone(&lines);
+            let sink: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |line| {
+                if let Ok(mut lines) = captured.lock() {
+                    lines.push(line.to_string());
+                }
+            });
+            let config = Arc::new(ServerConfig {
+                log_level: level,
+                ..ServerConfig::default()
+            });
+            (RouteLogger::with_sink(config, job_id, sink), lines)
+        }
+
+        let progress = |pass: u32| RouteProgress {
+            phase: RoutePhase::Routing,
+            round: Some(1),
+            pass: Some(pass),
+            refinement_level: None,
+            routed: Some(usize::try_from(pass).unwrap_or(0)),
+            connections: Some(3),
+            elapsed_ms: u64::from(pass),
+        };
+        let (logger, lines) = capture(LogLevel::Info, Some("3"));
+        logger.started("threads=1");
+        for pass in 1..=3 {
+            logger.progress(&progress(pass));
+        }
+        let lines = lines.lock().map_err(|_| "log lock poisoned")?.clone();
+        assert_eq!(lines[0], "[job 3] started threads=1");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("phase=routing"))
+                .count(),
+            1,
+            "info must log a phase change once: {lines:?}"
+        );
+
+        let (logger, lines) = capture(LogLevel::Debug, Some("4"));
+        for pass in 1..=3 {
+            logger.progress(&progress(pass));
+        }
+        let lines = lines.lock().map_err(|_| "log lock poisoned")?.clone();
+        for pass in 1..=3 {
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(&format!("pass={pass}"))),
+                "debug must include per-pass progress: {lines:?}"
+            );
+        }
+
+        let (logger, lines) = capture(LogLevel::Trace, None);
+        for pass in 1..=3 {
+            logger.progress(&progress(pass));
+        }
+        let lines = lines.lock().map_err(|_| "log lock poisoned")?.clone();
+        assert!(
+            lines.iter().all(|line| line.starts_with("[route]")),
+            "sync route logs use the route label: {lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("phase=routing"))
+                .count(),
+            4,
+            "trace logs every progress event plus the info phase change: {lines:?}"
+        );
+
+        let (logger, lines) = capture(LogLevel::Warn, Some("5"));
+        logger.started("threads=1");
+        logger.progress(&progress(1));
+        assert!(
+            lines.lock().map_err(|_| "log lock poisoned")?.is_empty(),
+            "warn must stay quiet for normal lifecycle messages"
+        );
         Ok(())
     }
 
