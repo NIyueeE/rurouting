@@ -77,12 +77,26 @@ A* 扩展。
 最佳布通数。`--router.autorouter.priority_net_classes` 给出
 网类名列表(逗号分隔,大小写不敏感),这些网类在每一轮都先于其他网类布线。
 
-协商轮内,如果某个 pass 结束后仍有 pending 连接,但该 pass 既没有通过拆线移除
-铜,也没有因并行批次的冲突推迟任何推测候选,本轮就提前结束:没有移除铜时,
-后续 pass 只会继续增加障碍,而冲突推迟的候选必须在更新后的批次障碍图上重新
-搜索。pass 循环还会在每轮之后对确定性的走线/过孔几何与排序后的 pending 集合
-计算哈希,哈希重复时结束本轮,避免拆线/重布振荡耗尽所有 pass 次数。下一协商轮
-仍从全新的障碍图、走廊历史代价和失败连接优先排序开始。
+步进代价模型:正交步进为 10,对角步进为 14;过孔增加 `via_cost`(默认 80),
+软搜索穿过异网增加 `foreign_net_penalty`(默认 200),失败连接沿走廊累加
+`history_step`(默认 10),走廊半宽为 `history_band_pitches`(默认 8)个网格
+间距。反向可达性剪枝上限为 `reachability_budget_cells`(默认 2048;0 表示
+关闭剪枝)。这些都是路由选项,并会回显在 requested/effective options 中。
+
+协商轮内的 pass 循环由具名保护条件控制。`--router.autorouter.max_passes`
+(默认 10;`0` 表示不限)限制每轮 pass 数,`--router.autorouter.max_ripups`
+(默认 200;`0` 表示不限)限制拆线事件数。`pass_no_progress_limit`(默认 1)
+在连续这么多 pass 没有新布通连接时结束本轮;`pass_no_ripup_limit`(默认 1)
+在连续这么多 pass 既没有拆线也没有推迟并行批次冲突时结束本轮;任一值设为 0
+即关闭对应启发式。`pass_no_improvement_limit`(默认 0)在连续这么多 pass 没有
+超过本轮最佳布通数时结束本轮。移除 pass 上限并关闭这些启发式后,轮内只会在
+完成、真正的完整状态循环、时间预算耗尽或取消时停止。循环检测默认启用,比较
+走线、排序后的 pending 集合,并在 `max_ripups` 有限时比较剩余拆线预算;将
+`cycle_detection` 设为 false 可关闭。每轮通过 `routing.rounds` 报告
+`end_routed`、`best_routed`、`passes` 与 `stopped_by` 原因。
+`keep_best_pass`(默认 false)会返回本轮最佳 pass 而不是最后一个 pass,即使后续
+拆线导致回退,优化器也会使用该保留状态。下一协商轮仍从全新的障碍图、走廊
+历史代价和失败连接优先排序开始。
 
 布线后优化器在布线轮次结束后运行。带过孔、或路径比引脚间曼哈顿距离长
 50% 以上的连接,会在完整障碍图上重新布线;当前路径带过孔时还会再尝试
@@ -92,6 +106,12 @@ A* 扩展。
 `--router.optimizer.max_passes` 时停止。优化器第一轮复用胜出布线圈的最终
 障碍图,后续轮次需要清除旧铜障碍时才重新建图。
 
+过孔惩罚为 `--router.optimizer.via_penalty_pitches`(默认 10)个网格间距,
+绕路阈值为 `--router.optimizer.detour_threshold_percent`(默认 50)个百分点;
+`--router.optimizer.no_via_retry`(默认 true)控制额外的无过孔尝试。
+`optimizer_candidates`、`optimizer_cost_before` 与 `optimizer_cost_after`
+报告优化范围和结果。
+
 当 `--router.max_threads` 大于 1(或为默认值 `0`,使用全部可用核心)时,
 大小为工作线程数的 `rayon` 线程池把待布连接按不同网络分批,在不可变的障碍
 快照上并行评估推测路径。结果按连接序号合并;与同批中已被接受铜冲突的候选会
@@ -100,21 +120,33 @@ A* 扩展。
 障碍图。固定线程数和输入时输出是确定性的。
 
 如果多线程布线轮结束后仍有未布通连接,同一网格会再用单线程重试一次,并保留
-布通连接数更多的结果;下面的细网格重试也使用单线程。这样推测式批次冲突不会
-变成布线质量损失。
+布通连接数更多的结果;下面的细网格重试也使用单线程。
+`--router.autorouter.sequential_retry_enabled`(默认 true)控制这次重试,
+`--router.autorouter.refinement_threads`(默认 1;0 使用全部核心)控制细化
+工作线程。这样推测式批次冲突不会变成布线质量损失。
 
 启用 `--router.fanout.enabled` 时,引脚数不少于 `--router.fanout.min_pins`
 的元件上的 SMD 焊盘会得到一条短引线,连到首个空闲环形位置(距焊盘
-2-16 个网格)的过孔。启用 `--router.teardrops.enabled` 时,接触同网焊盘的
-布线端点会得到加宽短段(两倍线宽,长度最多两倍线宽);只有通过针对异网铜的
-精确间距检查后才会添加。
+2-16 个网格)的过孔;`fanout_min_distance_cells` 与
+`fanout_max_distance_cells` 设置该窗口上下界(默认 2 与 16)。
+`fanout_candidates` 与 `fanout_skipped` 报告考虑的焊盘数与跳过数。
+启用 `--router.teardrops.enabled` 时,接触同网焊盘的布线端点会得到加宽短段,
+宽度和长度分别为线宽乘以 `teardrop_width_ratio` 与 `teardrop_length_ratio`
+(默认均为 2),并可用 `teardrop_*_um` 最小/最大边界夹紧;只有通过针对异网铜
+的精确间距检查后才会添加。`teardrops_skipped` 报告被拒绝的候选。
 
-网格间距是自适应的:默认取最小间距的四分之一,限制在 25-100 um。每层
+网格间距是自适应的:默认取最小间距除以 `adaptive_grid_pitch_divisor`
+(默认 4),并夹在 `adaptive_grid_pitch_min_um` 与
+`adaptive_grid_pitch_max_um`(默认 25 与 100 um)之间;没有正间距时以上界
+作为回退。每层
 超过 `--router.max_grid_cells_per_layer` 个单元(默认四百万)的网格会自动变粗。
+`grid_pitch_reason` 报告 `explicit`、`adaptive`、`coarsened`、`fallback` 或
+`refinement`。
 
 未显式给出 `--router.grid_pitch_um` 且所有协商轮结束后仍有未布通连接时,
 `route_board` 会按 `--router.autorouter.max_grid_refinements` 最多重试若干
-细网格层(默认两层:自适应间距的一半和四分之一)。每层名义目标向下取整到
+细网格层(默认两层);`grid_refinement_factor` 设置每层间距倍率(默认 2)。
+每层名义目标向下取整到
 整数微米;若名义目标超过单元上限,布线器会向上搜索低于当前间距且仍满足
 `max_grid_cells_per_layer` 的最细整数微米间距,因此可行的中间层不会被静默
 跳过;有效间距与上一层相同的级别会跳过。只有在布通数更多时才用细网格结果
@@ -127,6 +159,7 @@ A* 扩展。
 启用 `--router.octilinear_style.enabled`(MCP 为 `octilinear_style_enabled`)时,
 优化器之后的一遍处理会在存在清晰的一段或两段连接时,把最终走线改写为
 正交/45 度线段(水平、垂直或 45 度)。
+`octilinear_max_iterations` 限制每条走线的简化迭代数(默认 3)。
 确定性的贪心扫描从每个拐点出发,尝试最远的后续折线点和斜线+直线、直线+斜线、
 L 形连接的候选拐点,按最低正交/45 度步进代价选择,并用网格的间距感知直线检查
 验证两段。没有清晰正交/45 度连接的分段保留原几何,因此不会强行引入额外阶梯。
@@ -157,6 +190,8 @@ Linux 需要 NVIDIA 驱动与 Vulkan ICD,以及 Vulkan loader(`libvulkan1`);精�
 Vulkan 驱动;只有适配器暴露 `SHADER_INT64` 时才会选择 DX12 后端(否则回退 CPU)。
 macOS 以及其他没有 Vulkan 或 DX12 适配器可选的平台,在默认启用 GPU 的构建
 中也会回退 CPU。
+`--router.gpu.adapter`(默认 `auto`)按适配器名称子串限制选择,
+`--router.gpu.backend` 可选择 `auto`、`vulkan` 或 `dx12`。
 
 CPU 编码器与 GPU kernel 共用相同的膨胀量与阶段语义。CPU 把每条板框边、
 圆、多边形、路径线段及逐层操作编码为 8x8 单元 tile;`src/gpu.wgsl` 使用精确
@@ -169,14 +204,20 @@ CPU 编码器与 GPU kernel 共用相同的膨胀量与阶段语义。CPU 把每
 
 在以下情况 GPU 路径会回退 CPU:未编译 feature、找不到支持 `SHADER_INT64`
 的硬件适配器、超出限制、坐标超出 ±2^29 板级单位安全范围、单个映射目标超过
-40M 层单元或 400 万 tile,或膨胀量为负。这里没有规模或耗时阈值:只要编译
+`gpu_max_elements`(默认 40M 层单元)或 `gpu_max_tiles`(默认 400 万 tile),
+或膨胀量为负。这里没有规模或耗时阈值:只要编译
 了 GPU 栅格化并启用它,每个符合资源条件的映射都会先尝试 GPU,只有不可用时
 才回退 CPU/rayon。请求 GPU 但没有实际栅格化时 CLI 会输出提示并报告 0 张
 GPU 障碍图。CLI 输出新增
-`gpu: N obstacle map(s) rasterized`;MCP route 结果包含 `gpu_maps`。
+`gpu: N obstacle map(s) rasterized`;MCP route 结果包含 `gpu_maps`,
+`effective_options` 报告选中的适配器/后端/设备/驱动与
+`gpu_fallback_reason`。每种回退原因都会写入诊断,`GET /health` 报告最近
+一次 GPU 选择或失败以及 `retained_jobs`/`max_retained_jobs` 与配置大小
+限制。±2^29 板级单位范围仍是固定安全不变量。
 
 只有基础障碍图栅格化在 GPU 上执行;A*、拆线重布、优化器、DRC 和 SES 写出仍为
-精确 CPU 代码。该 feature 不依赖 CUDA toolkit,也不支持多 GPU。已对
+精确 CPU 代码。该 feature 不依赖 CUDA toolkit;每次路由选择一个适配器,
+不会把工作拆分到多个 GPU。已对
 `x86_64-pc-windows-msvc` 与 `x86_64-unknown-linux-musl` 做交叉编译检查;
 运行时验证使用 RTX 2060 宿主机上的 Linux Vulkan。
 

@@ -16,20 +16,15 @@ use crate::connectivity::analyze_net;
 use crate::drc;
 use crate::geom::{BBox, Point, Shape, point_segment_within};
 use crate::grid::{
-    EDGE_BLOCK, HARD_BLOCK, MapOptions, MapSet, ObstacleMap, build_grid, build_mapset,
-    build_mapset_parallel, net_value, pitch_fits_cell_limit, value_net,
+    EDGE_BLOCK, GpuStatus, GridPitchReason, HARD_BLOCK, MapOptions, MapSet, ObstacleMap,
+    build_grid, build_grid_with_reason, build_mapset, build_mapset_parallel, net_value,
+    pitch_fits_cell_limit, value_net,
 };
 use crate::model::{Board, PinKey, Trace, Via};
 use radix_heap::RadixHeapMap;
 use rayon::ThreadPool;
 use rayon::prelude::*;
 
-const VIA_COST: u32 = 80;
-const FOREIGN_PENALTY: u32 = 200;
-const MAX_RIPUPS: u32 = 200;
-const HISTORY_STEP: u32 = 10;
-const HISTORY_BAND_PITCHES: i64 = 8;
-const REACHABILITY_BUDGET: usize = 2048;
 const DEFAULT_GRID_REFINEMENTS: u32 = 2;
 
 type SearchKey = Reverse<u64>;
@@ -108,6 +103,7 @@ pub struct RouteControl {
     deadline: Option<Instant>,
     cancel: Option<Arc<AtomicBool>>,
     progress: Option<Arc<dyn Fn(RouteProgress) + Send + Sync>>,
+    round_progress: Option<Arc<dyn Fn(RoundStats) + Send + Sync>>,
 }
 
 impl RouteControl {
@@ -119,6 +115,7 @@ impl RouteControl {
             deadline: None,
             cancel: None,
             progress: None,
+            round_progress: None,
         }
     }
 
@@ -136,7 +133,15 @@ impl RouteControl {
             deadline: time_budget.and_then(|budget| start.checked_add(budget)),
             cancel,
             progress,
+            round_progress: None,
         }
+    }
+
+    /// Installs a callback for completed negotiation rounds.
+    #[must_use]
+    pub fn with_round_progress(mut self, progress: Arc<dyn Fn(RoundStats) + Send + Sync>) -> Self {
+        self.round_progress = Some(progress);
+        self
     }
 
     /// Returns the stop reason when execution should stop at the next safe
@@ -188,6 +193,13 @@ impl RouteControl {
             elapsed_ms: self.elapsed_ms(),
         });
     }
+
+    /// Emits one round summary when a callback is installed.
+    pub fn report_round(&self, stats: RoundStats) {
+        if let Some(progress) = &self.round_progress {
+            progress(stats);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -217,6 +229,22 @@ const DIRECTIONS: [(i8, i8, u32); 8] = [
 pub struct RouterOptions {
     /// Maximum number of routing passes.
     pub max_passes: u32,
+    /// Maximum rip-up events per round; 0 removes the cap.
+    pub max_ripups: u32,
+    /// Consecutive passes without a newly routed connection before ending a
+    /// round; 0 disables the heuristic.
+    pub pass_no_progress_limit: u32,
+    /// Consecutive passes without a rip-up or deferred parallel conflict
+    /// before ending a round; 0 disables the heuristic.
+    pub pass_no_ripup_limit: u32,
+    /// Consecutive passes whose routed count does not beat the round's best
+    /// before ending a round; 0 disables the heuristic.
+    pub pass_no_improvement_limit: u32,
+    /// Stop a round when the full route, pending set and rip-up budget state
+    /// repeats.
+    pub cycle_detection: bool,
+    /// Return the best pass state from a round instead of its final pass.
+    pub keep_best_pass: bool,
     /// Grid construction options.
     pub map: MapOptions,
     /// Whether to straighten routed paths.
@@ -245,6 +273,47 @@ pub struct RouterOptions {
     pub priority_net_classes: Vec<String>,
     /// Maximum automatic finer-grid refinement levels.
     pub max_grid_refinements: u32,
+    /// Step cost added for a via, in the same unit as orthogonal steps.
+    pub via_cost: u32,
+    /// Extra step cost for crossing a foreign net in a soft search.
+    pub foreign_net_penalty: u32,
+    /// History cost added per failed connection along its corridor.
+    pub history_step: u32,
+    /// History corridor width in grid pitches on each side.
+    pub history_band_pitches: u32,
+    /// Reverse-reachability pruning budget in cells; 0 disables pruning.
+    pub reachability_budget_cells: usize,
+    /// Weighted via penalty used by the optimizer, in grid pitches.
+    pub optimizer_via_penalty_pitches: u32,
+    /// Optimizer reroutes routes longer than this percent over direct length.
+    pub optimizer_detour_threshold_percent: f64,
+    /// Try a no-via reroute in the optimizer when the current route has vias.
+    pub optimizer_no_via_retry: bool,
+    /// Multiplicative pitch factor between adaptive refinement levels.
+    pub grid_refinement_factor: u32,
+    /// Retry the same grid sequentially after a multithreaded attempt leaves
+    /// connections unrouted.
+    pub sequential_retry_enabled: bool,
+    /// Worker threads used for refinement attempts; 0 uses all available.
+    pub refinement_threads: usize,
+    /// Minimum fanout ring distance in grid cells.
+    pub fanout_min_distance_cells: u32,
+    /// Maximum fanout ring distance in grid cells.
+    pub fanout_max_distance_cells: u32,
+    /// Teardrop width as a multiple of the trace width.
+    pub teardrop_width_ratio: f64,
+    /// Teardrop length as a multiple of the trace width.
+    pub teardrop_length_ratio: f64,
+    /// Minimum teardrop length in micrometres; 0 removes the lower bound.
+    pub teardrop_min_length_um: f64,
+    /// Maximum teardrop length in micrometres; 0 removes the upper bound.
+    pub teardrop_max_length_um: f64,
+    /// Minimum teardrop width in micrometres; 0 removes the lower bound.
+    pub teardrop_min_width_um: f64,
+    /// Maximum teardrop width in micrometres; 0 removes the upper bound.
+    pub teardrop_max_width_um: f64,
+    /// Maximum simplification iterations per trace during octilinear cleanup.
+    pub octilinear_max_iterations: u32,
     /// Rewrite final traces into clearance-checked octilinear segments.
     pub octilinear_style: bool,
 }
@@ -253,11 +322,24 @@ impl Default for RouterOptions {
     fn default() -> Self {
         Self {
             max_passes: 10,
+            max_ripups: 200,
+            pass_no_progress_limit: 1,
+            pass_no_ripup_limit: 1,
+            pass_no_improvement_limit: 0,
+            cycle_detection: true,
+            keep_best_pass: false,
             map: MapOptions {
                 pitch: None,
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
                 max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                gpu_adapter: None,
+                gpu_backend: crate::grid::GpuBackend::Auto,
+                gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
                 gpu: cfg!(feature = "gpu"),
             },
             optimizer: true,
@@ -271,6 +353,26 @@ impl Default for RouterOptions {
             negotiation_rounds: 4,
             stagnation_round_limit: 2,
             max_grid_refinements: DEFAULT_GRID_REFINEMENTS,
+            via_cost: 80,
+            foreign_net_penalty: 200,
+            history_step: 10,
+            history_band_pitches: 8,
+            reachability_budget_cells: 2048,
+            optimizer_via_penalty_pitches: 10,
+            optimizer_detour_threshold_percent: 50.0,
+            optimizer_no_via_retry: true,
+            grid_refinement_factor: 2,
+            sequential_retry_enabled: true,
+            refinement_threads: 1,
+            fanout_min_distance_cells: 2,
+            fanout_max_distance_cells: 16,
+            teardrop_width_ratio: 2.0,
+            teardrop_length_ratio: 2.0,
+            teardrop_min_length_um: 0.0,
+            teardrop_max_length_um: 0.0,
+            teardrop_min_width_um: 0.0,
+            teardrop_max_width_um: 0.0,
+            octilinear_max_iterations: 3,
             max_steps: 10_000_000,
             priority_net_classes: Vec::new(),
             octilinear_style: false,
@@ -295,10 +397,22 @@ pub struct RouteStats {
     pub optimizer_improved: usize,
     /// Vias removed by the optimizer.
     pub optimizer_vias_saved: usize,
+    /// Connections considered by the optimizer.
+    pub optimizer_candidates: usize,
+    /// Weighted route cost before optimizer passes.
+    pub optimizer_cost_before: i64,
+    /// Weighted route cost after optimizer passes.
+    pub optimizer_cost_after: i64,
     /// Vias inserted by the fanout stage.
     pub fanout_vias: usize,
+    /// Fanout candidate pads considered.
+    pub fanout_candidates: usize,
+    /// Fanout candidates that produced no via.
+    pub fanout_skipped: usize,
     /// Teardrop segments added at pad junctions.
     pub teardrops: usize,
+    /// Teardrop candidates rejected by geometry or clearance checks.
+    pub teardrops_skipped: usize,
     /// Negotiation rounds performed.
     pub negotiation_rounds: u32,
     /// Structured reason negotiation stopped early, when one was recorded.
@@ -309,16 +423,82 @@ pub struct RouteStats {
     pub grid_width: usize,
     /// Grid height in cells.
     pub grid_height: usize,
+    /// Why the reported grid pitch was chosen.
+    pub grid_pitch_reason: GridPitchReason,
     /// Net-class obstacle maps rasterized on the GPU.
     pub gpu_maps: usize,
+    /// GPU adapter details and fallback reason.
+    pub gpu_status: GpuStatus,
     /// Finer-grid refinement levels that improved the routing result.
     pub grid_refinements: u32,
     /// Finer-grid refinement levels actually attempted.
     pub grid_refinement_attempts: u32,
     /// Refinement levels skipped because no finer feasible pitch existed.
     pub grid_refinement_skipped: u32,
+    /// Same-grid sequential retries performed after speculative conflicts.
+    pub sequential_retry_attempts: u32,
     /// Traces rewritten into octilinear style segments.
     pub style_traces: usize,
+    /// Per-round outcome summaries in execution order.
+    pub rounds: Vec<RoundStats>,
+}
+
+/// Why one negotiation round ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundStopReason {
+    /// No pending connections remained.
+    Completed,
+    /// The configured pass ceiling ended the round.
+    MaxPasses,
+    /// The per-round rip-up ceiling blocked further rip-ups.
+    MaxRipups,
+    /// Consecutive passes routed no new connection.
+    NoProgress,
+    /// Consecutive passes neither ripped up nor deferred a conflict.
+    NoRipup,
+    /// Consecutive passes failed to beat the round's best routed count.
+    NoImprovement,
+    /// The route, pending set and rip-up budget state repeated.
+    Cycle,
+    /// The wall-clock budget expired during the round.
+    TimeBudget,
+    /// A cooperative cancellation stopped the round.
+    Cancelled,
+}
+
+impl RoundStopReason {
+    /// Stable lower-case name used in structured results and logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::MaxPasses => "max_passes",
+            Self::MaxRipups => "max_ripups",
+            Self::NoProgress => "no_progress",
+            Self::NoRipup => "no_ripup",
+            Self::NoImprovement => "no_improvement",
+            Self::Cycle => "cycle",
+            Self::TimeBudget => "time_budget",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Structured outcome of one negotiation round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoundStats {
+    /// One-based round number.
+    pub round: u32,
+    /// Passes performed in the round.
+    pub passes: u32,
+    /// Connections routed at the end of the round.
+    pub end_routed: usize,
+    /// Best routed count observed at any pass in the round.
+    pub best_routed: usize,
+    /// Reason the round ended.
+    pub stopped_by: RoundStopReason,
+    /// Round wall-clock duration in milliseconds.
+    pub elapsed_ms: u64,
 }
 
 /// A connection that could not be routed.
@@ -418,6 +598,7 @@ struct RetryTotals {
     accepted: u32,
     attempts: u32,
     skipped: u32,
+    sequential_retries: u32,
 }
 
 impl RetryTotals {
@@ -449,6 +630,7 @@ impl RetryTotals {
         best.stats.grid_refinements = self.accepted;
         best.stats.grid_refinement_attempts = self.attempts;
         best.stats.grid_refinement_skipped = self.skipped;
+        best.stats.sequential_retry_attempts = self.sequential_retries;
         best.status = status;
     }
 }
@@ -473,7 +655,8 @@ pub fn route_board_with_control(
     let mut last_pitch = base_pitch;
     let mut refinement_options = options.clone();
     let mut status = RouteStatus::Completed;
-    if best.stats.unrouted > 0 && effective_threads(options) > 1 {
+    if options.sequential_retry_enabled && best.stats.unrouted > 0 && effective_threads(options) > 1
+    {
         if let Some(stop) = control.check_stop() {
             best.status = stop;
             return best;
@@ -485,6 +668,7 @@ pub fn route_board_with_control(
         // search is not exposed to another batch race.
         refinement_options.max_threads = 1;
         let sequential = route_board_once(board, &refinement_options, control);
+        totals.sequential_retries = totals.sequential_retries.saturating_add(1);
         let sequential_status = sequential.status;
         totals.add(&sequential);
         if sequential.stats.routed > best.stats.routed {
@@ -498,6 +682,7 @@ pub fn route_board_with_control(
             return best;
         }
     }
+    refinement_options.max_threads = options.refinement_threads;
     for level in 0..refinement_level_count(options) {
         if let Some(stop) = control.check_stop() {
             status = stop;
@@ -524,7 +709,8 @@ pub fn route_board_with_control(
             Some(best.stats.routed),
             Some(best.stats.connections),
         );
-        let candidate = route_board_once(board, &refined, control);
+        let mut candidate = route_board_once(board, &refined, control);
+        candidate.stats.grid_pitch_reason = GridPitchReason::Refinement;
         let candidate_status = candidate.status;
         totals.add(&candidate);
         if candidate.stats.routed > best.stats.routed {
@@ -564,7 +750,10 @@ fn refined_options(
     if options.map.pitch.is_some() || level >= options.max_grid_refinements {
         return None;
     }
-    let divisor = 1_i64.checked_shl(level.saturating_add(1))?;
+    let factor = i64::from(options.grid_refinement_factor.max(2));
+    let divisor = factor
+        .checked_pow(level.saturating_add(1))
+        .unwrap_or(i64::MAX);
     let nominal_pitch = base_pitch / divisor;
     let per_micrometre = board.resolution.units_per_micrometer();
     if !per_micrometre.is_finite() || per_micrometre <= 0.0 {
@@ -637,6 +826,7 @@ fn stopped_before_maps(
         .iter()
         .map(|connection| unrouted_entry(board, connection))
         .collect();
+    let (_, grid_pitch_reason) = build_grid_with_reason(board, &options.map);
     RoutingResult {
         traces: Vec::new(),
         vias: Vec::new(),
@@ -648,18 +838,35 @@ fn stopped_before_maps(
             passes: 0,
             optimizer_improved: 0,
             optimizer_vias_saved: 0,
+            optimizer_candidates: 0,
+            optimizer_cost_before: 0,
+            optimizer_cost_after: 0,
             fanout_vias: 0,
+            fanout_candidates: 0,
+            fanout_skipped: 0,
             teardrops: 0,
+            teardrops_skipped: 0,
             negotiation_rounds: 0,
             negotiation_stopped: None,
             grid_pitch: options.map.pitch.unwrap_or(0),
             grid_width: 0,
             grid_height: 0,
+            grid_pitch_reason,
             gpu_maps: 0,
+            gpu_status: GpuStatus {
+                attempted: options.map.gpu,
+                failure: options
+                    .map
+                    .gpu
+                    .then(|| "routing stopped before GPU obstacle-map construction".to_string()),
+                ..GpuStatus::default()
+            },
             grid_refinements: 0,
             grid_refinement_attempts: 0,
             grid_refinement_skipped: 0,
+            sequential_retry_attempts: 0,
             style_traces: 0,
+            rounds: Vec::new(),
         },
         unrouted,
         status,
@@ -695,21 +902,29 @@ fn route_board_once(
         None,
         Some(connections.len()),
     );
-    let (grid, initial_maps, fanout_traces, fanout_vias) = if options.fanout {
+    let (grid, grid_pitch_reason) = build_grid_with_reason(board, &options.map);
+    let (initial_maps, fanout_traces, fanout_vias, fanout_candidates, fanout_skipped) = if options
+        .fanout
+    {
         let mut maps = build_maps(board, &options.map, workers.as_ref());
-        let (traces, vias) = create_fanout(board, &mut maps, options, control);
-        (maps.grid, Some(maps), traces, vias)
+        let (traces, vias, candidates, skipped) = create_fanout(board, &mut maps, options, control);
+        (Some(maps), traces, vias, candidates, skipped)
     } else {
-        (
-            build_grid(board, &options.map),
-            None,
-            Vec::new(),
-            Vec::new(),
-        )
+        (None, Vec::new(), Vec::new(), 0, 0)
     };
     let mut pending_maps = initial_maps;
+    let mut gpu_status = pending_maps.as_ref().map_or_else(
+        || GpuStatus {
+            attempted: options.map.gpu,
+            ..GpuStatus::default()
+        },
+        |maps| maps.gpu_status.clone(),
+    );
     let mut searcher = Searcher::new(grid, board.layers.len().max(1));
     searcher.max_steps = options.max_steps;
+    searcher.via_cost = options.via_cost;
+    searcher.foreign_penalty = options.foreign_net_penalty;
+    searcher.reachability_budget = options.reachability_budget_cells;
     searcher.control = Some(control.clone());
     let mut pin_states: HashMap<PinKey, Vec<usize>> = HashMap::new();
     for connection in &connections {
@@ -753,6 +968,7 @@ fn route_board_once(
     let mut negotiation_stopped: Option<String> = None;
     let mut stagnant_rounds = 0_u32;
     let mut gpu_maps = 0_usize;
+    let mut round_stats: Vec<RoundStats> = Vec::new();
     let mut status = control.check_stop().unwrap_or(RouteStatus::Completed);
     if status == RouteStatus::Completed {
         for round in 0..rounds {
@@ -769,6 +985,17 @@ fn route_board_once(
                 &mut searcher,
                 pending_maps.take(),
             );
+            gpu_status = outcome.maps.gpu_status.clone();
+            let round_summary = RoundStats {
+                round: round.saturating_add(1),
+                passes: outcome.passes,
+                end_routed: outcome.end_routed,
+                best_routed: outcome.best_routed,
+                stopped_by: outcome.stopped_by,
+                elapsed_ms: outcome.elapsed_ms,
+            };
+            round_stats.push(round_summary.clone());
+            control.report_round(round_summary);
             total_passes = total_passes.saturating_add(outcome.passes);
             gpu_maps = gpu_maps.saturating_add(outcome.maps.gpu_maps);
             if outcome.stop.is_some() {
@@ -814,7 +1041,8 @@ fn route_board_once(
                         board,
                         &pin_pads,
                         connection,
-                        HISTORY_STEP,
+                        options.history_step,
+                        options.history_band_pitches,
                     );
                 }
             }
@@ -864,8 +1092,13 @@ fn route_board_once(
             OptimizerSummary::default()
         };
     let style_traces = if status == RouteStatus::Completed && options.octilinear_style {
-        let (count, stop) =
-            octilinear_style_cleanup(board, &mut routes, style_maps.as_mut(), control);
+        let (count, stop) = octilinear_style_cleanup(
+            board,
+            &mut routes,
+            style_maps.as_mut(),
+            control,
+            options.octilinear_max_iterations,
+        );
         if let Some(stop) = stop {
             status = stop;
         }
@@ -886,12 +1119,15 @@ fn route_board_once(
             unrouted.push(unrouted_entry(board, connection));
         }
     }
-    let teardrop_traces = if options.teardrops {
-        create_teardrops(board, &traces, &vias, grid.pitch)
+    let (teardrop_traces, teardrops_skipped) = if options.teardrops {
+        create_teardrops(board, &traces, &vias, grid.pitch, options)
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
     traces.extend(teardrop_traces.iter().cloned());
+    if let Some(maps) = &style_maps {
+        gpu_status = maps.gpu_status.clone();
+    }
     let routing_stats = RouteStats {
         connections: connections.len(),
         routed: routed_count,
@@ -900,18 +1136,28 @@ fn route_board_once(
         passes: total_passes,
         optimizer_improved: optimizer_summary.improved,
         optimizer_vias_saved: optimizer_summary.vias_saved,
+        optimizer_candidates: optimizer_summary.candidates,
+        optimizer_cost_before: optimizer_summary.cost_before,
+        optimizer_cost_after: optimizer_summary.cost_after,
         fanout_vias: fanout_vias.len(),
+        fanout_candidates,
+        fanout_skipped,
         teardrops: teardrop_traces.len(),
+        teardrops_skipped,
         negotiation_rounds: rounds_used,
         negotiation_stopped,
         grid_pitch: grid.pitch,
         grid_width: grid.width,
         grid_height: grid.height,
+        grid_pitch_reason,
         gpu_maps,
+        gpu_status,
         grid_refinements: 0,
         grid_refinement_attempts: 0,
         grid_refinement_skipped: 0,
+        sequential_retry_attempts: 0,
         style_traces,
+        rounds: round_stats,
     };
     RoutingResult {
         traces,
@@ -927,6 +1173,116 @@ struct RoundOutcome {
     passes: u32,
     maps: MapSet,
     stop: Option<RouteStatus>,
+    best_routed: usize,
+    end_routed: usize,
+    stopped_by: RoundStopReason,
+    elapsed_ms: u64,
+}
+
+struct SeenRoundState {
+    hash: u64,
+    routes: Vec<Option<RouteCopper>>,
+    pending: Vec<usize>,
+    remaining_ripups: Option<u32>,
+}
+
+fn round_state_hash(
+    routes: &[Option<RouteCopper>],
+    pending: &[usize],
+    remaining_ripups: Option<u32>,
+) -> u64 {
+    let mut hash = route_state_hash(routes, pending);
+    let mix = |state: &mut u64, value: u64| {
+        *state ^= value;
+        *state = state.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    match remaining_ripups {
+        Some(value) => {
+            mix(&mut hash, 1);
+            mix(&mut hash, u64::from(value));
+        }
+        None => mix(&mut hash, 0),
+    }
+    hash
+}
+
+fn round_state_seen(
+    seen: &mut Vec<SeenRoundState>,
+    routes: &[Option<RouteCopper>],
+    pending: &[usize],
+    remaining_ripups: Option<u32>,
+) -> bool {
+    let hash = round_state_hash(routes, pending, remaining_ripups);
+    let repeated = seen.iter().any(|state| {
+        state.hash == hash
+            && state.remaining_ripups == remaining_ripups
+            && state.pending.as_slice() == pending
+            && state.routes.as_slice() == routes
+    });
+    if repeated {
+        return true;
+    }
+    seen.push(SeenRoundState {
+        hash,
+        routes: routes.to_vec(),
+        pending: pending.to_vec(),
+        remaining_ripups,
+    });
+    false
+}
+
+fn round_stop_reason_for_status(status: RouteStatus) -> RoundStopReason {
+    match status {
+        RouteStatus::TimeBudgetExceeded => RoundStopReason::TimeBudget,
+        RouteStatus::Cancelled => RoundStopReason::Cancelled,
+        RouteStatus::Completed => RoundStopReason::Completed,
+    }
+}
+
+#[derive(Default)]
+struct RoundGuardCounters {
+    stalled: u32,
+    unripped: u32,
+    plateau: u32,
+}
+
+fn round_guard_reason(
+    options: &RouterOptions,
+    counters: &RoundGuardCounters,
+    ripup_cap_reached: bool,
+    pass_progress: bool,
+    pass_unripped: bool,
+) -> Option<RoundStopReason> {
+    if ripup_cap_reached && (!pass_progress || pass_unripped) {
+        Some(RoundStopReason::MaxRipups)
+    } else if options.pass_no_progress_limit > 0
+        && counters.stalled >= options.pass_no_progress_limit
+    {
+        Some(RoundStopReason::NoProgress)
+    } else if options.pass_no_ripup_limit > 0 && counters.unripped >= options.pass_no_ripup_limit {
+        Some(RoundStopReason::NoRipup)
+    } else if options.pass_no_improvement_limit > 0
+        && counters.plateau >= options.pass_no_improvement_limit
+    {
+        Some(RoundStopReason::NoImprovement)
+    } else {
+        None
+    }
+}
+
+fn adopt_best_pass(
+    routes: &mut Vec<Option<RouteCopper>>,
+    best_pass_routes: Option<Vec<Option<RouteCopper>>>,
+    best_routed: usize,
+    end_routed: usize,
+) -> bool {
+    if best_routed > end_routed
+        && let Some(best) = best_pass_routes
+    {
+        *routes = best;
+        return true;
+    }
+    false
 }
 
 struct RoundContext<'a> {
@@ -973,6 +1329,11 @@ impl RoundContext<'_> {
         let mut passes = 0_u32;
         let mut ripups = 0_u32;
         let mut stop: Option<RouteStatus> = None;
+        let mut stopped_by: Option<RoundStopReason> = None;
+        let mut best_routed = 0_usize;
+        let mut best_pass_routes: Option<Vec<Option<RouteCopper>>> = None;
+        let mut guard_counters = RoundGuardCounters::default();
+        let round_started = Instant::now();
         let threads = self.workers.map_or(1, |workers| workers.threads);
         let ripup_args = RipupArgs {
             board,
@@ -986,10 +1347,19 @@ impl RoundContext<'_> {
             history,
             workers: self.workers,
         };
-        let mut seen_states: Vec<u64> = Vec::new();
-        while !pending.is_empty() && passes < options.max_passes.max(1) {
+        let mut seen_states: Vec<SeenRoundState> = Vec::new();
+        loop {
+            if pending.is_empty() {
+                stopped_by = Some(RoundStopReason::Completed);
+                break;
+            }
+            if options.max_passes != 0 && passes >= options.max_passes {
+                stopped_by = Some(RoundStopReason::MaxPasses);
+                break;
+            }
             if let Some(reason) = self.control.check_stop() {
                 stop = Some(reason);
+                stopped_by = Some(round_stop_reason_for_status(reason));
                 break;
             }
             passes += 1;
@@ -1019,6 +1389,9 @@ impl RoundContext<'_> {
                             planes_by_net,
                             history,
                             max_steps: options.max_steps,
+                            via_cost: options.via_cost,
+                            foreign_penalty: options.foreign_net_penalty,
+                            reachability_budget: options.reachability_budget_cells,
                         };
                         let candidate = route_connection(
                             &env,
@@ -1053,6 +1426,9 @@ impl RoundContext<'_> {
                         planes_by_net,
                         history,
                         max_steps: options.max_steps,
+                        via_cost: options.via_cost,
+                        foreign_penalty: options.foreign_net_penalty,
+                        reachability_budget: options.reachability_budget_cells,
                     };
                     let results =
                         parallel_candidates(&env, connections, &batch, options.optimizer, workers);
@@ -1112,6 +1488,9 @@ impl RoundContext<'_> {
                         planes_by_net,
                         history,
                         max_steps: options.max_steps,
+                        via_cost: options.via_cost,
+                        foreign_penalty: options.foreign_net_penalty,
+                        reachability_budget: options.reachability_budget_cells,
                     };
                     let candidate = route_connection(
                         &env,
@@ -1170,6 +1549,9 @@ impl RoundContext<'_> {
                         planes_by_net,
                         history,
                         max_steps: options.max_steps,
+                        via_cost: options.via_cost,
+                        foreign_penalty: options.foreign_net_penalty,
+                        reachability_budget: options.reachability_budget_cells,
                     };
                     if let Some(copper) = route_connection(
                         &env,
@@ -1198,37 +1580,92 @@ impl RoundContext<'_> {
             if stop.is_none() {
                 stop = self.control.check_stop();
             }
-            if stop.is_some() {
+            if let Some(reason) = stop {
+                stopped_by = Some(round_stop_reason_for_status(reason));
                 break;
+            }
+            let pass_routed = routes.iter().filter(|route| route.is_some()).count();
+            let improved_best = pass_routed > best_routed;
+            if improved_best {
+                best_routed = pass_routed;
+                if options.keep_best_pass {
+                    best_pass_routes = Some(routes.clone());
+                }
             }
             self.control.report(
                 RoutePhase::Routing,
                 Some(round.saturating_add(1)),
                 Some(passes),
                 None,
-                Some(routes.iter().filter(|route| route.is_some()).count()),
+                Some(pass_routed),
                 Some(connections.len()),
             );
             next_pending.sort_unstable();
             next_pending.dedup();
             if next_pending.is_empty() {
+                stopped_by = Some(RoundStopReason::Completed);
                 break;
             }
-            if !progress || (ripups == ripups_before && !conflict_deferred) {
+            if progress {
+                guard_counters.stalled = 0;
+            } else {
+                guard_counters.stalled = guard_counters.stalled.saturating_add(1);
+            }
+            if ripups > ripups_before || conflict_deferred {
+                guard_counters.unripped = 0;
+            } else {
+                guard_counters.unripped = guard_counters.unripped.saturating_add(1);
+            }
+            if improved_best {
+                guard_counters.plateau = 0;
+            } else {
+                guard_counters.plateau = guard_counters.plateau.saturating_add(1);
+            }
+            let ripup_cap_reached = options.max_ripups > 0 && ripups >= options.max_ripups;
+            let no_ripup_pass = ripups == ripups_before && !conflict_deferred;
+            if let Some(reason) = round_guard_reason(
+                options,
+                &guard_counters,
+                ripup_cap_reached,
+                progress,
+                no_ripup_pass,
+            ) {
+                stopped_by = Some(reason);
                 break;
             }
-            let state = route_state_hash(&routes, &next_pending);
-            if seen_states.contains(&state) {
-                break;
+            if options.cycle_detection {
+                let remaining_ripups =
+                    (options.max_ripups > 0).then(|| options.max_ripups.saturating_sub(ripups));
+                if round_state_seen(&mut seen_states, &routes, &next_pending, remaining_ripups) {
+                    stopped_by = Some(RoundStopReason::Cycle);
+                    break;
+                }
             }
-            seen_states.push(state);
             pending = next_pending;
+        }
+        let stopped_by = stopped_by.unwrap_or_else(|| {
+            stop.map_or(RoundStopReason::Completed, round_stop_reason_for_status)
+        });
+        let end_routed = routes.iter().filter(|route| route.is_some()).count();
+        if options.keep_best_pass
+            && adopt_best_pass(&mut routes, best_pass_routes, best_routed, end_routed)
+        {
+            let mut rebuilt = build_maps(board, &options.map, self.workers);
+            rebuilt.add_copper(board, self.fanout_traces, self.fanout_vias);
+            for route in routes.iter().flatten() {
+                rebuilt.add_copper(board, &route.traces, &route.vias);
+            }
+            maps = rebuilt;
         }
         RoundOutcome {
             routes,
             passes,
             maps,
             stop,
+            best_routed,
+            end_routed,
+            stopped_by,
+            elapsed_ms: u64::try_from(round_started.elapsed().as_millis()).unwrap_or(u64::MAX),
         }
     }
 }
@@ -1255,6 +1692,7 @@ fn deposit_history(
     pin_pads: &HashMap<PinKey, Vec<usize>>,
     connection: &Connection,
     amount: u32,
+    band_pitches: u32,
 ) {
     let ConnectionTarget::Pin(target_pin) = &connection.to else {
         return;
@@ -1270,7 +1708,7 @@ fn deposit_history(
         .class_width(class)
         .max(1)
         .saturating_div(2)
-        .saturating_add(grid.pitch.saturating_mul(HISTORY_BAND_PITCHES));
+        .saturating_add(grid.pitch.saturating_mul(i64::from(band_pitches)));
     let Some((x0, x1, y0, y1)) = grid.bbox_cells(BBox::new(from, to).expanded(band)) else {
         return;
     };
@@ -1306,6 +1744,9 @@ struct RouteEnv<'a> {
     planes_by_net: &'a HashMap<usize, Vec<usize>>,
     history: &'a [u32],
     max_steps: u64,
+    via_cost: u32,
+    foreign_penalty: u32,
+    reachability_budget: usize,
 }
 
 struct RipupArgs<'a> {
@@ -1371,6 +1812,9 @@ fn parallel_candidates(
     let planes_by_net = env.planes_by_net;
     let history = env.history;
     let max_steps = env.max_steps;
+    let via_cost = env.via_cost;
+    let foreign_penalty = env.foreign_penalty;
+    let reachability_budget = env.reachability_budget;
     let grid = maps.grid;
     let layers = board.layers.len().max(1);
     workers.pool.install(|| {
@@ -1387,6 +1831,9 @@ fn parallel_candidates(
                     planes_by_net,
                     history,
                     max_steps,
+                    via_cost,
+                    foreign_penalty,
+                    reachability_budget,
                 };
                 let copper =
                     route_connection(&thread_env, &mut searcher, &connections[index], optimizer);
@@ -1444,7 +1891,9 @@ fn soft_retry(
     ripups: &mut u32,
     next_pending: &mut Vec<usize>,
 ) -> bool {
-    if args.options.max_passes <= 1 || *ripups >= MAX_RIPUPS {
+    if args.options.max_passes == 1
+        || (args.options.max_ripups > 0 && *ripups >= args.options.max_ripups)
+    {
         return false;
     }
     let foreign = {
@@ -1456,6 +1905,9 @@ fn soft_retry(
             planes_by_net: args.planes_by_net,
             history: args.history,
             max_steps: args.options.max_steps,
+            via_cost: args.options.via_cost,
+            foreign_penalty: args.options.foreign_net_penalty,
+            reachability_budget: args.options.reachability_budget_cells,
         };
         soft_foreign_nets(&env, searcher, &args.connections[connection_index])
     };
@@ -1495,6 +1947,9 @@ fn soft_retry(
             planes_by_net: args.planes_by_net,
             history: args.history,
             max_steps: args.options.max_steps,
+            via_cost: args.options.via_cost,
+            foreign_penalty: args.options.foreign_net_penalty,
+            reachability_budget: args.options.reachability_budget_cells,
         };
         route_connection(
             &env,
@@ -1517,6 +1972,9 @@ struct OptimizerSummary {
     improved: usize,
     vias_saved: usize,
     gpu_maps: usize,
+    candidates: usize,
+    cost_before: i64,
+    cost_after: i64,
 }
 
 fn direct_lengths(
@@ -1563,8 +2021,12 @@ impl OptimizerContext<'_> {
         searcher: &mut Searcher,
         mut initial_maps: Option<MapSet>,
     ) -> (OptimizerSummary, Option<MapSet>, Option<RouteStatus>) {
-        let via_penalty = self.pitch.saturating_mul(10);
+        let via_penalty = self
+            .pitch
+            .saturating_mul(i64::from(self.options.optimizer_via_penalty_pitches));
         let mut summary = OptimizerSummary::default();
+        summary.cost_before = total_route_cost(routes, via_penalty);
+        summary.cost_after = summary.cost_before;
         let mut final_maps = None;
         let mut stop = None;
         for pass in 0..self.options.optimizer_passes.max(1) {
@@ -1604,10 +2066,17 @@ impl OptimizerContext<'_> {
                     .get(index)
                     .copied()
                     .flatten()
-                    .is_some_and(|direct| route_length(&current) > direct.saturating_mul(3) / 2);
+                    .is_some_and(|direct| {
+                        route_exceeds_detour_threshold(
+                            route_length(&current),
+                            direct,
+                            self.options.optimizer_detour_threshold_percent,
+                        )
+                    });
                 if !has_vias && !too_long {
                     continue;
                 }
+                summary.candidates = summary.candidates.saturating_add(1);
                 let connection = &self.connections[index];
                 let normal_env = RouteEnv {
                     board: self.board,
@@ -1617,9 +2086,12 @@ impl OptimizerContext<'_> {
                     planes_by_net: self.planes_by_net,
                     history: &[],
                     max_steps: self.options.max_steps,
+                    via_cost: self.options.via_cost,
+                    foreign_penalty: self.options.foreign_net_penalty,
+                    reachability_budget: self.options.reachability_budget_cells,
                 };
                 let mut best = route_connection(&normal_env, searcher, connection, true);
-                if has_vias {
+                if has_vias && self.options.optimizer_no_via_retry {
                     let no_via: [ViaLinks; 0] = [];
                     let no_via_env = RouteEnv {
                         board: self.board,
@@ -1629,6 +2101,9 @@ impl OptimizerContext<'_> {
                         planes_by_net: self.planes_by_net,
                         history: &[],
                         max_steps: self.options.max_steps,
+                        via_cost: self.options.via_cost,
+                        foreign_penalty: self.options.foreign_net_penalty,
+                        reachability_budget: self.options.reachability_budget_cells,
                     };
                     if let Some(candidate) =
                         route_connection(&no_via_env, searcher, connection, true)
@@ -1657,6 +2132,7 @@ impl OptimizerContext<'_> {
                 }
             }
             let after = total_route_cost(routes, via_penalty);
+            summary.cost_after = after;
             final_maps = Some(maps);
             if stop.is_some() {
                 break;
@@ -1688,6 +2164,7 @@ fn octilinear_style_cleanup(
     routes: &mut [Option<RouteCopper>],
     maps: Option<&mut MapSet>,
     control: &RouteControl,
+    max_iterations: u32,
 ) -> (usize, Option<RouteStatus>) {
     let Some(maps) = maps else {
         return (0, None);
@@ -1705,7 +2182,7 @@ fn octilinear_style_cleanup(
             };
             let map = maps.for_class(net.class);
             let mut points = trace.points.clone();
-            for _ in 0..3 {
+            for _ in 0..max_iterations {
                 let simplified = simplify_path_octilinear(
                     points.clone(),
                     &maps.grid,
@@ -1766,6 +2243,11 @@ fn total_route_cost(routes: &[Option<RouteCopper>], via_penalty: i64) -> i64 {
         .fold(0_i64, i64::saturating_add)
 }
 
+fn route_exceeds_detour_threshold(length: i64, direct: i64, percent: f64) -> bool {
+    let limit = f64_from_i64(direct) * (1.0 + percent / 100.0);
+    f64_from_i64(length) > limit
+}
+
 fn route_state_hash(routes: &[Option<RouteCopper>], pending: &[usize]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     let mix = |state: &mut u64, value: u64| {
@@ -1818,7 +2300,7 @@ fn route_state_hash(routes: &[Option<RouteCopper>], pending: &[usize]) -> u64 {
     hash
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct RouteCopper {
     traces: Vec<Trace>,
     vias: Vec<Via>,
@@ -2093,12 +2575,14 @@ fn plane_indices_by_net(board: &Board) -> HashMap<usize, Vec<usize>> {
     result
 }
 
-fn fanout_offsets() -> Vec<(i64, i64)> {
+fn fanout_offsets(minimum: u32, maximum: u32) -> Vec<(i64, i64)> {
+    let minimum = i64::from(minimum);
+    let maximum = i64::from(maximum).max(minimum);
     let mut offsets = Vec::new();
-    for dy in -16_i64..=16 {
-        for dx in -16_i64..=16 {
+    for dy in -maximum..=maximum {
+        for dx in -maximum..=maximum {
             let distance = dx.abs().max(dy.abs());
-            if (2..=16).contains(&distance) {
+            if (minimum..=maximum).contains(&distance) {
                 offsets.push((dx, dy));
             }
         }
@@ -2116,7 +2600,7 @@ fn create_fanout(
     maps: &mut MapSet,
     options: &RouterOptions,
     control: &RouteControl,
-) -> (Vec<Trace>, Vec<Via>) {
+) -> (Vec<Trace>, Vec<Via>, usize, usize) {
     let minimum_pins = options.fanout_min_pins.max(2);
     let mut component_pins: HashMap<&str, HashSet<&str>> = HashMap::new();
     for pad in &board.pads {
@@ -2154,7 +2638,11 @@ fn create_fanout(
             ))
     });
     let grid = maps.grid;
-    let offsets = fanout_offsets();
+    let offsets = fanout_offsets(
+        options.fanout_min_distance_cells,
+        options.fanout_max_distance_cells,
+    );
+    let candidate_count = candidates.len();
     let mut seen_pins: HashSet<(PinKey, usize)> = HashSet::new();
     let mut traces = Vec::new();
     let mut vias = Vec::new();
@@ -2255,20 +2743,69 @@ fn create_fanout(
         traces.push(trace);
         vias.push(via);
     }
-    (traces, vias)
+    let skipped = candidate_count.saturating_sub(vias.len());
+    (traces, vias, candidate_count, skipped)
 }
 
-fn create_teardrops(board: &Board, traces: &[Trace], vias: &[Via], pitch: i64) -> Vec<Trace> {
+#[expect(
+    clippy::too_many_lines,
+    reason = "teardrop generation keeps geometry, ratios and clearance checks together"
+)]
+fn create_teardrops(
+    board: &Board,
+    traces: &[Trace],
+    vias: &[Via],
+    pitch: i64,
+    options: &RouterOptions,
+) -> (Vec<Trace>, usize) {
     let mut all_traces: Vec<Trace> = traces.to_vec();
     let mut result = Vec::new();
+    let mut skipped = 0_usize;
     let mut seen: HashSet<(usize, usize, Point, Point)> = HashSet::new();
     let tolerance = pitch.max(1);
+    let units_per_micrometre = board.resolution.units_per_micrometer();
+    let width_ratio =
+        if options.teardrop_width_ratio.is_finite() && options.teardrop_width_ratio > 0.0 {
+            options.teardrop_width_ratio
+        } else {
+            2.0
+        };
+    let length_ratio =
+        if options.teardrop_length_ratio.is_finite() && options.teardrop_length_ratio > 0.0 {
+            options.teardrop_length_ratio
+        } else {
+            2.0
+        };
+    let micrometres = |value: f64| {
+        if value > 0.0 && units_per_micrometre > 0.0 {
+            i64_from_f64(value * units_per_micrometre).max(1)
+        } else {
+            0
+        }
+    };
+    let min_length = micrometres(options.teardrop_min_length_um);
+    let max_length = micrometres(options.teardrop_max_length_um);
+    let min_width = micrometres(options.teardrop_min_width_um);
+    let max_width = micrometres(options.teardrop_max_width_um);
     for trace in traces {
         if trace.points.len() < 2 {
             continue;
         }
         let width = trace.width.max(1);
-        let desired = width.saturating_mul(2).max(tolerance);
+        let mut desired = i64_from_f64(f64_from_i64(width) * length_ratio).max(tolerance);
+        if min_length > 0 {
+            desired = desired.max(min_length);
+        }
+        if max_length > 0 {
+            desired = desired.min(max_length).max(1);
+        }
+        let mut teardrop_width = i64_from_f64(f64_from_i64(width) * width_ratio).max(1);
+        if min_width > 0 {
+            teardrop_width = teardrop_width.max(min_width);
+        }
+        if max_width > 0 {
+            teardrop_width = teardrop_width.min(max_width).max(1);
+        }
         let endpoints = [
             (0_usize, 1_usize),
             (trace.points.len() - 1, trace.points.len() - 2),
@@ -2292,6 +2829,7 @@ fn create_teardrops(board: &Board, traces: &[Trace], vias: &[Via], pitch: i64) -
             let dy = neighbor.y - endpoint.y;
             let distance = dx.abs().max(dy.abs());
             if distance == 0 {
+                skipped = skipped.saturating_add(1);
                 continue;
             }
             let length = desired.min(distance);
@@ -2300,19 +2838,21 @@ fn create_teardrops(board: &Board, traces: &[Trace], vias: &[Via], pitch: i64) -
                 endpoint.y.saturating_add(interpolate(dy, length, distance)),
             );
             if tip == endpoint || !seen.insert((trace.net, trace.layer, endpoint, tip)) {
+                skipped = skipped.saturating_add(1);
                 continue;
             }
             let shape = Shape::Path {
                 points: vec![endpoint, tip],
-                radius: width,
+                radius: teardrop_width / 2,
             };
             if !drc::shape_is_clear(board, &all_traces, vias, trace.net, trace.layer, &shape) {
+                skipped = skipped.saturating_add(1);
                 continue;
             }
             let teardrop = Trace {
                 net: trace.net,
                 layer: trace.layer,
-                width: width.saturating_mul(2),
+                width: teardrop_width,
                 points: vec![endpoint, tip],
                 protected: false,
             };
@@ -2320,7 +2860,7 @@ fn create_teardrops(board: &Board, traces: &[Trace], vias: &[Via], pitch: i64) -
             result.push(teardrop);
         }
     }
-    result
+    (result, skipped)
 }
 
 fn interpolate(delta: i64, length: i64, distance: i64) -> i64 {
@@ -2337,6 +2877,9 @@ fn route_connection(
     connection: &Connection,
     optimizer: bool,
 ) -> Option<RouteCopper> {
+    searcher.via_cost = env.via_cost;
+    searcher.foreign_penalty = env.foreign_penalty;
+    searcher.reachability_budget = env.reachability_budget;
     let board = env.board;
     let net = board.nets.get(connection.net)?;
     let map = env.maps.for_class(net.class);
@@ -2371,6 +2914,9 @@ fn soft_foreign_nets(
     searcher: &mut Searcher,
     connection: &Connection,
 ) -> Option<HashSet<usize>> {
+    searcher.via_cost = env.via_cost;
+    searcher.foreign_penalty = env.foreign_penalty;
+    searcher.reachability_budget = env.reachability_budget;
     let board = env.board;
     let net = board.nets.get(connection.net)?;
     let map = env.maps.for_class(net.class);
@@ -2728,6 +3274,9 @@ struct Searcher {
     nodes: u64,
     max_steps: u64,
     search_steps: u64,
+    via_cost: u32,
+    foreign_penalty: u32,
+    reachability_budget: usize,
     control: Option<RouteControl>,
 }
 
@@ -2745,6 +3294,9 @@ impl Searcher {
             nodes: 0,
             max_steps: 0,
             search_steps: 0,
+            via_cost: 80,
+            foreign_penalty: 200,
+            reachability_budget: 2048,
             control: None,
         }
     }
@@ -2931,7 +3483,7 @@ impl Searcher {
                             continue;
                         }
                     }
-                    let extra = if foreign { FOREIGN_PENALTY } else { 0 };
+                    let extra = if foreign { self.foreign_penalty } else { 0 };
                     let history_cost = if history_active {
                         history[next_cell]
                     } else {
@@ -2949,7 +3501,9 @@ impl Searcher {
             let layer_vias = via_links.get(layer).map_or(&[][..], Vec::as_slice);
             if !layer_vias.is_empty() {
                 let history_cost = if history_active { history[cell] } else { 0 };
-                let via_g = g_cost.saturating_add(VIA_COST).saturating_add(history_cost);
+                let via_g = g_cost
+                    .saturating_add(self.via_cost)
+                    .saturating_add(history_cost);
                 let via_heuristic = heuristic(cell_x, cell_y, &target_boxes);
                 for link in layer_vias {
                     let Some(definition) = board.vias.get(link.definition) else {
@@ -2987,7 +3541,7 @@ impl Searcher {
         if targets.is_empty() || sources.is_empty() {
             return true;
         }
-        if targets.len() > REACHABILITY_BUDGET {
+        if self.reachability_budget == 0 || targets.len() > self.reachability_budget {
             return true;
         }
         let own = net_value(net);
@@ -3014,7 +3568,7 @@ impl Searcher {
                 reachable = true;
                 break;
             }
-            if expanded >= REACHABILITY_BUDGET {
+            if expanded >= self.reachability_budget {
                 reachable = true;
                 break;
             }
@@ -3240,8 +3794,10 @@ mod tests {
     };
 
     use super::{
-        Connection, ConnectionTarget, RouteCopper, RouterOptions, connection_priority, octilinear,
-        route_board, route_state_hash,
+        Connection, ConnectionTarget, RoundGuardCounters, RoundStopReason, RouteCopper,
+        RouterOptions, adopt_best_pass, connection_priority, create_teardrops, fanout_offsets,
+        octilinear, round_guard_reason, round_state_seen, route_board,
+        route_exceeds_detour_threshold, route_state_hash,
     };
 
     fn two_pin_board() -> Board {
@@ -3317,6 +3873,57 @@ mod tests {
         }
     }
 
+    fn blocked_round_board() -> Board {
+        let mut board = two_pin_board();
+        let from = PinKey {
+            component: "U3".to_string(),
+            pin: "1".to_string(),
+        };
+        let to = PinKey {
+            component: "U4".to_string(),
+            pin: "1".to_string(),
+        };
+        board.pads.push(Pad {
+            net: Some(1),
+            pin: from.clone(),
+            layer: 0,
+            is_smd: true,
+            shape: Shape::Circle {
+                center: Point::new(3_000, 15_000),
+                radius: 500,
+            },
+        });
+        board.pads.push(Pad {
+            net: Some(1),
+            pin: to.clone(),
+            layer: 0,
+            is_smd: true,
+            shape: Shape::Circle {
+                center: Point::new(17_000, 15_000),
+                radius: 500,
+            },
+        });
+        board.nets.push(Net {
+            name: "BLOCKED".to_string(),
+            class: 0,
+            pins: vec![from, to],
+            fromto: Vec::new(),
+        });
+        board.classes[0].nets = vec![0, 1];
+        board.keepouts.push(Keepout {
+            layers: vec![0],
+            shape: Shape::Polygon {
+                points: vec![
+                    Point::new(14_000, 12_000),
+                    Point::new(20_000, 12_000),
+                    Point::new(20_000, 18_000),
+                    Point::new(14_000, 18_000),
+                ],
+            },
+        });
+        board
+    }
+
     #[test]
     fn routes_two_pins_on_one_layer() {
         let board = two_pin_board();
@@ -3329,6 +3936,13 @@ mod tests {
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
                     max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                    adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                    adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                    adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                    gpu_adapter: None,
+                    gpu_backend: crate::grid::GpuBackend::Auto,
+                    gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                    gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
                 },
                 ..RouterOptions::default()
             },
@@ -3362,6 +3976,13 @@ mod tests {
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
                     max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                    adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                    adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                    adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                    gpu_adapter: None,
+                    gpu_backend: crate::grid::GpuBackend::Auto,
+                    gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                    gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
                 },
                 ..RouterOptions::default()
             },
@@ -3390,6 +4011,13 @@ mod tests {
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
                     max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                    adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                    adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                    adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                    gpu_adapter: None,
+                    gpu_backend: crate::grid::GpuBackend::Auto,
+                    gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                    gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
                 },
                 ..RouterOptions::default()
             },
@@ -3447,6 +4075,13 @@ mod tests {
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
                 max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                gpu_adapter: None,
+                gpu_backend: crate::grid::GpuBackend::Auto,
+                gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
             },
             max_threads: 2,
             ..RouterOptions::default()
@@ -3459,6 +4094,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture builds a dense fanout board and compares both modes"
+    )]
     fn fanout_places_vias_for_dense_component() {
         let mut board = two_pin_board();
         board.outlines = vec![vec![
@@ -3530,6 +4169,13 @@ mod tests {
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
                     max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                    adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                    adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                    adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                    gpu_adapter: None,
+                    gpu_backend: crate::grid::GpuBackend::Auto,
+                    gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                    gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
                 },
                 max_threads: 1,
                 ..RouterOptions::default()
@@ -3545,6 +4191,13 @@ mod tests {
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
                     max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                    adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                    adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                    adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                    gpu_adapter: None,
+                    gpu_backend: crate::grid::GpuBackend::Auto,
+                    gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                    gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
                 },
                 max_threads: 1,
                 fanout: true,
@@ -3554,6 +4207,18 @@ mod tests {
         );
         assert_ne!(with.stats.fanout_vias, 0);
         assert_eq!(with.vias.len(), with.stats.fanout_vias);
+    }
+
+    #[test]
+    fn fanout_distance_bounds_control_ring_offsets() {
+        let offsets = fanout_offsets(2, 4);
+        assert!(
+            offsets
+                .iter()
+                .all(|&(dx, dy)| (2..=4).contains(&dx.abs().max(dy.abs())))
+        );
+        assert_eq!(offsets.len(), 72);
+        assert_eq!(fanout_offsets(0, 0), vec![(0, 0)]);
     }
 
     #[test]
@@ -3568,6 +4233,13 @@ mod tests {
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
                     max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                    adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                    adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                    adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                    gpu_adapter: None,
+                    gpu_backend: crate::grid::GpuBackend::Auto,
+                    gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                    gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
                 },
                 max_threads: 1,
                 teardrops: true,
@@ -3578,6 +4250,92 @@ mod tests {
         assert_ne!(result.stats.teardrops, 0);
         let report = crate::drc::check_board(&board, &result.traces, &result.vias, 0);
         assert!(report.is_clean(), "violations: {:?}", report.violations);
+    }
+
+    #[test]
+    fn teardrop_ratios_and_limits_control_geometry() {
+        let board = two_pin_board();
+        let trace = Trace {
+            net: 0,
+            layer: 0,
+            width: 250,
+            points: vec![Point::new(3_000, 5_000), Point::new(8_000, 5_000)],
+            protected: false,
+        };
+        let base = RouterOptions {
+            teardrop_width_ratio: 4.0,
+            teardrop_length_ratio: 1.0,
+            ..RouterOptions::default()
+        };
+        let (teardrops, _) =
+            create_teardrops(&board, std::slice::from_ref(&trace), &[], 100, &base);
+        assert_eq!(teardrops.len(), 1);
+        assert_eq!(teardrops[0].width, 1_000);
+        assert_eq!(teardrops[0].points[1].x - teardrops[0].points[0].x, 250);
+
+        let capped = RouterOptions {
+            teardrop_max_width_um: 30.0,
+            teardrop_min_length_um: 30.0,
+            ..base
+        };
+        let (teardrops, _) = create_teardrops(&board, &[trace], &[], 100, &capped);
+        assert_eq!(teardrops.len(), 1);
+        assert_eq!(teardrops[0].width, 300);
+        assert_eq!(teardrops[0].points[1].x - teardrops[0].points[0].x, 300);
+    }
+
+    #[test]
+    fn optimizer_detour_threshold_matches_percent_option() {
+        assert!(!route_exceeds_detour_threshold(150, 100, 50.0));
+        assert!(route_exceeds_detour_threshold(151, 100, 50.0));
+        assert!(!route_exceeds_detour_threshold(101, 100, 50.0));
+        assert!(route_exceeds_detour_threshold(121, 100, 20.0));
+    }
+
+    #[test]
+    fn reachability_budget_zero_disables_pruning() {
+        let mut board = two_pin_board();
+        board.keepouts.push(Keepout {
+            layers: vec![0],
+            shape: Shape::Polygon {
+                points: vec![
+                    Point::new(14_000, 2_000),
+                    Point::new(20_000, 2_000),
+                    Point::new(20_000, 8_000),
+                    Point::new(14_000, 8_000),
+                ],
+            },
+        });
+        let result = route_board(
+            &board,
+            &RouterOptions {
+                map: crate::grid::MapOptions {
+                    gpu: false,
+                    pitch: Some(100),
+                    copper_to_edge: 0,
+                    plane_as_obstacle: false,
+                    max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                    adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                    adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                    adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                    gpu_adapter: None,
+                    gpu_backend: crate::grid::GpuBackend::Auto,
+                    gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                    gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                },
+                max_threads: 1,
+                max_steps: 500,
+                reachability_budget_cells: 0,
+                negotiation_rounds: 1,
+                ..RouterOptions::default()
+            },
+        );
+        assert_eq!(result.stats.routed, 0);
+        assert!(
+            result.stats.nodes >= 500,
+            "disabling pruning should exhaust the per-search step limit: {}",
+            result.stats.nodes
+        );
     }
 
     #[test]
@@ -3592,6 +4350,13 @@ mod tests {
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
                     max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                    adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                    adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                    adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                    gpu_adapter: None,
+                    gpu_backend: crate::grid::GpuBackend::Auto,
+                    gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                    gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
                 },
                 max_threads: 1,
                 max_steps: 1,
@@ -3625,6 +4390,13 @@ mod tests {
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
                     max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                    adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                    adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                    adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                    gpu_adapter: None,
+                    gpu_backend: crate::grid::GpuBackend::Auto,
+                    gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                    gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
                 },
                 max_threads: 1,
                 negotiation_rounds: 1,
@@ -3642,53 +4414,7 @@ mod tests {
 
     #[test]
     fn round_stops_after_no_ripup_pass() {
-        let mut board = two_pin_board();
-        let from = PinKey {
-            component: "U3".to_string(),
-            pin: "1".to_string(),
-        };
-        let to = PinKey {
-            component: "U4".to_string(),
-            pin: "1".to_string(),
-        };
-        board.pads.push(Pad {
-            net: Some(1),
-            pin: from.clone(),
-            layer: 0,
-            is_smd: true,
-            shape: Shape::Circle {
-                center: Point::new(3_000, 15_000),
-                radius: 500,
-            },
-        });
-        board.pads.push(Pad {
-            net: Some(1),
-            pin: to.clone(),
-            layer: 0,
-            is_smd: true,
-            shape: Shape::Circle {
-                center: Point::new(17_000, 15_000),
-                radius: 500,
-            },
-        });
-        board.nets.push(Net {
-            name: "BLOCKED".to_string(),
-            class: 0,
-            pins: vec![from, to],
-            fromto: Vec::new(),
-        });
-        board.classes[0].nets = vec![0, 1];
-        board.keepouts.push(Keepout {
-            layers: vec![0],
-            shape: Shape::Polygon {
-                points: vec![
-                    Point::new(14_000, 12_000),
-                    Point::new(20_000, 12_000),
-                    Point::new(20_000, 18_000),
-                    Point::new(14_000, 18_000),
-                ],
-            },
-        });
+        let board = blocked_round_board();
         let result = route_board(
             &board,
             &RouterOptions {
@@ -3698,6 +4424,13 @@ mod tests {
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
                     max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                    adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                    adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                    adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                    gpu_adapter: None,
+                    gpu_backend: crate::grid::GpuBackend::Auto,
+                    gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                    gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
                 },
                 optimizer: false,
                 max_threads: 1,
@@ -3709,6 +4442,247 @@ mod tests {
         assert_eq!(result.stats.routed, 1);
         assert_eq!(result.stats.unrouted, 1);
         assert_eq!(result.stats.passes, 2);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one test covers all guard stop reasons and pass ceilings"
+    )]
+    fn configurable_round_guards_report_stop_reasons() {
+        let board = blocked_round_board();
+        let base = RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: false,
+                pitch: Some(100),
+                copper_to_edge: 0,
+                plane_as_obstacle: false,
+                max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                gpu_adapter: None,
+                gpu_backend: crate::grid::GpuBackend::Auto,
+                gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+            },
+            optimizer: false,
+            max_threads: 1,
+            negotiation_rounds: 1,
+            max_passes: 10,
+            ..RouterOptions::default()
+        };
+        let cases = [
+            ("default", base.clone()),
+            (
+                "no_progress",
+                RouterOptions {
+                    pass_no_ripup_limit: 0,
+                    ..base.clone()
+                },
+            ),
+            (
+                "no_ripup",
+                RouterOptions {
+                    pass_no_progress_limit: 0,
+                    ..base.clone()
+                },
+            ),
+            (
+                "no_improvement",
+                RouterOptions {
+                    pass_no_progress_limit: 0,
+                    pass_no_ripup_limit: 0,
+                    pass_no_improvement_limit: 1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "cycle",
+                RouterOptions {
+                    pass_no_progress_limit: 0,
+                    pass_no_ripup_limit: 0,
+                    ..base.clone()
+                },
+            ),
+            (
+                "max_passes",
+                RouterOptions {
+                    pass_no_progress_limit: 0,
+                    pass_no_ripup_limit: 0,
+                    cycle_detection: false,
+                    max_passes: 1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "unlimited_cycle",
+                RouterOptions {
+                    pass_no_progress_limit: 0,
+                    pass_no_ripup_limit: 0,
+                    max_passes: 0,
+                    ..base.clone()
+                },
+            ),
+        ];
+        for (name, options) in cases {
+            let result = route_board(&board, &options);
+            assert_eq!(result.stats.rounds.len(), 1, "{name}");
+            let round = &result.stats.rounds[0];
+            assert!(round.best_routed >= round.end_routed, "{name}");
+            match name {
+                "default" | "no_ripup" => {
+                    assert_eq!(round.stopped_by, RoundStopReason::NoRipup, "{name}");
+                    assert_eq!(round.passes, 1, "{name}");
+                }
+                "no_progress" => {
+                    assert_eq!(round.stopped_by, RoundStopReason::NoProgress, "{name}");
+                    assert_eq!(round.passes, 2, "{name}");
+                }
+                "no_improvement" => {
+                    assert_eq!(round.stopped_by, RoundStopReason::NoImprovement, "{name}");
+                    assert_eq!(round.passes, 2, "{name}");
+                }
+                "cycle" | "unlimited_cycle" => {
+                    assert_eq!(round.stopped_by, RoundStopReason::Cycle, "{name}");
+                    assert_eq!(round.passes, 2, "{name}");
+                }
+                "max_passes" => {
+                    assert_eq!(round.stopped_by, RoundStopReason::MaxPasses, "{name}");
+                    assert_eq!(round.passes, 1, "{name}");
+                }
+                other => panic!("unexpected case {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn round_guard_priority_covers_ripup_cap_and_progress_separation() {
+        let options = RouterOptions {
+            max_ripups: 1,
+            pass_no_progress_limit: 1,
+            pass_no_ripup_limit: 1,
+            pass_no_improvement_limit: 1,
+            ..RouterOptions::default()
+        };
+        let counters = RoundGuardCounters {
+            stalled: 1,
+            unripped: 1,
+            plateau: 1,
+        };
+        assert_eq!(
+            round_guard_reason(&options, &counters, true, false, false),
+            Some(RoundStopReason::MaxRipups)
+        );
+        let unlimited = RouterOptions {
+            max_ripups: 0,
+            ..options.clone()
+        };
+        assert_eq!(
+            round_guard_reason(&unlimited, &counters, false, false, false),
+            Some(RoundStopReason::NoProgress)
+        );
+        let plateau = RoundGuardCounters {
+            stalled: 0,
+            unripped: 0,
+            plateau: 1,
+        };
+        assert_eq!(
+            round_guard_reason(&unlimited, &plateau, false, true, true),
+            Some(RoundStopReason::NoImprovement),
+            "progress=true with a non-improving routed count is still a plateau"
+        );
+        let disabled = RouterOptions {
+            max_ripups: 0,
+            pass_no_progress_limit: 0,
+            pass_no_ripup_limit: 0,
+            pass_no_improvement_limit: 0,
+            ..options
+        };
+        assert_eq!(
+            round_guard_reason(&disabled, &counters, false, true, true),
+            None
+        );
+    }
+
+    #[test]
+    fn unlimited_passes_ends_on_completion() {
+        let board = two_pin_board();
+        let result = route_board(
+            &board,
+            &RouterOptions {
+                map: crate::grid::MapOptions {
+                    gpu: false,
+                    pitch: Some(100),
+                    copper_to_edge: 0,
+                    plane_as_obstacle: false,
+                    max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                    adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                    adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                    adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                    gpu_adapter: None,
+                    gpu_backend: crate::grid::GpuBackend::Auto,
+                    gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                    gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                },
+                optimizer: false,
+                max_threads: 1,
+                negotiation_rounds: 1,
+                max_passes: 0,
+                ..RouterOptions::default()
+            },
+        );
+        assert_eq!(result.stats.routed, 1);
+        assert_eq!(result.stats.rounds.len(), 1);
+        let round = &result.stats.rounds[0];
+        assert_eq!(round.stopped_by, RoundStopReason::Completed);
+        assert_eq!(round.passes, 1);
+        assert_eq!(round.end_routed, 1);
+        assert_eq!(round.best_routed, 1);
+    }
+
+    #[test]
+    fn cycle_state_includes_remaining_ripup_budget() {
+        let routes = vec![None];
+        let mut seen = Vec::new();
+        assert!(!round_state_seen(&mut seen, &routes, &[0], Some(2)));
+        assert!(
+            !round_state_seen(&mut seen, &routes, &[0], Some(1)),
+            "a different remaining rip-up budget is a different state"
+        );
+        assert!(round_state_seen(&mut seen, &routes, &[0], Some(2)));
+        assert!(
+            !round_state_seen(&mut seen, &routes, &[0], None),
+            "unlimited rip-ups are a distinct state"
+        );
+        assert!(round_state_seen(&mut seen, &routes, &[0], None));
+    }
+
+    #[test]
+    fn best_pass_retention_replaces_a_regressed_final_state() {
+        let route = |x: i64| RouteCopper {
+            traces: vec![Trace {
+                net: 0,
+                layer: 0,
+                width: 250,
+                points: vec![Point::new(x, 0), Point::new(x + 100, 0)],
+                protected: false,
+            }],
+            vias: Vec::new(),
+        };
+        let mut routes = vec![Some(route(0)), None];
+        let best = vec![Some(route(0)), Some(route(1000))];
+        assert!(adopt_best_pass(&mut routes, Some(best), 2, 1));
+        assert_eq!(routes.iter().filter(|route| route.is_some()).count(), 2);
+
+        let mut unchanged = vec![Some(route(0)), None];
+        assert!(!adopt_best_pass(
+            &mut unchanged,
+            Some(vec![Some(route(0)), None]),
+            1,
+            1
+        ));
+        assert_eq!(unchanged.iter().filter(|route| route.is_some()).count(), 1);
     }
 
     #[test]
@@ -3770,6 +4744,13 @@ mod tests {
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
                     max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                    adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                    adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                    adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                    gpu_adapter: None,
+                    gpu_backend: crate::grid::GpuBackend::Auto,
+                    gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                    gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
                 },
                 max_threads: 1,
                 octilinear_style: true,
@@ -3791,7 +4772,7 @@ mod tests {
     }
 
     #[test]
-    fn refined_options_tries_two_adaptive_finer_levels() {
+    fn refined_options_tries_two_adaptive_finer_levels() -> Result<(), String> {
         let board = two_pin_board();
         let options = RouterOptions::default();
         let base_pitch = crate::grid::build_grid(&board, &options.map).pitch;
@@ -3814,6 +4795,20 @@ mod tests {
             "a second, quarter-pitch level should remain available"
         );
         assert!(super::refined_options(&board, &options, base_pitch, 2, base_pitch).is_none());
+        let factor_three = RouterOptions {
+            grid_refinement_factor: 3,
+            ..options.clone()
+        };
+        let default_fine = super::refined_options(&board, &options, base_pitch, 0, base_pitch)
+            .and_then(|options| options.map.pitch)
+            .ok_or_else(|| "default refinement pitch missing".to_string())?;
+        let factor_fine = super::refined_options(&board, &factor_three, base_pitch, 0, base_pitch)
+            .and_then(|options| options.map.pitch)
+            .ok_or_else(|| "factor-3 refinement pitch missing".to_string())?;
+        assert!(
+            factor_fine < default_fine,
+            "grid_refinement_factor=3 should produce a finer first level: {factor_fine} vs {default_fine}"
+        );
         let explicit = RouterOptions {
             map: crate::grid::MapOptions {
                 gpu: false,
@@ -3821,10 +4816,18 @@ mod tests {
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
                 max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                gpu_adapter: None,
+                gpu_backend: crate::grid::GpuBackend::Auto,
+                gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
             },
             ..options.clone()
         };
         assert!(super::refined_options(&board, &explicit, base_pitch, 0, base_pitch).is_none());
+        Ok(())
     }
 
     #[test]
@@ -3843,6 +4846,13 @@ mod tests {
                 plane_as_obstacle: false,
                 gpu: false,
                 max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                gpu_adapter: None,
+                gpu_backend: crate::grid::GpuBackend::Auto,
+                gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
             },
             ..RouterOptions::default()
         };
@@ -3896,6 +4906,13 @@ mod tests {
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
                 max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                gpu_adapter: None,
+                gpu_backend: crate::grid::GpuBackend::Auto,
+                gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
             },
             max_threads: 1,
             negotiation_rounds: 1,
@@ -3925,6 +4942,13 @@ mod tests {
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
                     max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                    adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                    adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                    adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                    gpu_adapter: None,
+                    gpu_backend: crate::grid::GpuBackend::Auto,
+                    gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                    gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
                 },
                 max_threads: 1,
                 max_steps: 1,
@@ -3952,6 +4976,13 @@ mod tests {
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
                     max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                    adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                    adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                    adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                    gpu_adapter: None,
+                    gpu_backend: crate::grid::GpuBackend::Auto,
+                    gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                    gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
                 },
                 max_threads: 1,
                 max_steps: 1,
@@ -3986,6 +5017,13 @@ mod tests {
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
                 max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                gpu_adapter: None,
+                gpu_backend: crate::grid::GpuBackend::Auto,
+                gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
             },
             max_threads: 1,
             negotiation_rounds: 1,
@@ -3996,6 +5034,14 @@ mod tests {
             &board,
             &RouterOptions {
                 max_threads: 2,
+                ..options.clone()
+            },
+        );
+        let no_retry = route_board(
+            &board,
+            &RouterOptions {
+                max_threads: 2,
+                sequential_retry_enabled: false,
                 ..options
             },
         );
@@ -4006,6 +5052,10 @@ mod tests {
             "explicit pitch must still take the sequential retry: single={} parallel={}",
             single.stats.passes,
             parallel.stats.passes
+        );
+        assert_eq!(
+            no_retry.stats.passes, single.stats.passes,
+            "sequential_retry_enabled=false must skip the extra retry"
         );
     }
 
@@ -4098,6 +5148,13 @@ mod tests {
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
                     max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                    adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                    adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                    adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                    gpu_adapter: None,
+                    gpu_backend: crate::grid::GpuBackend::Auto,
+                    gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                    gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
                 },
                 max_threads: 1,
                 ..RouterOptions::default()
@@ -4109,6 +5166,92 @@ mod tests {
             result.vias.iter().all(|via| via.def == 1),
             "unexpected via definitions: {:?}",
             result.vias
+        );
+    }
+
+    #[test]
+    fn via_cost_changes_the_chosen_path() {
+        let mut board = two_pin_board();
+        board.layers.push(Layer {
+            name: "B.Cu".to_string(),
+            signal: true,
+        });
+        board.vias.push(ViaDef {
+            name: "Via".to_string(),
+            shapes: vec![
+                (
+                    0,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 200,
+                    },
+                ),
+                (
+                    1,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 200,
+                    },
+                ),
+            ],
+            radius: 200,
+        });
+        board.keepouts.push(Keepout {
+            layers: vec![0],
+            shape: Shape::Polygon {
+                points: vec![
+                    Point::new(8_000, 0),
+                    Point::new(12_000, 0),
+                    Point::new(12_000, 15_000),
+                    Point::new(8_000, 15_000),
+                ],
+            },
+        });
+        let base = RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: false,
+                pitch: Some(100),
+                copper_to_edge: 0,
+                plane_as_obstacle: false,
+                max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                gpu_adapter: None,
+                gpu_backend: crate::grid::GpuBackend::Auto,
+                gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+            },
+            max_threads: 1,
+            negotiation_rounds: 1,
+            optimizer: false,
+            ..RouterOptions::default()
+        };
+        let cheap = route_board(
+            &board,
+            &RouterOptions {
+                via_cost: 0,
+                ..base.clone()
+            },
+        );
+        assert_eq!(cheap.stats.routed, 1, "unrouted: {:?}", cheap.unrouted);
+        assert_ne!(cheap.vias.len(), 0, "cheap vias should be used");
+        let expensive = route_board(
+            &board,
+            &RouterOptions {
+                via_cost: 20_000,
+                ..base
+            },
+        );
+        assert_eq!(
+            expensive.stats.routed, 1,
+            "unrouted: {:?}",
+            expensive.unrouted
+        );
+        assert_eq!(
+            expensive.vias.len(),
+            0,
+            "expensive vias should make the detour preferable"
         );
     }
 }

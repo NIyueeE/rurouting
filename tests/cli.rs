@@ -321,6 +321,40 @@ fn negotiated_routing_flags_are_parsed() -> Result<(), Box<dyn Error>> {
         .arg("--router.max_threads=1")
         .arg("--router.autorouter.negotiation_rounds=2")
         .arg("--router.autorouter.stagnation_round_limit=0")
+        .arg("--router.autorouter.max_passes=0")
+        .arg("--router.autorouter.max_ripups=0")
+        .arg("--router.autorouter.pass_no_progress_limit=0")
+        .arg("--router.autorouter.pass_no_ripup_limit=0")
+        .arg("--router.autorouter.pass_no_improvement_limit=3")
+        .arg("--router.autorouter.cycle_detection=false")
+        .arg("--router.autorouter.keep_best_pass=true")
+        .arg("--router.autorouter.via_cost=100")
+        .arg("--router.autorouter.foreign_net_penalty=300")
+        .arg("--router.autorouter.history_step=20")
+        .arg("--router.autorouter.history_band_pitches=4")
+        .arg("--router.autorouter.reachability_budget_cells=0")
+        .arg("--router.optimizer.via_penalty_pitches=20")
+        .arg("--router.optimizer.detour_threshold_percent=25")
+        .arg("--router.optimizer.no_via_retry=false")
+        .arg("--router.adaptive_grid_pitch_divisor=5")
+        .arg("--router.adaptive_grid_pitch_min_um=30")
+        .arg("--router.adaptive_grid_pitch_max_um=90")
+        .arg("--router.autorouter.grid_refinement_factor=3")
+        .arg("--router.autorouter.sequential_retry_enabled=false")
+        .arg("--router.autorouter.refinement_threads=2")
+        .arg("--router.fanout.min_distance_cells=1")
+        .arg("--router.fanout.max_distance_cells=4")
+        .arg("--router.teardrops.width_ratio=3")
+        .arg("--router.teardrops.length_ratio=1.5")
+        .arg("--router.teardrops.min_length_um=10")
+        .arg("--router.teardrops.max_length_um=500")
+        .arg("--router.teardrops.min_width_um=5")
+        .arg("--router.teardrops.max_width_um=400")
+        .arg("--router.octilinear_style.max_iterations=1")
+        .arg("--router.gpu.adapter=auto")
+        .arg("--router.gpu.backend=vulkan")
+        .arg("--router.gpu.max_elements=40000000")
+        .arg("--router.gpu.max_tiles=4000000")
         .arg("--router.autorouter.max_grid_refinements=0")
         .arg("--router.max_grid_cells_per_layer=4000000")
         .arg("--router.autorouter.max_steps=1000000")
@@ -346,6 +380,20 @@ fn negotiated_routing_flags_are_parsed() -> Result<(), Box<dyn Error>> {
     assert!(!limited.status.success());
     assert!(String::from_utf8_lossy(&limited.stdout).contains("routing: 0/1"));
     let _ = std::fs::remove_file(&limited_ses);
+
+    let invalid = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("-do")
+        .arg(temp_path("invalid-policy", "ses"))
+        .arg("--router.adaptive_grid_pitch_min_um=100")
+        .arg("--router.adaptive_grid_pitch_max_um=50")
+        .output()?;
+    assert!(!invalid.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr)
+            .contains("adaptive_grid_pitch_max_um must not be below")
+    );
     Ok(())
 }
 

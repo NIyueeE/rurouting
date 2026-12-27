@@ -22,12 +22,78 @@ pub const DEFAULT_COPPER_TO_EDGE_UM: f64 = 250.0;
 pub struct RouteConfig {
     /// Maximum routing passes.
     pub max_passes: u32,
+    /// Maximum rip-up events per round; 0 removes the cap.
+    pub max_ripups: u32,
+    /// Consecutive passes without a new route before ending a round; 0 disables.
+    pub pass_no_progress_limit: u32,
+    /// Consecutive passes without a rip-up before ending a round; 0 disables.
+    pub pass_no_ripup_limit: u32,
+    /// Consecutive passes without beating the round best before ending it; 0 disables.
+    pub pass_no_improvement_limit: u32,
+    /// Stop a round when the full route, pending and rip-up-budget state repeats.
+    pub cycle_detection: bool,
+    /// Keep and return the best pass of a round instead of its final pass.
+    pub keep_best_pass: bool,
     /// Optional explicit grid pitch in micrometres.
     pub grid_pitch_um: Option<f64>,
     /// Maximum grid cells on one layer before automatic coarsening.
     pub max_grid_cells_per_layer: usize,
     /// Maximum automatic finer-grid refinement levels.
     pub max_grid_refinements: u32,
+    /// Step cost added for a via.
+    pub via_cost: u32,
+    /// Extra step cost for crossing a foreign net in a soft search.
+    pub foreign_net_penalty: u32,
+    /// History cost added per failed connection.
+    pub history_step: u32,
+    /// History corridor width in grid pitches on each side.
+    pub history_band_pitches: u32,
+    /// Reverse-reachability pruning budget in cells; 0 disables pruning.
+    pub reachability_budget_cells: usize,
+    /// Optimizer weighted via penalty in grid pitches.
+    pub optimizer_via_penalty_pitches: u32,
+    /// Optimizer reroute threshold as a percent above direct length.
+    pub optimizer_detour_threshold_percent: f64,
+    /// Try a no-via optimizer reroute when the route has vias.
+    pub optimizer_no_via_retry: bool,
+    /// Multiplicative pitch factor between refinement levels.
+    pub grid_refinement_factor: u32,
+    /// Retry the same grid sequentially after a multithreaded attempt.
+    pub sequential_retry_enabled: bool,
+    /// Worker threads used by refinement attempts; 0 uses all available.
+    pub refinement_threads: usize,
+    /// Minimize fanout ring distance in grid cells.
+    pub fanout_min_distance_cells: u32,
+    /// Maximize fanout ring distance in grid cells.
+    pub fanout_max_distance_cells: u32,
+    /// Teardrop width ratio to trace width.
+    pub teardrop_width_ratio: f64,
+    /// Teardrop length ratio to trace width.
+    pub teardrop_length_ratio: f64,
+    /// Minimum teardrop length in micrometres; 0 removes the lower bound.
+    pub teardrop_min_length_um: f64,
+    /// Maximum teardrop length in micrometres; 0 removes the upper bound.
+    pub teardrop_max_length_um: f64,
+    /// Minimum teardrop width in micrometres; 0 removes the lower bound.
+    pub teardrop_min_width_um: f64,
+    /// Maximum teardrop width in micrometres; 0 removes the upper bound.
+    pub teardrop_max_width_um: f64,
+    /// Maximum octilinear simplification iterations per trace.
+    pub octilinear_max_iterations: u32,
+    /// Adaptive pitch divisor applied to the minimum clearance.
+    pub adaptive_grid_pitch_divisor: f64,
+    /// Lower adaptive pitch bound in micrometres.
+    pub adaptive_grid_pitch_min_um: f64,
+    /// Upper adaptive pitch bound and no-clearance fallback in micrometres.
+    pub adaptive_grid_pitch_max_um: f64,
+    /// GPU adapter name substring, or `auto`.
+    pub gpu_adapter: String,
+    /// GPU backend selection: `auto`, `vulkan` or `dx12`.
+    pub gpu_backend: String,
+    /// Maximum layer-cells allowed on the GPU.
+    pub gpu_max_elements: u32,
+    /// Maximum GPU work tiles per rasterization.
+    pub gpu_max_tiles: usize,
     /// Copper-to-edge clearance in micrometres.
     pub copper_to_edge_um: f64,
     /// Treat planes as obstacles for foreign nets.
@@ -66,9 +132,42 @@ impl Default for RouteConfig {
     fn default() -> Self {
         Self {
             max_passes: 10,
+            max_ripups: 200,
+            pass_no_progress_limit: 1,
+            pass_no_ripup_limit: 1,
+            pass_no_improvement_limit: 0,
+            cycle_detection: true,
+            keep_best_pass: false,
             grid_pitch_um: None,
             max_grid_cells_per_layer: DEFAULT_MAX_CELLS_PER_LAYER,
             max_grid_refinements: 2,
+            via_cost: 80,
+            foreign_net_penalty: 200,
+            history_step: 10,
+            history_band_pitches: 8,
+            reachability_budget_cells: 2048,
+            optimizer_via_penalty_pitches: 10,
+            optimizer_detour_threshold_percent: 50.0,
+            optimizer_no_via_retry: true,
+            grid_refinement_factor: 2,
+            sequential_retry_enabled: true,
+            refinement_threads: 1,
+            fanout_min_distance_cells: 2,
+            fanout_max_distance_cells: 16,
+            teardrop_width_ratio: 2.0,
+            teardrop_length_ratio: 2.0,
+            teardrop_min_length_um: 0.0,
+            teardrop_max_length_um: 0.0,
+            teardrop_min_width_um: 0.0,
+            teardrop_max_width_um: 0.0,
+            octilinear_max_iterations: 3,
+            adaptive_grid_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+            adaptive_grid_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+            adaptive_grid_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+            gpu_adapter: "auto".to_string(),
+            gpu_backend: "auto".to_string(),
+            gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+            gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
             copper_to_edge_um: DEFAULT_COPPER_TO_EDGE_UM,
             plane_as_obstacle: false,
             optimizer: true,
@@ -90,6 +189,113 @@ impl Default for RouteConfig {
 }
 
 impl RouteConfig {
+    /// Validates route option ranges before they reach the router.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error for a non-finite, negative or
+    /// contradictory value.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(pitch) = self.grid_pitch_um
+            && (!pitch.is_finite() || pitch <= 0.0)
+        {
+            return Err("grid_pitch_um must be a finite positive number".to_string());
+        }
+        if self.max_grid_cells_per_layer == 0 {
+            return Err("max_grid_cells_per_layer must be at least 1".to_string());
+        }
+        for (name, value) in [
+            (
+                "adaptive_grid_pitch_divisor",
+                self.adaptive_grid_pitch_divisor,
+            ),
+            (
+                "adaptive_grid_pitch_min_um",
+                self.adaptive_grid_pitch_min_um,
+            ),
+            (
+                "adaptive_grid_pitch_max_um",
+                self.adaptive_grid_pitch_max_um,
+            ),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(format!("{name} must be a finite positive number"));
+            }
+        }
+        if self.adaptive_grid_pitch_max_um < self.adaptive_grid_pitch_min_um {
+            return Err(
+                "adaptive_grid_pitch_max_um must not be below adaptive_grid_pitch_min_um"
+                    .to_string(),
+            );
+        }
+        if self.grid_refinement_factor < 2 {
+            return Err("grid_refinement_factor must be at least 2".to_string());
+        }
+        if !self.optimizer_improvement_threshold.is_finite()
+            || self.optimizer_improvement_threshold < 0.0
+        {
+            return Err(
+                "optimizer_improvement_threshold must be a finite non-negative number".to_string(),
+            );
+        }
+        if !self.optimizer_detour_threshold_percent.is_finite()
+            || self.optimizer_detour_threshold_percent < 0.0
+        {
+            return Err(
+                "optimizer_detour_threshold_percent must be a finite non-negative number"
+                    .to_string(),
+            );
+        }
+        if self.fanout_max_distance_cells < self.fanout_min_distance_cells {
+            return Err(
+                "fanout_max_distance_cells must not be below fanout_min_distance_cells".to_string(),
+            );
+        }
+        for (name, value) in [
+            ("teardrop_width_ratio", self.teardrop_width_ratio),
+            ("teardrop_length_ratio", self.teardrop_length_ratio),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(format!("{name} must be a finite positive number"));
+            }
+        }
+        for (name, value) in [
+            ("teardrop_min_length_um", self.teardrop_min_length_um),
+            ("teardrop_max_length_um", self.teardrop_max_length_um),
+            ("teardrop_min_width_um", self.teardrop_min_width_um),
+            ("teardrop_max_width_um", self.teardrop_max_width_um),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!("{name} must be a finite non-negative number"));
+            }
+        }
+        if self.teardrop_max_length_um > 0.0
+            && self.teardrop_max_length_um < self.teardrop_min_length_um
+        {
+            return Err(
+                "teardrop_max_length_um must not be below teardrop_min_length_um".to_string(),
+            );
+        }
+        if self.teardrop_max_width_um > 0.0
+            && self.teardrop_max_width_um < self.teardrop_min_width_um
+        {
+            return Err(
+                "teardrop_max_width_um must not be below teardrop_min_width_um".to_string(),
+            );
+        }
+        if self.gpu_adapter.trim().is_empty() {
+            return Err("gpu_adapter must be 'auto' or a non-empty adapter name".to_string());
+        }
+        crate::grid::GpuBackend::parse(&self.gpu_backend)?;
+        if self.gpu_max_elements == 0 {
+            return Err("gpu_max_elements must be at least 1".to_string());
+        }
+        if self.gpu_max_tiles == 0 {
+            return Err("gpu_max_tiles must be at least 1".to_string());
+        }
+        Ok(())
+    }
+
     /// Converts the configuration to board-unit router options.
     #[must_use]
     pub fn to_router_options(&self, board: &Board) -> RouterOptions {
@@ -100,12 +306,32 @@ impl RouteConfig {
         let copper_to_edge = round_to_i64(self.copper_to_edge_um * units_per_micrometer).max(0);
         RouterOptions {
             max_passes: self.max_passes,
+            max_ripups: self.max_ripups,
+            pass_no_progress_limit: self.pass_no_progress_limit,
+            pass_no_ripup_limit: self.pass_no_ripup_limit,
+            pass_no_improvement_limit: self.pass_no_improvement_limit,
+            cycle_detection: self.cycle_detection,
+            keep_best_pass: self.keep_best_pass,
             map: MapOptions {
                 pitch,
                 copper_to_edge,
                 plane_as_obstacle: self.plane_as_obstacle,
                 gpu: self.gpu,
                 max_cells_per_layer: self.max_grid_cells_per_layer,
+                adaptive_pitch_divisor: self.adaptive_grid_pitch_divisor,
+                adaptive_pitch_min_um: self.adaptive_grid_pitch_min_um,
+                adaptive_pitch_max_um: self.adaptive_grid_pitch_max_um,
+                gpu_adapter: if self.gpu_adapter.eq_ignore_ascii_case("auto")
+                    || self.gpu_adapter.trim().is_empty()
+                {
+                    None
+                } else {
+                    Some(self.gpu_adapter.clone())
+                },
+                gpu_backend: crate::grid::GpuBackend::parse(&self.gpu_backend)
+                    .unwrap_or(crate::grid::GpuBackend::Auto),
+                gpu_max_elements: self.gpu_max_elements,
+                gpu_max_tiles: self.gpu_max_tiles,
             },
             optimizer: self.optimizer,
             optimizer_passes: self.optimizer_passes,
@@ -118,6 +344,26 @@ impl RouteConfig {
             negotiation_rounds: self.negotiation_rounds,
             stagnation_round_limit: self.stagnation_round_limit,
             max_grid_refinements: self.max_grid_refinements,
+            via_cost: self.via_cost,
+            foreign_net_penalty: self.foreign_net_penalty,
+            history_step: self.history_step,
+            history_band_pitches: self.history_band_pitches,
+            reachability_budget_cells: self.reachability_budget_cells,
+            optimizer_via_penalty_pitches: self.optimizer_via_penalty_pitches,
+            optimizer_detour_threshold_percent: self.optimizer_detour_threshold_percent,
+            optimizer_no_via_retry: self.optimizer_no_via_retry,
+            grid_refinement_factor: self.grid_refinement_factor,
+            sequential_retry_enabled: self.sequential_retry_enabled,
+            refinement_threads: self.refinement_threads,
+            fanout_min_distance_cells: self.fanout_min_distance_cells,
+            fanout_max_distance_cells: self.fanout_max_distance_cells,
+            teardrop_width_ratio: self.teardrop_width_ratio,
+            teardrop_length_ratio: self.teardrop_length_ratio,
+            teardrop_min_length_um: self.teardrop_min_length_um,
+            teardrop_max_length_um: self.teardrop_max_length_um,
+            teardrop_min_width_um: self.teardrop_min_width_um,
+            teardrop_max_width_um: self.teardrop_max_width_um,
+            octilinear_max_iterations: self.octilinear_max_iterations,
             max_steps: self.max_steps,
             priority_net_classes: self.priority_net_classes.clone(),
             octilinear_style: self.octilinear_style,
@@ -232,12 +478,27 @@ fn extension(path: &Path) -> String {
 ///
 /// The estimate covers obstacle maps, history and per-worker search buffers.
 /// It is used as a preflight admission check, not as an OS-enforced limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutingMemoryEstimate {
+    /// Per-class obstacle maps.
+    pub map_bytes: u64,
+    /// Congestion history cells.
+    pub history_bytes: u64,
+    /// Per-worker search buffers.
+    pub searcher_bytes: u64,
+    /// Fixed overhead.
+    pub fixed_bytes: u64,
+    /// Rounded-up total in MiB.
+    pub total_mb: u64,
+}
+
+/// Returns the full preflight memory estimate breakdown.
 #[must_use]
-pub fn estimate_routing_memory_mb(
+pub fn estimate_routing_memory_breakdown(
     board: &Board,
     options: &RouterOptions,
     worker_threads: usize,
-) -> u64 {
+) -> RoutingMemoryEstimate {
     let grid = build_grid(board, &options.map);
     let cells = u64::try_from(grid.cells()).unwrap_or(u64::MAX);
     let layers = u64::try_from(board.layers.len().max(1)).unwrap_or(u64::MAX);
@@ -253,12 +514,20 @@ pub fn estimate_routing_memory_mb(
         .saturating_mul(cells)
         .saturating_mul(16);
     let fixed_bytes = 16 * 1024 * 1024_u64;
-    map_bytes
+    let total_bytes = map_bytes
         .saturating_add(history_bytes)
         .saturating_add(searcher_bytes)
-        .saturating_add(fixed_bytes)
+        .saturating_add(fixed_bytes);
+    let total_mb = total_bytes
         .saturating_add((1024 * 1024) - 1)
-        .div_euclid(1024 * 1024)
+        .div_euclid(1024 * 1024);
+    RoutingMemoryEstimate {
+        map_bytes,
+        history_bytes,
+        searcher_bytes,
+        fixed_bytes,
+        total_mb,
+    }
 }
 
 #[expect(

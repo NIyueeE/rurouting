@@ -48,9 +48,18 @@ pub fn parse_dsn_with_diagnostics(
         .and_then(Sexp::atom)
         .unwrap_or(fallback_name)
         .to_string();
-    let resolution = find_resolution(items);
+    let (resolution, resolution_defaulted) = find_resolution(items);
     let scale = i64::from(resolution.value.max(1));
     let mut raw = RawDsn::default();
+    if resolution_defaulted {
+        raw.diagnostics.push(Diagnostic::warning(
+            "default_resolution_used",
+            format!(
+                "DSN has no explicit resolution value; using the default 100 units per {}",
+                resolution.unit.as_str()
+            ),
+        ));
+    }
     for scope in items.iter().skip(2) {
         match scope.head() {
             Some("structure") => parse_structure(scope, scale, &mut raw)?,
@@ -205,9 +214,10 @@ struct ShapeInfo {
     shape: Shape,
 }
 
-fn find_resolution(items: &[Sexp]) -> Resolution {
+fn find_resolution(items: &[Sexp]) -> (Resolution, bool) {
     let mut unit = Unit::Um;
     let mut value = DEFAULT_RESOLUTION;
+    let mut explicit = false;
     for item in items {
         match item.head() {
             Some("unit") => {
@@ -221,12 +231,13 @@ fn find_resolution(items: &[Sexp]) -> Resolution {
                 }
                 if let Some(parsed) = item.atom_at(2).and_then(parse_u32) {
                     value = parsed;
+                    explicit = true;
                 }
             }
             _ => {}
         }
     }
-    Resolution { unit, value }
+    (Resolution { unit, value }, !explicit)
 }
 
 fn parse_u32(text: &str) -> Option<u32> {
@@ -1090,7 +1101,7 @@ fn build_board(
         .enumerate()
         .map(|(index, via)| (via.name.as_str(), index))
         .collect();
-    let traces = raw
+    let traces: Vec<Trace> = raw
         .raw_traces
         .iter()
         .filter_map(|trace| {
@@ -1121,6 +1132,29 @@ fn build_board(
             })
         })
         .collect();
+    let width_keepout_paths = raw
+        .keepouts
+        .iter()
+        .filter(|keepout| {
+            matches!(
+                keepout.shape,
+                Shape::Path { radius, .. } if radius > 0
+            )
+        })
+        .count();
+    if width_keepout_paths >= 8 && width_keepout_paths > traces.len().saturating_mul(4) {
+        diagnostics.push(Diagnostic::warning(
+            "fixed_copper_exported_as_keepout",
+            format!(
+                "found {width_keepout_paths} width-bearing keepout path(s) but only {} existing \
+                 trace(s); raw EasyEDA Pro-style exports can emit fixed footprint copper as \
+                 net-less keepouts, which this router treats as forbidden areas instead of \
+                 net-owned copper. Normalize fixed copper to protected wiring entries before \
+                 routing.",
+                traces.len()
+            ),
+        ));
+    }
     let planes = raw
         .planes
         .iter()
@@ -1626,7 +1660,7 @@ fn round_to_i64(value: f64) -> i64 {
 mod tests {
     use crate::model::ClearanceItem;
 
-    use super::parse_dsn;
+    use super::{parse_dsn, parse_dsn_with_diagnostics};
 
     #[test]
     fn builds_typed_and_class_pair_clearances() -> Result<(), String> {
@@ -1806,6 +1840,13 @@ mod tests {
             copper_to_edge: 0,
             plane_as_obstacle: false,
             max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+            adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+            adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+            adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+            gpu_adapter: None,
+            gpu_backend: crate::grid::GpuBackend::Auto,
+            gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+            gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
             gpu: false,
         };
         let maps = crate::grid::build_mapset(&board, &options);
@@ -1814,6 +1855,56 @@ mod tests {
             .cell_of(crate::geom::Point::new(7_000, 7_000))
             .ok_or_else(|| "board center is outside the grid".to_string())?;
         assert_eq!(maps.for_class(0).value(0, cell), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn warns_when_width_keepouts_look_like_fixed_copper() -> Result<(), String> {
+        let dsn = r"(pcb raw_easyeda
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer TopLayer (type signal) (property (index 0)))
+    (layer BottomLayer (type signal) (property (index 1)))
+    (boundary (path pcb 0 0 0 10000 0 10000 10000 0 10000 0 0))
+    (keepout k1 (path TopLayer 15.75 709 900 800 900))
+    (keepout k2 (path TopLayer 15.75 900 1000 1000 1000))
+    (keepout k3 (path TopLayer 15.75 1000 1100 1100 1100))
+    (keepout k4 (path TopLayer 15.75 1100 1200 1200 1200))
+    (keepout k5 (path TopLayer 5.91 431 1000 434 1000))
+    (keepout k6 (path TopLayer 5.91 534 1000 537 1000))
+    (keepout k7 (path TopLayer 5.91 637 1000 640 1000))
+    (keepout k8 (path TopLayer 5.91 740 1000 743 1000))
+  )
+)";
+        let (board, diagnostics) = parse_dsn_with_diagnostics(dsn, "raw_easyeda")?;
+        assert_eq!(board.traces.len(), 0);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|entry| entry.code == "fixed_copper_exported_as_keepout"),
+            "diagnostics: {diagnostics:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn warns_when_resolution_defaults_to_100() -> Result<(), String> {
+        let dsn = r"(pcb default_resolution
+  (unit um)
+  (structure
+    (layer F.Cu (type signal) (property (index 0)))
+    (boundary (rect pcb 0 0 1000 1000))
+  )
+)";
+        let (board, diagnostics) = parse_dsn_with_diagnostics(dsn, "default_resolution")?;
+        assert_eq!(board.resolution.value, 100);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|entry| entry.code == "default_resolution_used"),
+            "diagnostics: {diagnostics:?}"
+        );
         Ok(())
     }
 }

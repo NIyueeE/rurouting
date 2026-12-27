@@ -6,10 +6,14 @@
 //! suitable adapter is available, or limits/coordinates are outside the GPU
 //! contract, the caller falls back to the CPU path.
 
-use std::sync::{Mutex, OnceLock};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::geom::{BBox, Shape, polygon_edges};
-use crate::grid::{EDGE_BLOCK, Grid, HARD_BLOCK, MapOptions, ObstacleMap, net_value};
+use crate::grid::{
+    EDGE_BLOCK, GpuBackend, GpuStatus, Grid, HARD_BLOCK, MapOptions, ObstacleMap, net_value,
+};
 use crate::model::{Board, ClearanceItem};
 
 const KIND_CIRCLE: i64 = 0;
@@ -20,14 +24,134 @@ const MODE_NET: i64 = 1;
 const JOB_WORDS: usize = 8;
 const TILE_WORDS: usize = 5;
 const WORKGROUP_SIZE: u32 = 64;
-const MAX_GPU_ELEMENTS: u32 = 40_000_000;
-const MAX_TILES: usize = 4_000_000;
 /// Coordinates and inflation radii stay far inside this range so all signed
 /// 64-bit differences, squares and dot products fit comfortably in `i64`.
 const GPU_RANGE: i64 = 1 << 29;
 
-static GPU: OnceLock<Result<GpuContext, String>> = OnceLock::new();
+type GpuContextCache = OnceLock<Mutex<HashMap<GpuSelection, Result<Arc<GpuContext>, String>>>>;
+
+static GPU_CONTEXTS: GpuContextCache = OnceLock::new();
 static GPU_BUILD_LOCK: Mutex<()> = Mutex::new(());
+static LAST_STATUS: Mutex<Option<GpuStatus>> = Mutex::new(None);
+
+thread_local! {
+    static GPU_FAILURE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn record_failure(reason: impl Into<String>) {
+    GPU_FAILURE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(reason.into());
+        }
+    });
+}
+
+fn take_failure() -> Option<String> {
+    GPU_FAILURE.with(|slot| slot.borrow_mut().take())
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct GpuSelection {
+    backend: GpuBackend,
+    adapter: Option<String>,
+}
+
+impl GpuSelection {
+    fn from_options(options: &MapOptions) -> Self {
+        Self {
+            backend: options.gpu_backend,
+            adapter: options.gpu_adapter.clone(),
+        }
+    }
+
+    fn backend_label(&self) -> &'static str {
+        match self.backend {
+            GpuBackend::Auto => "Vulkan/DX12",
+            other => other.as_str(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct GpuAdapterDetails {
+    name: String,
+    backend: String,
+    device_type: String,
+    driver: String,
+}
+
+impl GpuAdapterDetails {
+    fn from_info(info: &wgpu::AdapterInfo) -> Self {
+        Self {
+            name: info.name.clone(),
+            backend: backend_name(info.backend).to_string(),
+            device_type: device_type_name(info.device_type).to_string(),
+            driver: if info.driver.is_empty() {
+                info.driver_info.clone()
+            } else {
+                info.driver.clone()
+            },
+        }
+    }
+}
+
+fn backend_name(backend: wgpu::Backend) -> &'static str {
+    match backend {
+        wgpu::Backend::Vulkan => "vulkan",
+        wgpu::Backend::Dx12 => "dx12",
+        wgpu::Backend::Gl => "gl",
+        wgpu::Backend::Metal => "metal",
+        wgpu::Backend::BrowserWebGpu => "webgpu",
+        wgpu::Backend::Noop => "noop",
+    }
+}
+
+fn device_type_name(device_type: wgpu::DeviceType) -> &'static str {
+    match device_type {
+        wgpu::DeviceType::DiscreteGpu => "discrete",
+        wgpu::DeviceType::IntegratedGpu => "integrated",
+        wgpu::DeviceType::VirtualGpu => "virtual",
+        wgpu::DeviceType::Cpu => "cpu",
+        wgpu::DeviceType::Other => "other",
+    }
+}
+
+#[derive(Default)]
+struct AdapterSearch {
+    adapter_count: usize,
+    name_matched: usize,
+    hardware_adapters: usize,
+    missing_feature: usize,
+    insufficient_limits: usize,
+}
+
+fn adapter_failure_reason(
+    backend_label: &str,
+    wanted: Option<&str>,
+    search: &AdapterSearch,
+) -> String {
+    if search.adapter_count == 0 {
+        format!("no {backend_label} GPU adapter was enumerated")
+    } else if wanted.is_some() && search.name_matched == 0 {
+        format!(
+            "no {backend_label} GPU adapter matched gpu_adapter '{}'",
+            wanted.unwrap_or_default()
+        )
+    } else if search.hardware_adapters == 0 {
+        format!("no hardware {backend_label} GPU adapter was found")
+    } else if search.missing_feature > 0 && search.insufficient_limits > 0 {
+        format!(
+            "{backend_label} GPU adapters lack SHADER_INT64 and the required storage-buffer/workgroup limits"
+        )
+    } else if search.missing_feature > 0 {
+        format!("no {backend_label} GPU adapter has the required SHADER_INT64 feature")
+    } else if search.insufficient_limits > 0 {
+        format!("no {backend_label} GPU adapter meets the required storage-buffer/workgroup limits")
+    } else {
+        format!("no usable {backend_label} GPU adapter was found")
+    }
+}
 
 struct Pipelines {
     init: wgpu::ComputePipeline,
@@ -43,22 +167,52 @@ struct GpuContext {
     pipelines: Pipelines,
     dummy: wgpu::Buffer,
     limits: wgpu::Limits,
+    details: GpuAdapterDetails,
 }
 
 impl GpuContext {
+    fn adapter_status(&self) -> GpuStatus {
+        GpuStatus {
+            attempted: true,
+            used: false,
+            adapter: Some(self.details.name.clone()),
+            backend: Some(self.details.backend.clone()),
+            device_type: Some(self.details.device_type.clone()),
+            driver: Some(self.details.driver.clone()),
+            failure: None,
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "adapter selection and pipeline creation are one initialization sequence"
     )]
-    fn init() -> Result<Self, String> {
+    fn init(selection: &GpuSelection) -> Result<Self, String> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::VULKAN | wgpu::Backends::DX12;
+        descriptor.backends = match selection.backend {
+            GpuBackend::Auto => wgpu::Backends::VULKAN | wgpu::Backends::DX12,
+            GpuBackend::Vulkan => wgpu::Backends::VULKAN,
+            GpuBackend::Dx12 => wgpu::Backends::DX12,
+        };
         let backends = descriptor.backends;
         let instance = wgpu::Instance::new(descriptor);
         let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+        let mut search = AdapterSearch {
+            adapter_count: adapters.len(),
+            ..AdapterSearch::default()
+        };
         let mut selected: Option<(u8, u8, wgpu::Adapter)> = None;
         for adapter in adapters {
             let info = adapter.get_info();
+            if let Some(wanted) = &selection.adapter
+                && !info
+                    .name
+                    .to_ascii_lowercase()
+                    .contains(&wanted.to_ascii_lowercase())
+            {
+                continue;
+            }
+            search.name_matched += 1;
             let type_rank = match info.device_type {
                 wgpu::DeviceType::DiscreteGpu => Some(0_u8),
                 wgpu::DeviceType::IntegratedGpu => Some(1_u8),
@@ -69,7 +223,9 @@ impl GpuContext {
             let Some(type_rank) = type_rank else {
                 continue;
             };
+            search.hardware_adapters += 1;
             if !adapter.features().contains(wgpu::Features::SHADER_INT64) {
+                search.missing_feature += 1;
                 continue;
             }
             let candidate_limits = adapter.limits();
@@ -77,6 +233,7 @@ impl GpuContext {
                 || candidate_limits.max_compute_invocations_per_workgroup < WORKGROUP_SIZE
                 || candidate_limits.max_compute_workgroups_per_dimension == 0
             {
+                search.insufficient_limits += 1;
                 continue;
             }
             let backend_rank = u8::from(info.backend != wgpu::Backend::Vulkan);
@@ -89,9 +246,10 @@ impl GpuContext {
                 selected = Some((type_rank, backend_rank, adapter));
             }
         }
-        let adapter = selected
-            .map(|(_, _, adapter)| adapter)
-            .ok_or_else(|| "no hardware GPU adapter with SHADER_INT64".to_string())?;
+        let backend_label = selection.backend_label();
+        let reason = adapter_failure_reason(backend_label, selection.adapter.as_deref(), &search);
+        let adapter = selected.map(|(_, _, adapter)| adapter).ok_or(reason)?;
+        let details = GpuAdapterDetails::from_info(&adapter.get_info());
         let limits = adapter.limits();
         let descriptor = wgpu::DeviceDescriptor {
             label: Some("rurouting-gpu"),
@@ -163,6 +321,7 @@ impl GpuContext {
             pipelines,
             dummy,
             limits,
+            details,
         })
     }
 
@@ -268,6 +427,25 @@ fn fits_limits(size: u64, limits: &wgpu::Limits) -> bool {
     size <= limits.max_buffer_size && size <= limits.max_storage_buffer_binding_size
 }
 
+fn buffer_limit_failure(
+    state_bytes: u64,
+    scratch_bytes: u64,
+    params_bytes: u64,
+    inside_bytes: u64,
+    limits: &wgpu::Limits,
+) -> Option<String> {
+    if fits_limits(state_bytes, limits)
+        && fits_limits(scratch_bytes, limits)
+        && fits_limits(params_bytes, limits)
+        && fits_limits(inside_bytes, limits)
+    {
+        return None;
+    }
+    Some(format!(
+        "GPU buffers exceed device limits (state {state_bytes} B, scratch {scratch_bytes} B, inside {inside_bytes} B)"
+    ))
+}
+
 fn create_storage_buffer(
     context: &GpuContext,
     label: &'static str,
@@ -279,6 +457,9 @@ fn create_storage_buffer(
         usage |= wgpu::BufferUsages::COPY_SRC;
     }
     if !fits_limits(bytes, &context.limits) {
+        record_failure(format!(
+            "GPU buffer '{label}' ({bytes} bytes) exceeds device buffer limits"
+        ));
         return None;
     }
     Some(context.device.create_buffer(&wgpu::BufferDescriptor {
@@ -469,6 +650,7 @@ struct WorkBuilder<'a> {
     layers: usize,
     via_radius: i64,
     pitch: i64,
+    max_tiles: usize,
     trace: TargetWork,
     via: TargetWork,
 }
@@ -496,6 +678,7 @@ impl WorkBuilder<'_> {
             layer_base,
             value,
             self.grid,
+            self.max_tiles,
         )?;
         add_shape_jobs(
             &mut self.via,
@@ -505,6 +688,7 @@ impl WorkBuilder<'_> {
             layer_base,
             value,
             self.grid,
+            self.max_tiles,
         )?;
         Some(())
     }
@@ -665,6 +849,10 @@ fn in_range(value: i64) -> bool {
     clippy::too_many_lines,
     reason = "each shape kind has its own exact integer job encoding"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shape jobs need geometry, inflation, phase, layer, value, grid and tile limits"
+)]
 fn add_shape_jobs(
     target: &mut TargetWork,
     phase: Phase,
@@ -673,8 +861,10 @@ fn add_shape_jobs(
     layer_base: u32,
     value: u32,
     grid: Grid,
+    max_tiles: usize,
 ) -> Option<()> {
     if inflate < 0 || !in_range(inflate) {
+        record_failure("shape inflation exceeds the GPU coordinate range");
         return None;
     }
     let mode = match phase {
@@ -691,13 +881,16 @@ fn add_shape_jobs(
     match shape {
         Shape::Circle { center, radius } => {
             if *radius < 0 || !in_range(*radius) || *radius > GPU_RANGE - inflate {
+                record_failure("circle radius or inflation exceeds the GPU coordinate range");
                 return None;
             }
             if !in_range(center.x) || !in_range(center.y) {
+                record_failure("circle center lies outside the GPU coordinate range");
                 return None;
             }
             let reach = *radius + inflate;
             if !(0..=GPU_RANGE).contains(&reach) {
+                record_failure("circle reach exceeds the GPU coordinate range");
                 return None;
             }
             let (x0, x1, y0, y1) = grid.bbox_cells(shape.bbox().expanded(inflate))?;
@@ -717,6 +910,7 @@ fn add_shape_jobs(
                     layer_base: layer_base_i64,
                     bounds: (x0, x1, y0, y1),
                 },
+                max_tiles,
             )?;
         }
         Shape::Polygon { points } => {
@@ -727,6 +921,7 @@ fn add_shape_jobs(
                 .iter()
                 .any(|point| !in_range(point.x) || !in_range(point.y))
             {
+                record_failure("polygon point lies outside the GPU coordinate range");
                 return None;
             }
             let count = u32::try_from(points.len()).ok()?;
@@ -749,16 +944,19 @@ fn add_shape_jobs(
                     layer_base: layer_base_i64,
                     bounds: (x0, x1, y0, y1),
                 },
+                max_tiles,
             )?;
         }
         Shape::Path { points, radius } => {
             if *radius < 0 || !in_range(*radius) || *radius > GPU_RANGE - inflate {
+                record_failure("trace radius or inflation exceeds the GPU coordinate range");
                 return None;
             }
             if points
                 .iter()
                 .any(|point| !in_range(point.x) || !in_range(point.y))
             {
+                record_failure("trace point lies outside the GPU coordinate range");
                 return None;
             }
             let reach = *radius + inflate;
@@ -766,6 +964,7 @@ fn add_shape_jobs(
                 return Some(());
             }
             if reach > GPU_RANGE {
+                record_failure("trace reach exceeds the GPU coordinate range");
                 return None;
             }
             for pair in points.windows(2) {
@@ -794,6 +993,7 @@ fn add_shape_jobs(
                         layer_base: layer_base_i64,
                         bounds: (x0, x1, y0, y1),
                     },
+                    max_tiles,
                 )?;
             }
         }
@@ -814,7 +1014,7 @@ struct JobSpec {
     bounds: (usize, usize, usize, usize),
 }
 
-fn push_job(phase: &mut PhaseWork, job: JobSpec) -> Option<()> {
+fn push_job(phase: &mut PhaseWork, job: JobSpec, max_tiles: usize) -> Option<()> {
     let job_index = u32::try_from(phase.jobs.len() / JOB_WORDS).ok()?;
     let (x0, x1, y0, y1) = job.bounds;
     let x0 = u32::try_from(x0).ok()?;
@@ -823,7 +1023,11 @@ fn push_job(phase: &mut PhaseWork, job: JobSpec) -> Option<()> {
     let y1 = u32::try_from(y1).ok()?;
     let tile_count = (usize::try_from(x1 - x0).ok()? / 8 + 1)
         .checked_mul(usize::try_from(y1 - y0).ok()? / 8 + 1)?;
-    if phase.tiles.len() / TILE_WORDS + tile_count > MAX_TILES {
+    if phase.tiles.len() / TILE_WORDS + tile_count > max_tiles {
+        record_failure(format!(
+            "GPU work needs {} tile(s), above gpu_max_tiles {max_tiles}",
+            phase.tiles.len() / TILE_WORDS + tile_count
+        ));
         return None;
     }
     phase.jobs.extend_from_slice(&[
@@ -902,11 +1106,14 @@ fn create_shared_buffers(
     let scratch_bytes = state_bytes.checked_mul(2)?;
     let params_bytes = 8_u64 * 8;
     let inside_bytes = u64::try_from(inside.len()).ok()?.checked_mul(4)?;
-    if !fits_limits(state_bytes, &context.limits)
-        || !fits_limits(scratch_bytes, &context.limits)
-        || !fits_limits(params_bytes, &context.limits)
-        || !fits_limits(inside_bytes, &context.limits)
-    {
+    if let Some(reason) = buffer_limit_failure(
+        state_bytes,
+        scratch_bytes,
+        params_bytes,
+        inside_bytes,
+        &context.limits,
+    ) {
+        record_failure(reason);
         return None;
     }
     let params = create_storage_buffer(context, "rurouting GPU params", params_bytes, false)?;
@@ -971,11 +1178,44 @@ pub(crate) fn build_maps_for_test(
     inside: &[bool],
     via_radius: i64,
 ) -> Option<Vec<ObstacleMap>> {
-    build_maps_inner(board, options, grid, layers, classes, inside, via_radius)
+    let context = context_for(&GpuSelection::from_options(options)).ok()?;
+    build_maps_inner(
+        &context, board, options, grid, layers, classes, inside, via_radius,
+    )
 }
 
-/// Builds per-class obstacle maps on the GPU, or returns `None` when the GPU
-/// path is unavailable or the board is outside its resource/coordinate bounds.
+fn context_for(selection: &GpuSelection) -> Result<Arc<GpuContext>, String> {
+    let cache = GPU_CONTEXTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache = match cache.lock() {
+        Ok(cache) => cache,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(result) = cache.get(selection) {
+        return result.clone();
+    }
+    let result = GpuContext::init(selection).map(Arc::new);
+    cache.insert(selection.clone(), result.clone());
+    result
+}
+
+fn store_last_status(status: &GpuStatus) {
+    if let Ok(mut slot) = LAST_STATUS.lock() {
+        *slot = Some(status.clone());
+    }
+}
+
+/// Returns the status of the most recent GPU rasterization attempt.
+#[must_use]
+pub(crate) fn last_status() -> GpuStatus {
+    LAST_STATUS
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .unwrap_or_default()
+}
+
+/// Builds per-class obstacle maps on the GPU, or reports why it fell back to
+/// the CPU path.
 pub(crate) fn build_maps(
     board: &Board,
     options: &MapOptions,
@@ -984,15 +1224,70 @@ pub(crate) fn build_maps(
     classes: usize,
     inside: &[bool],
     via_radius: i64,
-) -> Option<Vec<ObstacleMap>> {
-    let elements = u32::try_from(layers.checked_mul(grid.cells())?).ok()?;
-    if elements == 0 || elements > MAX_GPU_ELEMENTS {
-        return None;
+) -> (Option<Vec<ObstacleMap>>, GpuStatus) {
+    let mut status = GpuStatus {
+        attempted: true,
+        ..GpuStatus::default()
+    };
+    let Some(cells) = layers.checked_mul(grid.cells()) else {
+        status.failure = Some("GPU grid dimensions overflow element count".to_string());
+        store_last_status(&status);
+        return (None, status);
+    };
+    let Ok(elements) = u32::try_from(cells) else {
+        status.failure = Some(format!(
+            "grid has {cells} layer-cells, above the GPU element limit"
+        ));
+        store_last_status(&status);
+        return (None, status);
+    };
+    if elements == 0 {
+        status.failure = Some("GPU grid has no layer-cells".to_string());
+        store_last_status(&status);
+        return (None, status);
     }
-    build_maps_inner(board, options, grid, layers, classes, inside, via_radius)
+    if elements > options.gpu_max_elements {
+        status.failure = Some(format!(
+            "grid has {elements} layer-cells, above gpu_max_elements {}",
+            options.gpu_max_elements
+        ));
+        store_last_status(&status);
+        return (None, status);
+    }
+    let selection = GpuSelection::from_options(options);
+    let context = match context_for(&selection) {
+        Ok(context) => context,
+        Err(reason) => {
+            status.failure = Some(reason);
+            store_last_status(&status);
+            return (None, status);
+        }
+    };
+    let adapter_status = context.adapter_status();
+    status.adapter = adapter_status.adapter;
+    status.backend = adapter_status.backend;
+    status.device_type = adapter_status.device_type;
+    status.driver = adapter_status.driver;
+    let _ = take_failure();
+    let maps = build_maps_inner(
+        &context, board, options, grid, layers, classes, inside, via_radius,
+    );
+    if maps.is_some() {
+        status.used = true;
+    } else {
+        status.failure =
+            Some(take_failure().unwrap_or_else(|| "GPU rasterization failed".to_string()));
+    }
+    store_last_status(&status);
+    (maps, status)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GPU map construction needs the context, board, options, grid geometry and masks"
+)]
 fn build_maps_inner(
+    context: &GpuContext,
     board: &Board,
     options: &MapOptions,
     grid: Grid,
@@ -1002,13 +1297,23 @@ fn build_maps_inner(
     via_radius: i64,
 ) -> Option<Vec<ObstacleMap>> {
     let Ok(_guard) = GPU_BUILD_LOCK.lock() else {
+        record_failure("GPU build lock is poisoned");
         return None;
     };
-    let context = GPU.get_or_init(GpuContext::init).as_ref().ok()?;
     let cells = grid.cells();
-    let elements = u32::try_from(layers.checked_mul(cells)?).ok()?;
-    let params_values = grid_params(grid, elements)?;
+    let Some(elements) = layers
+        .checked_mul(cells)
+        .and_then(|elements| u32::try_from(elements).ok())
+    else {
+        record_failure("GPU grid dimensions exceed the element range");
+        return None;
+    };
+    let Some(params_values) = grid_params(grid, elements) else {
+        record_failure("grid coordinates exceed the GPU coordinate range");
+        return None;
+    };
     if inside.len() != cells {
+        record_failure("GPU inside-mask size does not match the grid");
         return None;
     }
     let inside_u32: Vec<u32> = inside.iter().map(|value| u32::from(*value)).collect();
@@ -1023,12 +1328,22 @@ fn build_maps_inner(
             layers,
             via_radius,
             pitch: grid.pitch,
+            max_tiles: options.gpu_max_tiles,
             trace: TargetWork::default(),
             via: TargetWork::default(),
         };
-        let work = builder.build()?;
-        let blocked = run_target(context, &shared, &work.trace)?;
-        let via_blocked = run_target(context, &shared, &work.via)?;
+        let Some(work) = builder.build() else {
+            record_failure("GPU work construction exceeded the coordinate, element or tile limit");
+            return None;
+        };
+        let Some(blocked) = run_target(context, &shared, &work.trace) else {
+            record_failure("GPU rasterization execution failed for trace obstacles");
+            return None;
+        };
+        let Some(via_blocked) = run_target(context, &shared, &work.via) else {
+            record_failure("GPU rasterization execution failed for via obstacles");
+            return None;
+        };
         maps.push(ObstacleMap {
             grid,
             blocked,
@@ -1040,7 +1355,13 @@ fn build_maps_inner(
 
 #[cfg(test)]
 mod tests {
-    use super::{GPU_RANGE, in_range};
+    use crate::geom::{Point, Shape};
+    use crate::grid::{Grid, MapOptions, build_grid};
+
+    use super::{
+        AdapterSearch, GPU_RANGE, JobSpec, Phase, PhaseWork, TargetWork, adapter_failure_reason,
+        add_shape_jobs, buffer_limit_failure, build_maps, in_range, push_job, take_failure,
+    };
 
     #[test]
     fn coordinate_range_is_inclusive() {
@@ -1055,5 +1376,116 @@ mod tests {
             !wgpu::Instance::enabled_backend_features().is_empty(),
             "the gpu feature must compile a wgpu backend for this target"
         );
+    }
+
+    #[test]
+    fn element_limit_reports_a_specific_fallback_reason() -> Result<(), String> {
+        let board =
+            crate::dsn::parse_dsn(include_str!("../tests/fixtures/two_pin.dsn"), "two_pin")?;
+        let options = MapOptions {
+            gpu_max_elements: 1,
+            ..MapOptions::default()
+        };
+        let grid = build_grid(&board, &options);
+        let inside = vec![true; grid.cells()];
+        let (maps, status) = build_maps(
+            &board,
+            &options,
+            grid,
+            board.layers.len().max(1),
+            board.classes.len().max(1),
+            &inside,
+            0,
+        );
+        assert!(maps.is_none());
+        assert!(status.attempted);
+        assert!(
+            status
+                .failure
+                .as_deref()
+                .is_some_and(|reason| reason.contains("gpu_max_elements 1"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn adapter_selection_failures_report_the_limiting_condition() {
+        let mut search = AdapterSearch {
+            adapter_count: 1,
+            name_matched: 0,
+            hardware_adapters: 1,
+            ..AdapterSearch::default()
+        };
+        assert!(
+            adapter_failure_reason("Vulkan/DX12", Some("bogus"), &search)
+                .contains("matched gpu_adapter 'bogus'")
+        );
+        search.name_matched = 1;
+        search.missing_feature = 1;
+        assert!(adapter_failure_reason("Vulkan/DX12", None, &search).contains("SHADER_INT64"));
+        let empty = AdapterSearch::default();
+        assert!(adapter_failure_reason("Vulkan/DX12", None, &empty).contains("enumerated"));
+    }
+
+    #[test]
+    fn tile_limit_reports_a_specific_fallback_reason() {
+        let mut phase = PhaseWork::default();
+        let _ = take_failure();
+        assert!(
+            push_job(
+                &mut phase,
+                JobSpec {
+                    kind: 0,
+                    mode: 0,
+                    value: 0,
+                    base: 0,
+                    count: 1,
+                    radius: 0,
+                    inflate: 0,
+                    layer_base: 0,
+                    bounds: (0, 8, 0, 8),
+                },
+                1,
+            )
+            .is_none()
+        );
+        let reason = take_failure().unwrap_or_default();
+        assert!(reason.contains("gpu_max_tiles 1"), "{reason}");
+    }
+
+    #[test]
+    fn coordinate_range_reports_a_specific_fallback_reason() {
+        let grid = Grid {
+            origin: Point::new(0, 0),
+            pitch: 100,
+            width: 10,
+            height: 10,
+        };
+        let mut target = TargetWork::default();
+        let _ = take_failure();
+        let shape = Shape::Circle {
+            center: Point::new(GPU_RANGE + 1, 0),
+            radius: 1,
+        };
+        assert!(add_shape_jobs(&mut target, Phase::Stamp, &shape, 0, 0, 0, grid, 1_000,).is_none());
+        let reason = take_failure().unwrap_or_default();
+        assert!(reason.contains("coordinate range"), "{reason}");
+    }
+
+    #[test]
+    fn buffer_limit_reports_a_specific_fallback_reason() -> Result<(), String> {
+        let limits = wgpu::Limits {
+            max_buffer_size: 1_024,
+            max_storage_buffer_binding_size: 1_024,
+            ..wgpu::Limits::default()
+        };
+        let reason = buffer_limit_failure(2_048, 4_096, 64, 64, &limits)
+            .ok_or_else(|| "expected a buffer-limit reason".to_string())?;
+        assert!(
+            reason.contains("GPU buffers exceed device limits"),
+            "{reason}"
+        );
+        assert!(buffer_limit_failure(512, 512, 64, 64, &limits).is_none());
+        Ok(())
     }
 }

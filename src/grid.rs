@@ -18,10 +18,107 @@ pub const EDGE_BLOCK: u32 = u32::MAX - 1;
 
 /// Default maximum number of grid cells on one layer before coarsening.
 pub const DEFAULT_MAX_CELLS_PER_LAYER: usize = 4_000_000;
-const DEFAULT_PITCH_MICROMETERS: f64 = 100.0;
+/// Default adaptive-pitch divisor applied to the minimum clearance.
+pub const DEFAULT_ADAPTIVE_PITCH_DIVISOR: f64 = 4.0;
+/// Default lower bound for the adaptive pitch in micrometres.
+pub const DEFAULT_ADAPTIVE_PITCH_MIN_UM: f64 = 25.0;
+/// Default upper bound for the adaptive pitch in micrometres.
+pub const DEFAULT_ADAPTIVE_PITCH_MAX_UM: f64 = 100.0;
+/// Default element cap for GPU rasterization.
+pub const DEFAULT_GPU_MAX_ELEMENTS: u32 = 40_000_000;
+/// Default tile cap for GPU rasterization.
+pub const DEFAULT_GPU_MAX_TILES: usize = 4_000_000;
+
+/// GPU backend selection for obstacle-map rasterization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum GpuBackend {
+    /// Try Vulkan and DX12 in the implementation's ranking order.
+    #[default]
+    Auto,
+    /// Use Vulkan only.
+    Vulkan,
+    /// Use DX12 only.
+    Dx12,
+}
+
+impl GpuBackend {
+    /// Parses a backend selection string.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error for an unsupported backend.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "vulkan" => Ok(Self::Vulkan),
+            "dx12" => Ok(Self::Dx12),
+            other => Err(format!(
+                "gpu_backend must be auto, vulkan or dx12 (got '{other}')"
+            )),
+        }
+    }
+
+    /// Stable lower-case name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Vulkan => "vulkan",
+            Self::Dx12 => "dx12",
+        }
+    }
+}
+
+/// Outcome and fallback reason of one GPU rasterization attempt.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GpuStatus {
+    /// GPU rasterization was requested.
+    pub attempted: bool,
+    /// At least one obstacle map was rasterized on the GPU.
+    pub used: bool,
+    /// Selected adapter name.
+    pub adapter: Option<String>,
+    /// Selected backend.
+    pub backend: Option<String>,
+    /// Selected device type.
+    pub device_type: Option<String>,
+    /// Selected driver name or description.
+    pub driver: Option<String>,
+    /// Why the GPU path was not used.
+    pub failure: Option<String>,
+}
+
+/// Why the adaptive pitch or a coarsened pitch was chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridPitchReason {
+    /// An explicit `grid_pitch_um` was requested.
+    Explicit,
+    /// The adaptive clearance-based pitch was used unchanged.
+    Adaptive,
+    /// The requested or adaptive pitch exceeded the per-layer cell cap.
+    Coarsened,
+    /// No positive clearance existed, so the adaptive upper bound was used.
+    Fallback,
+    /// The grid is an automatic finer-grid refinement attempt.
+    Refinement,
+}
+
+impl GridPitchReason {
+    /// Stable lower-case name used in structured results.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Adaptive => "adaptive",
+            Self::Coarsened => "coarsened",
+            Self::Fallback => "fallback",
+            Self::Refinement => "refinement",
+        }
+    }
+}
 
 /// Options that influence grid construction.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct MapOptions {
     /// Explicit grid pitch in board units, or `None` for the default.
     pub pitch: Option<i64>,
@@ -33,6 +130,40 @@ pub struct MapOptions {
     pub gpu: bool,
     /// Maximum cells on one layer before the grid pitch is coarsened.
     pub max_cells_per_layer: usize,
+    /// Divisor applied to the minimum clearance for the adaptive pitch.
+    pub adaptive_pitch_divisor: f64,
+    /// Lower bound for the adaptive pitch in micrometres.
+    pub adaptive_pitch_min_um: f64,
+    /// Upper bound for the adaptive pitch and the no-clearance fallback in
+    /// micrometres.
+    pub adaptive_pitch_max_um: f64,
+    /// GPU adapter name substring, or `None` for automatic selection.
+    pub gpu_adapter: Option<String>,
+    /// GPU backend selection.
+    pub gpu_backend: GpuBackend,
+    /// Maximum layer-cells allowed on the GPU.
+    pub gpu_max_elements: u32,
+    /// Maximum GPU work tiles per rasterization.
+    pub gpu_max_tiles: usize,
+}
+
+impl Default for MapOptions {
+    fn default() -> Self {
+        Self {
+            pitch: None,
+            copper_to_edge: 0,
+            plane_as_obstacle: false,
+            gpu: cfg!(feature = "gpu"),
+            max_cells_per_layer: DEFAULT_MAX_CELLS_PER_LAYER,
+            adaptive_pitch_divisor: DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+            adaptive_pitch_min_um: DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+            adaptive_pitch_max_um: DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+            gpu_adapter: None,
+            gpu_backend: GpuBackend::Auto,
+            gpu_max_elements: DEFAULT_GPU_MAX_ELEMENTS,
+            gpu_max_tiles: DEFAULT_GPU_MAX_TILES,
+        }
+    }
 }
 
 /// A regular grid covering the board.
@@ -121,15 +252,28 @@ struct GridBuilder;
 
 impl GridBuilder {
     fn build(board: &Board, options: &MapOptions) -> Grid {
+        Self::build_with_reason(board, options).0
+    }
+
+    fn build_with_reason(board: &Board, options: &MapOptions) -> (Grid, GridPitchReason) {
         let bbox = board_bbox(board);
         let max_cells = options.max_cells_per_layer.max(1);
-        let mut pitch = options.pitch.unwrap_or_else(|| default_pitch(board)).max(1);
+        let (mut pitch, mut reason) = if let Some(pitch) = options.pitch {
+            (pitch.max(1), GridPitchReason::Explicit)
+        } else {
+            default_pitch(board, options)
+        };
+        let mut coarsened = false;
         loop {
             let grid = grid_from_bbox(bbox, pitch);
             let cells = grid.width.saturating_mul(grid.height);
             if cells <= max_cells {
-                return grid;
+                if coarsened {
+                    reason = GridPitchReason::Coarsened;
+                }
+                return (grid, reason);
             }
+            coarsened = true;
             let factor = (f64_from_usize(cells) / f64_from_usize(max_cells))
                 .sqrt()
                 .ceil()
@@ -160,7 +304,7 @@ fn span_cells(span: i64, pitch: i64) -> usize {
     usize::try_from(span.div_euclid(pitch) + 1).unwrap_or(1)
 }
 
-fn default_pitch(board: &Board) -> i64 {
+fn default_pitch(board: &Board, options: &MapOptions) -> (i64, GridPitchReason) {
     let units_per_micrometer = board.resolution.units_per_micrometer();
     let minimum_clearance = board
         .classes
@@ -169,10 +313,25 @@ fn default_pitch(board: &Board) -> i64 {
         .chain(std::iter::once(board.default_clearance))
         .filter(|clearance| *clearance > 0)
         .min();
-    let pitch_micrometers = minimum_clearance.map_or(DEFAULT_PITCH_MICROMETERS, |clearance| {
-        (f64_from_i64(clearance) / units_per_micrometer / 4.0).clamp(25.0, 100.0)
-    });
-    round_to_i64(pitch_micrometers * units_per_micrometer).max(1)
+    let minimum = options.adaptive_pitch_min_um.max(f64::MIN_POSITIVE);
+    let maximum = options.adaptive_pitch_max_um.max(minimum);
+    let divisor =
+        if options.adaptive_pitch_divisor.is_finite() && options.adaptive_pitch_divisor > 0.0 {
+            options.adaptive_pitch_divisor
+        } else {
+            DEFAULT_ADAPTIVE_PITCH_DIVISOR
+        };
+    let (pitch_micrometers, reason) =
+        minimum_clearance.map_or((maximum, GridPitchReason::Fallback), |clearance| {
+            (
+                (f64_from_i64(clearance) / units_per_micrometer / divisor).clamp(minimum, maximum),
+                GridPitchReason::Adaptive,
+            )
+        });
+    (
+        round_to_i64(pitch_micrometers * units_per_micrometer).max(1),
+        reason,
+    )
 }
 
 fn board_bbox(board: &Board) -> BBox {
@@ -316,6 +475,8 @@ pub struct MapSet {
     pub via_radius: i64,
     /// Number of net-class maps rasterized on the GPU.
     pub gpu_maps: usize,
+    /// GPU adapter and fallback details.
+    pub gpu_status: GpuStatus,
 }
 
 impl MapSet {
@@ -413,6 +574,12 @@ pub fn build_grid(board: &Board, options: &MapOptions) -> Grid {
     GridBuilder::build(board, options)
 }
 
+/// Builds the routing grid and reports why its pitch was chosen.
+#[must_use]
+pub fn build_grid_with_reason(board: &Board, options: &MapOptions) -> (Grid, GridPitchReason) {
+    GridBuilder::build_with_reason(board, options)
+}
+
 /// Returns whether a grid at `pitch` fits within the per-layer cell limit
 /// without coarsening.
 #[must_use]
@@ -439,25 +606,31 @@ fn build_mapset_inner(board: &Board, options: &MapOptions, pool: Option<&ThreadP
     let classes = board.classes.len().max(1);
     let inside = inside_mask(&grid, &board.outlines);
     let via_radius = board.vias.iter().map(|via| via.radius).max().unwrap_or(0);
+    let mut gpu_status = GpuStatus::default();
     #[cfg(feature = "gpu")]
-    if options.gpu
-        && let Some(mut maps) =
-            crate::gpu::build_maps(board, options, grid, layers, classes, &inside, via_radius)
-    {
-        if options.plane_as_obstacle {
-            for (class, map) in maps.iter_mut().enumerate() {
-                add_planes(map, board, class, via_radius);
+    if options.gpu {
+        let (maps, status) =
+            crate::gpu::build_maps(board, options, grid, layers, classes, &inside, via_radius);
+        gpu_status = status;
+        if let Some(mut maps) = maps {
+            if options.plane_as_obstacle {
+                for (class, map) in maps.iter_mut().enumerate() {
+                    add_planes(map, board, class, via_radius);
+                }
             }
+            return MapSet {
+                grid,
+                maps,
+                via_radius,
+                gpu_maps: classes,
+                gpu_status,
+            };
         }
-        return MapSet {
-            grid,
-            maps,
-            via_radius,
-            gpu_maps: classes,
-        };
     }
     #[cfg(not(feature = "gpu"))]
-    let _ = options.gpu;
+    if options.gpu {
+        gpu_status = gpu_feature_missing_status(options);
+    }
     let build = |class: usize| {
         let mut map = ObstacleMap::new(grid, layers);
         initialize_outline(&mut map, &inside);
@@ -480,6 +653,22 @@ fn build_mapset_inner(board: &Board, options: &MapOptions, pool: Option<&ThreadP
         maps,
         via_radius,
         gpu_maps: 0,
+        gpu_status,
+    }
+}
+
+#[cfg(any(not(feature = "gpu"), test))]
+fn gpu_feature_missing_status(options: &MapOptions) -> GpuStatus {
+    GpuStatus {
+        attempted: true,
+        failure: Some(format!(
+            "this binary was built without the gpu feature (requested gpu_adapter={:?}, gpu_backend={}, gpu_max_elements={}, gpu_max_tiles={})",
+            options.gpu_adapter,
+            options.gpu_backend.as_str(),
+            options.gpu_max_elements,
+            options.gpu_max_tiles
+        )),
+        ..GpuStatus::default()
     }
 }
 
@@ -945,7 +1134,12 @@ mod tests {
     use crate::geom::{Point, Shape};
     use crate::model::{Board, Layer, Resolution, Unit};
 
-    use super::{DEFAULT_MAX_CELLS_PER_LAYER, HARD_BLOCK, MapOptions, build_mapset, net_value};
+    use super::{
+        DEFAULT_ADAPTIVE_PITCH_DIVISOR, DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+        DEFAULT_ADAPTIVE_PITCH_MIN_UM, DEFAULT_GPU_MAX_ELEMENTS, DEFAULT_GPU_MAX_TILES,
+        DEFAULT_MAX_CELLS_PER_LAYER, GpuBackend, HARD_BLOCK, MapOptions, build_grid_with_reason,
+        build_mapset, net_value,
+    };
 
     fn empty_board() -> Board {
         Board {
@@ -980,6 +1174,57 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_pitch_options_control_pitch_and_report_reason() {
+        let mut board = empty_board();
+        let options = MapOptions::default();
+        let (grid, reason) = build_grid_with_reason(&board, &options);
+        assert_eq!(reason, super::GridPitchReason::Adaptive);
+        assert_eq!(grid.pitch, 250);
+
+        let explicit = MapOptions {
+            pitch: Some(200),
+            ..options.clone()
+        };
+        let (grid, reason) = build_grid_with_reason(&board, &explicit);
+        assert_eq!(reason, super::GridPitchReason::Explicit);
+        assert_eq!(grid.pitch, 200);
+
+        let bounded = MapOptions {
+            adaptive_pitch_min_um: 50.0,
+            adaptive_pitch_max_um: 60.0,
+            ..options.clone()
+        };
+        let (grid, reason) = build_grid_with_reason(&board, &bounded);
+        assert_eq!(reason, super::GridPitchReason::Adaptive);
+        assert_eq!(grid.pitch, 500);
+
+        board.default_clearance = 0;
+        let (grid, reason) = build_grid_with_reason(&board, &options);
+        assert_eq!(reason, super::GridPitchReason::Fallback);
+        assert_eq!(grid.pitch, 1000);
+
+        let coarsened = MapOptions {
+            pitch: Some(1),
+            max_cells_per_layer: 16,
+            ..options.clone()
+        };
+        let (_, reason) = build_grid_with_reason(&board, &coarsened);
+        assert_eq!(reason, super::GridPitchReason::Coarsened);
+    }
+
+    #[test]
+    fn missing_gpu_feature_reports_a_specific_reason() {
+        let status = super::gpu_feature_missing_status(&MapOptions::default());
+        assert!(status.attempted);
+        assert!(
+            status
+                .failure
+                .as_deref()
+                .is_some_and(|reason| reason.contains("built without the gpu feature"))
+        );
+    }
+
+    #[test]
     fn parallel_map_build_matches_sequential() -> Result<(), String> {
         let mut board = empty_board();
         for index in 0..2 {
@@ -997,6 +1242,13 @@ mod tests {
             copper_to_edge: 0,
             plane_as_obstacle: false,
             max_cells_per_layer: DEFAULT_MAX_CELLS_PER_LAYER,
+            adaptive_pitch_divisor: DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+            adaptive_pitch_min_um: DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+            adaptive_pitch_max_um: DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+            gpu_adapter: None,
+            gpu_backend: GpuBackend::Auto,
+            gpu_max_elements: DEFAULT_GPU_MAX_ELEMENTS,
+            gpu_max_tiles: DEFAULT_GPU_MAX_TILES,
             gpu: false,
         };
         let sequential = build_mapset(&board, &options);
@@ -1089,6 +1341,13 @@ mod tests {
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
                 max_cells_per_layer: DEFAULT_MAX_CELLS_PER_LAYER,
+                adaptive_pitch_divisor: DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                adaptive_pitch_min_um: DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                adaptive_pitch_max_um: DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                gpu_adapter: None,
+                gpu_backend: GpuBackend::Auto,
+                gpu_max_elements: DEFAULT_GPU_MAX_ELEMENTS,
+                gpu_max_tiles: DEFAULT_GPU_MAX_TILES,
                 gpu: false,
             },
         );
@@ -1141,6 +1400,13 @@ mod tests {
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
                 max_cells_per_layer: DEFAULT_MAX_CELLS_PER_LAYER,
+                adaptive_pitch_divisor: DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                adaptive_pitch_min_um: DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                adaptive_pitch_max_um: DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                gpu_adapter: None,
+                gpu_backend: GpuBackend::Auto,
+                gpu_max_elements: DEFAULT_GPU_MAX_ELEMENTS,
+                gpu_max_tiles: DEFAULT_GPU_MAX_TILES,
                 gpu: false,
             },
         );
@@ -1400,6 +1666,13 @@ mod tests {
                 plane_as_obstacle,
                 gpu: false,
                 max_cells_per_layer: DEFAULT_MAX_CELLS_PER_LAYER,
+                adaptive_pitch_divisor: DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                adaptive_pitch_min_um: DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                adaptive_pitch_max_um: DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                gpu_adapter: None,
+                gpu_backend: GpuBackend::Auto,
+                gpu_max_elements: DEFAULT_GPU_MAX_ELEMENTS,
+                gpu_max_tiles: DEFAULT_GPU_MAX_TILES,
             };
             let grid = super::build_grid(&board, &options);
             let layers = board.layers.len().max(1);
