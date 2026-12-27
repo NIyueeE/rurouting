@@ -96,7 +96,7 @@ impl Default for RouterOptions {
                 pitch: None,
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
-                gpu: false,
+                gpu: cfg!(feature = "gpu"),
             },
             optimizer: true,
             optimizer_passes: 2,

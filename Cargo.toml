@@ -34,4 +34,5 @@ dbg_macro = "deny"
 todo = "warn"
 
 [features]
+default = ["gpu"]
 gpu = ["dep:wgpu", "dep:pollster"]

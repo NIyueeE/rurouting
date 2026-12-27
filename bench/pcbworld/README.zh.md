@@ -18,7 +18,9 @@ PCBWorld 的 GPL Engine 的情况下评分：
 
 ## 依赖
 
-- 已构建的 `target/release/rurouting`。
+- 已构建的 `target/release/rurouting`(`cargo build --release`)。默认构建包含
+  `gpu` feature 并会尝试 GPU 栅格化;做 CPU-only 对照时用
+  `cargo build --release --no-default-features`。
 - 一个包含 `experiments/kdd/` 奖励配置和 SES 转换器的 PCBWorld checkout。
   不需要编译 Engine,也不需要训练侧的 Python 依赖。
 - KiCad 9 系统工具:`PATH` 上的 `kicad-cli`,以及可 `import pcbnew` 的

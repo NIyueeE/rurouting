@@ -18,11 +18,13 @@ Build from source with a stable Rust toolchain:
 cargo build --release
 ```
 
-The binary is `target/release/rurouting`. Optional GPU obstacle-map
-rasterization is behind the `gpu` Cargo feature:
+The binary is `target/release/rurouting`. The default build enables the `gpu`
+Cargo feature and attempts GPU obstacle-map rasterization. If no supported
+adapter or driver is available it falls back to the CPU automatically. Build
+without GPU dependencies with:
 
 ```bash
-cargo build --release --features gpu
+cargo build --release --no-default-features
 ```
 
 The router is a single headless binary. It does not need a JVM, a Python
@@ -143,7 +145,8 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   clearance-checked octilinear segments where a clear join exists (default
   false; may lengthen traces or add bends).
 - `--router.gpu.enabled <true|false>`: try GPU obstacle-map rasterization when
-  built with `--features gpu` (default false; CPU fallback otherwise).
+  built with the `gpu` feature (default true in the default build; CPU
+  fallback when unavailable).
 - `--gui.enabled=false`, `--api_server.enabled=false` and
   `--mcp_server.enabled=false` are accepted for compatibility. The GUI and
   REST API are not implemented.
@@ -216,7 +219,8 @@ The router reads the input formats above, builds a clearance-aware grid and
 routes with deterministic A*, negotiated rip-up, two-level finer-grid
 refinement, an optional optimizer and optional octilinear cleanup. It writes
 SES and DRC JSON, and exposes the same engine through the CLI and MCP server.
-GPU rasterization remains optional and covers obstacle maps only.
+GPU rasterization is enabled by default in the default build and covers
+obstacle maps only; CPU is the fallback.
 
 Not implemented: a native GUI, a REST API, geometric push-and-shove, initial
 `.ses` input, full `KiCad` thermal, antipad and zone topology, and full BGA

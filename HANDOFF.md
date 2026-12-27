@@ -41,7 +41,8 @@ what is still open.
 - The router has deterministic grid A*, negotiated rip-up with four rounds by
   default, two finer-grid levels, sequential retry for speculative conflicts,
   an optimizer, optional octilinear cleanup, fanout and teardrops. It is a
-  single Rust binary with an MCP server and optional GPU map rasterization.
+  single Rust binary with an MCP server and GPU map rasterization enabled in
+  the default build and runtime, with CPU fallback.
 - Issue #6 is fixed: duplicate DSN boundaries are normalized, `wire_keepout`
   is parsed, `(type protect)` survives SES output, and per-class `use_via`
   selects the via padstack. The full 237-board benchmark rerun is deferred to
@@ -63,7 +64,9 @@ what is still open.
   independent scorer with stock KiCad DRC. It is a local comparison, not an
   official PCBWorld Engine leaderboard submission.
 - The GPU feature covers obstacle-map rasterization only. A* and DRC stay on
-  the CPU, and the CPU path remains authoritative.
+  the CPU. The `gpu` feature is on by default and the CLI/MCP runtime default
+  attempts GPU maps; CPU is the fallback when no suitable adapter or resource
+  limit is available. There is no size/timing threshold.
 - GPL-3.0-only applies from the license-change commit onward. Earlier releases
   keep their published MIT OR Apache-2.0 terms.
 - Releases are deliberate. Do not create a `v*` tag without an explicit request.
@@ -90,7 +93,8 @@ home there:
 just check
 cargo run -- -de tests/fixtures/two_pin.dsn \
   -do /tmp/two_pin.ses -drc /tmp/two_pin.drc.json
-cargo test --features gpu
+cargo test
+cargo test --no-default-features
 ```
 
 Release work uses `just tag-check` and `just tag`; see

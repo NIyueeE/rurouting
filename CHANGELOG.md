@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- GPU obstacle-map rasterization is now part of the default build and the
+  runtime default; CPU is the fallback when the feature, a suitable adapter or
+  GPU limits are unavailable. The cold/warm size thresholds were removed, so
+  every eligible map is attempted on the GPU.
 - Documentation is now split by task. The README is the landing page; `usage`
   covers install, inputs, CLI and MCP; `benchmarks` covers results, scoring
   and data preparation; `router` covers design and algorithm. The other

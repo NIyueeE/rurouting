@@ -149,8 +149,9 @@ appears. For the same reason the workflow does not use workflow-level
 
 `just check` is the local hook entry point (pre-commit + pre-push).
 `just verify` is the context-free subset CI and release preflight use: fmt,
-docs, clippy, default tests and GPU-feature tests (which skip cleanly when no
-suitable adapter is present) with the lockfile. It leaves out the
+docs, clippy, the default GPU-enabled tests and the CPU-only
+`--no-default-features` fallback tests with the lockfile. GPU equivalence
+checks skip cleanly when no suitable adapter is present. It leaves out the
 network-dependent audit and freshness gates.
 
 ## Scheduled security
@@ -164,19 +165,22 @@ dispatch. It re-checks the unchanged tree with `cargo audit` and
 ## Test coverage
 
 `just check` runs the strict lint, docs-alignment, dependency and test gates on
-the default CPU build. The repository tests cover S-expression parsing,
+the default GPU-enabled build. The repository tests cover S-expression parsing,
 geometry, DSN parsing, the grid, routing on one and two layers, negotiated
 rounds, priority classes and step limits, bounded reachability pruning,
 no-ripup/cycle pass termination, two-level adaptive refinement, DRC, SES
 output, octilinear style cleanup, locked placement round-trips, rotated and
-quoted DSN pin parsing, image keepouts, copper-text keepouts and project edge
-overrides, the CLI, MCP JSON-RPC validation, tool schemas and structured
+quoted DSN pin parsing, duplicate-boundary normalization, `wire_keepout`,
+protected copper and net-class via round-trips, image keepouts, copper-text
+keepouts and project edge overrides, the CLI, MCP JSON-RPC validation, tool
+schemas and structured
 results, stdio and HTTP behavior, `KiCad` JSON boards, supplemental
 `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` files, fanout and teardrops.
-`cargo test --features gpu` also runs the GPU-vs-CPU map equivalence test when
-a suitable adapter exists, and the CLI tests accept `--router.gpu.enabled` in
-both feature configurations. Reference fixtures are used for local validation
-and are not committed.
+The default `cargo test` run also executes the GPU-vs-CPU map equivalence test
+when a suitable adapter exists, and `cargo test --no-default-features` covers
+the CPU-only fallback. CLI tests accept `--router.gpu.enabled` in both feature
+configurations. Reference fixtures are used for local validation and are not
+committed.
 
 ## One-shot run
 

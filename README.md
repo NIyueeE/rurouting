@@ -28,7 +28,8 @@ and caveats.
   refinement, an optional optimizer and optional octilinear cleanup.
 - Writes Specctra SES and JSON DRC reports, and serves `route`, `drc` and
   `inspect` through MCP over stdio or HTTP.
-- Optional GPU obstacle-map rasterization behind the `gpu` Cargo feature.
+- GPU obstacle-map rasterization is enabled by default in the `gpu` Cargo
+  feature, with automatic CPU fallback when no supported adapter is available.
 
 ## Quick start
 

@@ -107,7 +107,7 @@ pub fn run(args: &[String]) -> ExitCode {
         negotiation_rounds: cli.negotiation_rounds.unwrap_or(4),
         max_steps: cli.max_steps.unwrap_or(10_000_000),
         priority_net_classes: cli.priority_net_classes.clone(),
-        gpu: cli.gpu.unwrap_or(false),
+        gpu: cli.gpu.unwrap_or(cfg!(feature = "gpu")),
         octilinear_style: cli.octilinear_style.unwrap_or(false),
     };
     let router_options = config.to_router_options(&board);
@@ -165,9 +165,9 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         if stats.gpu_maps > 0 {
             println!("gpu: {} obstacle map(s) rasterized", stats.gpu_maps);
-        } else if cli.gpu.unwrap_or(false) {
+        } else if cli.gpu.unwrap_or(cfg!(feature = "gpu")) {
             eprintln!(
-                "note: GPU rasterization was not used (feature/adapter unavailable or below the startup threshold); used CPU"
+                "note: GPU rasterization was not used (feature/adapter unavailable or map exceeds GPU limits); used CPU"
             );
         }
         for unrouted in result.unrouted.iter().take(20) {
@@ -486,7 +486,7 @@ OPTIONS:
   --router.autorouter.max_steps <n>         deterministic per-search step limit (default 10000000; 0 = unlimited)
   --router.autorouter.priority_net_classes <a,b>
                                             net classes routed first
-  --router.gpu.enabled <true|false>         GPU obstacle-map rasterization when built with the gpu feature (default false)
+  --router.gpu.enabled <true|false>         GPU obstacle-map rasterization when built with the gpu feature (default true with the feature; CPU fallback)
   --gui.enabled=false         accepted; the GUI is not supported
   --api_server.enabled=false  accepted; the API server is not supported
   --mcp_server.enabled=false  accepted; start the server with 'rurouting mcp'
