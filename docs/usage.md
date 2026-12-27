@@ -118,6 +118,9 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   round (default 10).
 - `--router.autorouter.negotiation_rounds <n>`: negotiated-congestion rounds;
   1 disables negotiation (default 4).
+- `--router.autorouter.stagnation_round_limit <n>`: stop when this many
+  consecutive negotiation rounds fail to improve the best routed count;
+  0 disables the early stop (default 2).
 - `--router.autorouter.max_steps <n>`: deterministic per-search A* step limit
   (default 10000000; 0 removes the limit).
 - `--router.autorouter.priority_net_classes <a,b>`: comma-separated net class
@@ -132,7 +135,12 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `-inc`, `--router.autorouter.ignore_net_classes <a,b>`: skip nets in these
   classes.
 - `--router.grid_pitch_um <um>`: override the adaptive grid pitch and disable
-  the automatic finer-grid retries.
+  the automatic finer-grid retries; the same-grid sequential retry still runs
+  when a multithreaded attempt leaves connections unrouted.
+- `--router.max_grid_cells_per_layer <n>`: maximum grid cells per layer before
+  the pitch is coarsened (default 4000000).
+- `--router.autorouter.max_grid_refinements <n>`: maximum automatic finer-grid
+  levels below the adaptive pitch; 0 disables them (default 2).
 - `--router.copper_to_edge_clearance_um <um>`: board-edge clearance (default
   250 um).
 - `--router.plane_as_obstacle <true|false>`: treat planes as obstacles for
@@ -152,9 +160,13 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   REST API are not implemented.
 - `rurouting hello`: smoke-test command used by the image recipe.
 
-When adaptive grid refinement runs, a successful retry prints
-`refinement: N finer-grid retry(s) improved the route`. An explicit
-`--router.grid_pitch_um` disables those retries. With octilinear cleanup
+When adaptive grid refinement has attempted or skipped levels, the CLI prints
+`refinement: A attempted, B accepted, C skipped`. Each target pitch is searched
+upward to the finest whole-micrometre pitch under
+`max_grid_cells_per_layer`, so a capped nominal target can still yield a
+feasible intermediate level. An explicit `--router.grid_pitch_um` disables
+those finer-grid retries but keeps the same-grid sequential retry. With
+octilinear cleanup
 enabled, a changed result prints
 `style: N trace(s) rewritten with octilinear segments`.
 
@@ -201,6 +213,20 @@ defaults are 32 connections, 32 MiB bodies, 64 KiB headers and 30 s socket
 timeouts; the corresponding fields override them. HTTP and job CLI options
 are listed by `rurouting mcp --help`.
 
+### Server logging
+
+Server logs are written to stderr, never stdout, so stdio JSON-RPC stays
+clean. `log_level` (default `info`) controls route-job lifecycle messages: at
+`info` the server logs when a job is accepted or queued, when it starts with a
+compact effective-settings summary, phase changes, and the terminal result
+(`completed`, `partial`, `cancelled` or `failed`) with routed/connections,
+unrouted count, DRC violations, GPU use and fallback, elapsed time and output
+paths. `debug` adds bounded per-round and per-pass progress; `trace` logs every
+progress event. Synchronous `/mcp` route calls use a `[route]` label and
+asynchronous `/jobs` jobs use `[job <id>]`; both follow the same level
+thresholds. `error` and `warn` stay quiet for normal lifecycle messages. Logs
+never include authentication tokens or inline design text.
+
 ### Resource limits and jobs
 
 `max_active_jobs` and `max_queue_length` bound running and waiting route jobs.
@@ -233,6 +259,9 @@ do not belong in the file.
   "memory_budget_mb": 2048,
   "max_passes": 10,
   "negotiation_rounds": 4,
+  "stagnation_round_limit": 2,
+  "max_grid_cells_per_layer": 4000000,
+  "max_grid_refinements": 2,
   "max_steps": 10000000,
   "optimizer_enabled": true,
   "fanout_enabled": false,
@@ -256,6 +285,10 @@ snapshot. A route is successful only when `status` is `completed`,
 `routing.unrouted` is empty and `drc.violations` is empty; `success` reflects
 that rule. Cancellation returns `status: "cancelled"` with the best snapshot
 and skips DRC/output writing. Failure remains an `isError: true` tool result.
+Negotiation also stops early after `stagnation_round_limit` consecutive rounds
+without improvement (default 2; 0 disables it); that stop is reported as
+`routing.negotiation_stopped: "stagnation"` and a `negotiation_stagnated`
+diagnostic with the rounds used and best routed count.
 
 Over stdio, `tools/call` accepts `_meta.progressToken` and emits standard
 `notifications/progress` for grid, routing passes, refinement, optimizer, DRC
@@ -319,7 +352,9 @@ tool results.
 - `route`: load a DSN/KiCad file or inline `design_text`, route with optional
   overrides or a `job_config` file, write `output`/`drc_output` if given, and
   return `status`, `success`, board/routing statistics (including `gpu_maps`,
-  `grid_refinements` and `style_traces`), unrouted connections, the DRC report,
+  `grid_refinements`, `grid_refinement_attempts`,
+  `grid_refinement_skipped`, `negotiation_stopped` and `style_traces`), unrouted
+  connections, the DRC report,
   written paths, `requested_options`, `effective_options` (final adaptive
   grid pitch, worker count and fallback diagnostics) and `diagnostics`.
 - `drc`: run clearance checking on an existing design, optionally write the
@@ -341,8 +376,9 @@ official Rust SDK (`rmcp`) and MCP security guidance.
 ## Current scope
 
 The router reads the input formats above, builds a clearance-aware grid and
-routes with deterministic A*, negotiated rip-up, two-level finer-grid
-refinement, an optional optimizer and optional octilinear cleanup. It writes
+routes with deterministic A*, negotiated rip-up, configurable finer-grid
+refinement (two levels by default), an optional optimizer and optional
+octilinear cleanup. It writes
 SES and DRC JSON, and exposes the same engine through the CLI and MCP server.
 GPU rasterization is enabled by default in the default build and covers
 obstacle maps only; CPU is the fallback.

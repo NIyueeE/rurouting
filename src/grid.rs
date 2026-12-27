@@ -16,7 +16,8 @@ pub const HARD_BLOCK: u32 = u32::MAX;
 /// Marker for a board-edge clearance cell that a pad may override.
 pub const EDGE_BLOCK: u32 = u32::MAX - 1;
 
-const MAX_CELLS_PER_LAYER: usize = 4_000_000;
+/// Default maximum number of grid cells on one layer before coarsening.
+pub const DEFAULT_MAX_CELLS_PER_LAYER: usize = 4_000_000;
 const DEFAULT_PITCH_MICROMETERS: f64 = 100.0;
 
 /// Options that influence grid construction.
@@ -30,6 +31,8 @@ pub struct MapOptions {
     pub plane_as_obstacle: bool,
     /// Try GPU obstacle-map rasterization when the `gpu` feature is enabled.
     pub gpu: bool,
+    /// Maximum cells on one layer before the grid pitch is coarsened.
+    pub max_cells_per_layer: usize,
 }
 
 /// A regular grid covering the board.
@@ -119,14 +122,15 @@ struct GridBuilder;
 impl GridBuilder {
     fn build(board: &Board, options: &MapOptions) -> Grid {
         let bbox = board_bbox(board);
+        let max_cells = options.max_cells_per_layer.max(1);
         let mut pitch = options.pitch.unwrap_or_else(|| default_pitch(board)).max(1);
         loop {
             let grid = grid_from_bbox(bbox, pitch);
             let cells = grid.width.saturating_mul(grid.height);
-            if cells <= MAX_CELLS_PER_LAYER {
+            if cells <= max_cells {
                 return grid;
             }
-            let factor = (f64_from_usize(cells) / f64_from_usize(MAX_CELLS_PER_LAYER))
+            let factor = (f64_from_usize(cells) / f64_from_usize(max_cells))
                 .sqrt()
                 .ceil()
                 .max(2.0);
@@ -407,6 +411,14 @@ impl MapSet {
 #[must_use]
 pub fn build_grid(board: &Board, options: &MapOptions) -> Grid {
     GridBuilder::build(board, options)
+}
+
+/// Returns whether a grid at `pitch` fits within the per-layer cell limit
+/// without coarsening.
+#[must_use]
+pub fn pitch_fits_cell_limit(board: &Board, pitch: i64, max_cells_per_layer: usize) -> bool {
+    let grid = grid_from_bbox(board_bbox(board), pitch.max(1));
+    grid.cells() <= max_cells_per_layer.max(1)
 }
 
 /// Builds the obstacle maps for a board.
@@ -914,7 +926,7 @@ fn f64_from_i64(value: i64) -> f64 {
 
 #[expect(
     clippy::cast_precision_loss,
-    reason = "grid sizes are bounded by MAX_CELLS_PER_LAYER"
+    reason = "grid sizes are bounded by DEFAULT_MAX_CELLS_PER_LAYER"
 )]
 fn f64_from_usize(value: usize) -> f64 {
     value as f64
@@ -933,7 +945,7 @@ mod tests {
     use crate::geom::{Point, Shape};
     use crate::model::{Board, Layer, Resolution, Unit};
 
-    use super::{HARD_BLOCK, MapOptions, build_mapset, net_value};
+    use super::{DEFAULT_MAX_CELLS_PER_LAYER, HARD_BLOCK, MapOptions, build_mapset, net_value};
 
     fn empty_board() -> Board {
         Board {
@@ -984,6 +996,7 @@ mod tests {
             pitch: Some(200),
             copper_to_edge: 0,
             plane_as_obstacle: false,
+            max_cells_per_layer: DEFAULT_MAX_CELLS_PER_LAYER,
             gpu: false,
         };
         let sequential = build_mapset(&board, &options);
@@ -1075,6 +1088,7 @@ mod tests {
                 pitch: Some(100),
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
+                max_cells_per_layer: DEFAULT_MAX_CELLS_PER_LAYER,
                 gpu: false,
             },
         );
@@ -1126,6 +1140,7 @@ mod tests {
                 pitch: Some(100),
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
+                max_cells_per_layer: DEFAULT_MAX_CELLS_PER_LAYER,
                 gpu: false,
             },
         );
@@ -1384,6 +1399,7 @@ mod tests {
                 copper_to_edge: 800,
                 plane_as_obstacle,
                 gpu: false,
+                max_cells_per_layer: DEFAULT_MAX_CELLS_PER_LAYER,
             };
             let grid = super::build_grid(&board, &options);
             let layers = board.layers.len().max(1);

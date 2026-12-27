@@ -107,6 +107,8 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   (默认 10)。
 - `--router.autorouter.negotiation_rounds <n>`:协商拥塞轮数;1 表示关闭
   (默认 4)。
+- `--router.autorouter.stagnation_round_limit <n>`:连续这么多轮协商没有
+  提升最佳布通数时提前停止;0 表示关闭该提前停止(默认 2)。
 - `--router.autorouter.max_steps <n>`:每次 A* 搜索的确定性步数上限
   (默认 10000000;0 表示不限)。
 - `--router.autorouter.priority_net_classes <a,b>`:优先布线的网类名,
@@ -121,7 +123,11 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `-inc`、`--router.autorouter.ignore_net_classes <a,b>`:跳过这些网类的
   网络。
 - `--router.grid_pitch_um <um>`:覆盖自适应网格间距,同时禁用自动细网格
-  重试。
+  重试;多线程尝试后仍有未布通连接时仍会进行同网格顺序重试。
+- `--router.max_grid_cells_per_layer <n>`:每层网格单元上限,超过后自动变粗
+  (默认 4000000)。
+- `--router.autorouter.max_grid_refinements <n>`:自适应间距以下最多自动
+  尝试的细网格层数;0 表示关闭(默认 2)。
 - `--router.copper_to_edge_clearance_um <um>`:板边间距(默认 250 um)。
 - `--router.plane_as_obstacle <true|false>`:把平面作为其他网络的障碍
   (默认 false)。
@@ -137,9 +143,11 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   `--mcp_server.enabled=false` 为兼容性接受。GUI 与 REST API 未实现。
 - `rurouting hello`:镜像 recipe 使用的冒烟测试命令。
 
-自适应细网格细化成功时会打印
-`refinement: N finer-grid retry(s) improved the route`。显式
-`--router.grid_pitch_um` 会禁用自动重试。启用 octilinear 清理且结果有改写
+自适应细网格细化有尝试或跳过的层时会打印
+`refinement: A attempted, B accepted, C skipped`。每个目标间距都会向上搜索
+不超过 `max_grid_cells_per_layer` 的最细整数微米间距,因此名义目标超限时仍可
+找到可行的中间层。显式 `--router.grid_pitch_um` 会禁用自动细网格重试,但仍
+保留同网格顺序重试。启用 octilinear 清理且结果有改写
 时会打印 `style: N trace(s) rewritten with octilinear segments`。
 
 ## MCP 服务
@@ -182,6 +190,17 @@ CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误�
 30 秒套接字超时;对应字段可覆盖它们。`rurouting mcp --help` 列出 HTTP 与
 作业相关的全部 CLI 参数。
 
+### 服务日志
+
+服务日志写入 stderr,绝不写 stdout,因此 stdio 的 JSON-RPC 保持干净。
+`log_level`(默认 `info`)控制 route 作业生命周期消息:`info` 记录作业被接受
+或排队、带紧凑有效设置摘要的开始、阶段切换,以及终态结果(`completed`、
+`partial`、`cancelled` 或 `failed`)和 routed/connections、未布通数、DRC
+违例数、GPU 使用与回退、耗时和输出路径。`debug` 增加有界的每轮/每 pass
+进度;`trace` 记录每个进度事件。同步 `/mcp` route 调用使用 `[route]` 标签,
+异步 `/jobs` 作业使用 `[job <id>]`;两者遵循相同的级别阈值。`error` 与
+`warn` 对正常生命周期消息保持安静。日志绝不包含认证令牌或内联设计文本。
+
 ### 资源限制与作业
 
 `max_active_jobs` 与 `max_queue_length` 限制运行中和等待中的布线作业。
@@ -210,6 +229,9 @@ CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误�
   "memory_budget_mb": 2048,
   "max_passes": 10,
   "negotiation_rounds": 4,
+  "stagnation_round_limit": 2,
+  "max_grid_cells_per_layer": 4000000,
+  "max_grid_refinements": 2,
   "max_steps": 10000000,
   "optimizer_enabled": true,
   "fanout_enabled": false,
@@ -230,7 +252,10 @@ DRC 信息(未取消时)以及 `requested_options`/`effective_options`;请求的
 输出文件包含该快照。只有 `status` 为 `completed`、`routing.unrouted` 为空
 且 `drc.violations` 为空时布线才算成功;`success` 反映该规则。取消会返回
 `status: "cancelled"` 与最佳快照,并跳过 DRC 与输出写入。失败仍是
-`isError: true` 的工具结果。
+`isError: true` 的工具结果。协商连续 `stagnation_round_limit` 轮没有提升时
+也会提前停止(默认 2;0 表示关闭),并以
+`routing.negotiation_stopped: "stagnation"` 与带已用轮数和最佳布通数的
+`negotiation_stagnated` 诊断报告。
 
 stdio 下,`tools/call` 接受 `_meta.progressToken`,并为网格、布线 pass、
 细网格重试、优化器、DRC 与输出阶段发出标准 `notifications/progress`。事件
@@ -281,8 +306,10 @@ HTTP 传输是无状态的:不发放 `Mcp-Session-Id`,不提供 SSE 流,对 MCP 
 
 - `route`:读取 DSN/KiCad 文件或内联 `design_text`,按可选覆盖参数或
   `job_config` 文件布线,按需写出 `output`/`drc_output`,返回 `status`、
-  `success`、板级/布线统计(含 `gpu_maps`、`grid_refinements` 与
-  `style_traces`)、未布通连接、DRC 报告、已写路径、`requested_options`、
+  `success`、板级/布线统计(含 `gpu_maps`、`grid_refinements`、
+  `grid_refinement_attempts`、`grid_refinement_skipped`、
+  `negotiation_stopped` 与 `style_traces`)、未布通连接、DRC 报告、已写路径、
+  `requested_options`、
   `effective_options`(最终自适应网格间距、工作线程数与回退信息)以及
   `diagnostics`。
 - `drc`:对已有设计运行间距检查,可按需把报告写到 `output`,并返回 JSON 报告。
@@ -300,7 +327,7 @@ MCP 层遵循 MCP 2025-06-18 的
 ## 当前范围
 
 布线器读取上表中的输入格式,构建带间距的网格,并用确定性 A*、协商拆线、
-两层细网格细化、可选优化器和可选 octilinear 清理进行布线。它写出 SES 与
+可配置的细网格细化(默认两层)、可选优化器和可选 octilinear 清理进行布线。它写出 SES 与
 DRC JSON,并通过 CLI 与 MCP 服务暴露同一引擎。默认构建启用 GPU 栅格化且只
 覆盖障碍图;CPU 是回退路径。
 

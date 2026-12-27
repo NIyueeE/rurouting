@@ -17,7 +17,7 @@ use crate::drc;
 use crate::geom::{BBox, Point, Shape, point_segment_within};
 use crate::grid::{
     EDGE_BLOCK, HARD_BLOCK, MapOptions, MapSet, ObstacleMap, build_grid, build_mapset,
-    build_mapset_parallel, net_value, value_net,
+    build_mapset_parallel, net_value, pitch_fits_cell_limit, value_net,
 };
 use crate::model::{Board, PinKey, Trace, Via};
 use radix_heap::RadixHeapMap;
@@ -30,7 +30,7 @@ const MAX_RIPUPS: u32 = 200;
 const HISTORY_STEP: u32 = 10;
 const HISTORY_BAND_PITCHES: i64 = 8;
 const REACHABILITY_BUDGET: usize = 2048;
-const MAX_GRID_REFINEMENTS: u32 = 2;
+const DEFAULT_GRID_REFINEMENTS: u32 = 2;
 
 type SearchKey = Reverse<u64>;
 type SearchHeap = RadixHeapMap<SearchKey, usize>;
@@ -237,10 +237,14 @@ pub struct RouterOptions {
     pub teardrops: bool,
     /// Negotiated-congestion rounds after the first routing pass (1 = off).
     pub negotiation_rounds: u32,
+    /// Consecutive rounds without improvement that stop negotiation (0 = off).
+    pub stagnation_round_limit: u32,
     /// Deterministic per-search step limit (0 = unlimited).
     pub max_steps: u64,
     /// Net class names routed before other connections.
     pub priority_net_classes: Vec<String>,
+    /// Maximum automatic finer-grid refinement levels.
+    pub max_grid_refinements: u32,
     /// Rewrite final traces into clearance-checked octilinear segments.
     pub octilinear_style: bool,
 }
@@ -253,6 +257,7 @@ impl Default for RouterOptions {
                 pitch: None,
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
+                max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
                 gpu: cfg!(feature = "gpu"),
             },
             optimizer: true,
@@ -264,6 +269,8 @@ impl Default for RouterOptions {
             fanout_min_pins: 12,
             teardrops: false,
             negotiation_rounds: 4,
+            stagnation_round_limit: 2,
+            max_grid_refinements: DEFAULT_GRID_REFINEMENTS,
             max_steps: 10_000_000,
             priority_net_classes: Vec::new(),
             octilinear_style: false,
@@ -294,6 +301,8 @@ pub struct RouteStats {
     pub teardrops: usize,
     /// Negotiation rounds performed.
     pub negotiation_rounds: u32,
+    /// Structured reason negotiation stopped early, when one was recorded.
+    pub negotiation_stopped: Option<String>,
     /// Grid pitch in board units.
     pub grid_pitch: i64,
     /// Grid width in cells.
@@ -302,8 +311,12 @@ pub struct RouteStats {
     pub grid_height: usize,
     /// Net-class obstacle maps rasterized on the GPU.
     pub gpu_maps: usize,
-    /// Number of finer-grid retries that improved the routing result.
+    /// Finer-grid refinement levels that improved the routing result.
     pub grid_refinements: u32,
+    /// Finer-grid refinement levels actually attempted.
+    pub grid_refinement_attempts: u32,
+    /// Refinement levels skipped because no finer feasible pitch existed.
+    pub grid_refinement_skipped: u32,
     /// Traces rewritten into octilinear style segments.
     pub style_traces: usize,
 }
@@ -395,6 +408,51 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
     route_board_with_control(board, options, &RouteControl::unlimited())
 }
 
+#[derive(Default)]
+struct RetryTotals {
+    nodes: u64,
+    passes: u32,
+    gpu_maps: usize,
+    style_traces: usize,
+    rounds: u32,
+    accepted: u32,
+    attempts: u32,
+    skipped: u32,
+}
+
+impl RetryTotals {
+    fn from_result(result: &RoutingResult) -> Self {
+        Self {
+            nodes: result.stats.nodes,
+            passes: result.stats.passes,
+            gpu_maps: result.stats.gpu_maps,
+            style_traces: result.stats.style_traces,
+            rounds: result.stats.negotiation_rounds,
+            ..Self::default()
+        }
+    }
+
+    fn add(&mut self, result: &RoutingResult) {
+        self.nodes = self.nodes.saturating_add(result.stats.nodes);
+        self.passes = self.passes.saturating_add(result.stats.passes);
+        self.gpu_maps = self.gpu_maps.saturating_add(result.stats.gpu_maps);
+        self.style_traces = self.style_traces.saturating_add(result.stats.style_traces);
+        self.rounds = self.rounds.max(result.stats.negotiation_rounds);
+    }
+
+    fn finish(&self, best: &mut RoutingResult, status: RouteStatus) {
+        best.stats.nodes = self.nodes;
+        best.stats.passes = self.passes;
+        best.stats.gpu_maps = self.gpu_maps;
+        best.stats.style_traces = self.style_traces;
+        best.stats.negotiation_rounds = self.rounds;
+        best.stats.grid_refinements = self.accepted;
+        best.stats.grid_refinement_attempts = self.attempts;
+        best.stats.grid_refinement_skipped = self.skipped;
+        best.status = status;
+    }
+}
+
 /// Routes a board with cooperative time-budget, cancellation and progress
 /// control.
 #[must_use]
@@ -407,16 +465,11 @@ pub fn route_board_with_control(
     if best.status != RouteStatus::Completed {
         return best;
     }
-    if best.stats.unrouted == 0 || options.map.pitch.is_some() {
+    if best.stats.unrouted == 0 {
         return best;
     }
     let base_pitch = build_grid(board, &options.map).pitch;
-    let mut total_nodes = best.stats.nodes;
-    let mut total_passes = best.stats.passes;
-    let mut total_gpu_maps = best.stats.gpu_maps;
-    let mut total_style_traces = best.stats.style_traces;
-    let mut total_rounds = best.stats.negotiation_rounds;
-    let mut refinements = 0_u32;
+    let mut totals = RetryTotals::from_result(&best);
     let mut last_pitch = base_pitch;
     let mut refinement_options = options.clone();
     let mut status = RouteStatus::Completed;
@@ -433,11 +486,7 @@ pub fn route_board_with_control(
         refinement_options.max_threads = 1;
         let sequential = route_board_once(board, &refinement_options, control);
         let sequential_status = sequential.status;
-        total_nodes = total_nodes.saturating_add(sequential.stats.nodes);
-        total_passes = total_passes.saturating_add(sequential.stats.passes);
-        total_gpu_maps = total_gpu_maps.saturating_add(sequential.stats.gpu_maps);
-        total_style_traces = total_style_traces.saturating_add(sequential.stats.style_traces);
-        total_rounds = total_rounds.max(sequential.stats.negotiation_rounds);
+        totals.add(&sequential);
         if sequential.stats.routed > best.stats.routed {
             best = sequential;
         }
@@ -445,29 +494,28 @@ pub fn route_board_with_control(
             status = sequential_status;
         }
         if status != RouteStatus::Completed {
-            best.stats.nodes = total_nodes;
-            best.stats.passes = total_passes;
-            best.stats.gpu_maps = total_gpu_maps;
-            best.stats.style_traces = total_style_traces;
-            best.stats.negotiation_rounds = total_rounds;
-            best.stats.grid_refinements = refinements;
-            best.status = status;
+            totals.finish(&mut best, status);
             return best;
         }
     }
-    for level in 0..MAX_GRID_REFINEMENTS {
+    for level in 0..refinement_level_count(options) {
         if let Some(stop) = control.check_stop() {
             status = stop;
             break;
         }
-        let Some(refined) = refined_options(board, &refinement_options, base_pitch, level) else {
+        let Some(refined) =
+            refined_options(board, &refinement_options, base_pitch, level, last_pitch)
+        else {
+            totals.skipped = totals.skipped.saturating_add(1);
             continue;
         };
         let refined_pitch = build_grid(board, &refined.map).pitch;
         if refined_pitch == last_pitch {
+            totals.skipped = totals.skipped.saturating_add(1);
             continue;
         }
         last_pitch = refined_pitch;
+        totals.attempts = totals.attempts.saturating_add(1);
         control.report(
             RoutePhase::Refinement,
             None,
@@ -478,14 +526,10 @@ pub fn route_board_with_control(
         );
         let candidate = route_board_once(board, &refined, control);
         let candidate_status = candidate.status;
-        total_nodes = total_nodes.saturating_add(candidate.stats.nodes);
-        total_passes = total_passes.saturating_add(candidate.stats.passes);
-        total_gpu_maps = total_gpu_maps.saturating_add(candidate.stats.gpu_maps);
-        total_style_traces = total_style_traces.saturating_add(candidate.stats.style_traces);
-        total_rounds = total_rounds.max(candidate.stats.negotiation_rounds);
+        totals.add(&candidate);
         if candidate.stats.routed > best.stats.routed {
             best = candidate;
-            refinements = refinements.saturating_add(1);
+            totals.accepted = totals.accepted.saturating_add(1);
             if best.stats.unrouted == 0 {
                 break;
             }
@@ -498,14 +542,16 @@ pub fn route_board_with_control(
             break;
         }
     }
-    best.stats.nodes = total_nodes;
-    best.stats.passes = total_passes;
-    best.stats.gpu_maps = total_gpu_maps;
-    best.stats.style_traces = total_style_traces;
-    best.stats.negotiation_rounds = total_rounds;
-    best.stats.grid_refinements = refinements;
-    best.status = status;
+    totals.finish(&mut best, status);
     best
+}
+
+fn refinement_level_count(options: &RouterOptions) -> u32 {
+    if options.map.pitch.is_some() {
+        0
+    } else {
+        options.max_grid_refinements
+    }
 }
 
 fn refined_options(
@@ -513,25 +559,53 @@ fn refined_options(
     options: &RouterOptions,
     base_pitch: i64,
     level: u32,
+    current_pitch: i64,
 ) -> Option<RouterOptions> {
-    if options.map.pitch.is_some() || level >= MAX_GRID_REFINEMENTS {
+    if options.map.pitch.is_some() || level >= options.max_grid_refinements {
         return None;
     }
     let divisor = 1_i64.checked_shl(level.saturating_add(1))?;
-    let fine_pitch = base_pitch / divisor;
-    // Refinement grids are conventionally requested in whole micrometres.
-    // Snapping down avoids sub-micrometre round-off deciding whether a
-    // corridor between fine-pitch pads contains a usable cell.
+    let nominal_pitch = base_pitch / divisor;
     let per_micrometre = board.resolution.units_per_micrometer();
-    let fine_micrometres = (f64_from_i64(fine_pitch) / per_micrometre).floor();
-    let fine_pitch = i64_from_f64(fine_micrometres * per_micrometre).max(1);
-    if fine_pitch >= base_pitch {
+    if !per_micrometre.is_finite() || per_micrometre <= 0.0 {
+        return None;
+    }
+    // Refinement grids are conventionally requested in whole micrometres.
+    // Search upward from the nominal target for the finest whole-micrometre
+    // pitch that still fits the per-layer cell limit, so a capped grid is not
+    // silently skipped when an intermediate pitch is feasible.
+    let nominal_micrometres = (f64_from_i64(nominal_pitch) / per_micrometre).floor();
+    if nominal_micrometres < 1.0 {
+        return None;
+    }
+    let upper_micrometres =
+        (f64_from_i64(current_pitch.saturating_sub(1)) / per_micrometre).floor();
+    let mut low = i64_from_f64(nominal_micrometres).max(1);
+    let mut high = i64_from_f64(upper_micrometres);
+    if low > high {
+        return None;
+    }
+    let max_cells = options.map.max_cells_per_layer.max(1);
+    let mut best: Option<i64> = None;
+    while low <= high {
+        let middle = low + (high - low) / 2;
+        let candidate = i64_from_f64(f64_from_i64(middle) * per_micrometre).max(1);
+        if pitch_fits_cell_limit(board, candidate, max_cells) {
+            best = Some(middle);
+            high = middle - 1;
+        } else {
+            low = middle + 1;
+        }
+    }
+    let micrometres = best?;
+    let fine_pitch = i64_from_f64(f64_from_i64(micrometres) * per_micrometre).max(1);
+    if fine_pitch >= base_pitch || fine_pitch >= current_pitch {
         return None;
     }
     let mut fine_options = options.clone();
     fine_options.map.pitch = Some(fine_pitch);
     let fine_grid = build_grid(board, &fine_options.map);
-    if fine_grid.pitch >= base_pitch {
+    if fine_grid.pitch >= base_pitch || fine_grid.pitch >= current_pitch {
         return None;
     }
     Some(fine_options)
@@ -577,11 +651,14 @@ fn stopped_before_maps(
             fanout_vias: 0,
             teardrops: 0,
             negotiation_rounds: 0,
+            negotiation_stopped: None,
             grid_pitch: options.map.pitch.unwrap_or(0),
             grid_width: 0,
             grid_height: 0,
             gpu_maps: 0,
             grid_refinements: 0,
+            grid_refinement_attempts: 0,
+            grid_refinement_skipped: 0,
             style_traces: 0,
         },
         unrouted,
@@ -673,6 +750,7 @@ fn route_board_once(
     let mut best_routed_count = 0_usize;
     let mut total_passes = 0_u32;
     let mut rounds_used = 0_u32;
+    let mut negotiation_stopped: Option<String> = None;
     let mut stagnant_rounds = 0_u32;
     let mut gpu_maps = 0_usize;
     let mut status = control.check_stop().unwrap_or(RouteStatus::Completed);
@@ -718,7 +796,13 @@ fn route_board_once(
             if status != RouteStatus::Completed {
                 break;
             }
-            if routed == connections.len() || round + 1 >= rounds || stagnant_rounds >= 2 {
+            if routed == connections.len() || round + 1 >= rounds {
+                break;
+            }
+            if options.stagnation_round_limit > 0
+                && stagnant_rounds >= options.stagnation_round_limit
+            {
+                negotiation_stopped = Some("stagnation".to_string());
                 break;
             }
             for &index in &failed {
@@ -819,11 +903,14 @@ fn route_board_once(
         fanout_vias: fanout_vias.len(),
         teardrops: teardrop_traces.len(),
         negotiation_rounds: rounds_used,
+        negotiation_stopped,
         grid_pitch: grid.pitch,
         grid_width: grid.width,
         grid_height: grid.height,
         gpu_maps,
         grid_refinements: 0,
+        grid_refinement_attempts: 0,
+        grid_refinement_skipped: 0,
         style_traces,
     };
     RoutingResult {
@@ -3241,6 +3328,7 @@ mod tests {
                     pitch: Some(100),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
+                    max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
                 },
                 ..RouterOptions::default()
             },
@@ -3273,6 +3361,7 @@ mod tests {
                     pitch: Some(100),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
+                    max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
                 },
                 ..RouterOptions::default()
             },
@@ -3300,6 +3389,7 @@ mod tests {
                     pitch: Some(100),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
+                    max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
                 },
                 ..RouterOptions::default()
             },
@@ -3356,6 +3446,7 @@ mod tests {
                 pitch: Some(100),
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
+                max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
             },
             max_threads: 2,
             ..RouterOptions::default()
@@ -3438,6 +3529,7 @@ mod tests {
                     pitch: Some(500),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
+                    max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
                 },
                 max_threads: 1,
                 ..RouterOptions::default()
@@ -3452,6 +3544,7 @@ mod tests {
                     pitch: Some(500),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
+                    max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
                 },
                 max_threads: 1,
                 fanout: true,
@@ -3474,6 +3567,7 @@ mod tests {
                     pitch: Some(100),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
+                    max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
                 },
                 max_threads: 1,
                 teardrops: true,
@@ -3497,6 +3591,7 @@ mod tests {
                     pitch: Some(100),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
+                    max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
                 },
                 max_threads: 1,
                 max_steps: 1,
@@ -3529,6 +3624,7 @@ mod tests {
                     pitch: Some(100),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
+                    max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
                 },
                 max_threads: 1,
                 negotiation_rounds: 1,
@@ -3601,6 +3697,7 @@ mod tests {
                     pitch: Some(100),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
+                    max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
                 },
                 optimizer: false,
                 max_threads: 1,
@@ -3672,6 +3769,7 @@ mod tests {
                     pitch: Some(100),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
+                    max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
                 },
                 max_threads: 1,
                 octilinear_style: true,
@@ -3697,7 +3795,7 @@ mod tests {
         let board = two_pin_board();
         let options = RouterOptions::default();
         let base_pitch = crate::grid::build_grid(&board, &options.map).pitch;
-        let fine = super::refined_options(&board, &options, base_pitch, 0);
+        let fine = super::refined_options(&board, &options, base_pitch, 0, base_pitch);
         assert!(
             fine.is_some(),
             "two-pin board should allow one refinement step"
@@ -3712,20 +3810,80 @@ mod tests {
             );
         }
         assert!(
-            super::refined_options(&board, &options, base_pitch, 1).is_some(),
+            super::refined_options(&board, &options, base_pitch, 1, base_pitch).is_some(),
             "a second, quarter-pitch level should remain available"
         );
-        assert!(super::refined_options(&board, &options, base_pitch, 2).is_none());
+        assert!(super::refined_options(&board, &options, base_pitch, 2, base_pitch).is_none());
         let explicit = RouterOptions {
             map: crate::grid::MapOptions {
                 gpu: false,
                 pitch: Some(100),
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
+                max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
             },
             ..options.clone()
         };
-        assert!(super::refined_options(&board, &explicit, base_pitch, 0).is_none());
+        assert!(super::refined_options(&board, &explicit, base_pitch, 0, base_pitch).is_none());
+    }
+
+    #[test]
+    fn refinement_selects_finest_feasible_pitch_under_cell_cap() -> Result<(), String> {
+        let mut board = two_pin_board();
+        board.outlines = vec![vec![
+            Point::new(0, 0),
+            Point::new(310_000, 0),
+            Point::new(310_000, 450_000),
+            Point::new(0, 450_000),
+        ]];
+        let options = RouterOptions {
+            map: crate::grid::MapOptions {
+                pitch: None,
+                copper_to_edge: 0,
+                plane_as_obstacle: false,
+                gpu: false,
+                max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+            },
+            ..RouterOptions::default()
+        };
+        let base_pitch = crate::grid::build_grid(&board, &options.map).pitch;
+        assert_eq!(base_pitch, 250);
+        let refined = super::refined_options(&board, &options, base_pitch, 0, base_pitch)
+            .ok_or_else(|| "expected a feasible intermediate refinement pitch".to_string())?;
+        let pitch = refined
+            .map
+            .pitch
+            .ok_or_else(|| "refinement pitch missing".to_string())?;
+        assert_eq!(pitch, 190, "expected the finest whole-micrometre pitch");
+        assert!(
+            pitch < base_pitch,
+            "pitch {pitch} is not finer than {base_pitch}"
+        );
+        assert!(
+            crate::grid::pitch_fits_cell_limit(
+                &board,
+                pitch,
+                crate::grid::DEFAULT_MAX_CELLS_PER_LAYER
+            ),
+            "pitch {pitch} exceeds the configured cell limit"
+        );
+        assert!(
+            !crate::grid::pitch_fits_cell_limit(
+                &board,
+                pitch - 10,
+                crate::grid::DEFAULT_MAX_CELLS_PER_LAYER
+            ),
+            "a finer whole-micrometre pitch should exceed the cell limit"
+        );
+        let disabled = RouterOptions {
+            max_grid_refinements: 0,
+            ..options.clone()
+        };
+        assert!(
+            super::refined_options(&board, &disabled, base_pitch, 0, base_pitch).is_none(),
+            "max_grid_refinements=0 must disable refinement"
+        );
+        Ok(())
     }
 
     #[test]
@@ -3737,6 +3895,7 @@ mod tests {
                 pitch: Some(100),
                 copper_to_edge: 0,
                 plane_as_obstacle: false,
+                max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
             },
             max_threads: 1,
             negotiation_rounds: 1,
@@ -3765,6 +3924,7 @@ mod tests {
                     pitch: Some(100),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
+                    max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
                 },
                 max_threads: 1,
                 max_steps: 1,
@@ -3774,6 +3934,79 @@ mod tests {
         );
         assert_eq!(result.stats.routed, 0);
         assert_eq!(result.stats.negotiation_rounds, 3);
+        assert_eq!(
+            result.stats.negotiation_stopped.as_deref(),
+            Some("stagnation")
+        );
+    }
+
+    #[test]
+    fn zero_stagnation_limit_uses_all_negotiation_rounds() {
+        let board = two_pin_board();
+        let result = route_board(
+            &board,
+            &RouterOptions {
+                map: crate::grid::MapOptions {
+                    gpu: false,
+                    pitch: Some(100),
+                    copper_to_edge: 0,
+                    plane_as_obstacle: false,
+                    max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                },
+                max_threads: 1,
+                max_steps: 1,
+                negotiation_rounds: 4,
+                stagnation_round_limit: 0,
+                ..RouterOptions::default()
+            },
+        );
+        assert_eq!(result.stats.routed, 0);
+        assert_eq!(result.stats.negotiation_rounds, 4);
+        assert_eq!(result.stats.negotiation_stopped, None);
+    }
+
+    #[test]
+    fn explicit_pitch_still_retries_the_same_grid_sequentially() {
+        let mut board = two_pin_board();
+        board.keepouts.push(Keepout {
+            layers: vec![0],
+            shape: Shape::Polygon {
+                points: vec![
+                    Point::new(14_000, 0),
+                    Point::new(20_000, 0),
+                    Point::new(20_000, 20_000),
+                    Point::new(14_000, 20_000),
+                ],
+            },
+        });
+        let options = RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: false,
+                pitch: Some(100),
+                copper_to_edge: 0,
+                plane_as_obstacle: false,
+                max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+            },
+            max_threads: 1,
+            negotiation_rounds: 1,
+            ..RouterOptions::default()
+        };
+        let single = route_board(&board, &options);
+        let parallel = route_board(
+            &board,
+            &RouterOptions {
+                max_threads: 2,
+                ..options
+            },
+        );
+        assert_eq!(single.stats.routed, 0);
+        assert_eq!(parallel.stats.routed, 0);
+        assert!(
+            parallel.stats.passes > single.stats.passes,
+            "explicit pitch must still take the sequential retry: single={} parallel={}",
+            single.stats.passes,
+            parallel.stats.passes
+        );
     }
 
     #[test]
@@ -3864,6 +4097,7 @@ mod tests {
                     pitch: Some(100),
                     copper_to_edge: 0,
                     plane_as_obstacle: false,
+                    max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
                 },
                 max_threads: 1,
                 ..RouterOptions::default()

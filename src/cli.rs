@@ -22,12 +22,15 @@ struct Cli {
     routing_enabled: Option<bool>,
     ignore_classes: Vec<String>,
     grid_pitch_um: Option<f64>,
+    max_grid_cells_per_layer: Option<usize>,
+    max_grid_refinements: Option<u32>,
     copper_to_edge_um: Option<f64>,
     plane_as_obstacle: Option<bool>,
     fanout: Option<bool>,
     fanout_min_pins: Option<usize>,
     teardrops: Option<bool>,
     negotiation_rounds: Option<u32>,
+    stagnation_round_limit: Option<u32>,
     max_steps: Option<u64>,
     priority_net_classes: Vec<String>,
     gpu: Option<bool>,
@@ -91,6 +94,8 @@ pub fn run(args: &[String]) -> ExitCode {
     let config = RouteConfig {
         max_passes: cli.max_passes.unwrap_or(10),
         grid_pitch_um: cli.grid_pitch_um,
+        max_grid_cells_per_layer: cli.max_grid_cells_per_layer.unwrap_or(4_000_000),
+        max_grid_refinements: cli.max_grid_refinements.unwrap_or(2),
         copper_to_edge_um: cli
             .copper_to_edge_um
             .or(loaded.copper_to_edge_um)
@@ -105,6 +110,7 @@ pub fn run(args: &[String]) -> ExitCode {
         fanout_min_pins: cli.fanout_min_pins.unwrap_or(12),
         teardrops: cli.teardrops.unwrap_or(false),
         negotiation_rounds: cli.negotiation_rounds.unwrap_or(4),
+        stagnation_round_limit: cli.stagnation_round_limit.unwrap_or(2),
         max_steps: cli.max_steps.unwrap_or(10_000_000),
         priority_net_classes: cli.priority_net_classes.clone(),
         gpu: cli.gpu.unwrap_or(cfg!(feature = "gpu")),
@@ -151,10 +157,15 @@ pub fn run(args: &[String]) -> ExitCode {
         if stats.negotiation_rounds > 1 {
             println!("negotiation: {} round(s) used", stats.negotiation_rounds);
         }
-        if stats.grid_refinements > 0 {
+        if let Some(reason) = &stats.negotiation_stopped {
+            println!("negotiation: stopped early by {reason}");
+        }
+        if stats.grid_refinement_attempts > 0 || stats.grid_refinement_skipped > 0 {
             println!(
-                "refinement: {} finer-grid retry(s) improved the route",
-                stats.grid_refinements
+                "refinement: {} attempted, {} accepted, {} skipped",
+                stats.grid_refinement_attempts,
+                stats.grid_refinements,
+                stats.grid_refinement_skipped
             );
         }
         if stats.style_traces > 0 {
@@ -278,6 +289,14 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.grid_pitch_um =
                         Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "router.max_grid_cells_per_layer" => {
+                    cli.max_grid_cells_per_layer =
+                        Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.max_grid_refinements" => {
+                    cli.max_grid_refinements =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
                 "router.copper_to_edge_clearance_um" => {
                     cli.copper_to_edge_um =
                         Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
@@ -298,6 +317,10 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 }
                 "router.autorouter.negotiation_rounds" => {
                     cli.negotiation_rounds =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.stagnation_round_limit" => {
+                    cli.stagnation_round_limit =
                         Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
                 }
                 "router.autorouter.max_steps" => {
@@ -476,13 +499,18 @@ OPTIONS:
   --router.optimizer.max_passes <n>         optimizer passes (default 2)
   --router.optimizer.improvement_threshold <pct>
                                             stop below this pass improvement (default 2.5)
-  --router.grid_pitch_um <um>               grid pitch (default 100 um)
+  --router.grid_pitch_um <um>               grid pitch (default adaptive 25-100 um)
+  --router.max_grid_cells_per_layer <n>     max cells per layer before coarsening (default 4000000)
+  --router.autorouter.max_grid_refinements <n>
+                                            max automatic finer-grid levels (default 2)
   --router.copper_to_edge_clearance_um <um> board-edge clearance (default 250 um)
   --router.plane_as_obstacle <true|false>   treat planes as obstacles (default false)
   --router.fanout.enabled <true|false>      fanout vias for high-pin-count parts (default false)
   --router.fanout.min_pins <n>              minimum pins for fanout (default 12)
   --router.teardrops.enabled <true|false>   add teardrop stubs at pad junctions (default false)
   --router.autorouter.negotiation_rounds <n> negotiated congestion rounds (default 4; 1 = off)
+  --router.autorouter.stagnation_round_limit <n>
+                                            stop after n stagnant rounds (default 2; 0 = off)
   --router.autorouter.max_steps <n>         deterministic per-search step limit (default 10000000; 0 = unlimited)
   --router.autorouter.priority_net_classes <a,b>
                                             net classes routed first

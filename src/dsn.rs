@@ -1805,6 +1805,7 @@ mod tests {
             pitch: Some(100),
             copper_to_edge: 0,
             plane_as_obstacle: false,
+            max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
             gpu: false,
         };
         let maps = crate::grid::build_mapset(&board, &options);

@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `stagnation_round_limit` router/MCP/job option (default 2; 0 disables the
+  consecutive non-improving-round early stop), `negotiation_stopped` routing
+  statistics and a structured diagnostic when stagnation stops negotiation.
+- `max_grid_cells_per_layer` and `max_grid_refinements` route/CLI/MCP/job
+  options, plus `grid_refinement_attempts` and `grid_refinement_skipped`
+  routing statistics so attempted, accepted and skipped refinement levels are
+  reported separately.
+- MCP server route logging to stderr controlled by `log_level`: `info` reports
+  bounded job acceptance, start, phase changes and terminal results, `debug`
+  adds per-round/per-pass progress and `trace` logs every progress event.
+  Synchronous `/mcp` route calls and asynchronous `/jobs` jobs share the same
+  thresholds and labels.
+
+### Fixed
+
+- Automatic grid refinement now selects the finest feasible whole-micrometre
+  pitch below the current pitch when the nominal halved or quartered pitch
+  exceeds the per-layer cell cap, instead of skipping the level.
+
+- Explicit `grid_pitch_um` now disables only automatic finer-grid refinement;
+  the same-grid sequential retry still runs when a multithreaded attempt
+  leaves connections unrouted.
+- `rurouting-job/1` files now accept the documented `ignore_net_classes` and
+  `priority_net_classes` options instead of rejecting them as unknown fields.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

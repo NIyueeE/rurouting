@@ -24,8 +24,9 @@ and caveats.
   no JVM or Python runtime is needed.
 - Reads Specctra DSN and KiCad/EasyEDA exports with net classes, vias,
   keepouts, planes, locked placements and supplemental KiCad 9 rules.
-- Deterministic grid maze router with iterative rip-up, two-level fine-grid
-  refinement, an optional optimizer and optional octilinear cleanup.
+- Deterministic grid maze router with iterative rip-up, automatic fine-grid
+  refinement (two levels by default), an optional optimizer and optional
+  octilinear cleanup.
 - Writes Specctra SES and JSON DRC reports, and serves `route`, `drc` and
   `inspect` through MCP over stdio or HTTP, with bounded job configuration,
   shared server resource limits, partial-result time budgets and cooperative
