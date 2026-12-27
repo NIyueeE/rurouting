@@ -211,7 +211,8 @@ jobs:
           ref: ${{ github.ref }}
           token: ${{ secrets.GITHUB_TOKEN }}
           checksum: sha256
-          include: LICENSE,README.md,CHANGELOG.md
+          include: LICENSE,README.md,README.zh.md,CHANGELOG.md,CONTRIBUTING.md,SECURITY.md,AGENTS.md,HANDOFF.md,Containerfile,docs,bench/pcbworld
+          leading-dir: true
 
   sbom:
     name: generate SBOM

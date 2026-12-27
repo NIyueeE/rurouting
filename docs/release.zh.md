@@ -85,8 +85,10 @@ Release 会保持 draft。
 - 发布是 draft 优先。打标签先创建 draft release;二进制、SHA-256 校验和与
   容器镜像都挂在 draft 上,最后才由 `publish` job 公开发布。平台或镜像失败
   只会留下 draft,不会出现残缺的公开 release。
-- 发布归档包含 `LICENSE`、`README.md` 与 `CHANGELOG.md`;容器镜像也把
-  `LICENSE` 放在 `/LICENSE`。
+- 发布归档解包后是 `rurouting-<target>/` 目录,包含二进制、`LICENSE`、
+  `README.md`、`README.zh.md`、`CHANGELOG.md`、`CONTRIBUTING.md`、
+  `SECURITY.md`、`AGENTS.md`、`HANDOFF.md`、`Containerfile`、`docs/` 目录和
+  `bench/pcbworld/`;容器镜像也把 `LICENSE` 放在 `/LICENSE`。
 - 工作流会再次校验 changelog 规则。用 `git tag` 而不是 `just tag` 创建的
   本地标签,在推送时仍会被审查;缺失或形态不对的小节会让发布失败,而不是
   发布空说明。

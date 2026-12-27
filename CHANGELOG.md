@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The repository license is now GPL-3.0-only. Published releases up to and
   including v0.1.1 remain available under MIT OR Apache-2.0.
 - Release archives and the GHCR image now include `LICENSE`.
+- Release archives now expand into a leading `rurouting-<target>/` directory
+  and include the README pair, documentation tree, project records, release
+  Containerfile and benchmark harness.
 
 ### Fixed
 

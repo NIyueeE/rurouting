@@ -96,8 +96,11 @@ published as a Release. Releases stay tag-driven.
   SHA-256 checksums and the container image are attached while it is still a
   draft, and only the final `publish` job makes it public. A failed platform
   or image leaves a draft, not a partial public release.
-- Release archives include `LICENSE`, `README.md` and `CHANGELOG.md`. The
-  container image also carries `LICENSE` at `/LICENSE`.
+- Release archives expand into a `rurouting-<target>/` directory containing the
+  binary, `LICENSE`, `README.md`, `README.zh.md`, `CHANGELOG.md`,
+  `CONTRIBUTING.md`, `SECURITY.md`, `AGENTS.md`, `HANDOFF.md`, `Containerfile`,
+  the `docs/` tree and `bench/pcbworld/`. The container image also carries
+  `LICENSE` at `/LICENSE`.
 - The workflow checks the changelog rules again. A local tag created with
   `git tag` instead of `just tag` is still reviewed on push, and a missing or
   malformed section fails the release rather than publishing empty notes.
