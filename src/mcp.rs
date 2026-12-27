@@ -10,27 +10,487 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
 use crate::drc;
 use crate::engine::{
-    self, DEFAULT_COPPER_TO_EDGE_UM, RouteConfig, parse_board_text, route_and_check,
+    self, DEFAULT_COPPER_TO_EDGE_UM, RouteConfig, estimate_routing_memory_mb,
+    parse_board_text_with_diagnostics,
 };
-use crate::model::Board;
+use crate::mcp_config::{LogLevel, ServerConfig, parse_mcp_arguments};
+use crate::model::{Board, Diagnostic};
+use crate::router::{
+    RouteControl, RoutePhase, RouteProgress, RouteStatus, route_board_with_control,
+};
 use crate::ses;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
-const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
-const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_CONCURRENT_CONNECTIONS: usize = 32;
-const HTTP_TIMEOUT_SECONDS: u64 = 30;
+const MCP_INSTRUCTIONS: &str = "\
+Headless Specctra DSN/KiCad autorouter. Use the MCP tools for routing work.
+
+Workflow:
+1. Call inspect first to confirm layers, net classes, keepouts, existing copper and the exact class names to skip or prioritize.
+2. Call drc when input validation is needed; drc does not route.
+3. Call route only after the input is understood. A route is successful only when status is completed, routing.unrouted is empty and drc.violations is empty; report partial, cancelled, unrouted or DRC results explicitly.
+4. Use inspect or drc again after routing when a separate confirmation is needed.
+
+Input and paths:
+- design paths are interpreted by the server OS; use paths valid on that host and join supplemental .rules/.kicad_dru/.kicad_pro/.kicad_pcb files with '+'.
+- job_config paths are relative to the job file. Do not put credentials in job files; use RURUTING_MCP_TOKEN for server authentication.
+- DSN/.rules define design geometry and electrical rules. Route and job options control execution policy such as workers, passes, optimization, fanout and output paths.
+- Unknown or unsupported fields are rejected; do not pass CLI-only or unsupported FreeRouting fields.
+
+Route behavior:
+- route is synchronous and long-running; avoid starting overlapping routes for the same board. stdio clients can send notifications/cancelled; HTTP clients can use the async /jobs contract with status and cancel endpoints. HTTP /mcp itself is stateless synchronous JSON only.
+- Omit grid_pitch_um to keep adaptive grid refinement. max_threads=0 requests all available logical processors, bounded by server limits.
+- The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. GPU obstacle-map rasterization is enabled by default when built with the gpu feature and falls back to CPU; it accelerates obstacle maps only.
+- time_budget_ms is a cooperative wall-clock budget; when it expires route returns status partial with the best complete snapshot. memory_budget_mb is a soft admission/preflight budget.
+- Routing is deterministic; prefer changing placement or options over repeating identical runs.
+- Router DRC is not manufacturing sign-off; verify generated output with the downstream PCB workflow.
+";
 const MCP_PATHS: [&str; 2] = ["/mcp", "/v1/mcp"];
+const MAX_JOB_CONFIG_BYTES: u64 = 1024 * 1024;
+const JOB_SCHEMA: &str = "rurouting-job/1";
+const MAX_RETAINED_JOBS: usize = 256;
+
+type NotificationSink = Arc<dyn Fn(Value) + Send + Sync>;
+type RouteProgressSink = Arc<dyn Fn(RouteProgress) + Send + Sync>;
+
+/// Shared per-server runtime state.
+struct ServerState {
+    config: Arc<ServerConfig>,
+    limiter: JobLimiter,
+    jobs: Mutex<HashMap<String, Arc<AsyncJob>>>,
+    next_job_id: AtomicU64,
+}
+
+impl ServerState {
+    fn new(config: ServerConfig) -> Self {
+        let config = Arc::new(config);
+        Self {
+            limiter: JobLimiter::new(Arc::clone(&config)),
+            config,
+            jobs: Mutex::new(HashMap::new()),
+            next_job_id: AtomicU64::new(1),
+        }
+    }
+
+    #[cfg(test)]
+    fn default_state() -> Arc<Self> {
+        Arc::new(Self::new(ServerConfig::default()))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct JobResources {
+    requested_threads: usize,
+    requested_memory_mb: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct Admission {
+    threads: usize,
+    memory_mb: Option<usize>,
+    thread_reason: Option<String>,
+    memory_reason: Option<String>,
+    memory_defaulted: bool,
+}
+
+struct JobPermit {
+    inner: Arc<LimiterInner>,
+    admission: Admission,
+}
+
+impl std::fmt::Debug for JobPermit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("JobPermit")
+            .field("admission", &self.admission)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for JobPermit {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.active_jobs = state.active_jobs.saturating_sub(1);
+            state.threads_reserved = state
+                .threads_reserved
+                .saturating_sub(self.admission.threads);
+            state.memory_reserved = state
+                .memory_reserved
+                .saturating_sub(self.admission.memory_mb.unwrap_or(0));
+            self.inner.condvar.notify_all();
+        }
+    }
+}
+
+enum JobTicket {
+    Admitted(JobPermit),
+    Queued {
+        limiter: Arc<LimiterInner>,
+        resources: JobResources,
+    },
+}
+
+#[derive(Debug)]
+enum JobAcquireError {
+    QueueFull(String),
+    Cancelled,
+}
+
+#[derive(Debug, Default)]
+struct LimiterState {
+    active_jobs: usize,
+    queued_jobs: usize,
+    threads_reserved: usize,
+    memory_reserved: usize,
+}
+
+struct LimiterInner {
+    config: Arc<ServerConfig>,
+    state: Mutex<LimiterState>,
+    condvar: Condvar,
+}
+
+#[derive(Clone)]
+struct JobLimiter {
+    inner: Arc<LimiterInner>,
+}
+
+impl JobLimiter {
+    fn new(config: Arc<ServerConfig>) -> Self {
+        Self {
+            inner: Arc::new(LimiterInner {
+                config,
+                state: Mutex::new(LimiterState::default()),
+                condvar: Condvar::new(),
+            }),
+        }
+    }
+
+    fn submit(&self, resources: JobResources) -> Result<JobTicket, JobAcquireError> {
+        let mut state = match self.inner.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(admission) = Self::try_admit(&self.inner, &mut state, &resources) {
+            return Ok(JobTicket::Admitted(JobPermit {
+                inner: Arc::clone(&self.inner),
+                admission,
+            }));
+        }
+        if state.queued_jobs >= self.inner.config.max_queue_length {
+            return Err(JobAcquireError::QueueFull(format!(
+                "job queue is full (active={}, queued={}, max_queue_length={})",
+                state.active_jobs, state.queued_jobs, self.inner.config.max_queue_length
+            )));
+        }
+        state.queued_jobs += 1;
+        self.inner.condvar.notify_all();
+        Ok(JobTicket::Queued {
+            limiter: Arc::clone(&self.inner),
+            resources,
+        })
+    }
+
+    fn wait(ticket: JobTicket, cancel: Option<&AtomicBool>) -> Result<JobPermit, JobAcquireError> {
+        match ticket {
+            JobTicket::Admitted(permit) => Ok(permit),
+            JobTicket::Queued { limiter, resources } => {
+                let mut state = match limiter.state.lock() {
+                    Ok(state) => state,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                loop {
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        state.queued_jobs = state.queued_jobs.saturating_sub(1);
+                        limiter.condvar.notify_all();
+                        return Err(JobAcquireError::Cancelled);
+                    }
+                    if let Some(admission) = Self::try_admit(&limiter, &mut state, &resources) {
+                        state.queued_jobs = state.queued_jobs.saturating_sub(1);
+                        limiter.condvar.notify_all();
+                        drop(state);
+                        return Ok(JobPermit {
+                            inner: limiter,
+                            admission,
+                        });
+                    }
+                    let (next, _) = match limiter
+                        .condvar
+                        .wait_timeout(state, Duration::from_millis(50))
+                    {
+                        Ok(result) => result,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    state = next;
+                }
+            }
+        }
+    }
+
+    fn try_admit(
+        inner: &LimiterInner,
+        state: &mut LimiterState,
+        resources: &JobResources,
+    ) -> Option<Admission> {
+        if state.active_jobs >= inner.config.max_active_jobs {
+            return None;
+        }
+        let available_threads = inner
+            .config
+            .max_total_threads
+            .saturating_sub(state.threads_reserved);
+        if available_threads == 0 {
+            return None;
+        }
+        let requested_threads = resources.requested_threads.max(1);
+        let threads = requested_threads.min(available_threads);
+        let thread_reason = (threads < requested_threads).then(|| {
+            format!("server thread budget limited job to {threads} of {requested_threads} threads")
+        });
+        let (memory_mb, memory_reason, memory_defaulted) = match inner.config.max_total_memory_mb {
+            None => (resources.requested_memory_mb, None, false),
+            Some(maximum) => {
+                let requested = resources.requested_memory_mb.unwrap_or(maximum);
+                let available = maximum.saturating_sub(state.memory_reserved);
+                if available == 0 {
+                    return None;
+                }
+                let memory = requested.min(available).min(maximum);
+                let reason = (memory < requested).then(|| {
+                    format!("server memory budget limited job to {memory} of {requested} MiB")
+                });
+                (
+                    Some(memory),
+                    reason,
+                    resources.requested_memory_mb.is_none(),
+                )
+            }
+        };
+        state.active_jobs += 1;
+        state.threads_reserved += threads;
+        state.memory_reserved += memory_mb.unwrap_or(0);
+        Some(Admission {
+            threads,
+            memory_mb,
+            thread_reason,
+            memory_reason,
+            memory_defaulted,
+        })
+    }
+
+    fn snapshot(&self) -> Value {
+        let state = match self.inner.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        json!({
+            "active_jobs": state.active_jobs,
+            "queued_jobs": state.queued_jobs,
+            "reserved_threads": state.threads_reserved,
+            "reserved_memory_mb": state.memory_reserved,
+            "max_active_jobs": self.inner.config.max_active_jobs,
+            "max_queue_length": self.inner.config.max_queue_length,
+            "max_total_threads": self.inner.config.max_total_threads,
+            "max_total_memory_mb": self.inner.config.max_total_memory_mb,
+        })
+    }
+}
+
+struct AsyncJob {
+    id: String,
+    cancel: Arc<AtomicBool>,
+    state: Mutex<AsyncJobState>,
+}
+
+#[derive(Debug)]
+struct AsyncJobState {
+    status: String,
+    progress: Option<Value>,
+    started: Option<Instant>,
+    finished: Option<Instant>,
+    result: Option<Value>,
+    error: Option<String>,
+}
+
+impl AsyncJob {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            cancel: Arc::new(AtomicBool::new(false)),
+            state: Mutex::new(AsyncJobState {
+                status: "queued".to_string(),
+                progress: None,
+                started: None,
+                finished: None,
+                result: None,
+                error: None,
+            }),
+        }
+    }
+
+    fn snapshot(&self) -> Value {
+        let state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let elapsed_ms = state.started.map_or(0, |start| {
+            state
+                .finished
+                .unwrap_or_else(Instant::now)
+                .duration_since(start)
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX)
+        });
+        json!({
+            "job_id": self.id,
+            "status": state.status,
+            "cancel_requested": self.cancel.load(Ordering::Relaxed),
+            "progress": state.progress,
+            "elapsed_ms": elapsed_ms,
+            "result": state.result,
+            "error": state.error,
+            "status_url": format!("/jobs/{}", self.id),
+            "cancel_url": format!("/jobs/{}/cancel", self.id),
+        })
+    }
+
+    fn is_terminal(&self) -> bool {
+        let state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        matches!(
+            state.status.as_str(),
+            "completed" | "partial" | "cancelled" | "failed"
+        )
+    }
+
+    fn is_active(&self) -> bool {
+        !self.is_terminal()
+    }
+
+    fn mark_running(&self) {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if state.status == "queued" {
+            state.status = "running".to_string();
+        }
+        if state.started.is_none() {
+            state.started = Some(Instant::now());
+        }
+    }
+
+    fn update_progress(&self, progress: &RouteProgress) {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.progress = Some(route_progress_json(progress));
+        if state.status == "queued" {
+            state.status = "running".to_string();
+        }
+        if state.started.is_none() {
+            state.started = Some(Instant::now());
+        }
+    }
+
+    fn finish(&self, result: Result<Value, String>) {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match result {
+            Ok(value) => {
+                let status = value
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed")
+                    .to_string();
+                state.status = status;
+                state.result = Some(value);
+            }
+            Err(error) => {
+                state.status = "failed".to_string();
+                state.error = Some(error);
+            }
+        }
+        state.finished = Some(Instant::now());
+    }
+}
+
+/// Per-request cancellation, progress and server context.
+#[derive(Clone)]
+struct RequestContext {
+    server: Arc<ServerState>,
+    cancel: Arc<AtomicBool>,
+    notifications: Option<NotificationSink>,
+}
+
+impl RequestContext {
+    #[cfg(test)]
+    fn default_context() -> Self {
+        Self {
+            server: ServerState::default_state(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            notifications: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ToolContext {
+    server: Arc<ServerState>,
+    cancel: Arc<AtomicBool>,
+    progress: Option<RouteProgressSink>,
+    started: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+fn route_progress_json(progress: &RouteProgress) -> Value {
+    json!({
+        "phase": progress.phase.as_str(),
+        "round": progress.round,
+        "pass": progress.pass,
+        "refinement_level": progress.refinement_level,
+        "routed": progress.routed,
+        "connections": progress.connections,
+        "elapsed_ms": progress.elapsed_ms,
+    })
+}
+
+fn progress_message(progress: &RouteProgress) -> String {
+    format!(
+        "phase={} round={} pass={} refinement={} routed={}/{} elapsed_ms={}",
+        progress.phase.as_str(),
+        progress
+            .round
+            .map_or_else(String::new, |value| value.to_string()),
+        progress
+            .pass
+            .map_or_else(String::new, |value| value.to_string()),
+        progress
+            .refinement_level
+            .map_or_else(String::new, |value| value.to_string()),
+        progress
+            .routed
+            .map_or_else(String::new, |value| value.to_string()),
+        progress
+            .connections
+            .map_or_else(String::new, |value| value.to_string()),
+        progress.elapsed_ms
+    )
+}
 
 struct RpcError {
     code: i64,
@@ -75,39 +535,40 @@ impl HttpError {
 
 /// Runs the MCP server entry point.
 pub fn run(args: &[String]) -> ExitCode {
-    let mut http_address: Option<String> = None;
-    let mut index = 0_usize;
-    while index < args.len() {
-        let argument = args[index].as_str();
-        match argument {
-            "--help" | "-h" => {
-                println!("{USAGE}");
-                return ExitCode::SUCCESS;
-            }
-            "--http" | "--listen" => {
-                let Some(address) = args.get(index + 1) else {
-                    eprintln!("rurouting mcp: {argument} needs an address");
-                    return ExitCode::from(2);
-                };
-                http_address = Some(address.clone());
-                index += 2;
-                continue;
-            }
-            other => {
-                if let Some(address) = other
-                    .strip_prefix("--http=")
-                    .or_else(|| other.strip_prefix("--listen="))
-                {
-                    http_address = Some(address.to_string());
-                } else {
-                    eprintln!("rurouting mcp: unknown argument '{other}'");
-                    return ExitCode::from(2);
-                }
-            }
-        }
-        index += 1;
+    if args
+        .iter()
+        .any(|argument| argument == "--help" || argument == "-h")
+    {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
     }
-    let result = http_address.map_or_else(run_stdio, |address| run_http(&address));
+    let parsed = match parse_mcp_arguments(args) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("rurouting mcp: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut config = match parsed.config.as_deref() {
+        Some(path) => match ServerConfig::load(path) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("rurouting mcp: {error}");
+                return ExitCode::from(2);
+            }
+        },
+        None => ServerConfig::default(),
+    };
+    if let Err(error) = config.apply_overrides(&parsed.overrides) {
+        eprintln!("rurouting mcp: {error}");
+        return ExitCode::from(2);
+    }
+    let http_address = config.http.clone();
+    let state = Arc::new(ServerState::new(config));
+    let result = match http_address {
+        Some(address) => run_http(&address, &state),
+        None => run_stdio(&state),
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -117,33 +578,145 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
-fn run_stdio() -> Result<(), String> {
+fn request_id_key(id: &Value) -> String {
+    serde_json::to_string(id).unwrap_or_default()
+}
+
+fn route_request_id(message: &Value) -> Option<(String, Value)> {
+    if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || message.get("method").and_then(Value::as_str) != Some("tools/call")
+        || message.pointer("/params/name").and_then(Value::as_str) != Some("route")
+    {
+        return None;
+    }
+    let id = message.get("id")?;
+    (id.is_string() || id.is_number()).then(|| (request_id_key(id), id.clone()))
+}
+
+fn cancellation_request_id(message: &Value) -> Option<String> {
+    if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || message.get("method").and_then(Value::as_str) != Some("notifications/cancelled")
+    {
+        return None;
+    }
+    let id = message.pointer("/params/requestId")?;
+    (id.is_string() || id.is_number()).then(|| request_id_key(id))
+}
+
+fn write_json_line(stdout: &Arc<Mutex<std::io::Stdout>>, value: &Value) -> Result<(), String> {
+    let text = serde_json::to_string(value).map_err(|error| error.to_string())?;
+    let mut output = match stdout.lock() {
+        Ok(output) => output,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    writeln!(output, "{text}").map_err(|error| error.to_string())?;
+    output.flush().map_err(|error| error.to_string())
+}
+
+fn stdio_notification_sink(stdout: Arc<Mutex<std::io::Stdout>>) -> NotificationSink {
+    Arc::new(move |message| {
+        let _ = write_json_line(&stdout, &message);
+    })
+}
+
+fn run_stdio(state: &Arc<ServerState>) -> Result<(), String> {
     let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout().lock();
+    let stdout = Arc::new(Mutex::new(std::io::stdout()));
+    let cancellations: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let mut workers = Vec::new();
     for line in stdin.lock().lines() {
         let line = line.map_err(|error| error.to_string())?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(value) => handle_payload(&value),
-            Err(error) => Some(error_response(
-                &Value::Null,
-                -32_700,
-                format!("Parse error: {error}"),
-            )),
+        let value = match serde_json::from_str::<Value>(trimmed) {
+            Ok(value) => value,
+            Err(error) => {
+                let response =
+                    error_response(&Value::Null, -32_700, format!("Parse error: {error}"));
+                write_json_line(&stdout, &response)?;
+                continue;
+            }
         };
-        if let Some(response) = response {
-            let text = serde_json::to_string(&response).map_err(|error| error.to_string())?;
-            writeln!(stdout, "{text}").map_err(|error| error.to_string())?;
-            stdout.flush().map_err(|error| error.to_string())?;
+        if let Some(request_id) = cancellation_request_id(&value) {
+            let registry = match cancellations.lock() {
+                Ok(registry) => registry,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(flag) = registry.get(&request_id) {
+                flag.store(true, Ordering::Relaxed);
+            }
+            continue;
         }
+        if let Some((key, request_id)) = route_request_id(&value) {
+            let cancel = Arc::new(AtomicBool::new(false));
+            {
+                let mut registry = match cancellations.lock() {
+                    Ok(registry) => registry,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                registry.insert(key.clone(), Arc::clone(&cancel));
+            }
+            let worker_state = Arc::clone(state);
+            let worker_stdout = Arc::clone(&stdout);
+            let worker_registry = Arc::clone(&cancellations);
+            let worker_value = value.clone();
+            let worker_key = key.clone();
+            let spawned = std::thread::Builder::new()
+                .name("rurouting-mcp-route".to_string())
+                .spawn(move || {
+                    let notifications = Some(stdio_notification_sink(Arc::clone(&worker_stdout)));
+                    let context = RequestContext {
+                        server: worker_state,
+                        cancel,
+                        notifications,
+                    };
+                    if let Some(response) = handle_payload_with_context(&worker_value, &context) {
+                        let _ = write_json_line(&worker_stdout, &response);
+                    }
+                    let mut registry = match worker_registry.lock() {
+                        Ok(registry) => registry,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    registry.remove(&worker_key);
+                });
+            match spawned {
+                Ok(handle) => workers.push(handle),
+                Err(error) => {
+                    let mut registry = match cancellations.lock() {
+                        Ok(registry) => registry,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    registry.remove(&key);
+                    let response = error_response(
+                        &request_id,
+                        -32_603,
+                        format!("cannot start route worker: {error}"),
+                    );
+                    write_json_line(&stdout, &response)?;
+                }
+            }
+            continue;
+        }
+        let context = RequestContext {
+            server: Arc::clone(state),
+            cancel: Arc::new(AtomicBool::new(false)),
+            notifications: Some(stdio_notification_sink(Arc::clone(&stdout))),
+        };
+        let response = handle_payload_with_context(&value, &context);
+        if let Some(response) = response {
+            write_json_line(&stdout, &response)?;
+        }
+    }
+    for worker in workers {
+        let _ = worker.join();
     }
     Ok(())
 }
 
-fn run_http(address: &str) -> Result<(), String> {
+fn run_http(address: &str, state: &Arc<ServerState>) -> Result<(), String> {
     let listener =
         TcpListener::bind(address).map_err(|error| format!("cannot bind {address}: {error}"))?;
     let local = listener
@@ -152,7 +725,8 @@ fn run_http(address: &str) -> Result<(), String> {
     let token = std::env::var("RURUTING_MCP_TOKEN")
         .ok()
         .filter(|token| !token.is_empty());
-    if !local.ip().is_loopback() && token.is_none() {
+    let config = Arc::clone(&state.config);
+    if !local.ip().is_loopback() && token.is_none() && config.log_enabled(LogLevel::Warn) {
         eprintln!(
             "rurouting mcp: warning: listening on non-loopback address {local} without authentication; set RURUTING_MCP_TOKEN"
         );
@@ -163,7 +737,7 @@ fn run_http(address: &str) -> Result<(), String> {
         match incoming {
             Ok(mut stream) => {
                 let previous = active.fetch_add(1, Ordering::SeqCst);
-                if previous >= MAX_CONCURRENT_CONNECTIONS {
+                if previous >= config.max_connections {
                     active.fetch_sub(1, Ordering::SeqCst);
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                     let _ = send_http_error(
@@ -176,15 +750,20 @@ fn run_http(address: &str) -> Result<(), String> {
                 }
                 let guard = ConnectionGuard(Arc::clone(&active));
                 let connection_token = token.clone();
+                let connection_state = Arc::clone(state);
+                let timeout = Duration::from_secs(config.socket_timeout_seconds);
                 let spawned = std::thread::Builder::new()
                     .name("rurouting-mcp-http".to_string())
                     .spawn(move || {
                         let _guard = guard;
-                        let _ = stream
-                            .set_read_timeout(Some(Duration::from_secs(HTTP_TIMEOUT_SECONDS)));
-                        let _ = stream
-                            .set_write_timeout(Some(Duration::from_secs(HTTP_TIMEOUT_SECONDS)));
-                        if let Err(error) = handle_http(&mut stream, connection_token.as_deref()) {
+                        let _ = stream.set_read_timeout(Some(timeout));
+                        let _ = stream.set_write_timeout(Some(timeout));
+                        if let Err(error) = handle_http_with_state(
+                            &mut stream,
+                            connection_token.as_deref(),
+                            &connection_state,
+                        ) && connection_state.config.log_enabled(LogLevel::Warn)
+                        {
                             eprintln!("rurouting mcp http: {error}");
                         }
                     });
@@ -206,8 +785,18 @@ impl Drop for ConnectionGuard {
     }
 }
 
+#[cfg(test)]
 fn handle_http(stream: &mut TcpStream, token: Option<&str>) -> Result<(), String> {
-    let request = match read_http_request(stream) {
+    let state = ServerState::default_state();
+    handle_http_with_state(stream, token, &state)
+}
+
+fn handle_http_with_state(
+    stream: &mut TcpStream,
+    token: Option<&str>,
+    state: &Arc<ServerState>,
+) -> Result<(), String> {
+    let request = match read_http_request(stream, &state.config) {
         Ok(request) => request,
         Err(error) => {
             let body = serde_json::to_vec(&json!({"error": error.message}))
@@ -221,7 +810,7 @@ fn handle_http(stream: &mut TcpStream, token: Option<&str>) -> Result<(), String
     {
         return send_http_error(stream, "403 Forbidden", "Origin not allowed", &[]);
     }
-    if MCP_PATHS.contains(&request.path.as_str())
+    if requires_auth(&request.path)
         && !request.method.eq_ignore_ascii_case("OPTIONS")
         && let Some(expected) = token
         && !bearer_authorized(&request, expected)
@@ -243,7 +832,11 @@ fn handle_http(stream: &mut TcpStream, token: Option<&str>) -> Result<(), String
             &[],
         );
     }
-    dispatch_http(stream, &request, origin.as_deref())
+    dispatch_http(stream, &request, origin.as_deref(), state)
+}
+
+fn requires_auth(path: &str) -> bool {
+    MCP_PATHS.contains(&path) || path == "/jobs" || path.starts_with("/jobs/")
 }
 
 const fn supported_protocol_version(version: &str) -> bool {
@@ -326,8 +919,11 @@ fn is_header_value_byte(byte: u8) -> bool {
     byte == b'\t' || (0x20..=0x7e).contains(&byte)
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpError> {
-    let (buffer, header_end) = read_http_head(stream)?;
+fn read_http_request(
+    stream: &mut TcpStream,
+    config: &ServerConfig,
+) -> Result<HttpRequest, HttpError> {
+    let (buffer, header_end) = read_http_head(stream, config.max_header_bytes)?;
     let header_text = std::str::from_utf8(&buffer[..header_end])
         .map_err(|_| HttpError::new("400 Bad Request", "request headers are not valid UTF-8"))?;
     let (method, path, headers) = parse_http_head(header_text)?;
@@ -336,6 +932,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpError> {
         &buffer[(header_end + 4).min(buffer.len())..],
         &method,
         &headers,
+        config.max_body_bytes,
     )?;
     Ok(HttpRequest {
         method,
@@ -345,14 +942,17 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpError> {
     })
 }
 
-fn read_http_head(stream: &mut TcpStream) -> Result<(Vec<u8>, usize), HttpError> {
+fn read_http_head(
+    stream: &mut TcpStream,
+    max_header_bytes: usize,
+) -> Result<(Vec<u8>, usize), HttpError> {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 4096];
     let header_end = loop {
         if let Some(position) = find_bytes(&buffer, b"\r\n\r\n") {
             break position;
         }
-        if buffer.len() > MAX_HEADER_BYTES {
+        if buffer.len() > max_header_bytes {
             return Err(HttpError::new(
                 "431 Request Header Fields Too Large",
                 "request headers too large",
@@ -369,7 +969,7 @@ fn read_http_head(stream: &mut TcpStream) -> Result<(Vec<u8>, usize), HttpError>
         }
         buffer.extend_from_slice(&chunk[..read]);
     };
-    if header_end > MAX_HEADER_BYTES {
+    if header_end > max_header_bytes {
         return Err(HttpError::new(
             "431 Request Header Fields Too Large",
             "request headers too large",
@@ -446,6 +1046,7 @@ fn read_http_body(
     initial: &[u8],
     method: &str,
     headers: &HashMap<String, String>,
+    max_body_bytes: usize,
 ) -> Result<Vec<u8>, HttpError> {
     if let Some(transfer) = headers.get("transfer-encoding")
         && !transfer.eq_ignore_ascii_case("identity")
@@ -464,11 +1065,11 @@ fn read_http_body(
         None => None,
     };
     if let Some(length) = content_length
-        && length > MAX_BODY_BYTES
+        && length > max_body_bytes
     {
         return Err(HttpError::new(
             "413 Payload Too Large",
-            "request body exceeds 32 MiB limit",
+            format!("request body exceeds {max_body_bytes}-byte limit"),
         ));
     }
     if let Some(expect) = headers.get("expect")
@@ -535,68 +1136,113 @@ fn dispatch_http(
     stream: &mut TcpStream,
     request: &HttpRequest,
     allow_origin: Option<&str>,
+    state: &Arc<ServerState>,
 ) -> Result<(), String> {
     let method = request.method.as_str();
     let path = request.path.as_str();
-    match (method, path) {
-        ("OPTIONS", path) if MCP_PATHS.contains(&path) => handle_preflight(stream, allow_origin),
-        ("POST", path) if MCP_PATHS.contains(&path) => {
-            handle_mcp_post(stream, request, allow_origin)
-        }
-        ("GET", "/health") => send_http_response(
+    if method.eq_ignore_ascii_case("OPTIONS")
+        && (MCP_PATHS.contains(&path) || path == "/jobs" || path.starts_with("/jobs/"))
+    {
+        return handle_preflight(stream, allow_origin, path);
+    }
+    if method.eq_ignore_ascii_case("POST") && MCP_PATHS.contains(&path) {
+        return handle_mcp_post(stream, request, allow_origin, state);
+    }
+    if method.eq_ignore_ascii_case("GET") && path == "/health" {
+        return send_json_response(
             stream,
             "200 OK",
-            "text/plain; charset=utf-8",
-            b"ok\n",
+            &health_value(state),
             &cors_headers(allow_origin),
-        ),
-        ("GET", "/.well-known/agent.json") => {
-            let body = serde_json::to_vec(&agent_card())
-                .map_err(|error| format!("serialize agent card: {error}"))?;
-            send_http_response(
-                stream,
-                "200 OK",
-                "application/json",
-                &body,
-                &cors_headers(allow_origin),
-            )
-        }
-        (_, path) if MCP_PATHS.contains(&path) => {
-            let mut headers = cors_headers(allow_origin);
-            headers.push(("Allow", "POST, OPTIONS"));
-            send_http_response(
-                stream,
-                "405 Method Not Allowed",
-                "application/json",
-                br#"{"error":"this stateless MCP endpoint only supports POST JSON-RPC requests"}"#,
-                &headers,
-            )
-        }
-        (_, "/health" | "/.well-known/agent.json") => {
-            let mut headers = cors_headers(allow_origin);
-            headers.push(("Allow", "GET"));
-            send_http_response(
-                stream,
-                "405 Method Not Allowed",
-                "application/json",
-                br#"{"error":"method not allowed"}"#,
-                &headers,
-            )
-        }
-        _ => send_http_response(
-            stream,
-            "404 Not Found",
-            "application/json",
-            br#"{"error":"not found"}"#,
-            &cors_headers(allow_origin),
-        ),
+        );
     }
+    if method.eq_ignore_ascii_case("GET") && path == "/.well-known/agent.json" {
+        return send_json_response(
+            stream,
+            "200 OK",
+            &agent_card(state),
+            &cors_headers(allow_origin),
+        );
+    }
+    if method.eq_ignore_ascii_case("POST") && path == "/jobs" {
+        return handle_job_submit(stream, request, allow_origin, state);
+    }
+    if method.eq_ignore_ascii_case("GET")
+        && let Some(job_id) = job_id_from_path(path)
+    {
+        return handle_job_status(stream, allow_origin, state, job_id);
+    }
+    if method.eq_ignore_ascii_case("POST")
+        && let Some(job_id) = cancel_job_id_from_path(path)
+    {
+        return handle_job_cancel(stream, allow_origin, state, job_id);
+    }
+    if MCP_PATHS.contains(&path) {
+        let mut headers = cors_headers(allow_origin);
+        headers.push(("Allow", "POST, OPTIONS"));
+        return send_http_response(
+            stream,
+            "405 Method Not Allowed",
+            "application/json",
+            br#"{"error":"this stateless MCP endpoint only supports POST JSON-RPC requests"}"#,
+            &headers,
+        );
+    }
+    if matches!(path, "/health" | "/.well-known/agent.json") {
+        let mut headers = cors_headers(allow_origin);
+        headers.push(("Allow", "GET"));
+        return send_http_response(
+            stream,
+            "405 Method Not Allowed",
+            "application/json",
+            br#"{"error":"method not allowed"}"#,
+            &headers,
+        );
+    }
+    if path == "/jobs" {
+        let mut headers = cors_headers(allow_origin);
+        headers.push(("Allow", "POST, OPTIONS"));
+        return send_http_response(
+            stream,
+            "405 Method Not Allowed",
+            "application/json",
+            br#"{"error":"method not allowed"}"#,
+            &headers,
+        );
+    }
+    if path.starts_with("/jobs/") {
+        let mut headers = cors_headers(allow_origin);
+        headers.push(("Allow", "GET, POST, OPTIONS"));
+        return send_http_response(
+            stream,
+            "405 Method Not Allowed",
+            "application/json",
+            br#"{"error":"method not allowed"}"#,
+            &headers,
+        );
+    }
+    send_http_response(
+        stream,
+        "404 Not Found",
+        "application/json",
+        br#"{"error":"not found"}"#,
+        &cors_headers(allow_origin),
+    )
 }
 
-fn handle_preflight(stream: &mut TcpStream, allow_origin: Option<&str>) -> Result<(), String> {
+fn handle_preflight(
+    stream: &mut TcpStream,
+    allow_origin: Option<&str>,
+    path: &str,
+) -> Result<(), String> {
     let mut headers = cors_headers(allow_origin);
     if allow_origin.is_some() {
-        headers.push(("Access-Control-Allow-Methods", "POST, OPTIONS"));
+        let methods = if MCP_PATHS.contains(&path) {
+            "POST, OPTIONS"
+        } else {
+            "GET, POST, OPTIONS"
+        };
+        headers.push(("Access-Control-Allow-Methods", methods));
         headers.push((
             "Access-Control-Allow-Headers",
             "Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Last-Event-ID",
@@ -616,6 +1262,7 @@ fn handle_mcp_post(
     stream: &mut TcpStream,
     request: &HttpRequest,
     allow_origin: Option<&str>,
+    state: &Arc<ServerState>,
 ) -> Result<(), String> {
     let cors = cors_headers(allow_origin);
     let content_type = request.header("content-type").unwrap_or_default();
@@ -645,7 +1292,12 @@ fn handle_mcp_post(
             return send_http_response(stream, "400 Bad Request", "application/json", &body, &cors);
         }
     };
-    match handle_payload(&value) {
+    let context = RequestContext {
+        server: Arc::clone(state),
+        cancel: Arc::new(AtomicBool::new(false)),
+        notifications: None,
+    };
+    match handle_payload_with_context(&value, &context) {
         Some(response) => {
             let body = serde_json::to_vec(&response)
                 .map_err(|error| format!("serialize response: {error}"))?;
@@ -658,6 +1310,245 @@ fn handle_mcp_post(
         }
         None => send_http_response(stream, "202 Accepted", "application/json", b"", &cors),
     }
+}
+
+fn send_json_response(
+    stream: &mut TcpStream,
+    status: &str,
+    value: &Value,
+    extra_headers: &[(&str, &str)],
+) -> Result<(), String> {
+    let body =
+        serde_json::to_vec(value).map_err(|error| format!("serialize JSON response: {error}"))?;
+    send_http_response(stream, status, "application/json", &body, extra_headers)
+}
+
+fn health_value(state: &ServerState) -> Value {
+    json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol_version": PROTOCOL_VERSION,
+        "gpu_compiled": cfg!(feature = "gpu"),
+        "capabilities": {
+            "tools": ["route", "drc", "inspect"],
+            "stdio_progress": true,
+            "http_progress": false,
+            "async_jobs": true,
+            "cancellation": true,
+            "job_config": true,
+        },
+        "limits": {
+            "max_connections": state.config.max_connections,
+            "max_body_bytes": state.config.max_body_bytes,
+            "max_header_bytes": state.config.max_header_bytes,
+            "socket_timeout_seconds": state.config.socket_timeout_seconds,
+            "max_active_jobs": state.config.max_active_jobs,
+            "max_queue_length": state.config.max_queue_length,
+            "max_total_threads": state.config.max_total_threads,
+            "max_total_memory_mb": state.config.max_total_memory_mb,
+            "max_job_time_budget_ms": state.config.max_job_time_budget_ms,
+            "default_job_time_budget_ms": state.config.default_job_time_budget_ms,
+            "log_level": state.config.log_level.as_str(),
+        },
+        "jobs": state.limiter.snapshot(),
+    })
+}
+
+fn job_id_from_path(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/jobs/")?;
+    (!id.is_empty() && !id.contains('/')).then_some(id)
+}
+
+fn cancel_job_id_from_path(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/jobs/")?.strip_suffix("/cancel")?;
+    (!id.is_empty() && !id.contains('/')).then_some(id)
+}
+
+fn prune_finished_jobs(jobs: &mut HashMap<String, Arc<AsyncJob>>) {
+    if jobs.len() < MAX_RETAINED_JOBS {
+        return;
+    }
+    let finished: Vec<String> = jobs
+        .iter()
+        .filter(|(_, job)| job.is_terminal())
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in finished {
+        if jobs.len() < MAX_RETAINED_JOBS {
+            break;
+        }
+        jobs.remove(&id);
+    }
+}
+
+fn handle_job_submit(
+    stream: &mut TcpStream,
+    request: &HttpRequest,
+    allow_origin: Option<&str>,
+    state: &Arc<ServerState>,
+) -> Result<(), String> {
+    let cors = cors_headers(allow_origin);
+    let content_type = request.header("content-type").unwrap_or_default();
+    let media_type = content_type.split(';').next().unwrap_or_default().trim();
+    if !media_type.eq_ignore_ascii_case("application/json") {
+        return send_http_error(
+            stream,
+            "415 Unsupported Media Type",
+            "Content-Type must be application/json",
+            &cors,
+        );
+    }
+    if !accepts_json(request.header("accept")) {
+        return send_http_error(
+            stream,
+            "406 Not Acceptable",
+            "Accept must allow application/json",
+            &cors,
+        );
+    }
+    let value = match serde_json::from_slice::<Value>(&request.body) {
+        Ok(value) => value,
+        Err(error) => {
+            return send_http_error(
+                stream,
+                "400 Bad Request",
+                &format!("parse error: {error}"),
+                &cors,
+            );
+        }
+    };
+    if let Err(message) = validate_schema(&route_input_schema(), &value, "arguments") {
+        return send_http_error(
+            stream,
+            "400 Bad Request",
+            &format!("Invalid arguments: {message}"),
+            &cors,
+        );
+    }
+    let prepared = match prepare_route_args(&value) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return send_http_error(stream, "400 Bad Request", &error, &cors);
+        }
+    };
+    let job_id = state
+        .next_job_id
+        .fetch_add(1, Ordering::Relaxed)
+        .to_string();
+    let job = Arc::new(AsyncJob::new(job_id.clone()));
+    {
+        let mut jobs = match state.jobs.lock() {
+            Ok(jobs) => jobs,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        prune_finished_jobs(&mut jobs);
+        let active = jobs.values().filter(|entry| entry.is_active()).count();
+        let capacity = state
+            .config
+            .max_active_jobs
+            .saturating_add(state.config.max_queue_length);
+        if active >= capacity {
+            return send_http_error(stream, "429 Too Many Requests", "job queue is full", &cors);
+        }
+        jobs.insert(job_id.clone(), Arc::clone(&job));
+    }
+    let worker_state = Arc::clone(state);
+    let worker_job = Arc::clone(&job);
+    let spawned = std::thread::Builder::new()
+        .name(format!("rurouting-job-{job_id}"))
+        .spawn(move || run_async_job(&worker_state, &worker_job, &prepared));
+    if let Err(error) = spawned {
+        let mut jobs = match state.jobs.lock() {
+            Ok(jobs) => jobs,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        jobs.remove(&job_id);
+        return send_http_error(
+            stream,
+            "500 Internal Server Error",
+            &format!("cannot start job worker: {error}"),
+            &cors,
+        );
+    }
+    send_json_response(stream, "202 Accepted", &job.snapshot(), &cors)
+}
+
+fn run_async_job(state: &Arc<ServerState>, job: &Arc<AsyncJob>, arguments: &Value) {
+    let progress: RouteProgressSink = {
+        let job = Arc::clone(job);
+        Arc::new(move |progress| job.update_progress(&progress))
+    };
+    let started: Arc<dyn Fn() + Send + Sync> = {
+        let job = Arc::clone(job);
+        Arc::new(move || job.mark_running())
+    };
+    let context = ToolContext {
+        server: Arc::clone(state),
+        cancel: Arc::clone(&job.cancel),
+        progress: Some(progress),
+        started: Some(started),
+    };
+    let result = run_route_with_prepared(arguments, &context);
+    job.finish(result);
+}
+
+fn handle_job_status(
+    stream: &mut TcpStream,
+    allow_origin: Option<&str>,
+    state: &Arc<ServerState>,
+    job_id: &str,
+) -> Result<(), String> {
+    let job = {
+        let jobs = match state.jobs.lock() {
+            Ok(jobs) => jobs,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        jobs.get(job_id).cloned()
+    };
+    let Some(job) = job else {
+        return send_http_error(
+            stream,
+            "404 Not Found",
+            "unknown job id",
+            &cors_headers(allow_origin),
+        );
+    };
+    send_json_response(
+        stream,
+        "200 OK",
+        &job.snapshot(),
+        &cors_headers(allow_origin),
+    )
+}
+
+fn handle_job_cancel(
+    stream: &mut TcpStream,
+    allow_origin: Option<&str>,
+    state: &Arc<ServerState>,
+    job_id: &str,
+) -> Result<(), String> {
+    let job = {
+        let jobs = match state.jobs.lock() {
+            Ok(jobs) => jobs,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        jobs.get(job_id).cloned()
+    };
+    let Some(job) = job else {
+        return send_http_error(
+            stream,
+            "404 Not Found",
+            "unknown job id",
+            &cors_headers(allow_origin),
+        );
+    };
+    job.cancel.store(true, Ordering::Relaxed);
+    send_json_response(
+        stream,
+        "200 OK",
+        &job.snapshot(),
+        &cors_headers(allow_origin),
+    )
 }
 
 fn accepts_json(accept: Option<&str>) -> bool {
@@ -735,14 +1626,30 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn agent_card() -> Value {
+fn agent_card(state: &ServerState) -> Value {
     json!({
         "name": "rurouting",
         "description": "Headless Rust PCB autorouter for Specctra DSN and KiCad JSON designs",
         "version": env!("CARGO_PKG_VERSION"),
         "protocolVersion": PROTOCOL_VERSION,
         "supportedProtocolVersions": [PROTOCOL_VERSION],
-        "capabilities": {"tools": {"listChanged": false}},
+        "capabilities": {
+            "tools": {"listChanged": false},
+            "stdioProgress": true,
+            "httpProgress": false,
+            "asyncJobs": true,
+            "cancellation": true,
+            "jobConfig": true,
+        },
+        "gpuCompiled": cfg!(feature = "gpu"),
+        "limits": {
+            "max_active_jobs": state.config.max_active_jobs,
+            "max_queue_length": state.config.max_queue_length,
+            "max_total_threads": state.config.max_total_threads,
+            "max_total_memory_mb": state.config.max_total_memory_mb,
+            "max_job_time_budget_ms": state.config.max_job_time_budget_ms,
+            "default_job_time_budget_ms": state.config.default_job_time_budget_ms,
+        },
         "transport": {
             "type": "streamable-http",
             "stateless": true,
@@ -750,11 +1657,17 @@ fn agent_card() -> Value {
             "sse": false,
             "sessions": false,
         },
-        "endpoints": {"mcp": "/mcp", "mcpV1": "/v1/mcp"},
+        "endpoints": {"mcp": "/mcp", "mcpV1": "/v1/mcp", "jobs": "/jobs", "health": "/health"},
     })
 }
 
+#[cfg(test)]
 fn handle_payload(value: &Value) -> Option<Value> {
+    let context = RequestContext::default_context();
+    handle_payload_with_context(value, &context)
+}
+
+fn handle_payload_with_context(value: &Value, context: &RequestContext) -> Option<Value> {
     if value.is_array() {
         return Some(error_response(
             &Value::Null,
@@ -762,10 +1675,10 @@ fn handle_payload(value: &Value) -> Option<Value> {
             "Invalid Request: JSON-RPC batching is not supported",
         ));
     }
-    handle_message(value)
+    handle_message(value, context)
 }
 
-fn handle_message(message: &Value) -> Option<Value> {
+fn handle_message(message: &Value, context: &RequestContext) -> Option<Value> {
     let Some(object) = message.as_object() else {
         return Some(error_response(
             &Value::Null,
@@ -823,7 +1736,7 @@ fn handle_message(message: &Value) -> Option<Value> {
         "initialize" => initialize_result(params),
         "ping" => ping_result(params),
         "tools/list" => tools_list_result(params),
-        "tools/call" => call_tool(params),
+        "tools/call" => call_tool(params, context),
         other => Err(RpcError {
             code: -32_601,
             message: format!("Method not found: {other}"),
@@ -883,7 +1796,7 @@ fn initialize_result(params: &Value) -> Result<Value, RpcError> {
             "title": "rurouting PCB autorouter",
             "version": env!("CARGO_PKG_VERSION"),
         },
-        "instructions": "Headless Specctra DSN/KiCad autorouter. Use the route, drc and inspect tools.",
+        "instructions": MCP_INSTRUCTIONS,
     }))
 }
 
@@ -954,7 +1867,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "route",
             "title": "Route PCB",
-            "description": "Route a Specctra DSN or KiCad JSON design, optionally write a SES session and DRC report, and return structured routing statistics and DRC results.",
+            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied. Success requires status=completed, routing.unrouted empty and drc.violations empty; partial/cancelled results return the best snapshot, requested/effective options and diagnostics.",
             "inputSchema": route_input_schema(),
             "outputSchema": route_output_schema(),
             "annotations": {
@@ -967,7 +1880,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "drc",
             "title": "Run DRC",
-            "description": "Run design-rule checking on an existing Specctra DSN or KiCad JSON design without routing and return the structured JSON report.",
+            "description": "Run design-rule checking on an existing Specctra DSN or KiCad JSON design without routing; writes files only when output is supplied.",
             "inputSchema": drc_input_schema(),
             "outputSchema": drc_report_schema(),
             "annotations": {
@@ -980,7 +1893,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "inspect",
             "title": "Inspect PCB",
-            "description": "Parse a design and return a structured board summary with layers, nets, classes, pads, planes and wiring counts.",
+            "description": "Read-only preflight: parse a design and return layers, classes, keepouts, existing copper and unambiguous counts (placements, footprint_images, physical_pads, pad_layer_shapes, via_definitions, placed_vias), plus diagnostics.",
             "inputSchema": inspect_input_schema(),
             "outputSchema": inspect_output_schema(),
             "annotations": {
@@ -1124,6 +2037,16 @@ fn routing_options_schema() -> Value {
             "type": "boolean",
             "description": "Rewrite final traces into clearance-checked octilinear segments (default false)."
         },
+        "time_budget_ms": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Total wall-clock execution budget in milliseconds checked at safe routing boundaries; the server may apply a default or cap it."
+        },
+        "memory_budget_mb": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Soft per-job memory budget in MiB used for deterministic grid/search preflight and server admission, not an OS hard limit."
+        },
     })
 }
 
@@ -1143,18 +2066,29 @@ fn class_options_schema() -> Value {
 }
 
 fn route_input_schema() -> Value {
-    let properties = merge_properties(&[
+    let mut properties = merge_properties(&[
         design_input_schema(),
         output_options_schema(),
         routing_options_schema(),
         class_options_schema(),
     ]);
+    if let Some(object) = properties.as_object_mut() {
+        object.insert(
+            "job_config".to_string(),
+            json!({
+                "type": "string",
+                "minLength": 1,
+                "description": "Path to a rurouting-job/1 JSON file. Mutually exclusive with inline design, output and route options; relative paths inside the file resolve from the job file directory."
+            }),
+        );
+    }
     json!({
         "type": "object",
         "additionalProperties": false,
         "oneOf": [
             {"required": ["design"]},
             {"required": ["design_text"]},
+            {"required": ["job_config"]},
         ],
         "properties": properties,
     })
@@ -1228,12 +2162,36 @@ fn drc_report_schema() -> Value {
     })
 }
 
+fn diagnostics_schema() -> Value {
+    json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code", "severity", "message"],
+            "properties": {
+                "code": {"type": "string"},
+                "severity": {"type": "string"},
+                "message": {"type": "string"},
+            },
+        },
+    })
+}
+
 fn route_output_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["board", "routing", "unrouted", "drc", "wrote"],
+        "required": [
+            "status", "success", "board", "routing", "unrouted", "drc", "wrote",
+            "requested_options", "effective_options", "diagnostics"
+        ],
         "properties": {
+            "status": {
+                "type": "string",
+                "enum": ["completed", "partial", "cancelled", "failed"],
+            },
+            "success": {"type": "boolean"},
             "board": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1296,6 +2254,9 @@ fn route_output_schema() -> Value {
                     "drc": {"type": ["string", "null"]},
                 },
             },
+            "requested_options": {"type": "object"},
+            "effective_options": {"type": "object"},
+            "diagnostics": diagnostics_schema(),
             "session": {"type": "string"},
         },
     })
@@ -1307,7 +2268,9 @@ fn inspect_output_schema() -> Value {
         "additionalProperties": false,
         "required": [
             "name", "resolution", "layers", "nets", "classes", "pads", "vias",
-            "planes", "keepouts", "existing_traces", "existing_vias", "components"
+            "planes", "keepouts", "existing_traces", "existing_vias", "components",
+            "placements", "footprint_images", "physical_pads", "pad_layer_shapes",
+            "via_definitions", "placed_vias", "diagnostics"
         ],
         "properties": {
             "name": {"type": "string"},
@@ -1379,15 +2342,41 @@ fn inspect_output_schema() -> Value {
             "existing_traces": {"type": "integer"},
             "existing_vias": {"type": "integer"},
             "components": {"type": "integer"},
+            "placements": {"type": "integer"},
+            "footprint_images": {"type": "integer"},
+            "physical_pads": {"type": "integer"},
+            "pad_layer_shapes": {"type": "integer"},
+            "via_definitions": {"type": "integer"},
+            "placed_vias": {"type": "integer"},
+            "diagnostics": diagnostics_schema(),
         },
     })
 }
 
-fn call_tool(params: &Value) -> Result<Value, RpcError> {
+fn call_tool(params: &Value, context: &RequestContext) -> Result<Value, RpcError> {
     let object = params
         .as_object()
         .ok_or_else(|| RpcError::invalid_params("tools/call params must be an object"))?;
-    reject_unknown_keys(object, &["name", "arguments"], "tools/call")?;
+    reject_unknown_keys(object, &["name", "arguments", "_meta"], "tools/call")?;
+    if let Some(meta) = object.get("_meta")
+        && !meta.is_object()
+    {
+        return Err(RpcError::invalid_params(
+            "tools/call '_meta' must be an object",
+        ));
+    }
+    let progress_token = object
+        .get("_meta")
+        .and_then(Value::as_object)
+        .and_then(|meta| meta.get("progressToken"));
+    if let Some(token) = progress_token
+        && !token.is_string()
+        && !token.is_number()
+    {
+        return Err(RpcError::invalid_params(
+            "tools/call _meta.progressToken must be a string or number",
+        ));
+    }
     let name = object
         .get("name")
         .and_then(Value::as_str)
@@ -1403,8 +2392,36 @@ fn call_tool(params: &Value) -> Result<Value, RpcError> {
     };
     validate_schema(&input_schema, arguments, "arguments")
         .map_err(|message| RpcError::invalid_params(format!("Invalid arguments: {message}")))?;
+    let progress = if let (Some(token), Some(notifications)) =
+        (progress_token, context.notifications.as_ref())
+    {
+        let token = token.clone();
+        let sequence = Arc::new(AtomicU64::new(0));
+        let notifications = Arc::clone(notifications);
+        Some(Arc::new(move |progress: RouteProgress| {
+            let number = sequence.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            let message = progress_message(&progress);
+            notifications(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": token,
+                    "progress": number,
+                    "message": message,
+                },
+            }));
+        }) as RouteProgressSink)
+    } else {
+        None
+    };
+    let tool_context = ToolContext {
+        server: Arc::clone(&context.server),
+        cancel: Arc::clone(&context.cancel),
+        progress,
+        started: None,
+    };
     let result = match name {
-        "route" => run_route_tool(arguments),
+        "route" => run_route_tool(arguments, &tool_context),
         "drc" => run_drc_tool(arguments),
         "inspect" => run_inspect_tool(arguments),
         _ => return Err(RpcError::invalid_params(format!("Unknown tool: {name}"))),
@@ -1616,20 +2633,423 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     Ok(config)
 }
 
-fn run_route_tool(args: &Value) -> Result<Value, String> {
-    let (board, session_name, copper_override) = load_design(args)?;
+fn prepare_route_args(args: &Value) -> Result<Value, String> {
+    let Some(job_config) = args.get("job_config") else {
+        return Ok(args.clone());
+    };
+    let object = args
+        .as_object()
+        .ok_or_else(|| "route arguments must be an object".to_string())?;
+    if let Some(other) = object.keys().find(|key| key.as_str() != "job_config") {
+        return Err(format!(
+            "job_config cannot be combined with inline route argument '{other}'"
+        ));
+    }
+    let path = job_config
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| "'job_config' must be a non-empty string".to_string())?;
+    load_job_config(path)
+}
+
+fn load_job_config(path: &str) -> Result<Value, String> {
+    let file =
+        fs::File::open(path).map_err(|error| format!("cannot open job config {path}: {error}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_JOB_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read job config {path}: {error}"))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_JOB_CONFIG_BYTES {
+        return Err(format!(
+            "job config {path} exceeds the {MAX_JOB_CONFIG_BYTES}-byte limit"
+        ));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|error| format!("job config {path} is not UTF-8: {error}"))?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("job config {path} is not valid JSON: {error}"))?;
+    validate_schema(&job_file_schema(), &value, "job_config")?;
+    let Value::Object(object) = &value else {
+        return Err("job config must be a JSON object".to_string());
+    };
+    let base_dir = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
+    let mut arguments = Map::new();
+    for (key, value) in object {
+        if key == "schema" {
+            continue;
+        }
+        if key == "design" {
+            let design = value
+                .as_str()
+                .ok_or_else(|| "job config 'design' must be a string".to_string())?;
+            let resolved = resolve_joined_path(base_dir, design)?;
+            arguments.insert(key.clone(), json!(resolved));
+        } else if matches!(key.as_str(), "output" | "drc_output") {
+            let path_value = value
+                .as_str()
+                .ok_or_else(|| format!("job config '{key}' must be a string"))?;
+            arguments.insert(
+                key.clone(),
+                json!(resolve_relative_path(base_dir, path_value)),
+            );
+        } else {
+            arguments.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(Value::Object(arguments))
+}
+
+fn resolve_relative_path(base_dir: &Path, value: &str) -> String {
+    let path = Path::new(value);
+    if path.is_absolute() || base_dir.as_os_str().is_empty() {
+        value.to_string()
+    } else {
+        base_dir.join(path).to_string_lossy().into_owned()
+    }
+}
+
+fn resolve_joined_path(base_dir: &Path, value: &str) -> Result<String, String> {
+    let parts: Vec<String> = value
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| resolve_relative_path(base_dir, part))
+        .collect();
+    if parts.is_empty() {
+        return Err("job config 'design' must contain at least one path".to_string());
+    }
+    Ok(parts.join("+"))
+}
+
+fn job_file_schema() -> Value {
+    let job_fields = json!({
+        "schema": {
+            "type": "string",
+            "enum": [JOB_SCHEMA],
+            "description": "Job configuration schema identifier."
+        },
+        "design": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Input DSN or KiCad JSON path relative to the job file; '+' joins supplemental files."
+        },
+        "output": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional SES output path relative to the job file."
+        },
+        "drc_output": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional DRC report path relative to the job file."
+        },
+        "include_session": {
+            "type": "boolean",
+            "description": "Include generated SES text in the result."
+        },
+    });
+    let properties = merge_properties(&[job_fields, routing_options_schema()]);
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schema", "design"],
+        "properties": properties,
+    })
+}
+
+fn requested_options_json(
+    config: &RouteConfig,
+    time_budget_ms: Option<u64>,
+    memory_budget_mb: Option<usize>,
+) -> Value {
+    json!({
+        "max_passes": config.max_passes,
+        "grid_pitch_um": config.grid_pitch_um,
+        "copper_to_edge_um": config.copper_to_edge_um,
+        "plane_as_obstacle": config.plane_as_obstacle,
+        "optimizer_enabled": config.optimizer,
+        "optimizer_passes": config.optimizer_passes,
+        "optimizer_improvement_threshold": config.optimizer_improvement_threshold,
+        "max_threads": config.max_threads,
+        "fanout_enabled": config.fanout,
+        "fanout_min_pins": config.fanout_min_pins,
+        "teardrops_enabled": config.teardrops,
+        "negotiation_rounds": config.negotiation_rounds,
+        "max_steps": config.max_steps,
+        "priority_net_classes": config.priority_net_classes,
+        "ignore_net_classes": config.ignore_net_classes,
+        "gpu_enabled": config.gpu,
+        "octilinear_style_enabled": config.octilinear_style,
+        "time_budget_ms": time_budget_ms,
+        "memory_budget_mb": memory_budget_mb,
+    })
+}
+
+fn effective_options_json(
+    config: &RouteConfig,
+    time_budget_ms: Option<u64>,
+    memory_budget_mb: Option<usize>,
+    routing: &crate::router::RoutingResult,
+    board: &Board,
+    threads: usize,
+    estimated_memory_mb: Option<u64>,
+) -> Value {
+    let units_per_micrometer = board.resolution.units_per_micrometer();
+    let grid_pitch_um = if units_per_micrometer > 0.0 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "grid pitch in board units is a small integer rendered as micrometres"
+        )]
+        let value = routing.stats.grid_pitch as f64 / units_per_micrometer;
+        value
+    } else {
+        0.0
+    };
+    json!({
+        "max_passes": config.max_passes,
+        "grid_pitch_um": grid_pitch_um,
+        "grid_pitch": routing.stats.grid_pitch,
+        "copper_to_edge_um": config.copper_to_edge_um,
+        "plane_as_obstacle": config.plane_as_obstacle,
+        "optimizer_enabled": config.optimizer,
+        "optimizer_passes": config.optimizer_passes,
+        "optimizer_improvement_threshold": config.optimizer_improvement_threshold,
+        "max_threads": threads,
+        "worker_threads": threads,
+        "fanout_enabled": config.fanout,
+        "fanout_min_pins": config.fanout_min_pins,
+        "teardrops_enabled": config.teardrops,
+        "negotiation_rounds": config.negotiation_rounds,
+        "max_steps": config.max_steps,
+        "priority_net_classes": config.priority_net_classes,
+        "ignore_net_classes": config.ignore_net_classes,
+        "gpu_enabled": config.gpu,
+        "gpu_used": routing.stats.gpu_maps > 0,
+        "octilinear_style_enabled": config.octilinear_style,
+        "time_budget_ms": time_budget_ms,
+        "memory_budget_mb": memory_budget_mb,
+        "estimated_memory_mb": estimated_memory_mb,
+    })
+}
+
+fn diagnostics_json(diagnostics: &[Diagnostic]) -> Vec<Value> {
+    diagnostics
+        .iter()
+        .map(|diagnostic| {
+            json!({
+                "code": diagnostic.code,
+                "severity": diagnostic.severity,
+                "message": diagnostic.message,
+            })
+        })
+        .collect()
+}
+
+fn run_route_tool(args: &Value, context: &ToolContext) -> Result<Value, String> {
+    let prepared = prepare_route_args(args)?;
+    run_route_with_prepared(&prepared, context)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "bounded job execution keeps admission, routing, DRC and outputs together"
+)]
+fn run_route_with_prepared(args: &Value, context: &ToolContext) -> Result<Value, String> {
     let mut config = config_from_args(args)?;
+    let requested_config = config.clone();
+    let requested_time_budget_ms = arg_u64(args, "time_budget_ms")?;
+    let requested_memory_budget_mb = arg_u64(args, "memory_budget_mb")?
+        .map(|value| {
+            usize::try_from(value).map_err(|_| "memory_budget_mb is too large".to_string())
+        })
+        .transpose()?;
+    let (board, session_name, copper_override, mut diagnostics) = load_design(args)?;
     if arg_f64(args, "copper_to_edge_um")?.is_none()
         && let Some(value) = copper_override
     {
         config.copper_to_edge_um = value;
     }
-    let options = config.to_router_options(&board);
-    let (routing, report) = route_and_check(&board, &options);
+    let requested_threads = if config.max_threads == 0 {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    } else {
+        config.max_threads
+    };
+    let ticket = match context.server.limiter.submit(JobResources {
+        requested_threads,
+        requested_memory_mb: requested_memory_budget_mb,
+    }) {
+        Ok(ticket) => ticket,
+        Err(JobAcquireError::QueueFull(message)) => return Err(message),
+        Err(JobAcquireError::Cancelled) => return Ok(cancelled_summary(&board, &requested_config)),
+    };
+    let permit = match JobLimiter::wait(ticket, Some(context.cancel.as_ref())) {
+        Ok(permit) => Some(permit),
+        Err(JobAcquireError::Cancelled) => None,
+        Err(JobAcquireError::QueueFull(message)) => return Err(message),
+    };
+    let admission = permit.as_ref().map(|permit| permit.admission.clone());
+    let effective_threads = admission.as_ref().map_or_else(
+        || requested_threads.min(context.server.config.max_total_threads),
+        |admission| admission.threads,
+    );
+    let effective_memory_mb = match &admission {
+        Some(admission) => admission.memory_mb,
+        None => match context.server.config.max_total_memory_mb {
+            Some(maximum) => Some(requested_memory_budget_mb.unwrap_or(maximum).min(maximum)),
+            None => requested_memory_budget_mb,
+        },
+    };
+    let mut effective_config = config.clone();
+    effective_config.max_threads = effective_threads;
+    effective_config.gpu = requested_config.gpu && cfg!(feature = "gpu");
+    if requested_config.gpu && !cfg!(feature = "gpu") {
+        diagnostics.push(Diagnostic::warning(
+            "gpu_unavailable",
+            "gpu was requested but this binary was built without the gpu feature; using CPU",
+        ));
+    }
+    if let Some(reason) = admission
+        .as_ref()
+        .and_then(|admission| admission.thread_reason.clone())
+    {
+        diagnostics.push(Diagnostic::warning("max_threads_clamped", reason));
+    }
+    if let Some(reason) = admission
+        .as_ref()
+        .and_then(|admission| admission.memory_reason.clone())
+    {
+        diagnostics.push(Diagnostic::warning("memory_budget_clamped", reason));
+    }
+    if admission
+        .as_ref()
+        .is_some_and(|admission| admission.memory_defaulted)
+    {
+        diagnostics.push(Diagnostic {
+            code: "memory_budget_defaulted".to_string(),
+            severity: "info".to_string(),
+            message: format!(
+                "server memory budget {} MiB applied to the job",
+                effective_memory_mb.unwrap_or(0)
+            ),
+        });
+    }
+    if admission.is_none() {
+        diagnostics.push(Diagnostic::warning(
+            "cancelled_while_queued",
+            "cancellation was requested while waiting for a job slot",
+        ));
+    }
+    let effective_time_budget_ms = match requested_time_budget_ms {
+        Some(requested) => match context.server.config.max_job_time_budget_ms {
+            Some(maximum) if requested > maximum => {
+                diagnostics.push(Diagnostic::warning(
+                    "time_budget_clamped",
+                    format!(
+                        "time_budget_ms {requested} was clamped to server max_job_time_budget_ms {maximum}"
+                    ),
+                ));
+                Some(maximum)
+            }
+            _ => Some(requested),
+        },
+        None => context
+            .server
+            .config
+            .default_job_time_budget_ms
+            .map(|default| {
+                let effective = context
+                    .server
+                    .config
+                    .max_job_time_budget_ms
+                    .map_or(default, |maximum| default.min(maximum));
+                diagnostics.push(Diagnostic {
+                    code: "time_budget_defaulted".to_string(),
+                    severity: "info".to_string(),
+                    message: format!(
+                        "server default_job_time_budget_ms {effective} applied to the job"
+                    ),
+                });
+                effective
+            }),
+    };
+    if let Some(started) = &context.started {
+        started();
+    }
+    let options = effective_config.to_router_options(&board);
+    let estimated_memory_mb = if permit.is_some() {
+        effective_memory_mb.map(|budget| {
+            let estimate = estimate_routing_memory_mb(&board, &options, effective_threads);
+            (estimate, budget)
+        })
+    } else {
+        None
+    };
+    let estimated_mb = estimated_memory_mb.map(|(estimate, _)| estimate);
+    if let Some((estimate, budget)) = estimated_memory_mb {
+        if estimate > u64::try_from(budget).unwrap_or(u64::MAX) {
+            return Err(format!(
+                "estimated routing memory {estimate} MiB exceeds effective memory_budget_mb {budget} MiB"
+            ));
+        }
+        diagnostics.push(Diagnostic {
+            code: "memory_budget_soft".to_string(),
+            severity: "info".to_string(),
+            message:
+                "memory_budget_mb is a soft admission and preflight budget, not an OS hard limit"
+                    .to_string(),
+        });
+    }
+    let control = RouteControl::new(
+        effective_time_budget_ms.map(Duration::from_millis),
+        Some(Arc::clone(&context.cancel)),
+        context.progress.clone(),
+    );
+    let routing = route_board_with_control(&board, &options, &control);
+    let status = match routing.status {
+        RouteStatus::Completed => "completed",
+        RouteStatus::TimeBudgetExceeded => "partial",
+        RouteStatus::Cancelled => "cancelled",
+    };
+    if routing.status == RouteStatus::TimeBudgetExceeded {
+        diagnostics.push(Diagnostic::warning(
+            "time_budget_exhausted",
+            "time budget expired; returning the best complete snapshot reached so far",
+        ));
+    }
+    if routing.status == RouteStatus::Cancelled {
+        diagnostics.push(Diagnostic::warning(
+            "cancelled",
+            "routing was cancelled; returning the best complete snapshot reached so far",
+        ));
+    }
+    if effective_config.gpu
+        && routing.status == RouteStatus::Completed
+        && routing.stats.gpu_maps == 0
+    {
+        diagnostics.push(Diagnostic::warning(
+            "gpu_fallback",
+            "GPU rasterization was requested but no obstacle map was rasterized on the GPU; CPU fallback was used",
+        ));
+    }
+    let report = if routing.status == RouteStatus::Cancelled {
+        diagnostics.push(Diagnostic {
+            code: "drc_skipped_cancelled".to_string(),
+            severity: "info".to_string(),
+            message: "DRC was skipped because routing was cancelled".to_string(),
+        });
+        crate::drc::DrcReport {
+            violations: Vec::new(),
+            items_checked: 0,
+        }
+    } else {
+        control.report(RoutePhase::Drc, None, None, None, None, None);
+        check_routed_board(&board, &routing, &options)
+    };
     let include_session = arg_bool(args, "include_session")?.unwrap_or(false);
     let output = arg_str(args, "output");
     let drc_output = arg_str(args, "drc_output");
-    let ses_text = if include_session || output.is_some() {
+    let write_outputs = routing.status != RouteStatus::Cancelled;
+    let ses_text = if include_session || (output.is_some() && write_outputs) {
         Some(ses::write_ses(
             &board,
             &routing.traces,
@@ -1639,15 +3059,18 @@ fn run_route_tool(args: &Value) -> Result<Value, String> {
     } else {
         None
     };
-    if let Some(path) = output {
-        let text = ses_text.as_deref().unwrap_or_default();
-        fs::write(path, text).map_err(|error| format!("cannot write {path}: {error}"))?;
+    if write_outputs {
+        if let Some(path) = output {
+            control.report(RoutePhase::Output, None, None, None, None, None);
+            let text = ses_text.as_deref().unwrap_or_default();
+            fs::write(path, text).map_err(|error| format!("cannot write {path}: {error}"))?;
+        }
+        if let Some(path) = drc_output {
+            fs::write(path, report.to_json())
+                .map_err(|error| format!("cannot write {path}: {error}"))?;
+        }
     }
-    if let Some(path) = drc_output {
-        fs::write(path, report.to_json())
-            .map_err(|error| format!("cannot write {path}: {error}"))?;
-    }
-    let stats = &routing.stats;
+    let routing_stats = &routing.stats;
     let unrouted: Vec<Value> = routing
         .unrouted
         .iter()
@@ -1661,7 +3084,14 @@ fn run_route_tool(args: &Value) -> Result<Value, String> {
         .collect();
     let drc_json = serde_json::from_str::<Value>(&report.to_json())
         .map_err(|error| format!("serialize DRC report: {error}"))?;
+    let violations = drc_json
+        .get("violations")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let success = status == "completed" && routing.unrouted.is_empty() && violations == 0;
     let mut summary = json!({
+        "status": status,
+        "success": success,
         "board": {
             "name": board.name,
             "layers": board.layers.len(),
@@ -1669,38 +3099,108 @@ fn run_route_tool(args: &Value) -> Result<Value, String> {
             "pads": board.pads.len(),
         },
         "routing": {
-            "connections": stats.connections,
-            "routed": stats.routed,
-            "unrouted": stats.unrouted,
-            "passes": stats.passes,
-            "nodes": stats.nodes,
-            "optimizer_improved": stats.optimizer_improved,
-            "optimizer_vias_saved": stats.optimizer_vias_saved,
-            "fanout_vias": stats.fanout_vias,
-            "teardrops": stats.teardrops,
-            "negotiation_rounds": stats.negotiation_rounds,
-            "grid_pitch": stats.grid_pitch,
-            "grid_width": stats.grid_width,
-            "grid_height": stats.grid_height,
-            "gpu_maps": stats.gpu_maps,
-            "grid_refinements": stats.grid_refinements,
-            "style_traces": stats.style_traces,
+            "connections": routing_stats.connections,
+            "routed": routing_stats.routed,
+            "unrouted": routing_stats.unrouted,
+            "passes": routing_stats.passes,
+            "nodes": routing_stats.nodes,
+            "optimizer_improved": routing_stats.optimizer_improved,
+            "optimizer_vias_saved": routing_stats.optimizer_vias_saved,
+            "fanout_vias": routing_stats.fanout_vias,
+            "teardrops": routing_stats.teardrops,
+            "negotiation_rounds": routing_stats.negotiation_rounds,
+            "grid_pitch": routing_stats.grid_pitch,
+            "grid_width": routing_stats.grid_width,
+            "grid_height": routing_stats.grid_height,
+            "gpu_maps": routing_stats.gpu_maps,
+            "grid_refinements": routing_stats.grid_refinements,
+            "style_traces": routing_stats.style_traces,
         },
         "unrouted": unrouted,
         "drc": drc_json,
         "wrote": {
-            "session": output,
-            "drc": drc_output,
+            "session": if write_outputs { output } else { None },
+            "drc": if write_outputs { drc_output } else { None },
         },
+        "requested_options": requested_options_json(
+            &requested_config,
+            requested_time_budget_ms,
+            requested_memory_budget_mb,
+        ),
+        "effective_options": effective_options_json(
+            &effective_config,
+            effective_time_budget_ms,
+            effective_memory_mb,
+            &routing,
+            &board,
+            effective_threads,
+            estimated_mb,
+        ),
+        "diagnostics": diagnostics_json(&diagnostics),
     });
     if include_session && let Some(text) = ses_text {
         summary["session"] = json!(text);
     }
+    drop(permit);
     Ok(summary)
 }
 
+fn check_routed_board(
+    board: &Board,
+    routing: &crate::router::RoutingResult,
+    options: &crate::router::RouterOptions,
+) -> crate::drc::DrcReport {
+    crate::drc::check_board(
+        board,
+        &routing.traces,
+        &routing.vias,
+        options.map.copper_to_edge,
+    )
+}
+
+fn cancelled_summary(board: &Board, config: &RouteConfig) -> Value {
+    json!({
+        "status": "cancelled",
+        "success": false,
+        "board": {
+            "name": board.name,
+            "layers": board.layers.len(),
+            "nets": board.nets.len(),
+            "pads": board.pads.len(),
+        },
+        "routing": {
+            "connections": 0,
+            "routed": 0,
+            "unrouted": 0,
+            "passes": 0,
+            "nodes": 0,
+            "optimizer_improved": 0,
+            "optimizer_vias_saved": 0,
+            "fanout_vias": 0,
+            "teardrops": 0,
+            "negotiation_rounds": 0,
+            "grid_pitch": 0,
+            "grid_width": 0,
+            "grid_height": 0,
+            "gpu_maps": 0,
+            "grid_refinements": 0,
+            "style_traces": 0,
+        },
+        "unrouted": [],
+        "drc": {"violations": []},
+        "wrote": {"session": null, "drc": null},
+        "requested_options": requested_options_json(config, None, None),
+        "effective_options": requested_options_json(config, None, None),
+        "diagnostics": [{
+            "code": "cancelled_while_queued",
+            "severity": "warning",
+            "message": "cancellation was requested while waiting for a job slot",
+        }],
+    })
+}
+
 fn run_drc_tool(args: &Value) -> Result<Value, String> {
-    let (board, _, copper_override) = load_design(args)?;
+    let (board, _, copper_override, _) = load_design(args)?;
     let copper_to_edge_um = arg_f64(args, "copper_to_edge_um")?
         .or(copper_override)
         .unwrap_or(DEFAULT_COPPER_TO_EDGE_UM);
@@ -1722,7 +3222,7 @@ fn run_drc_tool(args: &Value) -> Result<Value, String> {
 }
 
 fn run_inspect_tool(args: &Value) -> Result<Value, String> {
-    let (board, _, _) = load_design(args)?;
+    let (board, _, _, diagnostics) = load_design(args)?;
     let layers: Vec<Value> = board
         .layers
         .iter()
@@ -1765,6 +3265,17 @@ fn run_inspect_tool(args: &Value) -> Result<Value, String> {
             })
         })
         .collect();
+    let placements: usize = board
+        .components
+        .iter()
+        .map(|entry| entry.places.len())
+        .sum();
+    let physical_pads = board
+        .pads
+        .iter()
+        .map(|pad| &pad.pin)
+        .collect::<std::collections::HashSet<_>>()
+        .len();
     Ok(json!({
         "name": board.name,
         "resolution": {
@@ -1781,18 +3292,39 @@ fn run_inspect_tool(args: &Value) -> Result<Value, String> {
         "existing_traces": board.traces.len(),
         "existing_vias": board.placed_vias.len(),
         "components": board.components.len(),
+        "placements": placements,
+        "footprint_images": board.components.len(),
+        "physical_pads": physical_pads,
+        "pad_layer_shapes": board.pads.len(),
+        "via_definitions": board.vias.len(),
+        "placed_vias": board.placed_vias.len(),
+        "diagnostics": diagnostics_json(&diagnostics),
     }))
 }
 
-fn load_design(args: &Value) -> Result<(Board, String, Option<f64>), String> {
+fn load_design(args: &Value) -> Result<(Board, String, Option<f64>, Vec<Diagnostic>), String> {
     if let Some(path) = arg_str(args, "design") {
-        let loaded = engine::load_design(&[PathBuf::from(path)])?;
-        return Ok((loaded.board, loaded.session_name, loaded.copper_to_edge_um));
+        let paths: Vec<PathBuf> = path
+            .split('+')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if paths.is_empty() {
+            return Err("'design' must contain at least one path".to_string());
+        }
+        let loaded = engine::load_design(&paths)?;
+        return Ok((
+            loaded.board,
+            loaded.session_name,
+            loaded.copper_to_edge_um,
+            loaded.diagnostics,
+        ));
     }
     if let Some(text) = arg_str(args, "design_text") {
         let name = arg_str(args, "name").unwrap_or("design");
-        let board = parse_board_text(text, name)?;
-        return Ok((board, name.to_string(), None));
+        let (board, diagnostics) = parse_board_text_with_diagnostics(text, name)?;
+        return Ok((board, name.to_string(), None, diagnostics));
     }
     Err("tool requires 'design' (file path) or 'design_text'".to_string())
 }
@@ -1817,6 +3349,16 @@ fn arg_u32(args: &Value, key: &str) -> Result<Option<u32>, String> {
         Some(value) => value
             .as_u64()
             .and_then(|number| u32::try_from(number).ok())
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be a non-negative integer")),
+    }
+}
+
+fn arg_u64(args: &Value, key: &str) -> Result<Option<u64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
             .map(Some)
             .ok_or_else(|| format!("'{key}' must be a non-negative integer")),
     }
@@ -1856,25 +3398,64 @@ USAGE:
   rurouting mcp                      newline-delimited JSON-RPC over stdio
   rurouting mcp --http <address>     stateless Streamable HTTP at POST /mcp
                                      (alias /v1/mcp; e.g. 127.0.0.1:8765)
+  rurouting mcp --config <path>      optional rurouting-server/1 JSON config
+
+SERVER OPTIONS (CLI values override --config):
+  --max-connections <n>              maximum concurrent HTTP connections
+  --max-body-bytes <n>               maximum HTTP request body bytes
+  --max-header-bytes <n>             maximum HTTP header block bytes
+  --socket-timeout-seconds <n>       HTTP read/write timeout
+  --max-active-jobs <n>              concurrently running route jobs
+  --max-queue-length <n>             waiting route jobs
+  --max-total-threads <n>            global worker-thread budget
+  --max-total-memory-mb <n>          soft global memory admission budget
+  --max-job-time-budget-ms <n>       hard job wall-clock ceiling
+  --default-job-time-budget-ms <n>   default job wall-clock budget
+  --log-level <level>                error, warn, info, debug or trace
 
 TOOLS:
   route     route a DSN/KiCad design, optionally write SES/DRC files
   drc       run DRC on an existing design
   inspect   return a board summary
+
+HTTP ENDPOINTS:
+  POST /mcp                           stateless synchronous MCP JSON-RPC
+  GET /health                         JSON capabilities, limits and job state
+  GET /.well-known/agent.json         public server metadata
+  POST /jobs                          submit an asynchronous route job
+  GET /jobs/<id>                      job status, progress and result
+  POST /jobs/<id>/cancel              request cooperative cancellation
 ";
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use serde_json::{Value, json};
 
-    use super::{PROTOCOL_VERSION, handle_http, handle_payload, validate_schema};
+    use super::{
+        JobAcquireError, JobLimiter, JobResources, JobTicket, NotificationSink, PROTOCOL_VERSION,
+        RequestContext, ServerConfig, ServerState, cancellation_request_id, handle_http,
+        handle_payload, handle_payload_with_context, route_output_schema, route_request_id,
+        validate_schema,
+    };
 
     fn fixture(name: &str) -> String {
         format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn temp_dir(name: &str) -> Result<PathBuf, String> {
+        let directory =
+            std::env::temp_dir().join(format!("rurouting-mcp-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        Ok(directory)
     }
 
     fn initialize_request(protocol_version: &str) -> Value {
@@ -2544,7 +4125,17 @@ mod tests {
         let health = http_exchange(&http_request("GET", "/health", &[], ""))?;
         assert!(health.starts_with("HTTP/1.1 200 OK"), "{health}");
         let (_, health_body) = split_http_response(&health)?;
-        assert_eq!(health_body, "ok\n");
+        let health: Value = serde_json::from_str(health_body).map_err(|error| error.to_string())?;
+        assert_eq!(health.get("status").and_then(Value::as_str), Some("ok"));
+        assert!(health.get("gpu_compiled").is_some_and(Value::is_boolean));
+        assert!(health.pointer("/limits/max_active_jobs").is_some());
+        assert!(health.pointer("/jobs/active_jobs").is_some());
+        assert_eq!(
+            health
+                .pointer("/capabilities/async_jobs")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
 
         let card = http_exchange(&http_request("GET", "/.well-known/agent.json", &[], ""))?;
         let (_, card_body) = split_http_response(&card)?;
@@ -2639,5 +4230,752 @@ mod tests {
         let response = http_exchange_with_token(&authorized, Some("secret-token"))?;
         assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
         Ok(())
+    }
+
+    #[test]
+    fn inspect_reports_unambiguous_counts_and_input_diagnostics() -> Result<(), String> {
+        let design = r"(pcb count_test
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu (type signal) (property (index 0)))
+    (layer B.Cu (type signal) (property (index 1)))
+    (boundary (path pcb 0 0 0 20000 0 20000 -20000 0 -20000 0 0))
+    (boundary (path pcb 0 0 0 20000 0 20000 -20000 0 -20000 0 0))
+    (snap 100)
+    (rule (width 250) (clearance 200))
+  )
+  (placement
+    (component Pkg
+      (place U1 3000 -10000 front 0)
+      (place U2 17000 -10000 front 0)
+    )
+  )
+  (library
+    (image Pkg
+      (pin TH 1 0 0)
+    )
+    (padstack TH
+      (shape (circle F.Cu 800))
+      (shape (circle B.Cu 800))
+      (attach off)
+    )
+  )
+  (network
+    (net SIG (pins U1-1 U2-1))
+    (class default SIG (rule (width 250) (clearance 200)))
+  )
+)";
+        let result = call_tool_result(
+            "inspect",
+            &json!({"design_text": design, "name": "count_test"}),
+        )?;
+        assert_eq!(result.get("isError"), Some(&json!(false)));
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "inspect result missing structuredContent".to_string())?;
+        assert_eq!(
+            structured.get("components").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            structured.get("placements").and_then(Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            structured.get("footprint_images").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            structured.get("physical_pads").and_then(Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            structured.get("pad_layer_shapes").and_then(Value::as_u64),
+            Some(4)
+        );
+        assert_eq!(
+            structured.get("via_definitions").and_then(Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            structured.get("placed_vias").and_then(Value::as_u64),
+            Some(0)
+        );
+        let diagnostics = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "inspect result missing diagnostics".to_string())?;
+        assert!(diagnostics.iter().any(|entry| {
+            entry.get("code").and_then(Value::as_str) == Some("duplicate_outline_normalized")
+        }));
+        assert!(diagnostics.iter().any(|entry| {
+            entry.get("code").and_then(Value::as_str) == Some("ignored_structure_construct")
+        }));
+        let schema = tool_definition("inspect")?
+            .get("outputSchema")
+            .cloned()
+            .ok_or_else(|| "inspect tool missing outputSchema".to_string())?;
+        validate_schema(&schema, structured, "inspect")?;
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture covers path resolution, clamps, diagnostics and schema validation"
+    )]
+    fn job_config_resolves_relative_paths_and_clamps_server_limits() -> Result<(), String> {
+        let directory = temp_dir("job-config")?;
+        fs::copy(fixture("two_pin.dsn"), directory.join("design.dsn"))
+            .map_err(|error| error.to_string())?;
+        let job_path = directory.join("job.json");
+        fs::write(
+            &job_path,
+            serde_json::to_string_pretty(&json!({
+                "schema": "rurouting-job/1",
+                "design": "design.dsn",
+                "output": "out.ses",
+                "drc_output": "out.drc.json",
+                "max_threads": 8,
+                "time_budget_ms": 100_000,
+                "memory_budget_mb": 256,
+                "max_passes": 2,
+                "negotiation_rounds": 1,
+            }))
+            .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        let config = ServerConfig {
+            max_total_threads: 2,
+            max_job_time_budget_ms: Some(5000),
+            max_total_memory_mb: Some(128),
+            ..ServerConfig::default()
+        };
+        let context = RequestContext {
+            server: Arc::new(ServerState::new(config)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            notifications: None,
+        };
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "route",
+                "arguments": {"job_config": job_path.to_string_lossy().into_owned()},
+            },
+        });
+        let response = handle_payload_with_context(&request, &context)
+            .ok_or_else(|| "no response".to_string())?;
+        let result = response
+            .get("result")
+            .ok_or_else(|| "missing tool result".to_string())?;
+        assert_eq!(result.get("isError"), Some(&json!(false)), "{result}");
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        assert_eq!(
+            structured.get("status").and_then(Value::as_str),
+            Some("completed")
+        );
+        assert_eq!(
+            structured.get("success").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            structured
+                .pointer("/requested_options/max_threads")
+                .and_then(Value::as_u64),
+            Some(8)
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/max_threads")
+                .and_then(Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            structured
+                .pointer("/requested_options/time_budget_ms")
+                .and_then(Value::as_u64),
+            Some(100_000)
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/time_budget_ms")
+                .and_then(Value::as_u64),
+            Some(5_000)
+        );
+        assert_eq!(
+            structured
+                .pointer("/requested_options/memory_budget_mb")
+                .and_then(Value::as_u64),
+            Some(256)
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/memory_budget_mb")
+                .and_then(Value::as_u64),
+            Some(128)
+        );
+        let codes: Vec<&str> = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?
+            .iter()
+            .filter_map(|entry| entry.get("code").and_then(Value::as_str))
+            .collect();
+        for expected in [
+            "max_threads_clamped",
+            "time_budget_clamped",
+            "memory_budget_clamped",
+        ] {
+            assert!(codes.contains(&expected), "missing {expected}: {codes:?}");
+        }
+        assert!(directory.join("out.ses").is_file());
+        assert!(directory.join("out.drc.json").is_file());
+        let wrote_session = structured
+            .pointer("/wrote/session")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing wrote.session".to_string())?;
+        assert!(wrote_session.ends_with("out.ses"), "{wrote_session}");
+        let _ = fs::remove_dir_all(&directory);
+        Ok(())
+    }
+
+    #[test]
+    fn job_config_rejects_mixing_and_invalid_files() -> Result<(), String> {
+        let directory = temp_dir("invalid-job")?;
+        fs::copy(fixture("two_pin.dsn"), directory.join("design.dsn"))
+            .map_err(|error| error.to_string())?;
+        let valid = directory.join("valid.json");
+        fs::write(
+            &valid,
+            serde_json::to_string(&json!({
+                "schema": "rurouting-job/1",
+                "design": "design.dsn",
+            }))
+            .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        let mixed = call_tool_result(
+            "route",
+            &json!({
+                "job_config": valid.to_string_lossy().into_owned(),
+                "max_passes": 1,
+            }),
+        )?;
+        assert_eq!(mixed.get("isError"), Some(&json!(true)));
+        let text = mixed
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(text.contains("job_config cannot be combined"), "{text}");
+
+        let unknown = directory.join("unknown.json");
+        fs::write(
+            &unknown,
+            serde_json::to_string(&json!({
+                "schema": "rurouting-job/1",
+                "design": "design.dsn",
+                "typo": true,
+            }))
+            .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        let result = call_tool_result(
+            "route",
+            &json!({"job_config": unknown.to_string_lossy().into_owned()}),
+        )?;
+        assert_eq!(result.get("isError"), Some(&json!(true)));
+        let text = result
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            text.contains("typo") || text.contains("not allowed"),
+            "{text}"
+        );
+
+        let schema = directory.join("schema.json");
+        fs::write(
+            &schema,
+            serde_json::to_string(&json!({
+                "schema": "rurouting-job/2",
+                "design": "design.dsn",
+            }))
+            .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        let result = call_tool_result(
+            "route",
+            &json!({"job_config": schema.to_string_lossy().into_owned()}),
+        )?;
+        assert_eq!(result.get("isError"), Some(&json!(true)));
+        let text = result
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(text.contains("must be one of"), "{text}");
+        let _ = fs::remove_dir_all(&directory);
+        Ok(())
+    }
+
+    #[test]
+    fn route_applies_server_default_budget_and_plus_joined_design_paths() -> Result<(), String> {
+        let config = ServerConfig {
+            default_job_time_budget_ms: Some(4000),
+            max_job_time_budget_ms: Some(5000),
+            ..ServerConfig::default()
+        };
+        let context = RequestContext {
+            server: Arc::new(ServerState::new(config)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            notifications: None,
+        };
+        let design = format!("{}+{}", fixture("two_pin.dsn"), fixture("two_pin.rules"));
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "route",
+                "arguments": {
+                    "design": design,
+                    "max_threads": 1,
+                    "gpu_enabled": false,
+                },
+            },
+        });
+        let response = handle_payload_with_context(&request, &context)
+            .ok_or_else(|| "no response".to_string())?;
+        let result = response
+            .get("result")
+            .ok_or_else(|| "missing result".to_string())?;
+        assert_eq!(result.get("isError"), Some(&json!(false)), "{result}");
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        assert_eq!(
+            structured.get("status").and_then(Value::as_str),
+            Some("completed")
+        );
+        assert_eq!(
+            structured
+                .pointer("/requested_options/time_budget_ms")
+                .cloned()
+                .unwrap_or(Value::Null),
+            Value::Null
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/time_budget_ms")
+                .and_then(Value::as_u64),
+            Some(4000)
+        );
+        let codes: Vec<&str> = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?
+            .iter()
+            .filter_map(|entry| entry.get("code").and_then(Value::as_str))
+            .collect();
+        assert!(codes.contains(&"time_budget_defaulted"), "{codes:?}");
+        validate_schema(&route_output_schema(), structured, "route")?;
+        Ok(())
+    }
+
+    #[test]
+    fn limiter_enforces_queue_thread_and_memory_caps() -> Result<(), String> {
+        let config = ServerConfig {
+            max_active_jobs: 1,
+            max_queue_length: 1,
+            max_total_threads: 4,
+            max_total_memory_mb: Some(128),
+            ..ServerConfig::default()
+        };
+        let limiter = ServerState::new(config).limiter.clone();
+        let first = limiter
+            .submit(JobResources {
+                requested_threads: 4,
+                requested_memory_mb: Some(128),
+            })
+            .map_err(|error| format!("{error:?}"))?;
+        let JobTicket::Admitted(first) = first else {
+            return Err("first job should be admitted".to_string());
+        };
+        assert_eq!(first.admission.threads, 4);
+        assert_eq!(first.admission.memory_mb, Some(128));
+        let second = limiter
+            .submit(JobResources {
+                requested_threads: 4,
+                requested_memory_mb: Some(128),
+            })
+            .map_err(|error| format!("{error:?}"))?;
+        let JobTicket::Queued { .. } = &second else {
+            return Err("second job should be queued".to_string());
+        };
+        let third = limiter.submit(JobResources {
+            requested_threads: 4,
+            requested_memory_mb: Some(128),
+        });
+        assert!(matches!(third, Err(JobAcquireError::QueueFull(_))));
+        drop(first);
+        let second = JobLimiter::wait(second, None).map_err(|error| format!("{error:?}"))?;
+        assert_eq!(second.admission.threads, 4);
+        assert_eq!(second.admission.memory_mb, Some(128));
+        drop(second);
+
+        let clamped = ServerConfig {
+            max_total_threads: 2,
+            max_total_memory_mb: Some(64),
+            ..ServerConfig::default()
+        };
+        let limiter = ServerState::new(clamped).limiter.clone();
+        let ticket = limiter
+            .submit(JobResources {
+                requested_threads: 8,
+                requested_memory_mb: Some(128),
+            })
+            .map_err(|error| format!("{error:?}"))?;
+        let JobTicket::Admitted(permit) = ticket else {
+            return Err("clamped job should be admitted".to_string());
+        };
+        assert_eq!(permit.admission.threads, 2);
+        assert!(permit.admission.thread_reason.is_some());
+        assert_eq!(permit.admission.memory_mb, Some(64));
+        assert!(permit.admission.memory_reason.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn limiter_wait_cancels_a_queued_job() -> Result<(), String> {
+        let config = ServerConfig {
+            max_active_jobs: 1,
+            max_queue_length: 1,
+            max_total_threads: 1,
+            ..ServerConfig::default()
+        };
+        let limiter = ServerState::new(config).limiter.clone();
+        let first = limiter
+            .submit(JobResources {
+                requested_threads: 1,
+                requested_memory_mb: None,
+            })
+            .map_err(|error| format!("{error:?}"))?;
+        let JobTicket::Admitted(_permit) = first else {
+            return Err("first job should be admitted".to_string());
+        };
+        let second = limiter
+            .submit(JobResources {
+                requested_threads: 1,
+                requested_memory_mb: None,
+            })
+            .map_err(|error| format!("{error:?}"))?;
+        let cancel = AtomicBool::new(true);
+        let result = JobLimiter::wait(second, Some(&cancel));
+        assert!(matches!(result, Err(JobAcquireError::Cancelled)));
+        assert_eq!(limiter.snapshot().get("queued_jobs"), Some(&json!(0)));
+        Ok(())
+    }
+
+    #[test]
+    fn route_rejects_memory_budget_below_preflight_estimate() -> Result<(), String> {
+        let config = ServerConfig {
+            max_total_memory_mb: Some(1),
+            ..ServerConfig::default()
+        };
+        let context = RequestContext {
+            server: Arc::new(ServerState::new(config)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            notifications: None,
+        };
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "route",
+                "arguments": {
+                    "design": fixture("two_pin.dsn"),
+                    "max_threads": 1,
+                    "gpu_enabled": false,
+                },
+            },
+        });
+        let response = handle_payload_with_context(&request, &context)
+            .ok_or_else(|| "no response".to_string())?;
+        let result = response
+            .get("result")
+            .ok_or_else(|| "missing result".to_string())?;
+        assert_eq!(result.get("isError"), Some(&json!(true)));
+        let text = result
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            text.contains("exceeds effective memory_budget_mb"),
+            "{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_route_returns_structured_cancelled_status() -> Result<(), String> {
+        let context = RequestContext {
+            server: ServerState::default_state(),
+            cancel: Arc::new(AtomicBool::new(true)),
+            notifications: None,
+        };
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "route",
+                "arguments": {"design": fixture("two_pin.dsn"), "max_threads": 1},
+            },
+        });
+        let response = handle_payload_with_context(&request, &context)
+            .ok_or_else(|| "no response".to_string())?;
+        let result = response
+            .get("result")
+            .ok_or_else(|| "missing result".to_string())?;
+        assert_eq!(result.get("isError"), Some(&json!(false)));
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        assert_eq!(
+            structured.get("status").and_then(Value::as_str),
+            Some("cancelled")
+        );
+        assert_eq!(
+            structured.get("success").and_then(Value::as_bool),
+            Some(false)
+        );
+        let codes: Vec<&str> = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?
+            .iter()
+            .filter_map(|entry| entry.get("code").and_then(Value::as_str))
+            .collect();
+        assert!(codes.contains(&"cancelled"), "{codes:?}");
+        validate_schema(&route_output_schema(), structured, "route")?;
+        Ok(())
+    }
+
+    #[test]
+    fn route_emits_bounded_progress_notifications() -> Result<(), String> {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let collected = Arc::clone(&messages);
+        let sink: NotificationSink = Arc::new(move |message| {
+            if let Ok(mut entries) = collected.lock() {
+                entries.push(message);
+            }
+        });
+        let context = RequestContext {
+            server: ServerState::default_state(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            notifications: Some(sink),
+        };
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "route",
+                "arguments": {
+                    "design": fixture("two_pin.dsn"),
+                    "max_threads": 1,
+                },
+                "_meta": {"progressToken": "progress-1"},
+            },
+        });
+        let response = handle_payload_with_context(&request, &context)
+            .ok_or_else(|| "no response".to_string())?;
+        assert_eq!(
+            response.pointer("/result/isError").and_then(Value::as_bool),
+            Some(false)
+        );
+        let entries = messages
+            .lock()
+            .map_err(|_| "progress message lock poisoned".to_string())?;
+        assert!(!entries.is_empty(), "expected progress notifications");
+        assert!(
+            entries.len() < 100,
+            "progress was not bounded: {}",
+            entries.len()
+        );
+        for (index, message) in entries.iter().enumerate() {
+            assert_eq!(
+                message.get("method").and_then(Value::as_str),
+                Some("notifications/progress")
+            );
+            assert_eq!(
+                message
+                    .pointer("/params/progressToken")
+                    .and_then(Value::as_str),
+                Some("progress-1")
+            );
+            assert_eq!(
+                message.pointer("/params/progress").and_then(Value::as_u64),
+                Some(u64::try_from(index + 1).unwrap_or(u64::MAX))
+            );
+            assert!(
+                message
+                    .pointer("/params/message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.starts_with("phase="))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn route_time_budget_returns_partial_snapshot() -> Result<(), String> {
+        let result = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "grid_pitch_um": 20,
+                "time_budget_ms": 1,
+            }),
+        )?;
+        assert_eq!(result.get("isError"), Some(&json!(false)), "{result}");
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        assert_eq!(
+            structured.get("status").and_then(Value::as_str),
+            Some("partial"),
+            "{structured}"
+        );
+        assert_eq!(
+            structured.get("success").and_then(Value::as_bool),
+            Some(false)
+        );
+        let codes: Vec<&str> = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?
+            .iter()
+            .filter_map(|entry| entry.get("code").and_then(Value::as_str))
+            .collect();
+        assert!(codes.contains(&"time_budget_exhausted"), "{codes:?}");
+        assert_eq!(
+            structured
+                .pointer("/effective_options/time_budget_ms")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        validate_schema(&route_output_schema(), structured, "route")?;
+        Ok(())
+    }
+
+    #[test]
+    fn instructions_and_tool_descriptions_cover_safe_workflow() -> Result<(), String> {
+        let response = dispatch(&initialize_request(PROTOCOL_VERSION))?;
+        let instructions = response
+            .pointer("/result/instructions")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing initialize instructions".to_string())?
+            .to_lowercase();
+        for term in [
+            "inspect first",
+            "drc",
+            "unrouted",
+            "drc.violations",
+            "server os",
+            "job_config",
+            "time_budget_ms",
+            "partial",
+            "cancel",
+            "deterministic",
+            "manufacturing sign-off",
+        ] {
+            assert!(instructions.contains(term), "instructions missing '{term}'");
+        }
+        let route = tool_definition("route")?;
+        let route_description = route
+            .get("description")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "route missing description".to_string())?
+            .to_lowercase();
+        for term in [
+            "synchronous",
+            "long-running",
+            "unrouted",
+            "drc.violations",
+            "partial",
+            "requested/effective",
+        ] {
+            assert!(
+                route_description.contains(term),
+                "route description missing '{term}'"
+            );
+        }
+        let drc = tool_definition("drc")?;
+        assert!(
+            drc.get("description")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.to_lowercase().contains("without routing"))
+        );
+        let inspect = tool_definition("inspect")?;
+        let inspect_description = inspect
+            .get("description")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "inspect missing description".to_string())?
+            .to_lowercase();
+        for term in ["preflight", "physical_pads", "via_definitions"] {
+            assert!(
+                inspect_description.contains(term),
+                "inspect description missing '{term}'"
+            );
+        }
+        let route_input = route
+            .get("inputSchema")
+            .ok_or_else(|| "route missing inputSchema".to_string())?;
+        assert!(route_input.pointer("/properties/job_config").is_some());
+        assert!(route_input.pointer("/properties/time_budget_ms").is_some());
+        assert!(
+            route_input
+                .pointer("/properties/memory_budget_mb")
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_and_route_request_detection_are_strict() {
+        let route = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {"name": "route", "arguments": {}},
+        });
+        assert!(route_request_id(&route).is_some());
+        let inspect = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {"name": "inspect", "arguments": {}},
+        });
+        assert!(route_request_id(&inspect).is_none());
+        let cancel = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 9},
+        });
+        assert_eq!(cancellation_request_id(&cancel).as_deref(), Some("9"));
+        let invalid = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": {"bad": true}},
+        });
+        assert!(cancellation_request_id(&invalid).is_none());
     }
 }

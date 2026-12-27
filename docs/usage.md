@@ -165,6 +165,124 @@ enabled, a changed result prints
 Streamable HTTP endpoint at `POST /mcp` (alias `POST /v1/mcp`), plus
 `GET /health` and `GET /.well-known/agent.json`.
 
+### Configuration
+
+The server starts with built-in defaults and accepts an optional
+`rurouting-server/1` JSON file:
+
+```json
+{
+  "schema": "rurouting-server/1",
+  "http": "127.0.0.1:8765",
+  "max_connections": 16,
+  "max_body_bytes": 33554432,
+  "max_header_bytes": 65536,
+  "socket_timeout_seconds": 30,
+  "max_active_jobs": 2,
+  "max_queue_length": 4,
+  "max_total_threads": 16,
+  "max_total_memory_mb": 8192,
+  "max_job_time_budget_ms": 600000,
+  "default_job_time_budget_ms": 300000,
+  "log_level": "info"
+}
+```
+
+```bash
+rurouting mcp --http 127.0.0.1:8765 --config server.json --max-active-jobs 1
+```
+
+CLI flags override the file. The file and CLI values are strictly validated:
+unknown keys, wrong types, unsupported `schema` values and a default budget
+above the maximum are rejected. `RURUTING_MCP_TOKEN` remains an environment
+variable and is never read from configuration. `http` in the file or
+`--http` selects HTTP; with neither the server uses stdio. Built-in HTTP
+defaults are 32 connections, 32 MiB bodies, 64 KiB headers and 30 s socket
+timeouts; the corresponding fields override them. HTTP and job CLI options
+are listed by `rurouting mcp --help`.
+
+### Resource limits and jobs
+
+`max_active_jobs` and `max_queue_length` bound running and waiting route jobs.
+A shared thread budget (`max_total_threads`) is reserved per job; a job cannot
+exceed the server ceiling and waits when no worker budget is free.
+`max_total_memory_mb` is a soft admission budget: active jobs reserve their
+effective budget, and a deterministic grid/search preflight rejects a job
+whose estimated working set exceeds its effective `memory_budget_mb`. It is
+not an OS-enforced memory limit. Time budgets are resolved from built-in
+defaults through server default/maximum caps to the job request, and every
+clamp, default or fallback is reported in `diagnostics`. `time_budget_ms`
+covers execution after admission, not queue waiting.
+
+`route` accepts either the existing inline arguments or `job_config` pointing
+to a bounded `rurouting-job/1` JSON file (maximum 1 MiB). The forms are
+mutually exclusive. Job files reuse route option names and add `design`,
+`output`, `drc_output`, `include_session`, `time_budget_ms` and
+`memory_budget_mb`; relative paths resolve from the job file directory,
+unknown fields and unsupported schema versions are rejected, and credentials
+do not belong in the file.
+
+```json
+{
+  "schema": "rurouting-job/1",
+  "design": "board.dsn",
+  "output": "board.ses",
+  "drc_output": "board.drc.json",
+  "max_threads": 8,
+  "time_budget_ms": 300000,
+  "memory_budget_mb": 2048,
+  "max_passes": 10,
+  "negotiation_rounds": 4,
+  "max_steps": 10000000,
+  "optimizer_enabled": true,
+  "fanout_enabled": false,
+  "teardrops_enabled": false,
+  "plane_as_obstacle": false,
+  "gpu_enabled": true,
+  "octilinear_style_enabled": false,
+  "ignore_net_classes": ["SKIP"]
+}
+```
+
+### Execution lifecycle
+
+`time_budget_ms` is a total wall-clock budget checked at safe boundaries
+between search batches, passes, negotiation rounds, refinement attempts,
+optimizer passes and DRC/output stages. When it expires, `route` returns the
+best complete snapshot reached so far with `status: "partial"`, final
+counters, unrouted connections, DRC information (unless cancelled) and
+`requested_options`/`effective_options`; requested outputs contain that
+snapshot. A route is successful only when `status` is `completed`,
+`routing.unrouted` is empty and `drc.violations` is empty; `success` reflects
+that rule. Cancellation returns `status: "cancelled"` with the best snapshot
+and skips DRC/output writing. Failure remains an `isError: true` tool result.
+
+Over stdio, `tools/call` accepts `_meta.progressToken` and emits standard
+`notifications/progress` for grid, routing passes, refinement, optimizer, DRC
+and output. Events are bounded to major phases and include phase/round/pass/
+routed/elapsed data. A client can send `notifications/cancelled` with the
+matching `requestId`; the worker stops at the next safe boundary. Route calls
+run in a worker thread so progress and cancellation are processed while
+routing.
+
+The HTTP `/mcp` endpoint stays stateless synchronous JSON-RPC and has no
+server-to-client notification stream. For progress, status and cancellation
+over HTTP use the async job API:
+
+- `POST /jobs` with the same arguments object as the `route` tool returns
+  `202 Accepted` with `job_id`, `status`, `status_url` and `cancel_url`.
+- `GET /jobs/<id>` returns `status` (`queued`, `running`, `completed`,
+  `partial`, `cancelled` or `failed`), the latest `progress`, elapsed time,
+  the route result (`result`) or `error`.
+- `POST /jobs/<id>/cancel` requests cooperative cancellation; queued jobs
+  leave the queue at admission and running jobs stop at the next safe
+  boundary.
+
+Async jobs share the same server limits and authentication rules as MCP.
+`GET /health` returns JSON with the version, `gpu_compiled`, capabilities,
+configured limits and active/queued/reserved job state. The agent card adds
+compiled capabilities and configured limits.
+
 Supported methods are `initialize`, `ping`, `tools/list` and `tools/call`.
 Notifications are accepted without a response, client responses are ignored,
 and JSON-RPC batches are rejected as required by protocol revision 2025-06-18.
@@ -180,8 +298,9 @@ must allow JSON when present. `MCP-Protocol-Version` is validated against
 JSON-RPC error bodies for parse errors and invalid requests. Accepted
 notifications and client responses return `202 Accepted` with no body.
 
-Requests are limited to 64 KiB of headers, 32 MiB of body and 32 concurrent
-connections, with 30 s socket timeouts. `Origin` headers are restricted to
+Requests are limited by the configured header, body, connection and socket
+timeout values (defaults: 64 KiB headers, 32 MiB body, 32 concurrent
+connections and 30 s socket timeouts). `Origin` headers are restricted to
 loopback hosts. CORS echoes only the validated origin and never sends `*`.
 Setting `RURUTING_MCP_TOKEN` requires `Authorization: Bearer <token>` on MCP
 endpoint requests; preflight `OPTIONS` remains unauthenticated, and binding a
@@ -190,21 +309,27 @@ card remain public metadata.
 
 The three tools declare JSON Schema 2020-12 `inputSchema`/`outputSchema`
 contracts, titles, descriptions and behavior annotations. Input schemas forbid
-unknown properties, require exactly one of `design`/`design_text`, and encode
-type and range constraints. Successful `tools/call` results include a pretty
-JSON text block and a `structuredContent` object that matches the output
-schema. Invalid arguments return protocol error `-32602`; design parsing, I/O
-and routing failures return `isError: true` tool results.
+unknown properties, require exactly one of `design`/`design_text`/`job_config`,
+and encode type and range constraints. Successful `tools/call` results include
+a pretty JSON text block and a `structuredContent` object that matches the
+output schema. Invalid arguments return protocol error `-32602`; design
+parsing, I/O, queue rejection and routing failures return `isError: true`
+tool results.
 
 - `route`: load a DSN/KiCad file or inline `design_text`, route with optional
-  overrides, write `output`/`drc_output` if given, and return board/routing
-  statistics (including `gpu_maps`, `grid_refinements` and `style_traces`),
-  unrouted connections, the DRC report, written paths and optionally the SES
-  text.
+  overrides or a `job_config` file, write `output`/`drc_output` if given, and
+  return `status`, `success`, board/routing statistics (including `gpu_maps`,
+  `grid_refinements` and `style_traces`), unrouted connections, the DRC report,
+  written paths, `requested_options`, `effective_options` (final adaptive
+  grid pitch, worker count and fallback diagnostics) and `diagnostics`.
 - `drc`: run clearance checking on an existing design, optionally write the
   report to `output`, and return the JSON report.
 - `inspect`: parse a design and return layers, nets, classes, planes and
-  counts.
+  counts. New explicit counts are `placements`, `footprint_images`,
+  `physical_pads`, `pad_layer_shapes`, `via_definitions` and `placed_vias`;
+  legacy `components`, `pads` and `vias` remain for compatibility.
+  `diagnostics` reports non-fatal input deviations such as normalized
+  duplicate outlines.
 
 The MCP layer follows the MCP 2025-06-18
 [lifecycle](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle),

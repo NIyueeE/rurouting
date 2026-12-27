@@ -12,6 +12,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A bilingual performance note explaining the mechanisms behind the local
   PCBWorld-Bench results, the role of grid resolution and negotiation, and the
   boundary between algorithmic causes and measurement differences.
+- MCP job contract: optional strict `rurouting-server/1` configuration merged
+  with CLI overrides, bounded `rurouting-job/1` files that resolve relative
+  paths from the job file, shared queue/thread/memory admission limits,
+  requested/effective options with clamp diagnostics, wall-clock
+  `time_budget_ms` partial snapshots, cooperative progress and cancellation,
+  async HTTP `/jobs` endpoints and a JSON `/health` capability report.
+- MCP `inspect` now reports explicit `placements`, `footprint_images`,
+  `physical_pads`, `pad_layer_shapes`, `via_definitions` and `placed_vias`
+  counts plus input diagnostics; `route` adds `status`, `success`,
+  `requested_options`, `effective_options` and `diagnostics`. Initialization
+  instructions and tool descriptions document the safe workflow, success
+  criteria, path semantics and execution limits.
 
 ### Changed
 

@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::geom::{Point, Shape, rotate_point};
 use crate::model::{
-    Board, ClearanceMatrix, ComponentPlacement, Keepout, Layer, Net, NetClass, Pad, PinKey, Place,
-    Plane, Resolution, Trace, Unit, Via, ViaDef,
+    Board, ClearanceMatrix, ComponentPlacement, Diagnostic, Keepout, Layer, Net, NetClass, Pad,
+    PinKey, Place, Plane, Resolution, Trace, Unit, Via, ViaDef,
 };
 use crate::sexpr::{Sexp, parse_with_quote};
 
@@ -21,7 +21,21 @@ const DEFAULT_RESOLUTION: u32 = 100;
 ///
 /// Returns an error when the S-expression is malformed or the board has no
 /// usable outline, layers or library data.
+#[cfg(test)]
 pub fn parse_dsn(text: &str, fallback_name: &str) -> Result<Board, String> {
+    parse_dsn_with_diagnostics(text, fallback_name).map(|(board, _)| board)
+}
+
+/// Parses a DSN document and also returns non-fatal input diagnostics.
+///
+/// # Errors
+///
+/// Returns an error when the S-expression is malformed or the board has no
+/// usable outline, layers or library data.
+pub fn parse_dsn_with_diagnostics(
+    text: &str,
+    fallback_name: &str,
+) -> Result<(Board, Vec<Diagnostic>), String> {
     let root = parse_document(text)?;
     let items = root
         .list()
@@ -104,6 +118,7 @@ struct RawDsn {
     clearance_rules: Vec<RawClearanceRule>,
     class_pair_rules: Vec<RawClassPair>,
     flip_style_rotate_first: bool,
+    diagnostics: Vec<Diagnostic>,
 }
 
 struct RawPlane {
@@ -268,7 +283,11 @@ fn parse_structure(scope: &Sexp, scale: i64, raw: &mut RawDsn) -> Result<(), Str
             Some("keepout" | "wire_keepout") => parse_keepout(parts, scale, raw)?,
             Some("plane") => parse_plane(parts, scale, raw)?,
             Some("place_control") => parse_place_control(parts, raw),
-            _ => {}
+            Some(other) => raw.diagnostics.push(Diagnostic::warning(
+                "ignored_structure_construct",
+                format!("ignored unsupported structure construct '{other}'"),
+            )),
+            None => {}
         }
     }
     Ok(())
@@ -917,17 +936,22 @@ fn shape_points(shape: &Shape) -> Vec<Point> {
     }
 }
 
-fn normalize_outlines(outlines: Vec<Vec<Point>>) -> Vec<Vec<Point>> {
+fn normalize_outlines(outlines: Vec<Vec<Point>>) -> (Vec<Vec<Point>>, usize, usize) {
     let mut result = Vec::new();
+    let mut duplicates = 0_usize;
+    let mut invalid = 0_usize;
     for points in outlines {
         let Some(normalized) = canonical_outline(&points) else {
+            invalid += 1;
             continue;
         };
-        if !result.iter().any(|existing| existing == &normalized) {
+        if result.iter().any(|existing| existing == &normalized) {
+            duplicates += 1;
+        } else {
             result.push(normalized);
         }
     }
-    result
+    (result, duplicates, invalid)
 }
 
 fn canonical_outline(points: &[Point]) -> Option<Vec<Point>> {
@@ -983,12 +1007,38 @@ fn resolve_layers(name: &str, layers: &[Layer]) -> Vec<usize> {
     clippy::too_many_lines,
     reason = "building the board is one linear resolution of the parsed scopes"
 )]
-fn build_board(name: String, resolution: Resolution, raw: RawDsn) -> Result<Board, String> {
+fn build_board(
+    name: String,
+    resolution: Resolution,
+    mut raw: RawDsn,
+) -> Result<(Board, Vec<Diagnostic>), String> {
     if raw.layers.is_empty() {
         return Err("DSN has no layers".to_string());
     }
     if raw.outlines.is_empty() {
         return Err("DSN has no boundary".to_string());
+    }
+    let mut diagnostics = std::mem::take(&mut raw.diagnostics);
+    for via_name in &raw.via_names {
+        if !raw.padstacks.contains_key(via_name) {
+            diagnostics.push(Diagnostic::warning(
+                "missing_via_padstack",
+                format!("via '{via_name}' has no matching padstack and is ignored"),
+            ));
+        }
+    }
+    for class in &raw.raw_classes {
+        if let Some(name) = class.use_via.as_deref()
+            && !raw.padstacks.contains_key(name)
+        {
+            diagnostics.push(Diagnostic::warning(
+                "missing_class_via_padstack",
+                format!(
+                    "net class '{}' selects missing via padstack '{name}'",
+                    class.name
+                ),
+            ));
+        }
     }
     let mut nets = Vec::with_capacity(raw.raw_nets.len());
     for raw_net in &raw.raw_nets {
@@ -1086,25 +1136,40 @@ fn build_board(name: String, resolution: Resolution, raw: RawDsn) -> Result<Boar
     let components = build_components(&raw.places);
     let mut keepouts = build_image_keepouts(&raw);
     keepouts.extend(raw.keepouts);
-    let outlines = normalize_outlines(raw.outlines);
-    Ok(Board {
-        name,
-        resolution,
-        layers: raw.layers,
-        outlines,
-        pads,
-        nets,
-        classes,
-        clearance_matrix,
-        vias: via_defs,
-        keepouts,
-        planes,
-        traces,
-        placed_vias,
-        components,
-        default_width: raw.default_width,
-        default_clearance: raw.default_clearance,
-    })
+    let (outlines, duplicate_outlines, invalid_outlines) = normalize_outlines(raw.outlines);
+    if duplicate_outlines > 0 {
+        diagnostics.push(Diagnostic::warning(
+            "duplicate_outline_normalized",
+            format!("removed {duplicate_outlines} duplicate board outline representation(s)"),
+        ));
+    }
+    if invalid_outlines > 0 {
+        diagnostics.push(Diagnostic::warning(
+            "invalid_outline_dropped",
+            format!("dropped {invalid_outlines} degenerate board outline(s)"),
+        ));
+    }
+    Ok((
+        Board {
+            name,
+            resolution,
+            layers: raw.layers,
+            outlines,
+            pads,
+            nets,
+            classes,
+            clearance_matrix,
+            vias: via_defs,
+            keepouts,
+            planes,
+            traces,
+            placed_vias,
+            components,
+            default_width: raw.default_width,
+            default_clearance: raw.default_clearance,
+        },
+        diagnostics,
+    ))
 }
 
 fn build_image_keepouts(raw: &RawDsn) -> Vec<Keepout> {

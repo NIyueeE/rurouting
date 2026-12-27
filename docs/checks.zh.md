@@ -153,7 +153,10 @@ release preflight 使用的、无 Git 上下文的子集:fmt、docs、clippy,以
 细化、DRC、SES 输出、正交/45 度风格清理、锁定布局往返、旋转/引号 DSN 引脚
 解析、重复板框归一化、`wire_keepout`、保护铜与网类过孔往返、image keepout、
 铜文字 keepout 与项目板边间距覆盖、CLI、MCP JSON-RPC 校验、工具 schema 与
-结构化结果、stdio 与 HTTP 行为、`KiCad` JSON 板、补充
+结构化结果、服务器/作业配置校验与 CLI 优先级、队列/线程/内存准入限制、
+裁剪诊断、时间预算部分快照、协作式取消、进度通知、inspect 计数语义、
+HTTP 异步作业与 `/health`、指令与工具描述回归词、stdio 与 HTTP 行为、
+`KiCad` JSON 板、补充
 `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` 文件、fanout 与 teardrop。
 默认的 `cargo test` 还会在存在合适适配器时运行 GPU 与 CPU 障碍图等价测试;
 `cargo test --no-default-features` 覆盖 CPU-only 回退。CLI 测试在两种 feature

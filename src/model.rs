@@ -391,6 +391,29 @@ pub struct ComponentPlacement {
     pub places: Vec<Place>,
 }
 
+/// Non-fatal input or execution deviation reported to MCP clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    /// Stable machine-readable code.
+    pub code: String,
+    /// Severity such as `warning` or `info`.
+    pub severity: String,
+    /// Human-readable explanation.
+    pub message: String,
+}
+
+impl Diagnostic {
+    /// Creates a warning diagnostic.
+    #[must_use]
+    pub fn warning(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            severity: "warning".to_string(),
+            message: message.into(),
+        }
+    }
+}
+
 /// The complete board model.
 #[derive(Debug, Clone)]
 pub struct Board {
