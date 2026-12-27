@@ -25,7 +25,8 @@
 | `src/router.rs` | 带可达性剪枝、状态循环/停滞早停、自适应细网格重试、过孔换层、拆线重布、优化器与可选正交/45 度风格清理的 radix-heap A* 布线及 rayon 工作线程池 |
 | `src/drc.rs` | 间距检查与 JSON 报告 |
 | `src/ses.rs` | 保留布局锁定信息的 Specctra SES 写出 |
-| `src/mcp.rs` | MCP 2025-06-18 服务:stdio 与无状态 Streamable HTTP、JSON Schema 工具契约、`route`/`drc`/`inspect` |
+| `src/mcp.rs` | MCP 2025-06-18 服务:stdio 与无状态 Streamable HTTP、JSON Schema 工具契约、`route`/`drc`/`inspect`、作业准入/进度/取消与异步 `/jobs` |
+| `src/mcp_config.rs` | MCP 服务器启动配置:严格 `rurouting-server/1` 解析、CLI 覆盖、校验与限制 |
 | `tests/cli.rs` | 端到端 CLI 测试,包括布线、GPU 选项回退、MCP stdio 与 HTTP |
 | `tests/fixtures/` | CLI 测试使用的自建 DSN 夹具 |
 | `bench/pcbworld/` | PCBWorld-Bench 布线/评分工具、论文 reward potential 与 PCBench 轮廓去重辅助脚本 |

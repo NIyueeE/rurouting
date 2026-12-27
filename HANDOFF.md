@@ -47,6 +47,11 @@ what is still open.
   is parsed, `(type protect)` survives SES output, and per-class `use_via`
   selects the via padstack. The full 237-board benchmark rerun is deferred to
   the next release; current docs still record the v0.1.1 run.
+- Issue #7 is implemented: `rurouting-server/1` and `rurouting-job/1` strict
+  configuration, shared queue/thread/memory admission, deadline and
+  cancellation control with partial snapshots, stdio progress/cancel
+  notifications, async HTTP `/jobs` plus JSON `/health`, unambiguous `inspect`
+  counts, diagnostics/effective options, and workflow instructions in MCP.
 - `just check` and `just verify` are green. The release review is separate:
   run `just tag-check` on the release commit.
 - Local reference checkouts under `reference/` are git-ignored. They are used
@@ -67,6 +72,14 @@ what is still open.
   the CPU. The `gpu` feature is on by default and the CLI/MCP runtime default
   attempts GPU maps; CPU is the fallback when no suitable adapter or resource
   limit is available. There is no size/timing threshold.
+- MCP server limits are process-wide: active route jobs, queue length, shared
+  worker threads and a soft memory admission budget. `memory_budget_mb` is a
+  deterministic preflight/admission budget, not an OS hard limit. `job_config`
+  is mutually exclusive with inline route arguments; relative paths resolve
+  from the job file directory. stdio route calls run in a worker so progress
+  and cancellation notifications work; HTTP `/mcp` stays synchronous JSON and
+  async HTTP clients use `/jobs`, `GET /jobs/<id>` and
+  `POST /jobs/<id>/cancel`.
 - GPL-3.0-only applies from the license-change commit onward. Earlier releases
   keep their published MIT OR Apache-2.0 terms.
 - Releases are deliberate. Do not create a `v*` tag without an explicit request.

@@ -149,6 +149,110 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 仅 JSON 的 MCP 2025-06-18 Streamable HTTP 端点,另有 `GET /health` 与
 `GET /.well-known/agent.json`。
 
+### 配置
+
+服务以安全默认值启动,可选读取一个 `rurouting-server/1` JSON 文件:
+
+```json
+{
+  "schema": "rurouting-server/1",
+  "http": "127.0.0.1:8765",
+  "max_connections": 16,
+  "max_body_bytes": 33554432,
+  "max_header_bytes": 65536,
+  "socket_timeout_seconds": 30,
+  "max_active_jobs": 2,
+  "max_queue_length": 4,
+  "max_total_threads": 16,
+  "max_total_memory_mb": 8192,
+  "max_job_time_budget_ms": 600000,
+  "default_job_time_budget_ms": 300000,
+  "log_level": "info"
+}
+```
+
+```bash
+rurouting mcp --http 127.0.0.1:8765 --config server.json --max-active-jobs 1
+```
+
+CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误类型、不支持的
+`schema`、以及默认预算大于上限都会被拒绝。`RURUTING_MCP_TOKEN` 仍是环境
+变量,绝不从配置读取。文件中的 `http` 或 `--http` 选择 HTTP;两者都没有时
+使用 stdio。HTTP 默认限制为 32 个连接、32 MiB 请求体、64 KiB 请求头与
+30 秒套接字超时;对应字段可覆盖它们。`rurouting mcp --help` 列出 HTTP 与
+作业相关的全部 CLI 参数。
+
+### 资源限制与作业
+
+`max_active_jobs` 与 `max_queue_length` 限制运行中和等待中的布线作业。
+每个作业从共享线程预算(`max_total_threads`)中预留线程;作业不能超过服务
+上限,没有可用线程预算时排队等待。`max_total_memory_mb` 是软准入预算:
+活动作业预留其有效内存预算,并且确定性的网格/搜索预检会在估算工作集超过
+有效 `memory_budget_mb` 时拒绝作业;它不是操作系统强制的内存上限。时间
+预算按内置默认值 → 服务器默认值/上限 → 作业请求的顺序解析,每次裁剪、默认
+应用或回退都写入 `diagnostics`。`time_budget_ms` 覆盖准入后的执行时间,
+不包含排队等待。
+
+`route` 接受现有内联参数,或指向有大小上限的 `rurouting-job/1` JSON 文件
+(最大 1 MiB)的 `job_config`。两种形式互斥。作业文件复用 route 参数名,
+并增加 `design`、`output`、`drc_output`、`include_session`、
+`time_budget_ms` 与 `memory_budget_mb`;相对路径从作业文件所在目录解析,
+未知字段和不支持的 schema 版本会被拒绝,凭据不应写入该文件。
+
+```json
+{
+  "schema": "rurouting-job/1",
+  "design": "board.dsn",
+  "output": "board.ses",
+  "drc_output": "board.drc.json",
+  "max_threads": 8,
+  "time_budget_ms": 300000,
+  "memory_budget_mb": 2048,
+  "max_passes": 10,
+  "negotiation_rounds": 4,
+  "max_steps": 10000000,
+  "optimizer_enabled": true,
+  "fanout_enabled": false,
+  "teardrops_enabled": false,
+  "plane_as_obstacle": false,
+  "gpu_enabled": true,
+  "octilinear_style_enabled": false,
+  "ignore_net_classes": ["SKIP"]
+}
+```
+
+### 执行生命周期
+
+`time_budget_ms` 是总墙钟预算,在搜索批次、pass、协商轮、细网格重试、
+优化器 pass 与 DRC/输出阶段之间的安全边界检查。预算耗尽时,`route` 返回
+目前达到的最佳完整快照,`status: "partial"`,并带最终计数、未布通连接、
+DRC 信息(未取消时)以及 `requested_options`/`effective_options`;请求的
+输出文件包含该快照。只有 `status` 为 `completed`、`routing.unrouted` 为空
+且 `drc.violations` 为空时布线才算成功;`success` 反映该规则。取消会返回
+`status: "cancelled"` 与最佳快照,并跳过 DRC 与输出写入。失败仍是
+`isError: true` 的工具结果。
+
+stdio 下,`tools/call` 接受 `_meta.progressToken`,并为网格、布线 pass、
+细网格重试、优化器、DRC 与输出阶段发出标准 `notifications/progress`。事件
+只覆盖主要阶段,包含 phase/round/pass/routed/elapsed 数据。客户端可以发送
+带匹配 `requestId` 的 `notifications/cancelled`;工作线程会在下一个安全
+边界停止。route 调用在工作线程执行,因此布线期间可以处理进度与取消。
+
+HTTP `/mcp` 端点保持无状态同步 JSON-RPC,没有服务器到客户端的通知流。
+HTTP 下的进度、状态与取消使用异步作业 API:
+
+- `POST /jobs` 接受与 `route` 工具相同的参数对象,返回 `202 Accepted` 与
+  `job_id`、`status`、`status_url`、`cancel_url`。
+- `GET /jobs/<id>` 返回 `status`(`queued`、`running`、`completed`、
+  `partial`、`cancelled` 或 `failed`)、最新 `progress`、已用时间、route
+  结果(`result`)或 `error`。
+- `POST /jobs/<id>/cancel` 请求协作式取消;排队作业在准入时离开队列,运行
+  中的作业在下一个安全边界停止。
+
+异步作业与 MCP 共用同一套服务器限制和认证规则。`GET /health` 返回包含
+版本、`gpu_compiled`、能力、配置限制以及活动/排队/预留言状态 JSON。agent
+card 额外提供编译能力与配置限制。
+
 支持的方法为 `initialize`、`ping`、`tools/list` 与 `tools/call`。通知被接受
 但不返回响应,客户端响应被忽略,JSON-RPC 批量请求按 2025-06-18 规范拒绝。
 `initialize` 校验 `protocolVersion`、`capabilities` 与 `clientInfo`,返回
@@ -161,24 +265,31 @@ HTTP 传输是无状态的:不发放 `Mcp-Session-Id`,不提供 SSE 流,对 MCP 
 解析错误和无效请求带 JSON-RPC 错误响应体。被接受的通知与客户端响应返回无
 响应体的 `202 Accepted`。
 
-请求限制为 64 KiB 请求头、32 MiB 请求体和 32 个并发连接,套接字超时 30 秒。
-`Origin` 只允许本地回环主机。CORS 只回显通过校验的 Origin,不发送 `*`。
+请求受配置的请求头、请求体、连接数和套接字超时限制(默认 64 KiB 请求头、
+32 MiB 请求体、32 个并发连接、30 秒套接字超时)。`Origin` 只允许本地回环
+主机。CORS 只回显通过校验的 Origin,不发送 `*`。
 设置 `RURUTING_MCP_TOKEN` 后,MCP 端点请求必须携带
 `Authorization: Bearer <token>`;预检 `OPTIONS` 仍不要求认证,绑定非回环地址
 且未设置 token 时会输出警告。`/health` 与 agent card 仍是公开元数据。
 
 三个工具声明 JSON Schema 2020-12 的 `inputSchema`/`outputSchema`、标题、描述
-与行为注解。输入 schema 禁止未知属性,要求 `design`/`design_text` 恰好提供
-一个,并编码类型与取值范围约束。成功的 `tools/call` 结果同时包含格式化 JSON
-文本块和符合输出 schema 的 `structuredContent` 对象。非法参数返回协议错误
-`-32602`;设计解析、I/O 与布线失败返回 `isError: true` 的工具结果。
+与行为注解。输入 schema 禁止未知属性,要求 `design`/`design_text`/
+`job_config` 恰好提供一种,并编码类型与取值范围约束。成功的 `tools/call`
+结果同时包含格式化 JSON 文本块和符合输出 schema 的 `structuredContent`
+对象。非法参数返回协议错误 `-32602`;设计解析、I/O、队列拒绝与布线失败返回
+`isError: true` 的工具结果。
 
-- `route`:读取 DSN/KiCad 文件或内联 `design_text`,按可选覆盖参数布线,按需
-  写出 `output`/`drc_output`,返回板级/布线统计(含 `gpu_maps`、
-  `grid_refinements` 与 `style_traces`)、未布通连接、DRC 报告、已写路径以及
-  可选的 SES 文本。
+- `route`:读取 DSN/KiCad 文件或内联 `design_text`,按可选覆盖参数或
+  `job_config` 文件布线,按需写出 `output`/`drc_output`,返回 `status`、
+  `success`、板级/布线统计(含 `gpu_maps`、`grid_refinements` 与
+  `style_traces`)、未布通连接、DRC 报告、已写路径、`requested_options`、
+  `effective_options`(最终自适应网格间距、工作线程数与回退信息)以及
+  `diagnostics`。
 - `drc`:对已有设计运行间距检查,可按需把报告写到 `output`,并返回 JSON 报告。
-- `inspect`:解析设计并返回层、网络、网类、平面与计数。
+- `inspect`:解析设计并返回层、网络、网类、平面与计数。新增显式计数字段
+  `placements`、`footprint_images`、`physical_pads`、`pad_layer_shapes`、
+  `via_definitions` 与 `placed_vias`;旧字段 `components`、`pads`、`vias`
+  保留以兼容。`diagnostics` 报告重复板框归一化等非致命输入偏差。
 
 MCP 层遵循 MCP 2025-06-18 的
 [生命周期](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle)、

@@ -25,7 +25,8 @@ D2 128/128、D3-A 99/99、D3-B 10/10。全部 237 个板的 error 级 KiCad DRC
 - 确定性网格迷宫布线器,包含迭代拆线、两层细网格细化、可选优化器和可选
   octilinear 清理。
 - 写出 Specctra SES 与 JSON DRC 报告,并通过 stdio 或 HTTP 的 MCP 服务提供
-  `route`、`drc`、`inspect` 三个工具。
+  `route`、`drc`、`inspect` 三个工具,并支持有界作业配置、服务器共享资源
+  限制、部分结果时间预算以及协作式进度/取消(HTTP 使用异步 `/jobs`)。
 - GPU 障碍图栅格化默认由 `gpu` Cargo feature 启用;没有受支持的适配器时
   自动回退 CPU。
 

@@ -337,6 +337,195 @@ fn mcp_http_post(
     Ok(response)
 }
 
+fn mcp_http_raw(authority: &str, request: &str) -> Result<String, Box<dyn Error>> {
+    use std::io::Read;
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let mut stream = TcpStream::connect(authority)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    stream.write_all(request.as_bytes())?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    Ok(response)
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end test covers config precedence, health and async jobs"
+)]
+fn mcp_http_config_overrides_health_and_async_jobs() -> Result<(), Box<dyn Error>> {
+    use std::io::{BufRead, BufReader};
+    use std::time::{Duration, Instant};
+
+    let config_dir =
+        std::env::temp_dir().join(format!("rurouting-http-config-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&config_dir);
+    std::fs::create_dir_all(&config_dir)?;
+    let config_path = config_dir.join("server.json");
+    std::fs::write(
+        &config_path,
+        r#"{"schema":"rurouting-server/1","max_active_jobs":1,"max_queue_length":2,"max_total_threads":2,"max_job_time_budget_ms":5000}"#,
+    )?;
+    let mut child = Command::new(binary())
+        .args(["mcp", "--http", "127.0.0.1:0", "--config"])
+        .arg(&config_path)
+        .args(["--max-active-jobs", "2", "--max-total-threads", "1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("missing HTTP server stdout".into());
+    };
+    let result = (|| -> Result<(), Box<dyn Error>> {
+        let mut lines = BufReader::new(stdout).lines();
+        let line = lines
+            .next()
+            .transpose()?
+            .ok_or("missing HTTP listening line")?;
+        let url = line
+            .split_whitespace()
+            .find(|part| part.starts_with("http://"))
+            .ok_or("missing HTTP URL")?;
+        let authority = url
+            .strip_prefix("http://")
+            .ok_or("URL must use HTTP")?
+            .split('/')
+            .next()
+            .ok_or("missing HTTP authority")?;
+        let health = mcp_http_raw(
+            authority,
+            &format!("GET /health HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"),
+        )?;
+        let (head, body) = health
+            .split_once("\r\n\r\n")
+            .ok_or("malformed health response")?;
+        if !head.starts_with("HTTP/1.1 200 OK") {
+            return Err(format!("health failed: {head}").into());
+        }
+        let health: serde_json::Value = serde_json::from_str(body)?;
+        if health
+            .pointer("/limits/max_active_jobs")
+            .and_then(serde_json::Value::as_u64)
+            != Some(2)
+            || health
+                .pointer("/limits/max_total_threads")
+                .and_then(serde_json::Value::as_u64)
+                != Some(1)
+            || health
+                .pointer("/limits/max_job_time_budget_ms")
+                .and_then(serde_json::Value::as_u64)
+                != Some(5000)
+        {
+            return Err(format!("unexpected effective limits: {health}").into());
+        }
+        if !health
+            .pointer("/gpu_compiled")
+            .is_some_and(serde_json::Value::is_boolean)
+        {
+            return Err(format!("health missing gpu_compiled: {health}").into());
+        }
+        let body = serde_json::to_string(&json!({
+            "design": fixture("two_pin.dsn").display().to_string(),
+            "max_threads": 4,
+            "gpu_enabled": false,
+        }))?;
+        let submit = mcp_http_raw(
+            authority,
+            &format!(
+                "POST /jobs HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )?;
+        let (head, body) = submit
+            .split_once("\r\n\r\n")
+            .ok_or("malformed submit response")?;
+        if !head.starts_with("HTTP/1.1 202 Accepted") {
+            return Err(format!("job submit failed: {head} {body}").into());
+        }
+        let submitted: serde_json::Value = serde_json::from_str(body)?;
+        let job_id = submitted
+            .get("job_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("missing job_id")?
+            .to_string();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let status = mcp_http_raw(
+                authority,
+                &format!(
+                    "GET /jobs/{job_id} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+                ),
+            )?;
+            let (head, body) = status
+                .split_once("\r\n\r\n")
+                .ok_or("malformed job status response")?;
+            if !head.starts_with("HTTP/1.1 200 OK") {
+                return Err(format!("job status failed: {head} {body}").into());
+            }
+            let status: serde_json::Value = serde_json::from_str(body)?;
+            let state = status
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if matches!(state, "completed" | "partial" | "cancelled" | "failed") {
+                if state != "completed" {
+                    return Err(format!("unexpected terminal job state: {status}").into());
+                }
+                let result = status.get("result").ok_or("job missing result")?;
+                if result.get("success").and_then(serde_json::Value::as_bool) != Some(true) {
+                    return Err(format!("job result was not successful: {result}").into());
+                }
+                if result
+                    .pointer("/requested_options/max_threads")
+                    .and_then(serde_json::Value::as_u64)
+                    != Some(4)
+                    || result
+                        .pointer("/effective_options/max_threads")
+                        .and_then(serde_json::Value::as_u64)
+                        != Some(1)
+                {
+                    return Err(format!("unexpected job options: {result}").into());
+                }
+                let clamped = result
+                    .get("diagnostics")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|entries| {
+                        entries.iter().any(|entry| {
+                            entry.get("code").and_then(serde_json::Value::as_str)
+                                == Some("max_threads_clamped")
+                        })
+                    });
+                if !clamped {
+                    return Err(format!("missing max_threads_clamped diagnostic: {result}").into());
+                }
+                if status
+                    .get("progress")
+                    .is_none_or(serde_json::Value::is_null)
+                {
+                    return Err(format!("job status missing progress: {status}").into());
+                }
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("job did not finish in time: {status}").into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&config_dir);
+    result
+}
+
 #[test]
 fn mcp_http_serves_stateless_mcp_with_bearer_token() -> Result<(), Box<dyn Error>> {
     use std::io::{BufRead, BufReader};

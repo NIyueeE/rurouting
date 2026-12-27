@@ -3,12 +3,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::drc::{DrcReport, check_board};
-use crate::dsn::parse_dsn;
-use crate::grid::MapOptions;
+use crate::dsn::parse_dsn_with_diagnostics;
+use crate::grid::{MapOptions, build_grid};
 use crate::kicad;
-use crate::model::Board;
-use crate::router::{RouterOptions, RoutingResult, route_board};
+use crate::model::{Board, Diagnostic};
+use crate::router::RouterOptions;
 use crate::specctra_rules;
 
 /// Default copper-to-board-edge clearance in micrometres.
@@ -114,13 +113,16 @@ impl RouteConfig {
     }
 }
 
-/// Parses a DSN document into a board.
+/// Parses a DSN document and returns non-fatal input diagnostics.
 ///
 /// # Errors
 ///
 /// Returns a human-readable error when the design cannot be parsed.
-pub fn parse_board_text(text: &str, name: &str) -> Result<Board, String> {
-    parse_dsn(text, name)
+pub fn parse_board_text_with_diagnostics(
+    text: &str,
+    name: &str,
+) -> Result<(Board, Vec<Diagnostic>), String> {
+    parse_dsn_with_diagnostics(text, name)
 }
 
 /// A loaded design plus supplemental settings.
@@ -132,6 +134,8 @@ pub struct LoadedDesign {
     pub session_name: String,
     /// Copper-to-edge clearance from a `.kicad_pro`, if present.
     pub copper_to_edge_um: Option<f64>,
+    /// Non-fatal input diagnostics from the primary design.
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 /// Loads a primary design (`.dsn` or `KiCad` `.json`) and optional supplemental
@@ -158,11 +162,14 @@ pub fn load_design(paths: &[PathBuf]) -> Result<LoadedDesign, String> {
         .and_then(|stem| stem.to_str())
         .unwrap_or("design")
         .to_string();
-    let mut board = if extension(primary) == "json" {
-        kicad::parse_kicad_json(&text, &session_name)
-            .map_err(|error| format!("cannot parse {}: {error}", primary.display()))?
+    let (mut board, diagnostics) = if extension(primary) == "json" {
+        (
+            kicad::parse_kicad_json(&text, &session_name)
+                .map_err(|error| format!("cannot parse {}: {error}", primary.display()))?,
+            Vec::new(),
+        )
     } else {
-        parse_board_text(&text, &session_name)
+        parse_dsn_with_diagnostics(&text, &session_name)
             .map_err(|error| format!("cannot parse {}: {error}", primary.display()))?
     };
     let mut copper_to_edge_um = None;
@@ -198,6 +205,7 @@ pub fn load_design(paths: &[PathBuf]) -> Result<LoadedDesign, String> {
         board,
         session_name,
         copper_to_edge_um,
+        diagnostics,
     })
 }
 
@@ -208,17 +216,37 @@ fn extension(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-/// Routes a board and checks the resulting copper.
+/// Deterministic soft memory estimate for one routing job.
+///
+/// The estimate covers obstacle maps, history and per-worker search buffers.
+/// It is used as a preflight admission check, not as an OS-enforced limit.
 #[must_use]
-pub fn route_and_check(board: &Board, options: &RouterOptions) -> (RoutingResult, DrcReport) {
-    let routing = route_board(board, options);
-    let report = check_board(
-        board,
-        &routing.traces,
-        &routing.vias,
-        options.map.copper_to_edge,
-    );
-    (routing, report)
+pub fn estimate_routing_memory_mb(
+    board: &Board,
+    options: &RouterOptions,
+    worker_threads: usize,
+) -> u64 {
+    let grid = build_grid(board, &options.map);
+    let cells = u64::try_from(grid.cells()).unwrap_or(u64::MAX);
+    let layers = u64::try_from(board.layers.len().max(1)).unwrap_or(u64::MAX);
+    let classes = u64::try_from(board.classes.len().max(1)).unwrap_or(u64::MAX);
+    let workers = u64::try_from(worker_threads.max(1)).unwrap_or(u64::MAX);
+    let map_bytes = classes
+        .saturating_mul(layers)
+        .saturating_mul(cells)
+        .saturating_mul(8);
+    let history_bytes = cells.saturating_mul(4);
+    let searcher_bytes = workers
+        .saturating_mul(layers)
+        .saturating_mul(cells)
+        .saturating_mul(16);
+    let fixed_bytes = 16 * 1024 * 1024_u64;
+    map_bytes
+        .saturating_add(history_bytes)
+        .saturating_add(searcher_bytes)
+        .saturating_add(fixed_bytes)
+        .saturating_add((1024 * 1024) - 1)
+        .div_euclid(1024 * 1024)
 }
 
 #[expect(

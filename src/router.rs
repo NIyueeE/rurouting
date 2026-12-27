@@ -8,7 +8,9 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::connectivity::analyze_net;
 use crate::drc;
@@ -32,6 +34,161 @@ const MAX_GRID_REFINEMENTS: u32 = 2;
 
 type SearchKey = Reverse<u64>;
 type SearchHeap = RadixHeapMap<SearchKey, usize>;
+
+/// Terminal or in-progress state of one routing run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteStatus {
+    /// The normal routing, refinement and optimizer stages finished.
+    Completed,
+    /// The wall-clock budget expired before the normal stages finished.
+    TimeBudgetExceeded,
+    /// A cooperative cancellation request stopped the run.
+    Cancelled,
+}
+
+/// Major routing phase reported through [`RouteControl`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutePhase {
+    /// Grid or obstacle-map construction.
+    Grid,
+    /// Negotiated routing batches and passes.
+    Routing,
+    /// Adaptive finer-grid refinement attempts.
+    Refinement,
+    /// Post-route optimizer passes.
+    Optimizer,
+    /// Design-rule checking of the routed snapshot.
+    Drc,
+    /// Writing SES/DRC output files.
+    Output,
+}
+
+impl RoutePhase {
+    /// Stable lower-case name used by progress notifications.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Grid => "grid",
+            Self::Routing => "routing",
+            Self::Refinement => "refinement",
+            Self::Optimizer => "optimizer",
+            Self::Drc => "drc",
+            Self::Output => "output",
+        }
+    }
+}
+
+/// One bounded progress event from the routing engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteProgress {
+    /// Current phase.
+    pub phase: RoutePhase,
+    /// Negotiation round, 1-based, when applicable.
+    pub round: Option<u32>,
+    /// Routing pass, 1-based, when applicable.
+    pub pass: Option<u32>,
+    /// Refinement level, 0-based, when applicable.
+    pub refinement_level: Option<u32>,
+    /// Connections with an accepted route when known.
+    pub routed: Option<usize>,
+    /// Total two-pin connections.
+    pub connections: Option<usize>,
+    /// Elapsed execution time in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+/// Cooperative execution control for one routing run.
+///
+/// The deadline is checked at safe boundaries between batches, passes,
+/// rounds, optimizer passes and refinement attempts. The cancellation flag
+/// is shared with MCP clients and stops work at the next such boundary.
+#[derive(Clone)]
+pub struct RouteControl {
+    start: Instant,
+    deadline: Option<Instant>,
+    cancel: Option<Arc<AtomicBool>>,
+    progress: Option<Arc<dyn Fn(RouteProgress) + Send + Sync>>,
+}
+
+impl RouteControl {
+    /// Control that never stops and reports no progress.
+    #[must_use]
+    pub fn unlimited() -> Self {
+        Self {
+            start: Instant::now(),
+            deadline: None,
+            cancel: None,
+            progress: None,
+        }
+    }
+
+    /// Creates control with an optional wall-clock budget, cancellation flag
+    /// and progress callback.
+    #[must_use]
+    pub fn new(
+        time_budget: Option<Duration>,
+        cancel: Option<Arc<AtomicBool>>,
+        progress: Option<Arc<dyn Fn(RouteProgress) + Send + Sync>>,
+    ) -> Self {
+        let start = Instant::now();
+        Self {
+            start,
+            deadline: time_budget.and_then(|budget| start.checked_add(budget)),
+            cancel,
+            progress,
+        }
+    }
+
+    /// Returns the stop reason when execution should stop at the next safe
+    /// boundary.
+    #[must_use]
+    pub fn check_stop(&self) -> Option<RouteStatus> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Some(RouteStatus::Cancelled);
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Some(RouteStatus::TimeBudgetExceeded);
+        }
+        None
+    }
+
+    /// Elapsed wall-clock time since this control was created.
+    #[must_use]
+    pub fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Emits one bounded progress event when a callback is installed.
+    pub fn report(
+        &self,
+        phase: RoutePhase,
+        round: Option<u32>,
+        pass: Option<u32>,
+        refinement_level: Option<u32>,
+        routed: Option<usize>,
+        connections: Option<usize>,
+    ) {
+        let Some(progress) = &self.progress else {
+            return;
+        };
+        progress(RouteProgress {
+            phase,
+            round,
+            pass,
+            refinement_level,
+            routed,
+            connections,
+            elapsed_ms: self.elapsed_ms(),
+        });
+    }
+}
 
 #[derive(Debug, Clone)]
 struct ViaLink {
@@ -166,10 +323,11 @@ struct ParallelWorkers {
     pool: ThreadPool,
     buffers: Mutex<Vec<Searcher>>,
     threads: usize,
+    control: Option<RouteControl>,
 }
 
 impl ParallelWorkers {
-    fn new(threads: usize) -> Option<Self> {
+    fn new(threads: usize, control: Option<RouteControl>) -> Option<Self> {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
@@ -179,6 +337,7 @@ impl ParallelWorkers {
             pool,
             buffers: Mutex::new(Vec::new()),
             threads,
+            control,
         })
     }
 
@@ -192,6 +351,7 @@ impl ParallelWorkers {
             .unwrap_or_else(|| Searcher::new(grid, layers.max(1)));
         searcher.max_steps = max_steps;
         searcher.nodes = 0;
+        searcher.control.clone_from(&self.control);
         searcher
     }
 
@@ -223,6 +383,8 @@ pub struct RoutingResult {
     pub stats: RouteStats,
     /// Connections left unrouted.
     pub unrouted: Vec<Unrouted>,
+    /// Whether the run completed or stopped early.
+    pub status: RouteStatus,
 }
 
 /// Routes a board with the grid maze router, retrying on a finer grid once when
@@ -230,7 +392,21 @@ pub struct RoutingResult {
 /// was cheap enough that the finer attempt is expected to be affordable.
 #[must_use]
 pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
-    let mut best = route_board_once(board, options);
+    route_board_with_control(board, options, &RouteControl::unlimited())
+}
+
+/// Routes a board with cooperative time-budget, cancellation and progress
+/// control.
+#[must_use]
+pub fn route_board_with_control(
+    board: &Board,
+    options: &RouterOptions,
+    control: &RouteControl,
+) -> RoutingResult {
+    let mut best = route_board_once(board, options, control);
+    if best.status != RouteStatus::Completed {
+        return best;
+    }
     if best.stats.unrouted == 0 || options.map.pitch.is_some() {
         return best;
     }
@@ -243,14 +419,20 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
     let mut refinements = 0_u32;
     let mut last_pitch = base_pitch;
     let mut refinement_options = options.clone();
+    let mut status = RouteStatus::Completed;
     if best.stats.unrouted > 0 && effective_threads(options) > 1 {
+        if let Some(stop) = control.check_stop() {
+            best.status = stop;
+            return best;
+        }
         // A multithreaded first pass can lose a connection to a speculative
         // batch conflict that a single worker would not have created. Retry
         // the same grid sequentially and keep it when it routes more; all
         // subsequent refinement levels also run sequentially so the deep
         // search is not exposed to another batch race.
         refinement_options.max_threads = 1;
-        let sequential = route_board_once(board, &refinement_options);
+        let sequential = route_board_once(board, &refinement_options, control);
+        let sequential_status = sequential.status;
         total_nodes = total_nodes.saturating_add(sequential.stats.nodes);
         total_passes = total_passes.saturating_add(sequential.stats.passes);
         total_gpu_maps = total_gpu_maps.saturating_add(sequential.stats.gpu_maps);
@@ -259,8 +441,25 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
         if sequential.stats.routed > best.stats.routed {
             best = sequential;
         }
+        if sequential_status != RouteStatus::Completed {
+            status = sequential_status;
+        }
+        if status != RouteStatus::Completed {
+            best.stats.nodes = total_nodes;
+            best.stats.passes = total_passes;
+            best.stats.gpu_maps = total_gpu_maps;
+            best.stats.style_traces = total_style_traces;
+            best.stats.negotiation_rounds = total_rounds;
+            best.stats.grid_refinements = refinements;
+            best.status = status;
+            return best;
+        }
     }
     for level in 0..MAX_GRID_REFINEMENTS {
+        if let Some(stop) = control.check_stop() {
+            status = stop;
+            break;
+        }
         let Some(refined) = refined_options(board, &refinement_options, base_pitch, level) else {
             continue;
         };
@@ -269,7 +468,16 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
             continue;
         }
         last_pitch = refined_pitch;
-        let candidate = route_board_once(board, &refined);
+        control.report(
+            RoutePhase::Refinement,
+            None,
+            None,
+            Some(level),
+            Some(best.stats.routed),
+            Some(best.stats.connections),
+        );
+        let candidate = route_board_once(board, &refined, control);
+        let candidate_status = candidate.status;
         total_nodes = total_nodes.saturating_add(candidate.stats.nodes);
         total_passes = total_passes.saturating_add(candidate.stats.passes);
         total_gpu_maps = total_gpu_maps.saturating_add(candidate.stats.gpu_maps);
@@ -282,6 +490,13 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
                 break;
             }
         }
+        if best.status != RouteStatus::Completed && status == RouteStatus::Completed {
+            status = best.status;
+        }
+        if candidate_status != RouteStatus::Completed {
+            status = candidate_status;
+            break;
+        }
     }
     best.stats.nodes = total_nodes;
     best.stats.passes = total_passes;
@@ -289,6 +504,7 @@ pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
     best.stats.style_traces = total_style_traces;
     best.stats.negotiation_rounds = total_rounds;
     best.stats.grid_refinements = refinements;
+    best.status = status;
     best
 }
 
@@ -323,23 +539,88 @@ fn refined_options(
 
 /// Routes a board with the grid maze router.
 #[must_use]
+fn unrouted_entry(board: &Board, connection: &Connection) -> Unrouted {
+    Unrouted {
+        net: board
+            .nets
+            .get(connection.net)
+            .map_or_else(String::new, |net| net.name.clone()),
+        from: connection.from.clone(),
+        to: match &connection.to {
+            ConnectionTarget::Pin(pin) => format!("{}-{}", pin.component, pin.pin),
+            ConnectionTarget::Plane => "plane".to_string(),
+        },
+    }
+}
+
+fn stopped_before_maps(
+    board: &Board,
+    options: &RouterOptions,
+    connections: &[Connection],
+    status: RouteStatus,
+) -> RoutingResult {
+    let unrouted: Vec<Unrouted> = connections
+        .iter()
+        .map(|connection| unrouted_entry(board, connection))
+        .collect();
+    RoutingResult {
+        traces: Vec::new(),
+        vias: Vec::new(),
+        stats: RouteStats {
+            connections: connections.len(),
+            routed: 0,
+            unrouted: unrouted.len(),
+            nodes: 0,
+            passes: 0,
+            optimizer_improved: 0,
+            optimizer_vias_saved: 0,
+            fanout_vias: 0,
+            teardrops: 0,
+            negotiation_rounds: 0,
+            grid_pitch: options.map.pitch.unwrap_or(0),
+            grid_width: 0,
+            grid_height: 0,
+            gpu_maps: 0,
+            grid_refinements: 0,
+            style_traces: 0,
+        },
+        unrouted,
+        status,
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the negotiation loop keeps the state machine in one place"
 )]
-fn route_board_once(board: &Board, options: &RouterOptions) -> RoutingResult {
+fn route_board_once(
+    board: &Board,
+    options: &RouterOptions,
+    control: &RouteControl,
+) -> RoutingResult {
     let pin_pads = board.pin_pads();
     let connections = build_connections(board, &pin_pads, &options.ignore_net_classes);
+    if let Some(stop) = control.check_stop() {
+        return stopped_before_maps(board, options, &connections, stop);
+    }
     let direct_lengths = direct_lengths(board, &pin_pads, &connections);
     let via_links = build_via_links(board);
     let planes_by_net = plane_indices_by_net(board);
     let threads = effective_threads(options).min(connections.len().max(1));
     let workers = (threads > 1)
-        .then(|| ParallelWorkers::new(threads))
+        .then(|| ParallelWorkers::new(threads, Some(control.clone())))
         .flatten();
+    control.report(
+        RoutePhase::Grid,
+        None,
+        None,
+        None,
+        None,
+        Some(connections.len()),
+    );
     let (grid, initial_maps, fanout_traces, fanout_vias) = if options.fanout {
         let mut maps = build_maps(board, &options.map, workers.as_ref());
-        let (traces, vias) = create_fanout(board, &mut maps, options);
+        let (traces, vias) = create_fanout(board, &mut maps, options, control);
         (maps.grid, Some(maps), traces, vias)
     } else {
         (
@@ -352,6 +633,7 @@ fn route_board_once(board: &Board, options: &RouterOptions) -> RoutingResult {
     let mut pending_maps = initial_maps;
     let mut searcher = Searcher::new(grid, board.layers.len().max(1));
     searcher.max_steps = options.max_steps;
+    searcher.control = Some(control.clone());
     let mut pin_states: HashMap<PinKey, Vec<usize>> = HashMap::new();
     for connection in &connections {
         pin_states
@@ -384,6 +666,7 @@ fn route_board_once(board: &Board, options: &RouterOptions) -> RoutingResult {
         fanout_traces: &fanout_traces,
         fanout_vias: &fanout_vias,
         workers: workers.as_ref(),
+        control,
     };
     let mut best_routes: Option<Vec<Option<RouteCopper>>> = None;
     let mut best_maps: Option<MapSet> = None;
@@ -392,86 +675,117 @@ fn route_board_once(board: &Board, options: &RouterOptions) -> RoutingResult {
     let mut rounds_used = 0_u32;
     let mut stagnant_rounds = 0_u32;
     let mut gpu_maps = 0_usize;
-    for round in 0..rounds {
-        rounds_used = round.saturating_add(1);
-        let history_slice: &[u32] = if round == 0 { &[] } else { &history };
-        let outcome =
-            context.route_round(&order, history_slice, &mut searcher, pending_maps.take());
-        total_passes = total_passes.saturating_add(outcome.passes);
-        gpu_maps = gpu_maps.saturating_add(outcome.maps.gpu_maps);
-        let routed = outcome
-            .routes
-            .iter()
-            .filter(|route| route.is_some())
-            .count();
-        let failed: Vec<usize> = outcome
-            .routes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, route)| route.is_none().then_some(index))
-            .collect();
-        if best_routes.is_none() || routed > best_routed_count {
-            best_routed_count = routed;
-            best_routes = Some(outcome.routes);
-            best_maps = Some(outcome.maps);
-            stagnant_rounds = 0;
-        } else {
-            stagnant_rounds = stagnant_rounds.saturating_add(1);
-        }
-        if routed == connections.len() || round + 1 >= rounds || stagnant_rounds >= 2 {
-            break;
-        }
-        for &index in &failed {
-            fail_counts[index] = fail_counts[index].saturating_add(1);
-            if let Some(connection) = connections.get(index) {
-                deposit_history(
-                    &mut history,
-                    grid,
-                    board,
-                    &pin_pads,
-                    connection,
-                    HISTORY_STEP,
-                );
+    let mut status = control.check_stop().unwrap_or(RouteStatus::Completed);
+    if status == RouteStatus::Completed {
+        for round in 0..rounds {
+            if let Some(stop) = control.check_stop() {
+                status = stop;
+                break;
             }
-        }
-        if !failed.is_empty() {
-            let mut next_order: Vec<usize> = (0..connections.len()).collect();
-            next_order.sort_by_key(|&index| {
-                (
-                    u8::from(!priority_flags[index]),
-                    std::cmp::Reverse(fail_counts[index]),
-                    std::cmp::Reverse(direct_lengths.get(index).copied().flatten().unwrap_or(0)),
-                    index,
-                )
-            });
-            order = next_order;
+            rounds_used = round.saturating_add(1);
+            let history_slice: &[u32] = if round == 0 { &[] } else { &history };
+            let outcome = context.route_round(
+                round,
+                &order,
+                history_slice,
+                &mut searcher,
+                pending_maps.take(),
+            );
+            total_passes = total_passes.saturating_add(outcome.passes);
+            gpu_maps = gpu_maps.saturating_add(outcome.maps.gpu_maps);
+            if outcome.stop.is_some() {
+                status = outcome.stop.unwrap_or(RouteStatus::Completed);
+            }
+            let routed = outcome
+                .routes
+                .iter()
+                .filter(|route| route.is_some())
+                .count();
+            let failed: Vec<usize> = outcome
+                .routes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, route)| route.is_none().then_some(index))
+                .collect();
+            if best_routes.is_none() || routed > best_routed_count {
+                best_routed_count = routed;
+                best_routes = Some(outcome.routes);
+                best_maps = Some(outcome.maps);
+                stagnant_rounds = 0;
+            } else {
+                stagnant_rounds = stagnant_rounds.saturating_add(1);
+            }
+            if status != RouteStatus::Completed {
+                break;
+            }
+            if routed == connections.len() || round + 1 >= rounds || stagnant_rounds >= 2 {
+                break;
+            }
+            for &index in &failed {
+                fail_counts[index] = fail_counts[index].saturating_add(1);
+                if let Some(connection) = connections.get(index) {
+                    deposit_history(
+                        &mut history,
+                        grid,
+                        board,
+                        &pin_pads,
+                        connection,
+                        HISTORY_STEP,
+                    );
+                }
+            }
+            if !failed.is_empty() {
+                let mut next_order: Vec<usize> = (0..connections.len()).collect();
+                next_order.sort_by_key(|&index| {
+                    (
+                        u8::from(!priority_flags[index]),
+                        std::cmp::Reverse(fail_counts[index]),
+                        std::cmp::Reverse(
+                            direct_lengths.get(index).copied().flatten().unwrap_or(0),
+                        ),
+                        index,
+                    )
+                });
+                order = next_order;
+            }
         }
     }
     let mut routes = best_routes.unwrap_or_else(|| vec![None; connections.len()]);
     let mut style_maps = best_maps;
-    let optimizer_summary = if options.optimizer && options.optimizer_passes > 0 {
-        let context = OptimizerContext {
-            board,
-            options,
-            connections: &connections,
-            direct_lengths: &direct_lengths,
-            pin_states: &pin_states,
-            planes_by_net: &planes_by_net,
-            via_links: &via_links,
-            pitch: grid.pitch,
-            extra_traces: &fanout_traces,
-            extra_vias: &fanout_vias,
-            workers: workers.as_ref(),
+    let optimizer_summary =
+        if status == RouteStatus::Completed && options.optimizer && options.optimizer_passes > 0 {
+            let context = OptimizerContext {
+                board,
+                options,
+                connections: &connections,
+                direct_lengths: &direct_lengths,
+                pin_states: &pin_states,
+                planes_by_net: &planes_by_net,
+                via_links: &via_links,
+                pitch: grid.pitch,
+                extra_traces: &fanout_traces,
+                extra_vias: &fanout_vias,
+                workers: workers.as_ref(),
+                control,
+            };
+            let (summary, maps, stop) =
+                context.optimize(&mut routes, &mut searcher, style_maps.take());
+            gpu_maps = gpu_maps.saturating_add(summary.gpu_maps);
+            style_maps = maps;
+            if let Some(stop) = stop {
+                status = stop;
+            }
+            summary
+        } else {
+            OptimizerSummary::default()
         };
-        let (summary, maps) = context.optimize(&mut routes, &mut searcher, style_maps.take());
-        gpu_maps = gpu_maps.saturating_add(summary.gpu_maps);
-        style_maps = maps;
-        summary
-    } else {
-        OptimizerSummary::default()
-    };
-    let style_traces = if options.octilinear_style {
-        octilinear_style_cleanup(board, &mut routes, style_maps.as_mut())
+    let style_traces = if status == RouteStatus::Completed && options.octilinear_style {
+        let (count, stop) =
+            octilinear_style_cleanup(board, &mut routes, style_maps.as_mut(), control);
+        if let Some(stop) = stop {
+            status = stop;
+        }
+        count
     } else {
         0
     };
@@ -485,19 +799,7 @@ fn route_board_once(board: &Board, options: &RouterOptions) -> RoutingResult {
             traces.extend(route.traces.clone());
             vias.extend(route.vias.clone());
         } else {
-            unrouted.push(Unrouted {
-                net: board
-                    .nets
-                    .get(connection.net)
-                    .map_or_else(String::new, |net| net.name.clone()),
-                from: connection.from.clone(),
-                to: match &connection.to {
-                    ConnectionTarget::Pin(pin) => {
-                        format!("{}-{}", pin.component, pin.pin)
-                    }
-                    ConnectionTarget::Plane => "plane".to_string(),
-                },
-            });
+            unrouted.push(unrouted_entry(board, connection));
         }
     }
     let teardrop_traces = if options.teardrops {
@@ -506,7 +808,7 @@ fn route_board_once(board: &Board, options: &RouterOptions) -> RoutingResult {
         Vec::new()
     };
     traces.extend(teardrop_traces.iter().cloned());
-    let stats = RouteStats {
+    let routing_stats = RouteStats {
         connections: connections.len(),
         routed: routed_count,
         unrouted: unrouted.len(),
@@ -527,8 +829,9 @@ fn route_board_once(board: &Board, options: &RouterOptions) -> RoutingResult {
     RoutingResult {
         traces,
         vias,
-        stats,
+        stats: routing_stats,
         unrouted,
+        status,
     }
 }
 
@@ -536,6 +839,7 @@ struct RoundOutcome {
     routes: Vec<Option<RouteCopper>>,
     passes: u32,
     maps: MapSet,
+    stop: Option<RouteStatus>,
 }
 
 struct RoundContext<'a> {
@@ -548,6 +852,7 @@ struct RoundContext<'a> {
     fanout_traces: &'a [Trace],
     fanout_vias: &'a [Via],
     workers: Option<&'a ParallelWorkers>,
+    control: &'a RouteControl,
 }
 
 impl RoundContext<'_> {
@@ -557,6 +862,7 @@ impl RoundContext<'_> {
     )]
     fn route_round(
         &self,
+        round: u32,
         order: &[usize],
         history: &[u32],
         searcher: &mut Searcher,
@@ -579,6 +885,7 @@ impl RoundContext<'_> {
         let mut pending: Vec<usize> = order.to_vec();
         let mut passes = 0_u32;
         let mut ripups = 0_u32;
+        let mut stop: Option<RouteStatus> = None;
         let threads = self.workers.map_or(1, |workers| workers.threads);
         let ripup_args = RipupArgs {
             board,
@@ -594,6 +901,10 @@ impl RoundContext<'_> {
         };
         let mut seen_states: Vec<u64> = Vec::new();
         while !pending.is_empty() && passes < options.max_passes.max(1) {
+            if let Some(reason) = self.control.check_stop() {
+                stop = Some(reason);
+                break;
+            }
             passes += 1;
             let ripups_before = ripups;
             let mut next_pending = Vec::new();
@@ -606,6 +917,10 @@ impl RoundContext<'_> {
                 let mut retry = Vec::new();
                 let mut remaining = pending;
                 while !remaining.is_empty() {
+                    if let Some(reason) = self.control.check_stop() {
+                        stop = Some(reason);
+                        break;
+                    }
                     let batch = next_distinct_batch(&mut remaining, connections, threads);
                     if batch.len() == 1 {
                         let connection_index = batch[0];
@@ -679,6 +994,13 @@ impl RoundContext<'_> {
                             retry.push(connection_index);
                         }
                     }
+                    if let Some(reason) = self.control.check_stop() {
+                        stop = Some(reason);
+                        break;
+                    }
+                }
+                if stop.is_some() {
+                    break;
                 }
                 retry.sort_unstable();
                 retry.dedup();
@@ -691,6 +1013,10 @@ impl RoundContext<'_> {
                 // than the same board single-threaded.
                 let mut blocked = Vec::new();
                 for connection_index in retry {
+                    if let Some(reason) = self.control.check_stop() {
+                        stop = Some(reason);
+                        break;
+                    }
                     let env = RouteEnv {
                         board,
                         maps: &maps,
@@ -721,7 +1047,14 @@ impl RoundContext<'_> {
                         blocked.push(connection_index);
                     }
                 }
+                if stop.is_some() {
+                    break;
+                }
                 for connection_index in blocked {
+                    if let Some(reason) = self.control.check_stop() {
+                        stop = Some(reason);
+                        break;
+                    }
                     if soft_retry(
                         &ripup_args,
                         connection_index,
@@ -738,6 +1071,10 @@ impl RoundContext<'_> {
                 }
             } else {
                 for connection_index in pending {
+                    if let Some(reason) = self.control.check_stop() {
+                        stop = Some(reason);
+                        break;
+                    }
                     let env = RouteEnv {
                         board,
                         maps: &maps,
@@ -771,6 +1108,20 @@ impl RoundContext<'_> {
                     }
                 }
             }
+            if stop.is_none() {
+                stop = self.control.check_stop();
+            }
+            if stop.is_some() {
+                break;
+            }
+            self.control.report(
+                RoutePhase::Routing,
+                Some(round.saturating_add(1)),
+                Some(passes),
+                None,
+                Some(routes.iter().filter(|route| route.is_some()).count()),
+                Some(connections.len()),
+            );
             next_pending.sort_unstable();
             next_pending.dedup();
             if next_pending.is_empty() {
@@ -790,6 +1141,7 @@ impl RoundContext<'_> {
             routes,
             passes,
             maps,
+            stop,
         }
     }
 }
@@ -1110,19 +1462,29 @@ struct OptimizerContext<'a> {
     extra_traces: &'a [Trace],
     extra_vias: &'a [Via],
     workers: Option<&'a ParallelWorkers>,
+    control: &'a RouteControl,
 }
 
 impl OptimizerContext<'_> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one optimizer loop keeps route improvement and map rebuild in order"
+    )]
     fn optimize(
         &self,
         routes: &mut [Option<RouteCopper>],
         searcher: &mut Searcher,
         mut initial_maps: Option<MapSet>,
-    ) -> (OptimizerSummary, Option<MapSet>) {
+    ) -> (OptimizerSummary, Option<MapSet>, Option<RouteStatus>) {
         let via_penalty = self.pitch.saturating_mul(10);
         let mut summary = OptimizerSummary::default();
         let mut final_maps = None;
-        for _ in 0..self.options.optimizer_passes.max(1) {
+        let mut stop = None;
+        for pass in 0..self.options.optimizer_passes.max(1) {
+            if let Some(reason) = self.control.check_stop() {
+                stop = Some(reason);
+                break;
+            }
             let before = total_route_cost(routes, via_penalty);
             let mut maps = if let Some(maps) = initial_maps.take() {
                 maps
@@ -1135,8 +1497,17 @@ impl OptimizerContext<'_> {
                 }
                 maps
             };
+            if let Some(reason) = self.control.check_stop() {
+                final_maps = Some(maps);
+                stop = Some(reason);
+                break;
+            }
             let mut pass_improved = 0_usize;
             for index in 0..routes.len() {
+                if let Some(reason) = self.control.check_stop() {
+                    stop = Some(reason);
+                    break;
+                }
                 let Some(current) = routes.get(index).and_then(Option::as_ref).cloned() else {
                     continue;
                 };
@@ -1193,9 +1564,24 @@ impl OptimizerContext<'_> {
                     summary.improved += 1;
                     pass_improved += 1;
                 }
+                if let Some(reason) = self.control.check_stop() {
+                    stop = Some(reason);
+                    break;
+                }
             }
             let after = total_route_cost(routes, via_penalty);
             final_maps = Some(maps);
+            if stop.is_some() {
+                break;
+            }
+            self.control.report(
+                RoutePhase::Optimizer,
+                None,
+                Some(pass.saturating_add(1)),
+                None,
+                Some(routes.iter().filter(|route| route.is_some()).count()),
+                Some(self.connections.len()),
+            );
             if pass_improved == 0 {
                 break;
             }
@@ -1206,7 +1592,7 @@ impl OptimizerContext<'_> {
                 }
             }
         }
-        (summary, final_maps)
+        (summary, final_maps, stop)
     }
 }
 
@@ -1214,12 +1600,18 @@ fn octilinear_style_cleanup(
     board: &Board,
     routes: &mut [Option<RouteCopper>],
     maps: Option<&mut MapSet>,
-) -> usize {
+    control: &RouteControl,
+) -> (usize, Option<RouteStatus>) {
     let Some(maps) = maps else {
-        return 0;
+        return (0, None);
     };
     let mut changed = 0_usize;
+    let mut stop = None;
     for route in routes.iter_mut().flatten() {
+        if let Some(reason) = control.check_stop() {
+            stop = Some(reason);
+            break;
+        }
         for trace in &mut route.traces {
             let Some(net) = board.nets.get(trace.net) else {
                 continue;
@@ -1247,7 +1639,7 @@ fn octilinear_style_cleanup(
             }
         }
     }
-    changed
+    (changed, stop)
 }
 
 fn route_length(route: &RouteCopper) -> i64 {
@@ -1636,6 +2028,7 @@ fn create_fanout(
     board: &Board,
     maps: &mut MapSet,
     options: &RouterOptions,
+    control: &RouteControl,
 ) -> (Vec<Trace>, Vec<Via>) {
     let minimum_pins = options.fanout_min_pins.max(2);
     let mut component_pins: HashMap<&str, HashSet<&str>> = HashMap::new();
@@ -1679,6 +2072,9 @@ fn create_fanout(
     let mut traces = Vec::new();
     let mut vias = Vec::new();
     for index in candidates {
+        if control.check_stop().is_some() {
+            break;
+        }
         let Some(pad) = board.pads.get(index) else {
             continue;
         };
@@ -2245,6 +2641,7 @@ struct Searcher {
     nodes: u64,
     max_steps: u64,
     search_steps: u64,
+    control: Option<RouteControl>,
 }
 
 impl Searcher {
@@ -2261,6 +2658,7 @@ impl Searcher {
             nodes: 0,
             max_steps: 0,
             search_steps: 0,
+            control: None,
         }
     }
 
@@ -2327,6 +2725,13 @@ impl Searcher {
         via_links: &[Vec<ViaLink>],
         heap: &mut SearchHeap,
     ) -> Option<Vec<usize>> {
+        if self
+            .control
+            .as_ref()
+            .is_some_and(|control| control.check_stop().is_some())
+        {
+            return None;
+        }
         if target_planes.is_empty()
             && !self.target_reachable(map, board, net, sources, targets, soft, via_links)
         {
@@ -2366,6 +2771,14 @@ impl Searcher {
             self.nodes += 1;
             self.search_steps = self.search_steps.saturating_add(1);
             if self.max_steps > 0 && self.search_steps > self.max_steps {
+                return None;
+            }
+            if self.search_steps.trailing_zeros() >= 8
+                && self
+                    .control
+                    .as_ref()
+                    .is_some_and(|control| control.check_stop().is_some())
+            {
                 return None;
             }
             let layer = state / self.cells;

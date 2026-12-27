@@ -16,6 +16,7 @@ mod gpu;
 mod grid;
 mod kicad;
 mod mcp;
+mod mcp_config;
 mod model;
 mod router;
 mod ses;

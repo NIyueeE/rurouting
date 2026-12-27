@@ -27,7 +27,9 @@ and caveats.
 - Deterministic grid maze router with iterative rip-up, two-level fine-grid
   refinement, an optional optimizer and optional octilinear cleanup.
 - Writes Specctra SES and JSON DRC reports, and serves `route`, `drc` and
-  `inspect` through MCP over stdio or HTTP.
+  `inspect` through MCP over stdio or HTTP, with bounded job configuration,
+  shared server resource limits, partial-result time budgets and cooperative
+  progress/cancellation (async `/jobs` over HTTP).
 - GPU obstacle-map rasterization is enabled by default in the `gpu` Cargo
   feature, with automatic CPU fallback when no supported adapter is available.
 

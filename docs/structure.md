@@ -25,7 +25,8 @@ scaffold and kept its lint policy and release pipeline.
 | `src/router.rs` | radix-heap A* router with reachability pruning, cycle/stagnation stops, adaptive grid refinement, via transitions, rip-up/reroute, optimizer, optional octilinear style cleanup and rayon worker pool |
 | `src/drc.rs` | clearance checking and JSON report |
 | `src/ses.rs` | Specctra SES writer with preserved placement locks |
-| `src/mcp.rs` | MCP 2025-06-18 server: stdio and stateless Streamable HTTP, JSON Schema tool contracts, `route`/`drc`/`inspect` |
+| `src/mcp.rs` | MCP 2025-06-18 server: stdio and stateless Streamable HTTP, JSON Schema tool contracts, `route`/`drc`/`inspect`, job admission/progress/cancellation and async `/jobs` |
+| `src/mcp_config.rs` | MCP server start-up configuration: strict `rurouting-server/1` parsing, CLI overrides, validation and limits |
 | `tests/cli.rs` | end-to-end CLI tests, including routing, GPU-option fallback, MCP stdio and HTTP |
 | `tests/fixtures/` | self-authored DSN fixtures used by the CLI tests |
 | `bench/pcbworld/` | PCBWorld-Bench route/score harness, paper-reward potential, and the PCBench outline-duplicate repair helper |

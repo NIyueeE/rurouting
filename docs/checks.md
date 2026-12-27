@@ -173,8 +173,12 @@ output, octilinear style cleanup, locked placement round-trips, rotated and
 quoted DSN pin parsing, duplicate-boundary normalization, `wire_keepout`,
 protected copper and net-class via round-trips, image keepouts, copper-text
 keepouts and project edge overrides, the CLI, MCP JSON-RPC validation, tool
-schemas and structured
-results, stdio and HTTP behavior, `KiCad` JSON boards, supplemental
+schemas and structured results, server/job configuration validation and CLI
+precedence, queue/thread/memory admission limits, clamp diagnostics,
+time-budget partial snapshots, cooperative cancellation, progress
+notifications, inspect count semantics, async HTTP jobs and `/health`, prompt
+and tool-description regression terms, stdio and HTTP behavior, `KiCad` JSON
+boards, supplemental
 `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` files, fanout and teardrops.
 The default `cargo test` run also executes the GPU-vs-CPU map equivalence test
 when a suitable adapter exists, and `cargo test --no-default-features` covers
