@@ -26,7 +26,8 @@ D2 128/128、D3-A 99/99、D3-B 10/10。全部 237 个板的 error 级 KiCad DRC
   octilinear 清理。
 - 写出 Specctra SES 与 JSON DRC 报告,并通过 stdio 或 HTTP 的 MCP 服务提供
   `route`、`drc`、`inspect` 三个工具。
-- 可选的 GPU 障碍图栅格化,由 `gpu` Cargo feature 提供。
+- GPU 障碍图栅格化默认由 `gpu` Cargo feature 启用;没有受支持的适配器时
+  自动回退 CPU。
 
 ## 快速开始
 

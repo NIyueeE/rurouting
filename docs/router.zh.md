@@ -16,7 +16,8 @@
 2. `src/dsn.rs` 把解析出的作用域转成 `src/model.rs` 中的板级模型:层、
    板框、焊盘、网络、网类、过孔、禁布区、平面和已有布线。
 3. `src/grid.rs` 为每个网类构建一张带间距的障碍图;启用 `gpu` feature 时
-   可由 `src/gpu.rs`/`src/gpu.wgsl` 在 GPU 上栅格化。
+   由 `src/gpu.rs`/`src/gpu.wgsl` 在 GPU 上栅格化(默认构建已启用,且要求
+   存在合适适配器),否则回退 CPU。
 4. `src/router.rs` 把网络拆成两引脚连接,用 A* 布线,并支持过孔、拆线重布
    和路径拉直。
 5. `src/drc.rs` 在每一层上用扫描线检查间距。
@@ -48,6 +49,10 @@ generation 与 g 打包进一个 `u64`,另加父指针数组,这些缓冲区在�
 堆元素按插入顺序弹出。每次搜索统计出堆状态数,并在达到
 `--router.autorouter.max_steps` 时停止(默认 10,000,000;`0` 表示不限)。
 布线器是确定性的:网络和引脚排序,并行批次按连接序号合并。
+
+过孔按网类选择:如果网类声明了 `(circuit (use_via ...))` 且该过孔跨越换层,
+就使用它;没有网类选择时回退到第一个跨越层对的过孔定义。DSN 中带
+`(type protect)` 的已有铜在布线和 SES 输出中保留该标记;新布出的铜不带。
 
 每次搜索前(平面目标搜索除外),会从目标状态出发运行一次有界反向可达性 BFS,
 并镜像正向搜索的正交、对角侧边和过孔可通行规则。如果目标连通分量耗尽仍未
@@ -132,16 +137,18 @@ L 形连接的候选拐点,按最低正交/45 度步进代价选择,并用网格
 
 ## GPU 障碍图栅格化
 
-`gpu` Cargo feature(默认关闭)为带间距的障碍图增加可选的 `wgpu` 31 + WGSL
-compute 路径。用 `cargo build --release --features gpu` 构建,并在每次运行时用
-`--router.gpu.enabled=true`(MCP 为 `gpu_enabled`)启用。默认构建不包含 GPU
-依赖,继续使用 CPU/rayon 路径。
+`gpu` Cargo feature 默认启用,为带间距的障碍图增加 `wgpu` 31 + WGSL compute
+路径。默认构建默认尝试 GPU 路径;`--router.gpu.enabled=false`(MCP 为
+`gpu_enabled: false`)让它留在 CPU。`cargo build --release
+--no-default-features` 生成不带 `wgpu`/`pollster` 的 CPU-only 二进制。
 
 GPU 路径会枚举 Vulkan 与 DX12 适配器,忽略 CPU/软件适配器,要求
 `SHADER_INT64` 与足够的存储缓冲容量,优先独立 GPU;同等设备类型下优先 Vulkan。因此
 Linux 需要 NVIDIA 驱动与 Vulkan ICD,以及 Vulkan loader(`libvulkan1`);精简
 容器还需要 GLVND 运行时(`libegl1`)才能加载 NVIDIA ICD。Windows 使用 NVIDIA
 Vulkan 驱动;只有适配器暴露 `SHADER_INT64` 时才会选择 DX12 后端(否则回退 CPU)。
+macOS 以及其他没有 Vulkan 或 DX12 适配器可选的平台,在默认启用 GPU 的构建
+中也会回退 CPU。
 
 CPU 编码器与 GPU kernel 共用相同的膨胀量与阶段语义。CPU 把每条板框边、
 圆、多边形、路径线段及逐层操作编码为 8x8 单元 tile;`src/gpu.wgsl` 使用精确
@@ -154,10 +161,10 @@ CPU 编码器与 GPU kernel 共用相同的膨胀量与阶段语义。CPU 把每
 
 在以下情况 GPU 路径会回退 CPU:未编译 feature、找不到支持 `SHADER_INT64`
 的硬件适配器、超出限制、坐标超出 ±2^29 板级单位安全范围、单个映射目标超过
-40M 层单元或 400 万 tile、膨胀量为负,或预计设备启动开销无法摊销。设备已
-初始化后启动阈值会降低,并按 `sqrt(min(网类数, CPU 工作线程数))` 缩放,
-因此小板和高核心数运行会保留更快的 CPU/rayon 路径。请求 GPU 但没有实际
-栅格化时 CLI 会输出提示并报告 0 张 GPU 障碍图。CLI 输出新增
+40M 层单元或 400 万 tile,或膨胀量为负。这里没有规模或耗时阈值:只要编译
+了 GPU 栅格化并启用它,每个符合资源条件的映射都会先尝试 GPU,只有不可用时
+才回退 CPU/rayon。请求 GPU 但没有实际栅格化时 CLI 会输出提示并报告 0 张
+GPU 障碍图。CLI 输出新增
 `gpu: N obstacle map(s) rasterized`;MCP route 结果包含 `gpu_maps`。
 
 只有基础障碍图栅格化在 GPU 上执行;A*、拆线重布、优化器、DRC 和 SES 写出仍为
@@ -177,8 +184,9 @@ CPU 编码器与 GPU kernel 共用相同的膨胀量与阶段语义。CPU 把每
 ## SES 输出
 
 `src/ses.rs` 写出 placement、用到的过孔焊盘栈,以及每个网络的
-`network_out` 条目,其中包含 `wire` 路径和 `via`。坐标和宽度使用板级
-单位,并沿用输入文件的 resolution。
+`network_out` 条目,其中包含 `wire` 路径和 `via`。已有保护铜带
+`(type protect)`;新布出的铜不带。坐标和宽度使用板级单位,并沿用输入文件的
+resolution。
 
 ## 先前工作
 
@@ -225,10 +233,10 @@ history-congestion/last-mile 说明,以及
   物理上无法进入的焊盘仍需显式更细的 `--router.grid_pitch_um`、fanout 或
   缩颈线宽支持(例如默认设置下 SMD demo 仍为 4/6、CONGFLOCK 为 5/10,而
   `Issue558` 经过两层细网格后达到 94/94,但在验证容器上单线程需要约一分钟)。
-- GPU 加速是可选 `gpu` feature,不在默认构建或默认发布命令中,且需要支持
+- GPU 加速通过 `gpu` feature 进入默认构建,且需要支持
   `SHADER_INT64` 的 Vulkan/DX12 适配器;GPU 栅格化只覆盖障碍图。A*、拆线
   重布、优化器、DRC 与 SES 仍为 CPU 代码,平面在 GPU 栅格化之后由 CPU 应用;
-  小板或高核心数冷启动会因设备初始化开销大于收益而主动留在 CPU。当前不支持
+  只有 feature、适配器或 GPU 限制不可用时才回退 CPU/rayon。当前不支持
   CUDA/OpenCL 后端或多 GPU 拆分。
 - MCP HTTP 是无状态且仅返回 JSON:没有 SSE 流、会话/断点续传、服务端发起请求、
   OAuth/OIDC 或内置 TLS。远程暴露应使用 TLS 反向代理并设置

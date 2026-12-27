@@ -64,8 +64,9 @@ Routability 为已布通必需连接比例。Potential gain 使用论文时期�
 障碍图用按行线段走廊栅格化,在优化器和 fanout 阶段复用,并在 `rayon` 线程池
 上按网类并行构建。A* 使用复用的单调 `radix-heap` 队列、打包的 64 位键、
 打包搜索状态与分组过孔链接;首轮跳过历史代价查询。默认构建新增的运行时依赖
-只有 `radix-heap` 与 `rayon`;JSON 解析仍使用 `serde_json`。可选 `gpu`
-feature 另外引入 `wgpu` 31.0.1 与 `pollster` 1.0.3,不依赖 CUDA toolkit。
+默认构建使用 `radix-heap`、`rayon` 与 `serde_json`;默认启用的 `gpu` feature
+另外引入 `wgpu` 31.0.1 与 `pollster` 1.0.3,不依赖 CUDA toolkit。
+`--no-default-features` 构建不包含 `wgpu` 与 `pollster`。
 `smallvec`/`arrayvec`、`rustc-hash`/`foldhash`/`ahash`、索引优先队列 crate
 以及 `mimalloc`/jemalloc 都做过评估但未引入:缓冲区和障碍图复用后,单次搜索的
 小型分配与哈希查找已不是热点,而 C 分配器会增加静态 musl 和跨平台构建复杂度。
@@ -85,17 +86,14 @@ feature 另外引入 `wgpu` 31.0.1 与 `pollster` 1.0.3,不依赖 CUDA toolkit�
 个 A* 节点,942 x 511 网格、50 um 间距)。这些是单次抽测,不是正式基准套件;
 `just check` 负责保持正确性门禁为绿。
 
-在本容器的 NVIDIA GeForce RTX 2060(驱动 620.70.06、Vulkan 1.4.357)上,启用
-可选 `gpu` feature 并带 `--router.gpu.enabled=true --router.max_threads=1`
-时,`Issue027-zMRETestFixture.dsn` 的总墙钟时间从约 3.4-3.6 s 降到
-2.4-2.6 s(约降低 25%;10 张障碍图由 GPU 栅格化),SES 输出逐字节一致。
-其建图时间从单 CPU 线程约 1.55 s 降到预热后约 0.30 s,另有一次性的
-0.18-0.31 s 设备与 pipeline 初始化。该冷启动开销无法超过 20 核 CPU 路径,
-小板也没有收益,因此内置冷/热阈值会让 `Issue508-DAC2020_bm09.dsn`、
-`PCBench-SMDBreakouts-smd-breakout-quad.dsn` 以及默认 20 线程的 `Issue027`
-继续走 CPU 路径,时间保持不变。GPU 路径面向 CPU 受限/单线程建图、网类与形状
-特别密集的大板,以及完成初始化后的长驻进程(例如 MCP);A* 与 DRC 仍在 CPU
-上执行。
+在验证容器的 NVIDIA GeForce RTX 2060(驱动 620.70.06、Vulkan 1.4.357)上,
+只要 feature 与可用适配器存在,默认 GPU 路径就会被尝试,没有规模或耗时阈值。
+在 D3-B 基准板 `0004_MOD-MPU9150_mod-mpu9150` 上,两次默认线程运行在 CPU-only
+构建下为 15.34/15.51 s,启用 GPU feature 后为 13.95/14.11 s(26 张障碍图由
+GPU 栅格化),SES 输出逐字节一致。小板的一次性 GPU 设备与 pipeline 初始化
+(每进程约 0.23-0.30 s)可能超过建图本身;在 12 块板的抽样中,GPU 只在这块
+大板上更快。A* 与 DRC 仍在 CPU 上执行。完整 237 板基准会在发布时用发布构建
+重新运行。
 
 在本地对 167 个 DSN 夹具做单线程对照(每个 15 s 超时):55 个基线退出码为 0
 的夹具在退出状态、布通数和 DRC 数上完全一致。基线的 18 个存在未布通连接的

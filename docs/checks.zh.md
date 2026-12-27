@@ -134,9 +134,9 @@ PR 不会因为等一个永远不会出现的检查而卡住。同样出于这�
 workflow 级 `paths-ignore`:必需的 context 必须在每个 PR 上存在。
 
 `just check` 是本地 hook 入口(pre-commit + pre-push)。`just verify` 是 CI 与
-release preflight 使用的、无 Git 上下文的子集:fmt、docs、clippy、带锁文件的
-默认测试与 GPU feature 测试(没有合适适配器时干净跳过)。它不包含依赖网络的
-审计与新鲜度门。
+release preflight 使用的、无 Git 上下文的子集:fmt、docs、clippy,以及带锁
+文件的默认 GPU 测试与 `--no-default-features` CPU-only 回退测试。没有合适
+适配器时 GPU 等价检查会干净跳过。它不包含依赖网络的审计与新鲜度门。
 
 ## 定时安全
 
@@ -147,16 +147,17 @@ release preflight 使用的、无 Git 上下文的子集:fmt、docs、clippy、�
 
 ## 测试覆盖
 
-`just check` 在默认 CPU 构建上运行严格 lint、文档对齐、依赖与测试门禁。仓库
+`just check` 在默认 GPU 构建上运行严格 lint、文档对齐、依赖与测试门禁。仓库
 测试覆盖 S-expression 解析、几何、DSN 解析、网格、单层与双层布线、协商轮、
 优先网类与步数上限、有界可达性剪枝、无拆线/循环 pass 提前结束、两层自适应
 细化、DRC、SES 输出、正交/45 度风格清理、锁定布局往返、旋转/引号 DSN 引脚
-解析、image keepout、铜文字 keepout 与项目板边间距覆盖、CLI、MCP JSON-RPC
-校验、工具 schema 与结构化结果、stdio 与 HTTP 行为、`KiCad` JSON 板、补充
+解析、重复板框归一化、`wire_keepout`、保护铜与网类过孔往返、image keepout、
+铜文字 keepout 与项目板边间距覆盖、CLI、MCP JSON-RPC 校验、工具 schema 与
+结构化结果、stdio 与 HTTP 行为、`KiCad` JSON 板、补充
 `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` 文件、fanout 与 teardrop。
-`cargo test --features gpu` 还会在存在合适适配器时运行 GPU 与 CPU 障碍图
-等价测试;CLI 测试在两种 feature 配置下都接受 `--router.gpu.enabled`。参考夹具
-只用于本地验证,不会提交。
+默认的 `cargo test` 还会在存在合适适配器时运行 GPU 与 CPU 障碍图等价测试;
+`cargo test --no-default-features` 覆盖 CPU-only 回退。CLI 测试在两种 feature
+配置下都接受 `--router.gpu.enabled`。参考夹具只用于本地验证,不会提交。
 
 ## 一键运行
 

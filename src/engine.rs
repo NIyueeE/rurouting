@@ -75,7 +75,7 @@ impl Default for RouteConfig {
             negotiation_rounds: 4,
             max_steps: 10_000_000,
             priority_net_classes: Vec::new(),
-            gpu: false,
+            gpu: cfg!(feature = "gpu"),
             octilinear_style: false,
         }
     }

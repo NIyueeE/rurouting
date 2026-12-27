@@ -429,16 +429,8 @@ fn build_mapset_inner(board: &Board, options: &MapOptions, pool: Option<&ThreadP
     let via_radius = board.vias.iter().map(|via| via.radius).max().unwrap_or(0);
     #[cfg(feature = "gpu")]
     if options.gpu
-        && let Some(mut maps) = crate::gpu::build_maps(
-            board,
-            options,
-            grid,
-            layers,
-            classes,
-            &inside,
-            via_radius,
-            pool.map_or(1, ThreadPool::current_num_threads),
-        )
+        && let Some(mut maps) =
+            crate::gpu::build_maps(board, options, grid, layers, classes, &inside, via_radius)
     {
         if options.plane_as_obstacle {
             for (class, map) in maps.iter_mut().enumerate() {
@@ -985,6 +977,7 @@ mod tests {
                 clearance: 100,
                 nets: Vec::new(),
                 explicit_clearance: false,
+                use_via: None,
             });
         }
         let options = MapOptions {
@@ -1106,6 +1099,7 @@ mod tests {
             clearance: 100,
             nets: Vec::new(),
             explicit_clearance: false,
+            use_via: None,
         });
         board.nets.push(crate::model::Net {
             name: "A".to_string(),
@@ -1207,6 +1201,7 @@ mod tests {
                 clearance: 200,
                 nets: vec![0, 1],
                 explicit_clearance: false,
+                use_via: None,
             },
             NetClass {
                 name: "power".to_string(),
@@ -1214,6 +1209,7 @@ mod tests {
                 clearance: 500,
                 nets: vec![2],
                 explicit_clearance: true,
+                use_via: None,
             },
             NetClass {
                 name: "fine".to_string(),
@@ -1221,6 +1217,7 @@ mod tests {
                 clearance: 150,
                 nets: vec![3],
                 explicit_clearance: true,
+                use_via: None,
             },
         ];
         board.clearance_matrix = ClearanceMatrix::default();
@@ -1337,18 +1334,21 @@ mod tests {
                     Point::new(15_000, 7_000),
                     Point::new(15_000, 12_000),
                 ],
+                protected: false,
             },
             Trace {
                 net: 1,
                 layer: 0,
                 width: 240,
                 points: vec![Point::new(11_000, 7_500), Point::new(17_000, 10_500)],
+                protected: false,
             },
             Trace {
                 net: 3,
                 layer: 1,
                 width: 180,
                 points: vec![Point::new(4_000, 30_000), Point::new(20_000, 30_000)],
+                protected: false,
             },
         ];
         board.placed_vias = vec![
@@ -1356,11 +1356,13 @@ mod tests {
                 net: 0,
                 def: 0,
                 center: Point::new(24_000, 4_500),
+                protected: false,
             },
             Via {
                 net: 2,
                 def: 0,
                 center: Point::new(24_500, 4_500),
+                protected: false,
             },
         ];
         board.planes = vec![Plane {

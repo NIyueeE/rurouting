@@ -128,6 +128,7 @@ struct RawClass {
     net_names: Vec<String>,
     width: Option<i64>,
     clearance: Option<i64>,
+    use_via: Option<String>,
 }
 
 struct RawTrace {
@@ -135,12 +136,14 @@ struct RawTrace {
     layer: usize,
     width: i64,
     points: Vec<Point>,
+    protected: bool,
 }
 
 struct RawVia {
     padstack: String,
     center: Point,
     net_name: Option<String>,
+    protected: bool,
 }
 
 struct RawClearanceRule {
@@ -262,7 +265,7 @@ fn parse_structure(scope: &Sexp, scale: i64, raw: &mut RawDsn) -> Result<(), Str
                 }
             }
             Some("rule") => parse_rule(parts, scale, raw)?,
-            Some("keepout") => parse_keepout(parts, scale, raw)?,
+            Some("keepout" | "wire_keepout") => parse_keepout(parts, scale, raw)?,
             Some("plane") => parse_plane(parts, scale, raw)?,
             Some("place_control") => parse_place_control(parts, raw),
             _ => {}
@@ -593,6 +596,7 @@ fn parse_class(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), Strin
     let mut net_names = Vec::new();
     let mut width = None;
     let mut clearance = None;
+    let mut use_via = None;
     for item in parts.iter().skip(2) {
         if let Some(net_name) = item.atom() {
             net_names.push(net_name.to_string());
@@ -601,29 +605,46 @@ fn parse_class(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), Strin
         let Some(sub) = item.list() else {
             continue;
         };
-        if item.head() == Some("rule") {
-            for rule in sub.iter().skip(1) {
-                match rule.head() {
-                    Some("width") => {
-                        if rule.get(2).is_none()
-                            && let Some(value) = rule.atom_at(1)
-                        {
-                            width = Some(scale_value(parse_f64(value)?, scale));
+        match item.head() {
+            Some("rule") => {
+                for rule in sub.iter().skip(1) {
+                    match rule.head() {
+                        Some("width") => {
+                            if rule.get(2).is_none()
+                                && let Some(value) = rule.atom_at(1)
+                            {
+                                width = Some(scale_value(parse_f64(value)?, scale));
+                            }
                         }
-                    }
-                    Some("clearance") => {
-                        let Some((value, names)) = parse_clearance_rule(rule, scale)? else {
-                            continue;
-                        };
-                        if let Some(names) = names {
-                            raw.clearance_rules.push(RawClearanceRule { value, names });
-                        } else {
-                            clearance = Some(value);
+                        Some("clearance") => {
+                            let Some((value, names)) = parse_clearance_rule(rule, scale)? else {
+                                continue;
+                            };
+                            if let Some(names) = names {
+                                raw.clearance_rules.push(RawClearanceRule { value, names });
+                            } else {
+                                clearance = Some(value);
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
+            Some("circuit") => {
+                for entry in sub.iter().skip(1) {
+                    if entry.head() == Some("use_via")
+                        && let Some(via_name) = entry.atom_at(1)
+                    {
+                        use_via = Some(via_name.to_string());
+                    }
+                }
+            }
+            Some("use_via") => {
+                if let Some(via_name) = item.atom_at(1) {
+                    use_via = Some(via_name.to_string());
+                }
+            }
+            _ => {}
         }
     }
     raw.raw_classes.push(RawClass {
@@ -631,6 +652,7 @@ fn parse_class(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), Strin
         net_names,
         width,
         clearance,
+        use_via,
     });
     Ok(())
 }
@@ -723,6 +745,7 @@ fn parse_wire(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), String
             layer,
             width: scale_value(parse_f64(width)?, scale),
             points,
+            protected: is_protected(parts),
         });
     }
     Ok(())
@@ -751,8 +774,22 @@ fn parse_wiring_via(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), 
             scale_value(parse_f64(y)?, scale),
         ),
         net_name,
+        protected: is_protected(parts),
     });
     Ok(())
+}
+
+fn is_protected(parts: &[Sexp]) -> bool {
+    parts.iter().skip(1).any(|item| {
+        item.head() == Some("type")
+            && item.list().is_some_and(|values| {
+                values
+                    .iter()
+                    .skip(1)
+                    .filter_map(Sexp::atom)
+                    .any(|kind| kind.eq_ignore_ascii_case("protect"))
+            })
+    })
 }
 
 fn parse_shape_scope(scope: &Sexp, scale: i64) -> Result<ShapeInfo, String> {
@@ -880,6 +917,50 @@ fn shape_points(shape: &Shape) -> Vec<Point> {
     }
 }
 
+fn normalize_outlines(outlines: Vec<Vec<Point>>) -> Vec<Vec<Point>> {
+    let mut result = Vec::new();
+    for points in outlines {
+        let Some(normalized) = canonical_outline(&points) else {
+            continue;
+        };
+        if !result.iter().any(|existing| existing == &normalized) {
+            result.push(normalized);
+        }
+    }
+    result
+}
+
+fn canonical_outline(points: &[Point]) -> Option<Vec<Point>> {
+    let mut points = points.to_vec();
+    points.dedup();
+    if points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    if points.len() < 3 {
+        return None;
+    }
+    let twice_area: i128 = (0..points.len())
+        .map(|index| {
+            let first = points[index];
+            let second = points[(index + 1) % points.len()];
+            i128::from(first.x) * i128::from(second.y) - i128::from(second.x) * i128::from(first.y)
+        })
+        .sum();
+    if twice_area == 0 {
+        return None;
+    }
+    if twice_area < 0 {
+        points.reverse();
+    }
+    let start = points
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, point)| **point)
+        .map_or(0, |(index, _)| index);
+    points.rotate_left(start);
+    Some(points)
+}
+
 fn resolve_layers(name: &str, layers: &[Layer]) -> Vec<usize> {
     if name.eq_ignore_ascii_case("signal") {
         return layers
@@ -939,7 +1020,8 @@ fn build_board(name: String, resolution: Resolution, raw: RawDsn) -> Result<Boar
             fromto,
         });
     }
-    let mut classes = build_classes(&raw, &mut nets);
+    let via_defs = build_via_defs(&raw);
+    let mut classes = build_classes(&raw, &mut nets, &via_defs);
     let clearance_matrix = build_clearance_matrix(&raw, &classes);
     for (index, net) in nets.iter().enumerate() {
         if let Some(class) = classes.get_mut(net.class) {
@@ -953,7 +1035,6 @@ fn build_board(name: String, resolution: Resolution, raw: RawDsn) -> Result<Boar
         .collect();
     let net_by_pin = build_net_pin_map(&nets);
     let pads = build_pads(&raw, &net_by_pin);
-    let via_defs = build_via_defs(&raw);
     let via_by_name: HashMap<&str, usize> = via_defs
         .iter()
         .enumerate()
@@ -969,6 +1050,7 @@ fn build_board(name: String, resolution: Resolution, raw: RawDsn) -> Result<Boar
                 layer: trace.layer,
                 width: trace.width,
                 points: trace.points.clone(),
+                protected: trace.protected,
             })
         })
         .collect();
@@ -985,6 +1067,7 @@ fn build_board(name: String, resolution: Resolution, raw: RawDsn) -> Result<Boar
                 net,
                 def,
                 center: via.center,
+                protected: via.protected,
             })
         })
         .collect();
@@ -1003,11 +1086,12 @@ fn build_board(name: String, resolution: Resolution, raw: RawDsn) -> Result<Boar
     let components = build_components(&raw.places);
     let mut keepouts = build_image_keepouts(&raw);
     keepouts.extend(raw.keepouts);
+    let outlines = normalize_outlines(raw.outlines);
     Ok(Board {
         name,
         resolution,
         layers: raw.layers,
-        outlines: raw.outlines,
+        outlines,
         pads,
         nets,
         classes,
@@ -1065,7 +1149,7 @@ fn build_image_keepouts(raw: &RawDsn) -> Vec<Keepout> {
     result
 }
 
-fn build_classes(raw: &RawDsn, nets: &mut [Net]) -> Vec<NetClass> {
+fn build_classes(raw: &RawDsn, nets: &mut [Net], via_defs: &[ViaDef]) -> Vec<NetClass> {
     let default_raw = raw.raw_classes.iter().find(|class| {
         class.name.eq_ignore_ascii_case("default")
             || class.name.eq_ignore_ascii_case("kicad_default")
@@ -1076,12 +1160,16 @@ fn build_classes(raw: &RawDsn, nets: &mut [Net]) -> Vec<NetClass> {
     let default_clearance = default_raw
         .and_then(|class| class.clearance)
         .unwrap_or(raw.default_clearance);
+    let default_via = default_raw
+        .and_then(|class| class.use_via.as_deref())
+        .and_then(|name| via_defs.iter().position(|via| via.name == name));
     let mut classes = vec![NetClass {
         name: "default".to_string(),
         width: default_width,
         clearance: default_clearance,
         nets: Vec::new(),
         explicit_clearance: false,
+        use_via: default_via,
     }];
     let mut index_by_name: HashMap<String, usize> = HashMap::new();
     index_by_name.insert("default".to_string(), 0);
@@ -1099,6 +1187,10 @@ fn build_classes(raw: &RawDsn, nets: &mut [Net]) -> Vec<NetClass> {
             clearance: class.clearance.unwrap_or(default_clearance),
             nets: Vec::new(),
             explicit_clearance: class.clearance.is_some(),
+            use_via: class
+                .use_via
+                .as_deref()
+                .and_then(|name| via_defs.iter().position(|via| via.name == name)),
         });
         index_by_name.insert(class.name.clone(), index);
     }
@@ -1277,9 +1369,18 @@ fn build_pads(raw: &RawDsn, net_by_pin: &HashMap<PinKey, usize>) -> Vec<Pad> {
 }
 
 fn build_via_defs(raw: &RawDsn) -> Vec<ViaDef> {
+    let mut names: Vec<String> = raw.via_names.clone();
+    for class in &raw.raw_classes {
+        if let Some(name) = class.use_via.as_deref()
+            && raw.padstacks.contains_key(name)
+            && !names.iter().any(|existing| existing == name)
+        {
+            names.push(name.to_string());
+        }
+    }
     let mut result = Vec::new();
     let mut seen = HashSet::new();
-    for name in &raw.via_names {
+    for name in &names {
         if !seen.insert(name.clone()) {
             continue;
         }
@@ -1564,6 +1665,89 @@ mod tests {
         assert!(board.pads.iter().any(|pad| pad.pin.pin == "2"));
         assert_eq!(board.keepouts.len(), 1);
         assert_eq!(board.keepouts[0].layers, vec![0]);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_easyeda_compatibility_constructs() -> Result<(), String> {
+        let dsn = r"(pcb easyeda_compat
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer TopLayer (type signal) (property (index 0)))
+    (layer BottomLayer (type signal) (property (index 1)))
+    (boundary (rect pcb 0 0 1000 1000))
+    (boundary (path pcb 0  0 0  0 1000  1000 1000  1000 0  0 0))
+    (wire_keepout wko1
+      (polygon TopLayer 0 100 100 100 200 200 200 200 100))
+    (wire_keepout wko2
+      (polygon BottomLayer 0 100 100 100 200 200 200 200 100))
+    (via via_sig)
+    (via via_pwr)
+  )
+  (library
+    (padstack via_sig
+      (shape (circle TopLayer 40))
+      (shape (circle BottomLayer 40)))
+    (padstack via_pwr
+      (shape (circle TopLayer 40))
+      (shape (circle BottomLayer 40)))
+  )
+  (network
+    (net SIG (pins U1-1 U2-1))
+    (net PWR (pins U1-2 U2-2))
+    (class SIG SIG (circuit (use_via via_sig))
+      (rule (width 100) (clearance 100)))
+    (class PWR PWR (circuit (use_via via_pwr))
+      (rule (width 100) (clearance 100)))
+  )
+  (wiring
+    (wire (path TopLayer 4 200 200 300 200) (net SIG) (type protect))
+    (via via_sig 400 400 (net SIG) (type protect))
+    (wire (path BottomLayer 4 500 500 600 500) (net SIG))
+  )
+)";
+        let board = parse_dsn(dsn, "easyeda_compat")?;
+        assert_eq!(board.outlines.len(), 1);
+        assert_eq!(board.keepouts.len(), 2);
+        assert_eq!(board.keepouts[0].layers, vec![0]);
+        assert_eq!(board.keepouts[1].layers, vec![1]);
+        assert_eq!(board.traces.len(), 2);
+        assert!(board.traces[0].protected);
+        assert!(!board.traces[1].protected);
+        assert_eq!(board.placed_vias.len(), 1);
+        assert!(board.placed_vias[0].protected);
+        let sig = board
+            .classes
+            .iter()
+            .find(|class| class.name == "SIG")
+            .ok_or_else(|| "SIG class missing".to_string())?;
+        assert_eq!(
+            sig.use_via,
+            board.vias.iter().position(|via| via.name == "via_sig")
+        );
+        let pwr = board
+            .classes
+            .iter()
+            .find(|class| class.name == "PWR")
+            .ok_or_else(|| "PWR class missing".to_string())?;
+        assert_eq!(
+            pwr.use_via,
+            board.vias.iter().position(|via| via.name == "via_pwr")
+        );
+
+        let options = crate::grid::MapOptions {
+            pitch: Some(100),
+            copper_to_edge: 0,
+            plane_as_obstacle: false,
+            gpu: false,
+        };
+        let maps = crate::grid::build_mapset(&board, &options);
+        let cell = maps
+            .grid
+            .cell_of(crate::geom::Point::new(7_000, 7_000))
+            .ok_or_else(|| "board center is outside the grid".to_string())?;
+        assert_eq!(maps.for_class(0).value(0, cell), 0);
         Ok(())
     }
 }

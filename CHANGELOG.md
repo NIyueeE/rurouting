@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- GPU obstacle-map rasterization is now part of the default build and the
+  runtime default; CPU is the fallback when the feature, a suitable adapter or
+  GPU limits are unavailable. The cold/warm size thresholds were removed, so
+  every eligible map is attempted on the GPU. Only Vulkan/DX12 adapters are
+  selected; macOS and other platforms without one fall back to the CPU.
 - Documentation is now split by task. The README is the landing page; `usage`
   covers install, inputs, CLI and MCP; `benchmarks` covers results, scoring
   and data preparation; `router` covers design and algorithm. The other
@@ -23,6 +28,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The repository license is now GPL-3.0-only. Published releases up to and
   including v0.1.1 remain available under MIT OR Apache-2.0.
 - Release archives and the GHCR image now include `LICENSE`.
+- Release archives now expand into a leading `rurouting-<target>/` directory
+  and include the README pair, documentation tree, project records, release
+  Containerfile and benchmark harness.
+
+### Fixed
+
+- EasyEDA Pro DSN compatibility: duplicate boundary representations are
+  normalized before inside/outside classification, `wire_keepout` shapes are
+  parsed as keepouts, `(type protect)` is preserved for existing copper in SES
+  output, and net-class `(circuit (use_via ...))` selections choose the via
+  padstack.
 
 ## [0.1.1] - 2026-12-26
 

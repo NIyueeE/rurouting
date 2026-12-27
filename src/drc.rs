@@ -420,6 +420,7 @@ mod tests {
                 clearance: 100,
                 nets: vec![0, 1],
                 explicit_clearance: false,
+                use_via: None,
             }],
             clearance_matrix: crate::model::ClearanceMatrix::default(),
             vias: Vec::new(),

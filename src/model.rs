@@ -293,6 +293,8 @@ pub struct NetClass {
     pub nets: Vec<usize>,
     /// True when the DSN class declared its own clearance rule.
     pub explicit_clearance: bool,
+    /// Via definition selected by `(circuit (use_via ...))`, if any.
+    pub use_via: Option<usize>,
 }
 
 /// A via padstack definition.
@@ -346,6 +348,8 @@ pub struct Trace {
     pub width: i64,
     /// Centerline points.
     pub points: Vec<Point>,
+    /// True when the DSN marked the copper as protected.
+    pub protected: bool,
 }
 
 /// An existing or routed via.
@@ -357,6 +361,8 @@ pub struct Via {
     pub def: usize,
     /// Via center.
     pub center: Point,
+    /// True when the DSN marked the via as protected.
+    pub protected: bool,
 }
 
 /// One `(place ...)` entry of a component.

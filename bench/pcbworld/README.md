@@ -22,7 +22,9 @@ page covers how to run the harness.
 
 ## Requirements
 
-- A built `target/release/rurouting`.
+- A built `target/release/rurouting` (`cargo build --release`). The default
+  build includes the `gpu` feature and attempts GPU rasterization; use
+  `cargo build --release --no-default-features` for a CPU-only baseline.
 - A PCBWorld checkout with its `experiments/kdd/` reward configs and the SES
   converter. No Engine library or Python training dependencies are needed.
 - KiCad 9 system tools: `kicad-cli` on `PATH` and a `python3` that imports

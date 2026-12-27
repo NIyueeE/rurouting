@@ -1118,7 +1118,7 @@ fn routing_options_schema() -> Value {
         },
         "gpu_enabled": {
             "type": "boolean",
-            "description": "Use GPU obstacle-map rasterization when the build has the gpu feature (default false)."
+            "description": "Use GPU obstacle-map rasterization when the build has the gpu feature; defaults to true when compiled with it, with CPU fallback."
         },
         "octilinear_style_enabled": {
             "type": "boolean",

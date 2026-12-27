@@ -23,7 +23,7 @@ what is still open.
   changes, with no new tag yet.
 - Remote: `https://github.com/NIyueeE/rurouting`; releases are tag-driven.
 
-## Current state (2026-12-26)
+## Current state (2026-12-27)
 
 - Documentation is split by task. The README is the entry point; `usage` owns
   install, inputs, CLI and MCP; `benchmarks` owns measured results and scoring;
@@ -41,7 +41,12 @@ what is still open.
 - The router has deterministic grid A*, negotiated rip-up with four rounds by
   default, two finer-grid levels, sequential retry for speculative conflicts,
   an optimizer, optional octilinear cleanup, fanout and teardrops. It is a
-  single Rust binary with an MCP server and optional GPU map rasterization.
+  single Rust binary with an MCP server and GPU map rasterization enabled in
+  the default build and runtime, with CPU fallback.
+- Issue #6 is fixed: duplicate DSN boundaries are normalized, `wire_keepout`
+  is parsed, `(type protect)` survives SES output, and per-class `use_via`
+  selects the via padstack. The full 237-board benchmark rerun is deferred to
+  the next release; current docs still record the v0.1.1 run.
 - `just check` and `just verify` are green. The release review is separate:
   run `just tag-check` on the release commit.
 - Local reference checkouts under `reference/` are git-ignored. They are used
@@ -59,7 +64,9 @@ what is still open.
   independent scorer with stock KiCad DRC. It is a local comparison, not an
   official PCBWorld Engine leaderboard submission.
 - The GPU feature covers obstacle-map rasterization only. A* and DRC stay on
-  the CPU, and the CPU path remains authoritative.
+  the CPU. The `gpu` feature is on by default and the CLI/MCP runtime default
+  attempts GPU maps; CPU is the fallback when no suitable adapter or resource
+  limit is available. There is no size/timing threshold.
 - GPL-3.0-only applies from the license-change commit onward. Earlier releases
   keep their published MIT OR Apache-2.0 terms.
 - Releases are deliberate. Do not create a `v*` tag without an explicit request.
@@ -74,6 +81,9 @@ home there:
   objective. Only locked-component metadata is implemented today.
 - Full BGA escape/fanout and necked-width routing for dense pad fields.
 - GPU work beyond base map rasterization, and wider validation on Windows DX12.
+- Rerun the full 237-board PCBWorld-Bench set with the next release build and
+  update the README/benchmark tables; it was intentionally not run during the
+  issue-fix session.
 - More ways to spend a large search budget only on the last few open
   connections.
 
@@ -83,7 +93,8 @@ home there:
 just check
 cargo run -- -de tests/fixtures/two_pin.dsn \
   -do /tmp/two_pin.ses -drc /tmp/two_pin.drc.json
-cargo test --features gpu
+cargo test
+cargo test --no-default-features
 ```
 
 Release work uses `just tag-check` and `just tag`; see

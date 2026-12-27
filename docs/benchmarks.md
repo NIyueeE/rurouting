@@ -73,13 +73,13 @@ are rasterized with row-wise segment corridors, reused by the optimizer and
 fanout stage, and built per class on the `rayon` worker pool. A* uses a
 reusable monotone `radix-heap` queue with packed 64-bit keys, packed search
 state and grouped via links. The initial round skips history-cost lookups.
-Default builds add only `radix-heap` and `rayon`; JSON parsing uses
-`serde_json`. The optional `gpu` feature adds `wgpu` 31.0.1 and `pollster`
-1.0.3, with no CUDA toolkit. `smallvec`/`arrayvec`, `rustc-hash`/`foldhash`/
-`ahash`, indexed priority-queue crates and `mimalloc`/jemalloc were evaluated
-but not added: after buffer and map reuse, per-search small allocations and
-hash lookups are not hot, and C allocators complicate static musl and
-cross-platform builds.
+Default builds use `radix-heap`, `rayon` and `serde_json`; the default `gpu`
+feature also adds `wgpu` 31.0.1 and `pollster` 1.0.3, with no CUDA toolkit. A
+`--no-default-features` build omits `wgpu` and `pollster`. `smallvec`/
+`arrayvec`, `rustc-hash`/`foldhash`/`ahash`, indexed priority-queue crates and
+`mimalloc`/jemalloc were evaluated but not added: after buffer and map reuse,
+per-search small allocations and hash lookups are not hot, and C allocators
+complicate static musl and cross-platform builds.
 
 Representative release-build wall-clock results on this 20-logical-CPU
 container (default uses available parallelism; single-thread uses
@@ -98,19 +98,16 @@ and about 200 ms with the default pool (about 727,000 A* nodes, 942 x 511 grid
 at a 50 um pitch). These are spot measurements, not a formal benchmark suite;
 `just check` keeps the correctness gates green.
 
-On the container's NVIDIA GeForce RTX 2060 (driver 620.70.06, Vulkan 1.4.357),
-the optional `gpu` feature with `--router.gpu.enabled=true` and
-`--router.max_threads=1` reduced `Issue027-zMRETestFixture.dsn` wall time from
-about 3.4-3.6 s to 2.4-2.6 s (roughly 25% lower; 10 obstacle maps rasterized
-on the GPU) with byte-identical SES output. Its map build fell from about
-1.55 s on one CPU thread to about 0.30 s warm, plus 0.18-0.31 s one-time
-device and pipeline initialization. That cold startup cannot beat the 20-core
-CPU path for this board, and small boards gain nothing, so the built-in
-cold/warm thresholds kept `Issue508-DAC2020_bm09.dsn`,
-`PCBench-SMDBreakouts-smd-breakout-quad.dsn` and the default 20-thread
-`Issue027` run on CPU with unchanged timing. The GPU path targets CPU-limited
-or single-thread map building, very class/shape-heavy boards and long-lived
-processes (such as MCP) after initialization; A* and DRC still run on the CPU.
+On the validation container's NVIDIA GeForce RTX 2060 (driver 620.70.06,
+Vulkan 1.4.357), the default GPU path is attempted whenever the feature and a
+usable adapter are present; there is no size or timing cutoff. On the D3-B
+benchmark board `0004_MOD-MPU9150_mod-mpu9150`, two default-thread runs took
+15.34/15.51 s with the CPU-only build and 13.95/14.11 s with the GPU feature
+(26 obstacle maps rasterized), with byte-identical SES output. On small boards
+the one-time GPU device and pipeline initialization (about 0.23-0.30 s per
+process) can exceed the map work; in a 12-board sample the GPU was faster only
+on that large board. A* and DRC still run on the CPU. The full 237-board
+benchmark is rerun with the release build.
 
 In a local single-threaded corpus run over 167 DSN fixtures (15 s timeout),
 all 55 baseline exit-0 fixtures kept the same exit status, routed count and

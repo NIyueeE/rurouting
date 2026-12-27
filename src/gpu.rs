@@ -22,8 +22,6 @@ const TILE_WORDS: usize = 5;
 const WORKGROUP_SIZE: u32 = 64;
 const MAX_GPU_ELEMENTS: u32 = 40_000_000;
 const MAX_TILES: usize = 4_000_000;
-const MIN_ELEMENT_CLASSES_COLD: u64 = 48_000_000;
-const MIN_ELEMENT_CLASSES_WARM: u64 = 8_000_000;
 /// Coordinates and inflation radii stay far inside this range so all signed
 /// 64-bit differences, squares and dot products fit comfortably in `i64`.
 const GPU_RANGE: i64 = 1 << 29;
@@ -978,10 +976,6 @@ pub(crate) fn build_maps_for_test(
 
 /// Builds per-class obstacle maps on the GPU, or returns `None` when the GPU
 /// path is unavailable or the board is outside its resource/coordinate bounds.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the GPU entry point mirrors the grid builder inputs"
-)]
 pub(crate) fn build_maps(
     board: &Board,
     options: &MapOptions,
@@ -990,34 +984,12 @@ pub(crate) fn build_maps(
     classes: usize,
     inside: &[bool],
     via_radius: i64,
-    cpu_workers: usize,
 ) -> Option<Vec<ObstacleMap>> {
     let elements = u32::try_from(layers.checked_mul(grid.cells())?).ok()?;
-    let warm = GPU.get().is_some_and(Result::is_ok);
-    if elements == 0
-        || elements > MAX_GPU_ELEMENTS
-        || !work_threshold_met(elements, classes, cpu_workers, warm)
-    {
+    if elements == 0 || elements > MAX_GPU_ELEMENTS {
         return None;
     }
     build_maps_inner(board, options, grid, layers, classes, inside, via_radius)
-}
-
-fn work_threshold_met(elements: u32, classes: usize, cpu_workers: usize, warm: bool) -> bool {
-    let effective = classes.max(1).min(cpu_workers.max(1));
-    let mut parallel_factor = 1_u64;
-    while parallel_factor.saturating_mul(parallel_factor)
-        < u64::try_from(effective).unwrap_or(u64::MAX)
-    {
-        parallel_factor += 1;
-    }
-    let score = u64::from(elements).saturating_mul(u64::try_from(classes).unwrap_or(u64::MAX));
-    let base = if warm {
-        MIN_ELEMENT_CLASSES_WARM
-    } else {
-        MIN_ELEMENT_CLASSES_COLD
-    };
-    score >= base.saturating_mul(parallel_factor)
 }
 
 fn build_maps_inner(
@@ -1068,7 +1040,7 @@ fn build_maps_inner(
 
 #[cfg(test)]
 mod tests {
-    use super::{GPU_RANGE, in_range, work_threshold_met};
+    use super::{GPU_RANGE, in_range};
 
     #[test]
     fn coordinate_range_is_inclusive() {
@@ -1078,14 +1050,10 @@ mod tests {
     }
 
     #[test]
-    fn thresholds_avoid_parallel_cpu_regressions() {
-        // Issue027-shaped workload: 6.59M elements across 10 classes.
-        assert!(work_threshold_met(6_591_768, 10, 1, false));
-        assert!(!work_threshold_met(6_591_768, 10, 10, false));
-        assert!(work_threshold_met(6_591_768, 10, 10, true));
-        // Single-class bm09-shaped workload and small PCBench-shaped workload.
-        assert!(!work_threshold_met(31_278_400, 1, 1, false));
-        assert!(work_threshold_met(31_278_400, 1, 1, true));
-        assert!(!work_threshold_met(922_074, 1, 1, true));
+    fn compiled_target_has_a_wgpu_backend() {
+        assert!(
+            !wgpu::Instance::enabled_backend_features().is_empty(),
+            "the gpu feature must compile a wgpu backend for this target"
+        );
     }
 }

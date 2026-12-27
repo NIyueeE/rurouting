@@ -209,6 +209,10 @@ if [ -f .github/workflows/release.yml ]; then
   expect "release notes extracted from CHANGELOG" .github/workflows/release.yml 'CHANGELOG.md'
   expect "release docs mention CHANGELOG" docs/release.md 'CHANGELOG'
   expect "release docs mention CHANGELOG" docs/release.zh.md 'CHANGELOG'
+  expect "release archive packages its documentation" .github/workflows/release.yml 'include: LICENSE,README.md,README.zh.md,CHANGELOG.md,CONTRIBUTING.md,SECURITY.md,AGENTS.md,HANDOFF.md,Containerfile,docs,bench/pcbworld'
+  expect "release archive uses a leading directory" .github/workflows/release.yml 'leading-dir: true'
+  expect "release docs describe the archive layout" docs/release.md 'rurouting-<target>/'
+  expect "release docs describe the archive layout (zh)" docs/release.zh.md 'rurouting-<target>/'
 else
   echo "  FAIL  .github/workflows/release.yml missing (see docs/release.md)" >&2
   errors=$((errors + 1))

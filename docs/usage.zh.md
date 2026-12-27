@@ -17,11 +17,12 @@ x86_64。
 cargo build --release
 ```
 
-二进制位于 `target/release/rurouting`。可选的 GPU 障碍图栅格化由 `gpu`
-Cargo feature 提供:
+二进制位于 `target/release/rurouting`。默认构建启用 `gpu` Cargo feature,
+并尝试 GPU 障碍图栅格化;没有受支持的适配器或驱动时自动回退 CPU。要构建
+不带 GPU 依赖的版本:
 
 ```bash
-cargo build --release --features gpu
+cargo build --release --no-default-features
 ```
 
 布线器是单个无头二进制,不需要 JVM、Python 运行时或 GUI 进程。
@@ -59,11 +60,11 @@ rurouting -de tests/fixtures/two_pin.dsn \
 
 | 作用域 | 支持内容 |
 |--------|----------|
-| `structure` | 层、板框路径、过孔名、width/clearance 规则、禁布区、平面 |
+| `structure` | 层、板框形状(重复表示会归一化)、过孔名、width/clearance 规则、含 `wire_keepout` 的禁布区、平面 |
 | `placement` | 元件、放置、旋转、正反面、`lock_type position`、`place_control` 翻转风格 |
 | `library` | 封装、引脚(含 pin 局部旋转)与 image keepout;焊盘栈(circle、rect、polygon、path 形状) |
-| `network` | 带 pins/fromto 的网络、带 width/clearance 规则的网类 |
-| `wiring` | 已有走线和过孔 |
+| `network` | 带 pins/fromto 的网络、带 width/clearance 规则与 `(circuit (use_via ...))` 选择的网类 |
+| `wiring` | 已有走线和过孔,在 SES 输出中保留 `(type protect)` |
 
 `(clearance 50 (type smd_smd))` 这类带类型的规则和 `class_class` 作用域会
 填充覆盖走线、SMD、通孔、过孔、区域和板边间距类的间距矩阵。布线器和 DRC
@@ -79,6 +80,10 @@ KiCad 导出的 DSN 常把 pin 局部的 `(rotate ...)` 作用域放在引脚名
 补充 `.kicad_pcb` 会把规范的 `F.Cu`、`B.Cu` 和 `InN.Cu` 层映射到 DSN 层
 别名,并把顶层铜层 `gr_text` 转换为保守的矩形 keepout。`.kicad_pro` 中的
 `min_copper_edge_clearance: 0` 会覆盖默认的 250 um 板边规则。
+
+EasyEDA Pro 导出可能为同一板框同时写入两个 `boundary`;相同闭环会先归一化,
+再做内外判定。`wire_keepout` 与 `keepout` 一样进入障碍模型;已有铜上的
+`(type protect)` 会保留到 SES 输出;新过孔使用网类选定的 `use_via` 焊盘栈。
 
 ### 补充文件
 
@@ -126,8 +131,8 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   teardrop 短线段(默认 false)。
 - `--router.octilinear_style.enabled <true|false>`:在存在清晰连接时把最终
   走线重写为经间距检查的正交/45 度线段(默认 false;可能略增线长或弯折)。
-- `--router.gpu.enabled <true|false>`:在以 `--features gpu` 构建时尝试 GPU
-  障碍图栅格化(默认 false;否则回退 CPU)。
+- `--router.gpu.enabled <true|false>`:在带 `gpu` feature 的构建中尝试 GPU
+  障碍图栅格化(默认构建默认 true;不可用时回退 CPU)。
 - `--gui.enabled=false`、`--api_server.enabled=false` 与
   `--mcp_server.enabled=false` 为兼容性接受。GUI 与 REST API 未实现。
 - `rurouting hello`:镜像 recipe 使用的冒烟测试命令。
@@ -185,8 +190,8 @@ MCP 层遵循 MCP 2025-06-18 的
 
 布线器读取上表中的输入格式,构建带间距的网格,并用确定性 A*、协商拆线、
 两层细网格细化、可选优化器和可选 octilinear 清理进行布线。它写出 SES 与
-DRC JSON,并通过 CLI 与 MCP 服务暴露同一引擎。GPU 栅格化仍是可选项,且只
-覆盖障碍图。
+DRC JSON,并通过 CLI 与 MCP 服务暴露同一引擎。默认构建启用 GPU 栅格化且只
+覆盖障碍图;CPU 是回退路径。
 
 尚未实现:native GUI、REST API、几何推挤式 shove、初始 `.ses` 输入、完整的
 `KiCad` 热焊盘/反焊盘/铜皮拓扑,以及完整的 BGA 逃逸布线。算法层面的详细限制

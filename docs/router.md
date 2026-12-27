@@ -19,8 +19,8 @@ For installation, input formats, the CLI and the MCP server, see
    `src/model.rs`: layers, outline, pads, nets, net classes, vias, keepouts,
    planes and existing wiring.
 3. `src/grid.rs` builds one clearance-aware obstacle map per net class,
-   optionally rasterized on the GPU by `src/gpu.rs`/`src/gpu.wgsl` when the
-   `gpu` feature is enabled.
+   rasterized on the GPU by `src/gpu.rs`/`src/gpu.wgsl` when the default `gpu`
+   feature is enabled and a suitable adapter is available, with CPU fallback.
 4. `src/router.rs` decomposes nets into two-pin connections and routes them
    with A*, including vias, rip-up and path straightening.
 5. `src/drc.rs` checks clearances with a sweep line over each layer.
@@ -63,6 +63,12 @@ order. Each search counts popped states and stops at
 `--router.autorouter.max_steps` (default 10,000,000; `0` disables the limit).
 The router is deterministic: nets and pins are sorted and parallel batches
 merge in connection-index order.
+
+Via selection is per net class: a class's `(circuit (use_via ...))` padstack is
+used when it spans the transition layers, and the first spanning definition is
+the fallback when no class selection exists. Existing DSN copper marked
+`(type protect)` retains that marker through routing and SES output; newly
+routed copper is unprotected.
 
 Before a search (except plane-target searches), a bounded reverse reachability
 BFS starts from the target states and mirrors the forward orthogonal,
@@ -180,11 +186,11 @@ adjustment is performed yet.
 
 ## GPU obstacle rasterization
 
-The `gpu` Cargo feature (off by default) adds an optional `wgpu` 31 + WGSL
-compute path for clearance-aware obstacle maps. Build it with
-`cargo build --release --features gpu` and opt in per run with
-`--router.gpu.enabled=true` (or MCP `gpu_enabled`). Default builds have no GPU
-dependencies and keep the CPU/rayon path.
+The `gpu` Cargo feature is enabled by default and adds a `wgpu` 31 + WGSL
+compute path for clearance-aware obstacle maps. A default build attempts the
+GPU path by default; `--router.gpu.enabled=false` (or MCP `gpu_enabled: false`)
+keeps it on CPU. `cargo build --release --no-default-features` produces a
+CPU-only binary without `wgpu`/`pollster`.
 
 The GPU path enumerates Vulkan and DX12 adapters, ignores CPU/software
 adapters, requires `SHADER_INT64` and enough storage-buffer capacity, prefers
@@ -193,7 +199,9 @@ needs the NVIDIA driver and Vulkan ICD plus the Vulkan loader (`libvulkan1`);
 slim containers also need the GLVND runtime (`libegl1`) for the NVIDIA ICD to
 load. Windows uses the
 NVIDIA Vulkan driver; the DX12 backend is selected only when that adapter
-exposes `SHADER_INT64` (otherwise execution falls back to CPU).
+exposes `SHADER_INT64` (otherwise execution falls back to CPU). macOS and
+other platforms without a Vulkan or DX12 adapter selection also fall back to
+the CPU in the default GPU-enabled build.
 
 The CPU encoder and GPU kernels share the same inflation and phase semantics.
 The CPU turns each outline edge, circle, polygon, path segment and per-layer
@@ -210,11 +218,10 @@ and compares every cell for both `plane_as_obstacle` modes.
 The GPU path falls back to CPU when the feature is absent, no hardware adapter
 with `SHADER_INT64` is found, limits are exceeded, coordinates leave the
 ±2^29 board-unit safe range, a map target exceeds 40M layer-cells or 4M tiles,
-an inflation is negative, or device startup is not expected to amortize. The
-startup threshold is lower once a device is initialized and scales with
-`sqrt(min(classes, CPU workers))`, so small boards and high-core-count runs
-stay on the faster CPU/rayon path. Requesting the GPU path without rasterization
-prints a CLI note and reports zero GPU maps. CLI output adds
+or an inflation is negative. There is no size or timing cutoff: when GPU
+rasterization is compiled in and enabled, every eligible map is attempted on
+the GPU, and CPU/rayon is used only as the fallback. Requesting the GPU path
+without rasterization prints a CLI note and reports zero GPU maps. CLI output adds
 `gpu: N obstacle map(s) rasterized`; MCP route results include `gpu_maps`.
 
 Only base map rasterization runs on the GPU; A*, rip-up/reroute, optimization,
@@ -238,7 +245,8 @@ clearance violations, as they are in a full DRC. Pass
 ## SES output
 
 `src/ses.rs` writes the placement, the used via padstacks and one
-`network_out` net entry with `wire` paths and `via` entries. Coordinates and
+`network_out` net entry with `wire` paths and `via` entries. Existing protected
+copper carries `(type protect)`; newly routed copper does not. Coordinates and
 widths are in board units, using the resolution of the input file.
 
 ## Prior art
@@ -302,13 +310,13 @@ vendored.
   example the SMD demo stays at 4/6 and CONGFLOCK at 5/10 at default settings,
   while `Issue558` reaches 94/94 after two refinement levels but takes about a
   minute single-threaded on the validation container).
-- GPU acceleration is an opt-in `gpu` feature, not part of the default build
-  or default-release command, and requires a Vulkan/DX12 adapter with
+- GPU acceleration is part of the default build via the `gpu` feature and
+  requires a Vulkan/DX12 adapter with
   `SHADER_INT64`; GPU rasterization covers obstacle maps only. A*, rip-up,
   optimizer, DRC and SES are CPU code, planes are applied on the CPU after GPU
-  rasterization, and small boards or high-core-count cold runs deliberately
-  stay on CPU because device initialization costs more than it saves. There is
-  no CUDA/OpenCL backend or multi-GPU split.
+  rasterization, and CPU/rayon is only the fallback when the feature, adapter
+  or GPU limits are unavailable. There is no CUDA/OpenCL backend or multi-GPU
+  split.
 - MCP HTTP is stateless and JSON-only: no SSE streams, sessions/resumability,
   server-initiated requests, OAuth/OIDC or built-in TLS. Use a TLS reverse
   proxy for remote exposure and set `RURUTING_MCP_TOKEN`; only protocol

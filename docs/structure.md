@@ -20,7 +20,7 @@ scaffold and kept its lint policy and release pipeline.
 | `src/specctra_rules.rs` | Specctra `.rules` file support |
 | `src/geom.rs` | integer point/segment/polygon geometry and shape distances |
 | `src/grid.rs` | adaptive routing grid, corridor rasterization and per-class obstacle maps |
-| `src/gpu.rs` | optional `wgpu` adapter selection, tile/job encoding, dispatch and CPU fallback for obstacle maps |
+| `src/gpu.rs` | `wgpu` adapter selection, tile/job encoding, dispatch and CPU fallback for obstacle maps |
 | `src/gpu.wgsl` | exact 64-bit WGSL compute kernels for GPU obstacle rasterization |
 | `src/router.rs` | radix-heap A* router with reachability pruning, cycle/stagnation stops, adaptive grid refinement, via transitions, rip-up/reroute, optimizer, optional octilinear style cleanup and rayon worker pool |
 | `src/drc.rs` | clearance checking and JSON report |
@@ -29,7 +29,7 @@ scaffold and kept its lint policy and release pipeline.
 | `tests/cli.rs` | end-to-end CLI tests, including routing, GPU-option fallback, MCP stdio and HTTP |
 | `tests/fixtures/` | self-authored DSN fixtures used by the CLI tests |
 | `bench/pcbworld/` | PCBWorld-Bench route/score harness, paper-reward potential, and the PCBench outline-duplicate repair helper |
-| `Cargo.toml` | manifest: strict `[lints]`, tuned release profile, runtime dependencies (`radix-heap`, `rayon`, `serde_json`) and optional `gpu`-feature dependencies (`wgpu`, `pollster`), package metadata |
+| `Cargo.toml` | manifest: strict `[lints]`, tuned release profile, runtime dependencies (`radix-heap`, `rayon`, `serde_json`) and default `gpu`-feature dependencies (`wgpu`, `pollster`), package metadata |
 | `Cargo.lock` | committed (binary template convention) |
 | `rust-toolchain.toml` | `channel = "stable"` + clippy/rustfmt components |
 | `justfile` | `just setup` (hooks + tools) / `fmt` / `test` / `check` (local hooks) / `verify` (CI/release deterministic gates) / `build-release` / `image` (static musl + GHCR smoke test) / `deps` / `freshness` / `docs-gate-selfcheck` / `tag-check` / `tag` |
