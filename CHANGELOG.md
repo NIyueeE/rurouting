@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   including v0.1.1 remain available under MIT OR Apache-2.0.
 - Release archives and the GHCR image now include `LICENSE`.
 
+### Fixed
+
+- EasyEDA Pro DSN compatibility: duplicate boundary representations are
+  normalized before inside/outside classification, `wire_keepout` shapes are
+  parsed as keepouts, `(type protect)` is preserved for existing copper in SES
+  output, and net-class `(circuit (use_via ...))` selections choose the via
+  padstack.
+
 ## [0.1.1] - 2026-12-26
 
 ### Added

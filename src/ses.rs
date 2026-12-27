@@ -141,25 +141,33 @@ fn write_network_out(output: &mut String, board: &Board, traces: &[Trace], vias:
             let Some(layer) = board.layers.get(trace.layer) else {
                 continue;
             };
-            let _ = writeln!(
+            let _ = write!(
                 output,
-                "        (wire (path {} {}{}))",
+                "        (wire (path {} {}{})",
                 write_name(&layer.name),
                 trace.width,
                 format_points(&trace.points)
             );
+            if trace.protected {
+                let _ = write!(output, " (type protect)");
+            }
+            let _ = writeln!(output, ")");
         }
         for via in net_vias {
             let Some(definition) = board.vias.get(via.def) else {
                 continue;
             };
-            let _ = writeln!(
+            let _ = write!(
                 output,
-                "        (via {} {} {})",
+                "        (via {} {} {}",
                 write_name(&definition.name),
                 via.center.x,
                 via.center.y
             );
+            if via.protected {
+                let _ = write!(output, " (type protect)");
+            }
+            let _ = writeln!(output, ")");
         }
         let _ = writeln!(output, "      )");
     }
@@ -206,12 +214,16 @@ mod tests {
     use crate::geom::{Point, Shape};
     use crate::model::{
         Board, ComponentPlacement, Layer, Net, NetClass, Pad, PinKey, Place, Resolution, Trace,
-        Unit,
+        Unit, Via, ViaDef,
     };
 
     use super::write_ses;
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture exercises protected and routed SES output"
+    )]
     fn writes_net_route_and_via() {
         let board = Board {
             name: "demo".to_string(),
@@ -254,13 +266,35 @@ mod tests {
                 clearance: 10,
                 nets: vec![0],
                 explicit_clearance: false,
+                use_via: None,
             }],
             clearance_matrix: crate::model::ClearanceMatrix::default(),
-            vias: Vec::new(),
+            vias: vec![ViaDef {
+                name: "Via".to_string(),
+                shapes: vec![(
+                    0,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 10,
+                    },
+                )],
+                radius: 10,
+            }],
             keepouts: Vec::new(),
             planes: Vec::new(),
-            traces: Vec::new(),
-            placed_vias: Vec::new(),
+            traces: vec![Trace {
+                net: 0,
+                layer: 0,
+                width: 20,
+                points: vec![Point::new(100, 100), Point::new(200, 100)],
+                protected: true,
+            }],
+            placed_vias: vec![Via {
+                net: 0,
+                def: 0,
+                center: Point::new(500, 500),
+                protected: true,
+            }],
             components: vec![ComponentPlacement {
                 image: "Pkg".to_string(),
                 places: vec![Place {
@@ -280,11 +314,23 @@ mod tests {
             layer: 0,
             width: 20,
             points: vec![Point::new(100, 100), Point::new(900, 100)],
+            protected: false,
         }];
-        let text = write_ses(&board, &traces, &[], "demo");
+        let vias = vec![Via {
+            net: 0,
+            def: 0,
+            center: Point::new(700, 500),
+            protected: false,
+        }];
+        let text = write_ses(&board, &traces, &vias, "demo");
         assert!(text.contains("(session demo"));
         assert!(text.contains("(net SIG"));
         assert!(text.contains("(wire (path F.Cu 20 100 100 900 100))"));
+        assert!(text.contains("(wire (path F.Cu 20 100 100 200 100) (type protect))"));
+        assert!(text.contains("(via Via 500 500 (type protect))"));
+        assert!(text.contains("(via Via 700 500)"));
+        assert!(!text.contains("(via Via 700 500 (type protect))"));
+        assert_eq!(text.matches("(type protect)").count(), 2);
         assert!(text.contains("(place U1 100 200 front 0 (lock_type position))"));
     }
 }

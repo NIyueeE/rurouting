@@ -542,7 +542,7 @@ struct RoundContext<'a> {
     board: &'a Board,
     options: &'a RouterOptions,
     connections: &'a [Connection],
-    via_links: &'a [Vec<ViaLink>],
+    via_links: &'a [ViaLinks],
     pin_states: &'a HashMap<PinKey, Vec<usize>>,
     planes_by_net: &'a HashMap<usize, Vec<usize>>,
     fanout_traces: &'a [Trace],
@@ -862,7 +862,7 @@ enum ConnectionTarget {
 struct RouteEnv<'a> {
     board: &'a Board,
     maps: &'a MapSet,
-    via_links: &'a [Vec<ViaLink>],
+    via_links: &'a [ViaLinks],
     pin_states: &'a HashMap<PinKey, Vec<usize>>,
     planes_by_net: &'a HashMap<usize, Vec<usize>>,
     history: &'a [u32],
@@ -873,7 +873,7 @@ struct RipupArgs<'a> {
     board: &'a Board,
     options: &'a RouterOptions,
     connections: &'a [Connection],
-    via_links: &'a [Vec<ViaLink>],
+    via_links: &'a [ViaLinks],
     pin_states: &'a HashMap<PinKey, Vec<usize>>,
     planes_by_net: &'a HashMap<usize, Vec<usize>>,
     extra_traces: &'a [Trace],
@@ -1105,7 +1105,7 @@ struct OptimizerContext<'a> {
     direct_lengths: &'a [Option<i64>],
     pin_states: &'a HashMap<PinKey, Vec<usize>>,
     planes_by_net: &'a HashMap<usize, Vec<usize>>,
-    via_links: &'a [Vec<ViaLink>],
+    via_links: &'a [ViaLinks],
     pitch: i64,
     extra_traces: &'a [Trace],
     extra_vias: &'a [Via],
@@ -1162,7 +1162,7 @@ impl OptimizerContext<'_> {
                 };
                 let mut best = route_connection(&normal_env, searcher, connection, true);
                 if has_vias {
-                    let no_via: [Vec<ViaLink>; 0] = [];
+                    let no_via: [ViaLinks; 0] = [];
                     let no_via_env = RouteEnv {
                         board: self.board,
                         maps: &maps,
@@ -1559,7 +1559,13 @@ fn pin_cells(
     states
 }
 
-fn build_via_links(board: &Board) -> ViaLinks {
+fn build_via_links(board: &Board) -> Vec<ViaLinks> {
+    (0..board.classes.len().max(1))
+        .map(|class| build_class_via_links(board, class))
+        .collect()
+}
+
+fn build_class_via_links(board: &Board, class: usize) -> ViaLinks {
     let layers = board.layers.len();
     let mut links: Vec<Vec<ViaLink>> = vec![Vec::new(); layers];
     for (first, links_for_layer) in links.iter_mut().enumerate() {
@@ -1567,7 +1573,7 @@ fn build_via_links(board: &Board) -> ViaLinks {
             if first == second {
                 continue;
             }
-            if let Some(definition) = board.vias_between(first, second).first().copied() {
+            if let Some(definition) = selected_via(board, class, first, second) {
                 if let Some(link) = links_for_layer
                     .iter_mut()
                     .find(|link| link.definition == definition)
@@ -1583,6 +1589,21 @@ fn build_via_links(board: &Board) -> ViaLinks {
         }
     }
     links
+}
+
+fn selected_via(board: &Board, class: usize, first: usize, second: usize) -> Option<usize> {
+    if let Some(definition) = board.classes.get(class).and_then(|entry| entry.use_via) {
+        return board
+            .vias
+            .get(definition)
+            .filter(|via| via.spans(first, second))
+            .map(|_| definition);
+    }
+    board.vias_between(first, second).first().copied()
+}
+
+fn via_links_for_class(links: &[ViaLinks], class: usize) -> &[Vec<ViaLink>] {
+    links.get(class).map_or(&[], Vec::as_slice)
 }
 
 fn plane_indices_by_net(board: &Board) -> HashMap<usize, Vec<usize>> {
@@ -1677,11 +1698,15 @@ fn create_fanout(
         };
         let (pad_x, pad_y) = grid.cell_xy(pad_cell);
         let width = board.class_width(class).max(1);
+        let class_via = board.classes.get(class).and_then(|entry| entry.use_via);
         let mut via_candidates: Vec<usize> = board
             .vias
             .iter()
             .enumerate()
             .filter_map(|(via_index, definition)| {
+                if class_via.is_some_and(|selected| selected != via_index) {
+                    return None;
+                }
                 let has_pad_layer = definition
                     .shapes
                     .iter()
@@ -1734,11 +1759,13 @@ fn create_fanout(
             layer: pad.layer,
             width,
             points: vec![pad_center, center],
+            protected: false,
         };
         let via = Via {
             net,
             def: via_index,
             center,
+            protected: false,
         };
         maps.add_trace(board, &trace);
         maps.add_via(board, &via);
@@ -1804,6 +1831,7 @@ fn create_teardrops(board: &Board, traces: &[Trace], vias: &[Via], pitch: i64) -
                 layer: trace.layer,
                 width: width.saturating_mul(2),
                 points: vec![endpoint, tip],
+                protected: false,
             };
             all_traces.push(teardrop.clone());
             result.push(teardrop);
@@ -1840,6 +1868,7 @@ fn route_connection(
                 .map_or(&empty, Vec::as_slice),
         ),
     };
+    let via_links = via_links_for_class(env.via_links, net.class);
     let path = searcher.find_path(
         map,
         board,
@@ -1849,7 +1878,7 @@ fn route_connection(
         target_planes,
         env.history,
         false,
-        env.via_links,
+        via_links,
     )?;
     path_to_copper(board, &env.maps.grid, &path, connection.net, map, optimizer)
 }
@@ -1873,6 +1902,7 @@ fn soft_foreign_nets(
                 .map_or(&empty, Vec::as_slice),
         ),
     };
+    let via_links = via_links_for_class(env.via_links, net.class);
     let path = searcher.find_path(
         map,
         board,
@@ -1882,7 +1912,7 @@ fn soft_foreign_nets(
         target_planes,
         env.history,
         true,
-        env.via_links,
+        via_links,
     )?;
     let cells = env.maps.grid.cells();
     let mut foreign = HashSet::new();
@@ -1932,14 +1962,13 @@ fn path_to_copper(
         if index > 0 {
             let previous_layer = path[index - 1] / cells;
             if previous_layer != layer {
-                let definition = board
-                    .vias_between(previous_layer, layer)
-                    .into_iter()
-                    .next()?;
+                let class = board.nets.get(net)?.class;
+                let definition = selected_via(board, class, previous_layer, layer)?;
                 vias.push(Via {
                     net,
                     def: definition,
                     center: point,
+                    protected: false,
                 });
                 runs.push((layer, vec![point]));
                 continue;
@@ -1972,6 +2001,7 @@ fn path_to_copper(
                 layer,
                 width,
                 points,
+                protected: false,
             });
         }
     }
@@ -2773,6 +2803,7 @@ mod tests {
                 clearance: 200,
                 nets: vec![0],
                 explicit_clearance: false,
+                use_via: None,
             }],
             clearance_matrix: crate::model::ClearanceMatrix::default(),
             vias: Vec::new(),
@@ -2846,6 +2877,7 @@ mod tests {
             layer: 0,
             width: 250,
             points: vec![Point::new(3_000, 5_000), Point::new(17_000, 5_000)],
+            protected: false,
         });
         let result = route_board(
             &board,
@@ -3186,6 +3218,7 @@ mod tests {
                 layer: 0,
                 width: 250,
                 points: vec![Point::new(0, 0), Point::new(100, 0)],
+                protected: false,
             }],
             vias: Vec::new(),
         };
@@ -3201,6 +3234,7 @@ mod tests {
                 layer: 0,
                 width: 250,
                 points: vec![Point::new(0, 0), Point::new(200, 0)],
+                protected: false,
             }],
             vias: Vec::new(),
         });
@@ -3338,6 +3372,7 @@ mod tests {
             clearance: 200,
             nets: vec![0],
             explicit_clearance: false,
+            use_via: None,
         });
         board.nets[0].class = 1;
         let from = PinKey {
@@ -3367,5 +3402,66 @@ mod tests {
             ..RouterOptions::default()
         };
         assert!(!connection_priority(&board, &other, &connection));
+    }
+
+    #[test]
+    fn routes_with_the_net_class_via() {
+        let mut board = two_pin_board();
+        board.layers.push(Layer {
+            name: "B.Cu".to_string(),
+            signal: true,
+        });
+        board.pads[1].layer = 1;
+        let via = |name: &str| ViaDef {
+            name: name.to_string(),
+            shapes: vec![
+                (
+                    0,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 200,
+                    },
+                ),
+                (
+                    1,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 200,
+                    },
+                ),
+            ],
+            radius: 200,
+        };
+        board.vias = vec![via("via_first"), via("via_sig")];
+        board.classes[0].nets.clear();
+        board.classes.push(NetClass {
+            name: "SIG".to_string(),
+            width: 250,
+            clearance: 200,
+            nets: vec![0],
+            explicit_clearance: false,
+            use_via: Some(1),
+        });
+        board.nets[0].class = 1;
+        let result = route_board(
+            &board,
+            &RouterOptions {
+                map: crate::grid::MapOptions {
+                    gpu: false,
+                    pitch: Some(100),
+                    copper_to_edge: 0,
+                    plane_as_obstacle: false,
+                },
+                max_threads: 1,
+                ..RouterOptions::default()
+            },
+        );
+        assert_eq!(result.stats.routed, 1, "unrouted: {:?}", result.unrouted);
+        assert_ne!(result.vias.len(), 0);
+        assert!(
+            result.vias.iter().all(|via| via.def == 1),
+            "unexpected via definitions: {:?}",
+            result.vias
+        );
     }
 }

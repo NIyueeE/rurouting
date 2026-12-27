@@ -23,7 +23,7 @@ what is still open.
   changes, with no new tag yet.
 - Remote: `https://github.com/NIyueeE/rurouting`; releases are tag-driven.
 
-## Current state (2026-12-26)
+## Current state (2026-12-27)
 
 - Documentation is split by task. The README is the entry point; `usage` owns
   install, inputs, CLI and MCP; `benchmarks` owns measured results and scoring;
@@ -42,6 +42,10 @@ what is still open.
   default, two finer-grid levels, sequential retry for speculative conflicts,
   an optimizer, optional octilinear cleanup, fanout and teardrops. It is a
   single Rust binary with an MCP server and optional GPU map rasterization.
+- Issue #6 is fixed: duplicate DSN boundaries are normalized, `wire_keepout`
+  is parsed, `(type protect)` survives SES output, and per-class `use_via`
+  selects the via padstack. The full 237-board benchmark rerun is deferred to
+  the next release; current docs still record the v0.1.1 run.
 - `just check` and `just verify` are green. The release review is separate:
   run `just tag-check` on the release commit.
 - Local reference checkouts under `reference/` are git-ignored. They are used
@@ -74,6 +78,9 @@ home there:
   objective. Only locked-component metadata is implemented today.
 - Full BGA escape/fanout and necked-width routing for dense pad fields.
 - GPU work beyond base map rasterization, and wider validation on Windows DX12.
+- Rerun the full 237-board PCBWorld-Bench set with the next release build and
+  update the README/benchmark tables; it was intentionally not run during the
+  issue-fix session.
 - More ways to spend a large search budget only on the last few open
   connections.
 

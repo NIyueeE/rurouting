@@ -59,11 +59,11 @@ rurouting -de tests/fixtures/two_pin.dsn \
 
 | 作用域 | 支持内容 |
 |--------|----------|
-| `structure` | 层、板框路径、过孔名、width/clearance 规则、禁布区、平面 |
+| `structure` | 层、板框形状(重复表示会归一化)、过孔名、width/clearance 规则、含 `wire_keepout` 的禁布区、平面 |
 | `placement` | 元件、放置、旋转、正反面、`lock_type position`、`place_control` 翻转风格 |
 | `library` | 封装、引脚(含 pin 局部旋转)与 image keepout;焊盘栈(circle、rect、polygon、path 形状) |
-| `network` | 带 pins/fromto 的网络、带 width/clearance 规则的网类 |
-| `wiring` | 已有走线和过孔 |
+| `network` | 带 pins/fromto 的网络、带 width/clearance 规则与 `(circuit (use_via ...))` 选择的网类 |
+| `wiring` | 已有走线和过孔,在 SES 输出中保留 `(type protect)` |
 
 `(clearance 50 (type smd_smd))` 这类带类型的规则和 `class_class` 作用域会
 填充覆盖走线、SMD、通孔、过孔、区域和板边间距类的间距矩阵。布线器和 DRC
@@ -79,6 +79,10 @@ KiCad 导出的 DSN 常把 pin 局部的 `(rotate ...)` 作用域放在引脚名
 补充 `.kicad_pcb` 会把规范的 `F.Cu`、`B.Cu` 和 `InN.Cu` 层映射到 DSN 层
 别名,并把顶层铜层 `gr_text` 转换为保守的矩形 keepout。`.kicad_pro` 中的
 `min_copper_edge_clearance: 0` 会覆盖默认的 250 um 板边规则。
+
+EasyEDA Pro 导出可能为同一板框同时写入两个 `boundary`;相同闭环会先归一化,
+再做内外判定。`wire_keepout` 与 `keepout` 一样进入障碍模型;已有铜上的
+`(type protect)` 会保留到 SES 输出;新过孔使用网类选定的 `use_via` 焊盘栈。
 
 ### 补充文件
 

@@ -64,6 +64,12 @@ order. Each search counts popped states and stops at
 The router is deterministic: nets and pins are sorted and parallel batches
 merge in connection-index order.
 
+Via selection is per net class: a class's `(circuit (use_via ...))` padstack is
+used when it spans the transition layers, and the first spanning definition is
+the fallback when no class selection exists. Existing DSN copper marked
+`(type protect)` retains that marker through routing and SES output; newly
+routed copper is unprotected.
+
 Before a search (except plane-target searches), a bounded reverse reachability
 BFS starts from the target states and mirrors the forward orthogonal,
 diagonal-side and via passability rules. If it exhausts the target component
@@ -238,7 +244,8 @@ clearance violations, as they are in a full DRC. Pass
 ## SES output
 
 `src/ses.rs` writes the placement, the used via padstacks and one
-`network_out` net entry with `wire` paths and `via` entries. Coordinates and
+`network_out` net entry with `wire` paths and `via` entries. Existing protected
+copper carries `(type protect)`; newly routed copper does not. Coordinates and
 widths are in board units, using the resolution of the input file.
 
 ## Prior art

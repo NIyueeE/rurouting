@@ -99,6 +99,7 @@ pub fn parse_kicad_json(text: &str, fallback_name: &str) -> Result<Board, String
         clearance: default_clearance,
         nets: Vec::new(),
         explicit_clearance: false,
+        use_via: None,
     }];
     let mut class_by_name: HashMap<String, usize> = HashMap::new();
     class_by_name.insert("default".to_string(), 0);
@@ -122,6 +123,7 @@ pub fn parse_kicad_json(text: &str, fallback_name: &str) -> Result<Board, String
             clearance,
             nets: Vec::new(),
             explicit_clearance: clearance > 0,
+            use_via: None,
         });
         class_by_name.insert(class_name.to_string(), index);
     }
@@ -312,6 +314,7 @@ pub fn parse_kicad_json(text: &str, fallback_name: &str) -> Result<Board, String
                 layer,
                 width,
                 points,
+                protected: false,
             });
         }
     }
@@ -373,6 +376,7 @@ pub fn parse_kicad_json(text: &str, fallback_name: &str) -> Result<Board, String
             net,
             def: def_index,
             center,
+            protected: false,
         });
     }
     let mut planes = Vec::new();
@@ -1094,6 +1098,7 @@ mod tests {
                 clearance: 200,
                 nets: vec![0],
                 explicit_clearance: false,
+                use_via: None,
             }],
             clearance_matrix: crate::model::ClearanceMatrix::default(),
             vias: Vec::new(),

@@ -58,6 +58,7 @@ fn apply_class(board: &mut Board, parts: &[Sexp], scale: i64) -> Result<(), Stri
             clearance: board.default_clearance,
             nets: Vec::new(),
             explicit_clearance: false,
+            use_via: None,
         });
         index
     };
@@ -310,6 +311,7 @@ mod tests {
                 clearance: 200,
                 nets: vec![0],
                 explicit_clearance: false,
+                use_via: None,
             }],
             clearance_matrix: crate::model::ClearanceMatrix::default(),
             vias: Vec::new(),

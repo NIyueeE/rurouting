@@ -63,11 +63,11 @@ the Freerouting `KiCad` JSON schema, not a `.kicad_pcb` file renamed to
 
 | Scope | Supported |
 |-------|-----------|
-| `structure` | layers, boundary paths, via names, width/clearance rules, keepouts, planes |
+| `structure` | layers, boundary shapes (duplicate representations are normalized), via names, width/clearance rules, keepouts including `wire_keepout`, planes |
 | `placement` | components, placements, rotation, front/back, `lock_type position`, `place_control` flip style |
 | `library` | images, pins (including pin-local rotation) and image keepouts; padstacks with circle, rect, polygon and path shapes |
-| `network` | nets with pins and `fromto`, net classes with width/clearance rules |
-| `wiring` | existing wires and vias |
+| `network` | nets with pins and `fromto`, net classes with width/clearance rules and `(circuit (use_via ...))` selections |
+| `wiring` | existing wires and vias, preserving `(type protect)` in SES output |
 
 Typed rules such as `(clearance 50 (type smd_smd))` and `class_class` scopes
 populate the clearance matrix over trace, SMD, pin, via, area and boundary
@@ -86,6 +86,12 @@ A supplemental `.kicad_pcb` maps canonical `F.Cu`, `B.Cu` and `InN.Cu` layer
 names onto DSN aliases. It also turns top-level copper `gr_text` into
 conservative rectangular keepouts. A `.kicad_pro` value of
 `min_copper_edge_clearance: 0` overrides the default 250 um edge rule.
+
+EasyEDA Pro exports can contain two `boundary` entries for the same board
+perimeter; identical loops are normalized before inside/outside
+classification. `wire_keepout` shapes enter the obstacle model like `keepout`
+shapes, existing copper marked `(type protect)` keeps that marker in SES
+output, and new vias use the net class's selected `use_via` padstack.
 
 ### Supplemental files
 
