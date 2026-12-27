@@ -26,7 +26,7 @@ use crate::engine::{
 use crate::mcp_config::{LogLevel, ServerConfig, parse_mcp_arguments};
 use crate::model::{Board, Diagnostic};
 use crate::router::{
-    RouteControl, RoutePhase, RouteProgress, RouteStatus, route_board_with_control,
+    RoundStats, RouteControl, RoutePhase, RouteProgress, RouteStatus, route_board_with_control,
 };
 use crate::ses;
 
@@ -52,6 +52,7 @@ Route behavior:
 - Omit grid_pitch_um to keep adaptive grid refinement. max_threads=0 requests all available logical processors, bounded by server limits.
 - max_grid_refinements bounds automatic finer-grid levels (0 disables them); max_grid_cells_per_layer caps the grid and selects the finest feasible pitch under that cap.
 - stagnation_round_limit defaults to 2 consecutive non-improving negotiation rounds; 0 disables that early stop so negotiation_rounds and time_budget_ms bound the run.
+- max_passes=0 removes the pass ceiling; max_ripups and the pass_no_*_limit guards bound each round, and routing.rounds reports end_routed, best_routed and stopped_by. keep_best_pass retains the best pass state for the optimizer.
 - The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. GPU obstacle-map rasterization is enabled by default when built with the gpu feature and falls back to CPU; it accelerates obstacle maps only.
 - time_budget_ms is a cooperative wall-clock budget; when it expires route returns status partial with the best complete snapshot. memory_budget_mb is a soft admission/preflight budget.
 - Routing is deterministic; prefer changing placement or options over repeating identical runs.
@@ -496,13 +497,14 @@ fn progress_message(progress: &RouteProgress) -> String {
     )
 }
 
-type PhaseLogKey = (RoutePhase, Option<u32>);
 type ProgressLogKey = (RoutePhase, Option<u32>, Option<u32>, Option<u32>);
+type InfoLogKey = (RoutePhase, Option<u32>, Option<u32>);
 
 #[derive(Default)]
 struct RouteLogState {
-    last_phase: Option<PhaseLogKey>,
-    last_progress: Option<ProgressLogKey>,
+    info_key: Option<InfoLogKey>,
+    progress_key: Option<ProgressLogKey>,
+    info_at: Option<Instant>,
 }
 
 struct RouteLogger {
@@ -559,21 +561,6 @@ impl RouteLogger {
 
     fn progress(&self, progress: &RouteProgress) {
         let message = progress_log_message(progress);
-        if self.config.log_enabled(LogLevel::Info) {
-            let key = (progress.phase, progress.refinement_level);
-            let changed = {
-                let mut state = self.lock_state();
-                if state.last_phase == Some(key) {
-                    false
-                } else {
-                    state.last_phase = Some(key);
-                    true
-                }
-            };
-            if changed {
-                self.log(LogLevel::Info, &message);
-            }
-        }
         if self.config.log_enabled(LogLevel::Trace) {
             self.log(LogLevel::Trace, &message);
             return;
@@ -587,16 +574,54 @@ impl RouteLogger {
             );
             let changed = {
                 let mut state = self.lock_state();
-                if state.last_progress == Some(key) {
+                if state.progress_key == Some(key) {
                     false
                 } else {
-                    state.last_progress = Some(key);
+                    state.progress_key = Some(key);
                     true
                 }
             };
             if changed {
                 self.log(LogLevel::Debug, &message);
             }
+            return;
+        }
+        if self.config.log_enabled(LogLevel::Info) {
+            let key = (progress.phase, progress.round, progress.refinement_level);
+            let interval = self.config.log_progress_interval_ms;
+            let changed = {
+                let mut state = self.lock_state();
+                let interval_due = interval > 0
+                    && state
+                        .info_at
+                        .is_none_or(|at| u128::from(interval) <= at.elapsed().as_millis());
+                let changed = state.info_key != Some(key) || interval_due;
+                if changed {
+                    state.info_key = Some(key);
+                    state.info_at = Some(Instant::now());
+                }
+                changed
+            };
+            if changed {
+                self.log(LogLevel::Info, &message);
+            }
+        }
+    }
+
+    fn round(&self, round: &RoundStats) {
+        let message = format!(
+            "round={} ended stopped_by={} passes={} end_routed={} best_routed={} elapsed={}ms",
+            round.round,
+            round.stopped_by.as_str(),
+            round.passes,
+            round.end_routed,
+            round.best_routed,
+            round.elapsed_ms
+        );
+        if self.config.log_enabled(LogLevel::Trace) {
+            self.log(LogLevel::Trace, &message);
+        } else if self.config.log_enabled(LogLevel::Debug) {
+            self.log(LogLevel::Debug, &message);
         }
     }
 
@@ -1538,6 +1563,7 @@ fn health_value(state: &ServerState) -> Value {
             "max_job_time_budget_ms": state.config.max_job_time_budget_ms,
             "default_job_time_budget_ms": state.config.default_job_time_budget_ms,
             "log_level": state.config.log_level.as_str(),
+            "log_progress_interval_ms": state.config.log_progress_interval_ms,
         },
         "jobs": state.limiter.snapshot(),
     })
@@ -2159,12 +2185,44 @@ fn output_options_schema() -> Value {
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the flat JSON schema table is the public route option contract"
+)]
 fn routing_options_schema() -> Value {
     json!({
         "max_passes": {
             "type": "integer",
-            "minimum": 1,
-            "description": "Routing passes per negotiation round (default 10)."
+            "minimum": 0,
+            "description": "Routing passes per negotiation round (default 10); 0 removes the pass ceiling."
+        },
+        "max_ripups": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Rip-up ceiling per negotiation round (default 200); 0 removes the cap."
+        },
+        "pass_no_progress_limit": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Consecutive passes without a newly routed connection before ending a round (default 1); 0 disables the heuristic."
+        },
+        "pass_no_ripup_limit": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Consecutive passes without a rip-up or deferred parallel conflict before ending a round (default 1); 0 disables the heuristic."
+        },
+        "pass_no_improvement_limit": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Consecutive passes that do not beat the round's best routed count before ending a round (default 0 = disabled)."
+        },
+        "cycle_detection": {
+            "type": "boolean",
+            "description": "End a round when the full route, pending set and remaining rip-up budget state repeats (default true)."
+        },
+        "keep_best_pass": {
+            "type": "boolean",
+            "description": "Return and optimize the best pass state of each round instead of its final pass (default false)."
         },
         "grid_pitch_um": {
             "type": "number",
@@ -2386,6 +2444,35 @@ fn diagnostics_schema() -> Value {
     })
 }
 
+fn round_stats_schema() -> Value {
+    json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "round", "passes", "end_routed", "best_routed",
+                "stopped_by", "elapsed_ms"
+            ],
+            "properties": {
+                "round": {"type": "integer"},
+                "passes": {"type": "integer"},
+                "end_routed": {"type": "integer"},
+                "best_routed": {"type": "integer"},
+                "stopped_by": {
+                    "type": "string",
+                    "enum": [
+                        "completed", "max_passes", "max_ripups",
+                        "no_progress", "no_ripup", "no_improvement",
+                        "cycle", "time_budget", "cancelled"
+                    ]
+                },
+                "elapsed_ms": {"type": "integer"},
+            },
+        },
+    })
+}
+
 fn route_output_schema() -> Value {
     json!({
         "type": "object",
@@ -2420,7 +2507,7 @@ fn route_output_schema() -> Value {
                     "teardrops", "negotiation_rounds", "negotiation_stopped",
                     "grid_pitch", "grid_width", "grid_height", "gpu_maps",
                     "grid_refinements", "grid_refinement_attempts",
-                    "grid_refinement_skipped", "style_traces"
+                    "grid_refinement_skipped", "style_traces", "rounds"
                 ],
                 "properties": {
                     "connections": {"type": "integer"},
@@ -2442,6 +2529,7 @@ fn route_output_schema() -> Value {
                     "grid_refinement_attempts": {"type": "integer"},
                     "grid_refinement_skipped": {"type": "integer"},
                     "style_traces": {"type": "integer"},
+                    "rounds": round_stats_schema(),
                 },
             },
             "unrouted": {
@@ -2792,6 +2880,24 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_u32(args, "max_passes")? {
         config.max_passes = value;
     }
+    if let Some(value) = arg_u32(args, "max_ripups")? {
+        config.max_ripups = value;
+    }
+    if let Some(value) = arg_u32(args, "pass_no_progress_limit")? {
+        config.pass_no_progress_limit = value;
+    }
+    if let Some(value) = arg_u32(args, "pass_no_ripup_limit")? {
+        config.pass_no_ripup_limit = value;
+    }
+    if let Some(value) = arg_u32(args, "pass_no_improvement_limit")? {
+        config.pass_no_improvement_limit = value;
+    }
+    if let Some(value) = arg_bool(args, "cycle_detection")? {
+        config.cycle_detection = value;
+    }
+    if let Some(value) = arg_bool(args, "keep_best_pass")? {
+        config.keep_best_pass = value;
+    }
     if let Some(value) = arg_f64(args, "grid_pitch_um")? {
         config.grid_pitch_um = Some(value);
     }
@@ -2989,6 +3095,12 @@ fn requested_options_json(
 ) -> Value {
     json!({
         "max_passes": config.max_passes,
+        "max_ripups": config.max_ripups,
+        "pass_no_progress_limit": config.pass_no_progress_limit,
+        "pass_no_ripup_limit": config.pass_no_ripup_limit,
+        "pass_no_improvement_limit": config.pass_no_improvement_limit,
+        "cycle_detection": config.cycle_detection,
+        "keep_best_pass": config.keep_best_pass,
         "grid_pitch_um": config.grid_pitch_um,
         "max_grid_cells_per_layer": config.max_grid_cells_per_layer,
         "max_grid_refinements": config.max_grid_refinements,
@@ -3035,6 +3147,12 @@ fn effective_options_json(
     };
     json!({
         "max_passes": config.max_passes,
+        "max_ripups": config.max_ripups,
+        "pass_no_progress_limit": config.pass_no_progress_limit,
+        "pass_no_ripup_limit": config.pass_no_ripup_limit,
+        "pass_no_improvement_limit": config.pass_no_improvement_limit,
+        "cycle_detection": config.cycle_detection,
+        "keep_best_pass": config.keep_best_pass,
         "grid_pitch_um": grid_pitch_um,
         "grid_pitch": routing.stats.grid_pitch,
         "copper_to_edge_um": config.copper_to_edge_um,
@@ -3225,7 +3343,7 @@ fn run_route_with_prepared_inner(
         .grid_pitch_um
         .map_or_else(|| "auto".to_string(), |value| format!("{value}um"));
     logger.started(&format!(
-        "threads={} max_passes={} negotiation_rounds={} stagnation_round_limit={} grid_pitch={} max_grid_cells_per_layer={} max_grid_refinements={} optimizer={} gpu={} time_budget_ms={}",
+        "threads={} max_passes={} negotiation_rounds={} stagnation_round_limit={} grid_pitch={} max_grid_cells_per_layer={} max_grid_refinements={} optimizer={} gpu={} time_budget_ms={} log_level={}",
         effective_threads,
         effective_config.max_passes,
         effective_config.negotiation_rounds,
@@ -3235,7 +3353,8 @@ fn run_route_with_prepared_inner(
         effective_config.max_grid_refinements,
         effective_config.optimizer,
         effective_config.gpu,
-        effective_time_budget_ms.map_or_else(|| "none".to_string(), |value| value.to_string())
+        effective_time_budget_ms.map_or_else(|| "none".to_string(), |value| value.to_string()),
+        context.server.config.log_level.as_str()
     ));
     let options = effective_config.to_router_options(&board);
     let estimated_memory_mb = if permit.is_some() {
@@ -3274,11 +3393,15 @@ fn run_route_with_prepared_inner(
         } else {
             None
         };
+    let round_logger = logger.clone();
     let control = RouteControl::new(
         effective_time_budget_ms.map(Duration::from_millis),
         Some(Arc::clone(&context.cancel)),
         progress_sink,
-    );
+    )
+    .with_round_progress(Arc::new(move |round: RoundStats| {
+        round_logger.round(&round);
+    }));
     let routing = route_board_with_control(&board, &options, &control);
     let status = match routing.status {
         RouteStatus::Completed => "completed",
@@ -3406,6 +3529,20 @@ fn run_route_with_prepared_inner(
             "grid_refinement_attempts": routing_stats.grid_refinement_attempts,
             "grid_refinement_skipped": routing_stats.grid_refinement_skipped,
             "style_traces": routing_stats.style_traces,
+            "rounds": routing_stats
+                .rounds
+                .iter()
+                .map(|round| {
+                    json!({
+                        "round": round.round,
+                        "passes": round.passes,
+                        "end_routed": round.end_routed,
+                        "best_routed": round.best_routed,
+                        "stopped_by": round.stopped_by.as_str(),
+                        "elapsed_ms": round.elapsed_ms,
+                    })
+                })
+                .collect::<Vec<Value>>(),
         },
         "unrouted": unrouted,
         "drc": drc_json,
@@ -3479,6 +3616,7 @@ fn cancelled_summary(board: &Board, config: &RouteConfig) -> Value {
             "grid_refinement_attempts": 0,
             "grid_refinement_skipped": 0,
             "style_traces": 0,
+            "rounds": [],
         },
         "unrouted": [],
         "drc": {"violations": []},
@@ -3706,6 +3844,7 @@ SERVER OPTIONS (CLI values override --config):
   --max-job-time-budget-ms <n>       hard job wall-clock ceiling
   --default-job-time-budget-ms <n>   default job wall-clock budget
   --log-level <level>                stderr log level: error, warn, info, debug or trace
+  --log-progress-interval-ms <n>     info routing heartbeat interval in ms (default 60000; 0 = off)
 
 TOOLS:
   route     route a DSN/KiCad design, optionally write SES/DRC files
@@ -3973,6 +4112,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one test validates every published tool schema and annotation"
+    )]
     fn tools_list_publishes_schemas_and_annotations() -> Result<(), String> {
         for name in ["route", "drc", "inspect"] {
             let tool = tool_definition(name)?;
@@ -4050,6 +4193,10 @@ mod tests {
             "route output schema missing negotiation_stopped"
         );
         assert!(
+            required.iter().any(|value| value == "rounds"),
+            "route output schema missing rounds"
+        );
+        assert!(
             required.iter().any(|value| value == "style_traces"),
             "route output schema missing style_traces"
         );
@@ -4092,8 +4239,8 @@ mod tests {
             ),
             (
                 "route",
-                json!({"design": "a.dsn", "max_passes": 0}),
-                "at least 1",
+                json!({"design": "a.dsn", "max_passes": -1}),
+                "at least 0",
             ),
             (
                 "route",
@@ -4714,11 +4861,85 @@ mod tests {
     }
 
     #[test]
+    fn route_reports_round_diagnostics_and_round_policy_options() -> Result<(), String> {
+        let result = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "max_passes": 0,
+                "max_ripups": 0,
+                "pass_no_progress_limit": 0,
+                "pass_no_ripup_limit": 0,
+                "pass_no_improvement_limit": 3,
+                "cycle_detection": false,
+                "keep_best_pass": true,
+            }),
+        )?;
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        let rounds = structured
+            .pointer("/routing/rounds")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing routing.rounds".to_string())?;
+        assert_eq!(rounds.len(), 1);
+        assert_eq!(
+            rounds[0].get("stopped_by").and_then(Value::as_str),
+            Some("completed")
+        );
+        assert_eq!(
+            rounds[0].get("best_routed").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(rounds[0].get("end_routed").and_then(Value::as_u64), Some(1));
+        for (key, expected) in [
+            ("max_passes", 0_u64),
+            ("max_ripups", 0),
+            ("pass_no_progress_limit", 0),
+            ("pass_no_ripup_limit", 0),
+            ("pass_no_improvement_limit", 3),
+        ] {
+            assert_eq!(
+                structured
+                    .pointer(&format!("/requested_options/{key}"))
+                    .and_then(Value::as_u64),
+                Some(expected),
+                "requested {key}"
+            );
+            assert_eq!(
+                structured
+                    .pointer(&format!("/effective_options/{key}"))
+                    .and_then(Value::as_u64),
+                Some(expected),
+                "effective {key}"
+            );
+        }
+        for key in ["cycle_detection", "keep_best_pass"] {
+            let expected = key == "keep_best_pass";
+            assert_eq!(
+                structured
+                    .pointer(&format!("/effective_options/{key}"))
+                    .and_then(Value::as_bool),
+                Some(expected),
+                "effective {key}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one test covers all log levels, round changes and round summaries"
+    )]
     fn route_logger_bounds_progress_by_level() -> Result<(), String> {
         use std::sync::Arc;
 
         use crate::mcp_config::LogLevel;
-        use crate::router::{RoutePhase, RouteProgress};
+        use crate::router::{RoundStats, RoundStopReason, RoutePhase, RouteProgress};
 
         fn capture(
             level: LogLevel,
@@ -4752,30 +4973,60 @@ mod tests {
         for pass in 1..=3 {
             logger.progress(&progress(pass));
         }
-        let lines = lines.lock().map_err(|_| "log lock poisoned")?.clone();
-        assert_eq!(lines[0], "[job 3] started threads=1");
+        let snapshot = lines.lock().map_err(|_| "log lock poisoned")?.clone();
+        assert_eq!(snapshot[0], "[job 3] started threads=1");
         assert_eq!(
-            lines
+            snapshot
                 .iter()
                 .filter(|line| line.contains("phase=routing"))
                 .count(),
             1,
-            "info must log a phase change once: {lines:?}"
+            "info must log a phase change once: {snapshot:?}"
+        );
+        logger.progress(&RouteProgress {
+            round: Some(2),
+            ..progress(1)
+        });
+        let snapshot = lines.lock().map_err(|_| "log lock poisoned")?.clone();
+        assert_eq!(
+            snapshot
+                .iter()
+                .filter(|line| line.contains("phase=routing"))
+                .count(),
+            2,
+            "info must log an additional heartbeat on a round change: {snapshot:?}"
         );
 
         let (logger, lines) = capture(LogLevel::Debug, Some("4"));
         for pass in 1..=3 {
             logger.progress(&progress(pass));
         }
-        let lines = lines.lock().map_err(|_| "log lock poisoned")?.clone();
+        let snapshot = lines.lock().map_err(|_| "log lock poisoned")?.clone();
         for pass in 1..=3 {
             assert!(
-                lines
+                snapshot
                     .iter()
                     .any(|line| line.contains(&format!("pass={pass}"))),
-                "debug must include per-pass progress: {lines:?}"
+                "debug must include per-pass progress: {snapshot:?}"
             );
         }
+        logger.round(&RoundStats {
+            round: 1,
+            passes: 3,
+            end_routed: 2,
+            best_routed: 3,
+            stopped_by: RoundStopReason::Cycle,
+            elapsed_ms: 12,
+        });
+        let snapshot = lines.lock().map_err(|_| "log lock poisoned")?.clone();
+        assert!(
+            snapshot.iter().any(|line| {
+                line.contains("round=1 ended")
+                    && line.contains("stopped_by=cycle")
+                    && line.contains("best_routed=3")
+            }),
+            "debug must include one round-end summary: {snapshot:?}"
+        );
 
         let (logger, lines) = capture(LogLevel::Trace, None);
         for pass in 1..=3 {
@@ -4791,8 +5042,8 @@ mod tests {
                 .iter()
                 .filter(|line| line.contains("phase=routing"))
                 .count(),
-            4,
-            "trace logs every progress event plus the info phase change: {lines:?}"
+            3,
+            "trace logs every progress event once: {lines:?}"
         );
 
         let (logger, lines) = capture(LogLevel::Warn, Some("5"));

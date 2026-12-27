@@ -112,7 +112,19 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `-drc <file>`:写出 JSON 间距报告。同时给出 `-do` 时报告包含新布的铜;
   否则检查输入板。
 - `-mp`、`--router.autorouter.max_passes <n>`:每个协商轮内的布线轮数
-  (默认 10)。
+  (默认 10;0 表示不限)。
+- `--router.autorouter.max_ripups <n>`:每轮允许的拆线事件数(默认 200;
+  0 表示不限)。
+- `--router.autorouter.pass_no_progress_limit <n>`:连续这么多 pass 没有
+  新布通连接时结束该轮(默认 1;0 表示关闭)。
+- `--router.autorouter.pass_no_ripup_limit <n>`:连续这么多 pass 既没有
+  拆线也没有延迟的并行冲突时结束该轮(默认 1;0 表示关闭)。
+- `--router.autorouter.pass_no_improvement_limit <n>`:连续这么多 pass 没有
+  超过该轮最佳布通数时结束该轮(默认 0,关闭)。
+- `--router.autorouter.cycle_detection <true|false>`:当走线、待布集合与剩余
+  拆线预算重复时结束该轮(默认 true)。
+- `--router.autorouter.keep_best_pass <true|false>`:返回并优化每轮最佳
+  pass,而不是最后一个 pass(默认 false)。
 - `--router.autorouter.negotiation_rounds <n>`:协商拥塞轮数;1 表示关闭
   (默认 4)。
 - `--router.autorouter.stagnation_round_limit <n>`:连续这么多轮协商没有
@@ -183,7 +195,8 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   "max_total_memory_mb": 8192,
   "max_job_time_budget_ms": 600000,
   "default_job_time_budget_ms": 300000,
-  "log_level": "info"
+  "log_level": "info",
+  "log_progress_interval_ms": 60000
 }
 ```
 
@@ -202,10 +215,14 @@ CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误�
 
 服务日志写入 stderr,绝不写 stdout,因此 stdio 的 JSON-RPC 保持干净。
 `log_level`(默认 `info`)控制 route 作业生命周期消息:`info` 记录作业被接受
-或排队、带紧凑有效设置摘要的开始、阶段切换,以及终态结果(`completed`、
+或排队、带紧凑有效设置摘要(含有效 `log_level`)的开始、阶段切换,以及终态结果(`completed`、
 `partial`、`cancelled` 或 `failed`)和 routed/connections、未布通数、DRC
-违例数、GPU 使用与回退、耗时和输出路径。`debug` 增加有界的每轮/每 pass
-进度;`trace` 记录每个进度事件。同步 `/mcp` route 调用使用 `[route]` 标签,
+违例数、GPU 使用与回退、耗时和输出路径。布线进行中时,`info` 还会在轮次
+变化时发出有界心跳,并且最多每 `log_progress_interval_ms` 一次(默认
+60000;0 表示关闭基于时间的心跳)。`debug` 增加每个变化的 `(round, pass)`
+一行,以及带 `stopped_by`、`passes`、`end_routed` 与 `best_routed` 的
+轮次结束行;`trace` 只记录每个进度事件一次。阶段切换行不会在更高详细度
+下重复。同步 `/mcp` route 调用使用 `[route]` 标签,
 异步 `/jobs` 作业使用 `[job <id>]`;两者遵循相同的级别阈值。`error` 与
 `warn` 对正常生命周期消息保持安静。日志绝不包含认证令牌或内联设计文本。
 
@@ -236,6 +253,12 @@ CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误�
   "time_budget_ms": 300000,
   "memory_budget_mb": 2048,
   "max_passes": 10,
+  "max_ripups": 200,
+  "pass_no_progress_limit": 1,
+  "pass_no_ripup_limit": 1,
+  "pass_no_improvement_limit": 0,
+  "cycle_detection": true,
+  "keep_best_pass": false,
   "negotiation_rounds": 4,
   "stagnation_round_limit": 2,
   "max_grid_cells_per_layer": 4000000,
@@ -264,6 +287,15 @@ DRC 信息(未取消时)以及 `requested_options`/`effective_options`;请求的
 也会提前停止(默认 2;0 表示关闭),并以
 `routing.negotiation_stopped: "stagnation"` 与带已用轮数和最佳布通数的
 `negotiation_stagnated` 诊断报告。
+
+`routing.rounds` 为每个协商轮报告一个对象,包含 `round`、`passes`、
+`end_routed`、`best_routed`、`stopped_by` 与 `elapsed_ms`。`stopped_by`
+取值为 `completed`、`max_passes`、`max_ripups`、`no_progress`、`no_ripup`、
+`no_improvement`、`cycle`、`time_budget` 或 `cancelled`。`max_passes` 为 0
+表示不限轮数,此时由其他保护条件、`time_budget_ms` 与取消进行约束。把进度
+启发式都设为 0 后,只会在完成、真正的循环、时间预算耗尽或取消时停止。
+`keep_best_pass` 默认关闭;启用后,即使后续拆线让结果回退,该轮也返回最佳
+pass 状态,优化器会在这个保留状态上运行。
 
 stdio 下,`tools/call` 接受 `_meta.progressToken`,并为网格、布线 pass、
 细网格重试、优化器、DRC 与输出阶段发出标准 `notifications/progress`。事件

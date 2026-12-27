@@ -26,7 +26,6 @@ use rayon::prelude::*;
 
 const VIA_COST: u32 = 80;
 const FOREIGN_PENALTY: u32 = 200;
-const MAX_RIPUPS: u32 = 200;
 const HISTORY_STEP: u32 = 10;
 const HISTORY_BAND_PITCHES: i64 = 8;
 const REACHABILITY_BUDGET: usize = 2048;
@@ -108,6 +107,7 @@ pub struct RouteControl {
     deadline: Option<Instant>,
     cancel: Option<Arc<AtomicBool>>,
     progress: Option<Arc<dyn Fn(RouteProgress) + Send + Sync>>,
+    round_progress: Option<Arc<dyn Fn(RoundStats) + Send + Sync>>,
 }
 
 impl RouteControl {
@@ -119,6 +119,7 @@ impl RouteControl {
             deadline: None,
             cancel: None,
             progress: None,
+            round_progress: None,
         }
     }
 
@@ -136,7 +137,15 @@ impl RouteControl {
             deadline: time_budget.and_then(|budget| start.checked_add(budget)),
             cancel,
             progress,
+            round_progress: None,
         }
+    }
+
+    /// Installs a callback for completed negotiation rounds.
+    #[must_use]
+    pub fn with_round_progress(mut self, progress: Arc<dyn Fn(RoundStats) + Send + Sync>) -> Self {
+        self.round_progress = Some(progress);
+        self
     }
 
     /// Returns the stop reason when execution should stop at the next safe
@@ -188,6 +197,13 @@ impl RouteControl {
             elapsed_ms: self.elapsed_ms(),
         });
     }
+
+    /// Emits one round summary when a callback is installed.
+    pub fn report_round(&self, stats: RoundStats) {
+        if let Some(progress) = &self.round_progress {
+            progress(stats);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -217,6 +233,22 @@ const DIRECTIONS: [(i8, i8, u32); 8] = [
 pub struct RouterOptions {
     /// Maximum number of routing passes.
     pub max_passes: u32,
+    /// Maximum rip-up events per round; 0 removes the cap.
+    pub max_ripups: u32,
+    /// Consecutive passes without a newly routed connection before ending a
+    /// round; 0 disables the heuristic.
+    pub pass_no_progress_limit: u32,
+    /// Consecutive passes without a rip-up or deferred parallel conflict
+    /// before ending a round; 0 disables the heuristic.
+    pub pass_no_ripup_limit: u32,
+    /// Consecutive passes whose routed count does not beat the round's best
+    /// before ending a round; 0 disables the heuristic.
+    pub pass_no_improvement_limit: u32,
+    /// Stop a round when the full route, pending set and rip-up budget state
+    /// repeats.
+    pub cycle_detection: bool,
+    /// Return the best pass state from a round instead of its final pass.
+    pub keep_best_pass: bool,
     /// Grid construction options.
     pub map: MapOptions,
     /// Whether to straighten routed paths.
@@ -253,6 +285,12 @@ impl Default for RouterOptions {
     fn default() -> Self {
         Self {
             max_passes: 10,
+            max_ripups: 200,
+            pass_no_progress_limit: 1,
+            pass_no_ripup_limit: 1,
+            pass_no_improvement_limit: 0,
+            cycle_detection: true,
+            keep_best_pass: false,
             map: MapOptions {
                 pitch: None,
                 copper_to_edge: 0,
@@ -319,6 +357,66 @@ pub struct RouteStats {
     pub grid_refinement_skipped: u32,
     /// Traces rewritten into octilinear style segments.
     pub style_traces: usize,
+    /// Per-round outcome summaries in execution order.
+    pub rounds: Vec<RoundStats>,
+}
+
+/// Why one negotiation round ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundStopReason {
+    /// No pending connections remained.
+    Completed,
+    /// The configured pass ceiling ended the round.
+    MaxPasses,
+    /// The per-round rip-up ceiling blocked further rip-ups.
+    MaxRipups,
+    /// Consecutive passes routed no new connection.
+    NoProgress,
+    /// Consecutive passes neither ripped up nor deferred a conflict.
+    NoRipup,
+    /// Consecutive passes failed to beat the round's best routed count.
+    NoImprovement,
+    /// The route, pending set and rip-up budget state repeated.
+    Cycle,
+    /// The wall-clock budget expired during the round.
+    TimeBudget,
+    /// A cooperative cancellation stopped the round.
+    Cancelled,
+}
+
+impl RoundStopReason {
+    /// Stable lower-case name used in structured results and logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::MaxPasses => "max_passes",
+            Self::MaxRipups => "max_ripups",
+            Self::NoProgress => "no_progress",
+            Self::NoRipup => "no_ripup",
+            Self::NoImprovement => "no_improvement",
+            Self::Cycle => "cycle",
+            Self::TimeBudget => "time_budget",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Structured outcome of one negotiation round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoundStats {
+    /// One-based round number.
+    pub round: u32,
+    /// Passes performed in the round.
+    pub passes: u32,
+    /// Connections routed at the end of the round.
+    pub end_routed: usize,
+    /// Best routed count observed at any pass in the round.
+    pub best_routed: usize,
+    /// Reason the round ended.
+    pub stopped_by: RoundStopReason,
+    /// Round wall-clock duration in milliseconds.
+    pub elapsed_ms: u64,
 }
 
 /// A connection that could not be routed.
@@ -660,6 +758,7 @@ fn stopped_before_maps(
             grid_refinement_attempts: 0,
             grid_refinement_skipped: 0,
             style_traces: 0,
+            rounds: Vec::new(),
         },
         unrouted,
         status,
@@ -753,6 +852,7 @@ fn route_board_once(
     let mut negotiation_stopped: Option<String> = None;
     let mut stagnant_rounds = 0_u32;
     let mut gpu_maps = 0_usize;
+    let mut round_stats: Vec<RoundStats> = Vec::new();
     let mut status = control.check_stop().unwrap_or(RouteStatus::Completed);
     if status == RouteStatus::Completed {
         for round in 0..rounds {
@@ -769,6 +869,16 @@ fn route_board_once(
                 &mut searcher,
                 pending_maps.take(),
             );
+            let round_summary = RoundStats {
+                round: round.saturating_add(1),
+                passes: outcome.passes,
+                end_routed: outcome.end_routed,
+                best_routed: outcome.best_routed,
+                stopped_by: outcome.stopped_by,
+                elapsed_ms: outcome.elapsed_ms,
+            };
+            round_stats.push(round_summary.clone());
+            control.report_round(round_summary);
             total_passes = total_passes.saturating_add(outcome.passes);
             gpu_maps = gpu_maps.saturating_add(outcome.maps.gpu_maps);
             if outcome.stop.is_some() {
@@ -912,6 +1022,7 @@ fn route_board_once(
         grid_refinement_attempts: 0,
         grid_refinement_skipped: 0,
         style_traces,
+        rounds: round_stats,
     };
     RoutingResult {
         traces,
@@ -927,6 +1038,85 @@ struct RoundOutcome {
     passes: u32,
     maps: MapSet,
     stop: Option<RouteStatus>,
+    best_routed: usize,
+    end_routed: usize,
+    stopped_by: RoundStopReason,
+    elapsed_ms: u64,
+}
+
+struct SeenRoundState {
+    hash: u64,
+    routes: Vec<Option<RouteCopper>>,
+    pending: Vec<usize>,
+    remaining_ripups: Option<u32>,
+}
+
+fn round_state_hash(
+    routes: &[Option<RouteCopper>],
+    pending: &[usize],
+    remaining_ripups: Option<u32>,
+) -> u64 {
+    let mut hash = route_state_hash(routes, pending);
+    let mix = |state: &mut u64, value: u64| {
+        *state ^= value;
+        *state = state.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    match remaining_ripups {
+        Some(value) => {
+            mix(&mut hash, 1);
+            mix(&mut hash, u64::from(value));
+        }
+        None => mix(&mut hash, 0),
+    }
+    hash
+}
+
+fn round_state_seen(
+    seen: &mut Vec<SeenRoundState>,
+    routes: &[Option<RouteCopper>],
+    pending: &[usize],
+    remaining_ripups: Option<u32>,
+) -> bool {
+    let hash = round_state_hash(routes, pending, remaining_ripups);
+    let repeated = seen.iter().any(|state| {
+        state.hash == hash
+            && state.remaining_ripups == remaining_ripups
+            && state.pending.as_slice() == pending
+            && state.routes.as_slice() == routes
+    });
+    if repeated {
+        return true;
+    }
+    seen.push(SeenRoundState {
+        hash,
+        routes: routes.to_vec(),
+        pending: pending.to_vec(),
+        remaining_ripups,
+    });
+    false
+}
+
+fn round_stop_reason_for_status(status: RouteStatus) -> RoundStopReason {
+    match status {
+        RouteStatus::TimeBudgetExceeded => RoundStopReason::TimeBudget,
+        RouteStatus::Cancelled => RoundStopReason::Cancelled,
+        RouteStatus::Completed => RoundStopReason::Completed,
+    }
+}
+
+fn adopt_best_pass(
+    routes: &mut Vec<Option<RouteCopper>>,
+    best_pass_routes: Option<Vec<Option<RouteCopper>>>,
+    best_routed: usize,
+    end_routed: usize,
+) -> bool {
+    if best_routed > end_routed
+        && let Some(best) = best_pass_routes
+    {
+        *routes = best;
+        return true;
+    }
+    false
 }
 
 struct RoundContext<'a> {
@@ -973,6 +1163,13 @@ impl RoundContext<'_> {
         let mut passes = 0_u32;
         let mut ripups = 0_u32;
         let mut stop: Option<RouteStatus> = None;
+        let mut stopped_by: Option<RoundStopReason> = None;
+        let mut best_routed = 0_usize;
+        let mut best_pass_routes: Option<Vec<Option<RouteCopper>>> = None;
+        let mut no_progress_passes = 0_u32;
+        let mut no_ripup_passes = 0_u32;
+        let mut no_improvement_passes = 0_u32;
+        let round_started = Instant::now();
         let threads = self.workers.map_or(1, |workers| workers.threads);
         let ripup_args = RipupArgs {
             board,
@@ -986,10 +1183,19 @@ impl RoundContext<'_> {
             history,
             workers: self.workers,
         };
-        let mut seen_states: Vec<u64> = Vec::new();
-        while !pending.is_empty() && passes < options.max_passes.max(1) {
+        let mut seen_states: Vec<SeenRoundState> = Vec::new();
+        loop {
+            if pending.is_empty() {
+                stopped_by = Some(RoundStopReason::Completed);
+                break;
+            }
+            if options.max_passes != 0 && passes >= options.max_passes {
+                stopped_by = Some(RoundStopReason::MaxPasses);
+                break;
+            }
             if let Some(reason) = self.control.check_stop() {
                 stop = Some(reason);
+                stopped_by = Some(round_stop_reason_for_status(reason));
                 break;
             }
             passes += 1;
@@ -1198,37 +1404,102 @@ impl RoundContext<'_> {
             if stop.is_none() {
                 stop = self.control.check_stop();
             }
-            if stop.is_some() {
+            if let Some(reason) = stop {
+                stopped_by = Some(round_stop_reason_for_status(reason));
                 break;
+            }
+            let pass_routed = routes.iter().filter(|route| route.is_some()).count();
+            let improved_best = pass_routed > best_routed;
+            if improved_best {
+                best_routed = pass_routed;
+                if options.keep_best_pass {
+                    best_pass_routes = Some(routes.clone());
+                }
             }
             self.control.report(
                 RoutePhase::Routing,
                 Some(round.saturating_add(1)),
                 Some(passes),
                 None,
-                Some(routes.iter().filter(|route| route.is_some()).count()),
+                Some(pass_routed),
                 Some(connections.len()),
             );
             next_pending.sort_unstable();
             next_pending.dedup();
             if next_pending.is_empty() {
+                stopped_by = Some(RoundStopReason::Completed);
                 break;
             }
-            if !progress || (ripups == ripups_before && !conflict_deferred) {
+            if progress {
+                no_progress_passes = 0;
+            } else {
+                no_progress_passes = no_progress_passes.saturating_add(1);
+            }
+            if ripups > ripups_before || conflict_deferred {
+                no_ripup_passes = 0;
+            } else {
+                no_ripup_passes = no_ripup_passes.saturating_add(1);
+            }
+            if improved_best {
+                no_improvement_passes = 0;
+            } else {
+                no_improvement_passes = no_improvement_passes.saturating_add(1);
+            }
+            let ripup_cap_reached = options.max_ripups > 0 && ripups >= options.max_ripups;
+            let no_ripup_pass = ripups == ripups_before && !conflict_deferred;
+            if ripup_cap_reached && (!progress || no_ripup_pass) {
+                stopped_by = Some(RoundStopReason::MaxRipups);
                 break;
             }
-            let state = route_state_hash(&routes, &next_pending);
-            if seen_states.contains(&state) {
+            if options.pass_no_progress_limit > 0
+                && no_progress_passes >= options.pass_no_progress_limit
+            {
+                stopped_by = Some(RoundStopReason::NoProgress);
                 break;
             }
-            seen_states.push(state);
+            if options.pass_no_ripup_limit > 0 && no_ripup_passes >= options.pass_no_ripup_limit {
+                stopped_by = Some(RoundStopReason::NoRipup);
+                break;
+            }
+            if options.pass_no_improvement_limit > 0
+                && no_improvement_passes >= options.pass_no_improvement_limit
+            {
+                stopped_by = Some(RoundStopReason::NoImprovement);
+                break;
+            }
+            if options.cycle_detection {
+                let remaining_ripups =
+                    (options.max_ripups > 0).then(|| options.max_ripups.saturating_sub(ripups));
+                if round_state_seen(&mut seen_states, &routes, &next_pending, remaining_ripups) {
+                    stopped_by = Some(RoundStopReason::Cycle);
+                    break;
+                }
+            }
             pending = next_pending;
+        }
+        let stopped_by = stopped_by.unwrap_or_else(|| {
+            stop.map_or(RoundStopReason::Completed, round_stop_reason_for_status)
+        });
+        let end_routed = routes.iter().filter(|route| route.is_some()).count();
+        if options.keep_best_pass
+            && adopt_best_pass(&mut routes, best_pass_routes, best_routed, end_routed)
+        {
+            let mut rebuilt = build_maps(board, &options.map, self.workers);
+            rebuilt.add_copper(board, self.fanout_traces, self.fanout_vias);
+            for route in routes.iter().flatten() {
+                rebuilt.add_copper(board, &route.traces, &route.vias);
+            }
+            maps = rebuilt;
         }
         RoundOutcome {
             routes,
             passes,
             maps,
             stop,
+            best_routed,
+            end_routed,
+            stopped_by,
+            elapsed_ms: u64::try_from(round_started.elapsed().as_millis()).unwrap_or(u64::MAX),
         }
     }
 }
@@ -1444,7 +1715,9 @@ fn soft_retry(
     ripups: &mut u32,
     next_pending: &mut Vec<usize>,
 ) -> bool {
-    if args.options.max_passes <= 1 || *ripups >= MAX_RIPUPS {
+    if args.options.max_passes == 1
+        || (args.options.max_ripups > 0 && *ripups >= args.options.max_ripups)
+    {
         return false;
     }
     let foreign = {
@@ -1818,7 +2091,7 @@ fn route_state_hash(routes: &[Option<RouteCopper>], pending: &[usize]) -> u64 {
     hash
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct RouteCopper {
     traces: Vec<Trace>,
     vias: Vec<Via>,
@@ -3240,8 +3513,8 @@ mod tests {
     };
 
     use super::{
-        Connection, ConnectionTarget, RouteCopper, RouterOptions, connection_priority, octilinear,
-        route_board, route_state_hash,
+        Connection, ConnectionTarget, RoundStopReason, RouteCopper, RouterOptions, adopt_best_pass,
+        connection_priority, octilinear, round_state_seen, route_board, route_state_hash,
     };
 
     fn two_pin_board() -> Board {
@@ -3315,6 +3588,57 @@ mod tests {
             default_width: 250,
             default_clearance: 200,
         }
+    }
+
+    fn blocked_round_board() -> Board {
+        let mut board = two_pin_board();
+        let from = PinKey {
+            component: "U3".to_string(),
+            pin: "1".to_string(),
+        };
+        let to = PinKey {
+            component: "U4".to_string(),
+            pin: "1".to_string(),
+        };
+        board.pads.push(Pad {
+            net: Some(1),
+            pin: from.clone(),
+            layer: 0,
+            is_smd: true,
+            shape: Shape::Circle {
+                center: Point::new(3_000, 15_000),
+                radius: 500,
+            },
+        });
+        board.pads.push(Pad {
+            net: Some(1),
+            pin: to.clone(),
+            layer: 0,
+            is_smd: true,
+            shape: Shape::Circle {
+                center: Point::new(17_000, 15_000),
+                radius: 500,
+            },
+        });
+        board.nets.push(Net {
+            name: "BLOCKED".to_string(),
+            class: 0,
+            pins: vec![from, to],
+            fromto: Vec::new(),
+        });
+        board.classes[0].nets = vec![0, 1];
+        board.keepouts.push(Keepout {
+            layers: vec![0],
+            shape: Shape::Polygon {
+                points: vec![
+                    Point::new(14_000, 12_000),
+                    Point::new(20_000, 12_000),
+                    Point::new(20_000, 18_000),
+                    Point::new(14_000, 18_000),
+                ],
+            },
+        });
+        board
     }
 
     #[test]
@@ -3642,53 +3966,7 @@ mod tests {
 
     #[test]
     fn round_stops_after_no_ripup_pass() {
-        let mut board = two_pin_board();
-        let from = PinKey {
-            component: "U3".to_string(),
-            pin: "1".to_string(),
-        };
-        let to = PinKey {
-            component: "U4".to_string(),
-            pin: "1".to_string(),
-        };
-        board.pads.push(Pad {
-            net: Some(1),
-            pin: from.clone(),
-            layer: 0,
-            is_smd: true,
-            shape: Shape::Circle {
-                center: Point::new(3_000, 15_000),
-                radius: 500,
-            },
-        });
-        board.pads.push(Pad {
-            net: Some(1),
-            pin: to.clone(),
-            layer: 0,
-            is_smd: true,
-            shape: Shape::Circle {
-                center: Point::new(17_000, 15_000),
-                radius: 500,
-            },
-        });
-        board.nets.push(Net {
-            name: "BLOCKED".to_string(),
-            class: 0,
-            pins: vec![from, to],
-            fromto: Vec::new(),
-        });
-        board.classes[0].nets = vec![0, 1];
-        board.keepouts.push(Keepout {
-            layers: vec![0],
-            shape: Shape::Polygon {
-                points: vec![
-                    Point::new(14_000, 12_000),
-                    Point::new(20_000, 12_000),
-                    Point::new(20_000, 18_000),
-                    Point::new(14_000, 18_000),
-                ],
-            },
-        });
+        let board = blocked_round_board();
         let result = route_board(
             &board,
             &RouterOptions {
@@ -3709,6 +3987,179 @@ mod tests {
         assert_eq!(result.stats.routed, 1);
         assert_eq!(result.stats.unrouted, 1);
         assert_eq!(result.stats.passes, 2);
+    }
+
+    #[test]
+    fn configurable_round_guards_report_stop_reasons() {
+        let board = blocked_round_board();
+        let base = RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: false,
+                pitch: Some(100),
+                copper_to_edge: 0,
+                plane_as_obstacle: false,
+                max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+            },
+            optimizer: false,
+            max_threads: 1,
+            negotiation_rounds: 1,
+            max_passes: 10,
+            ..RouterOptions::default()
+        };
+        let cases = [
+            ("default", base.clone()),
+            (
+                "no_progress",
+                RouterOptions {
+                    pass_no_ripup_limit: 0,
+                    ..base.clone()
+                },
+            ),
+            (
+                "no_ripup",
+                RouterOptions {
+                    pass_no_progress_limit: 0,
+                    ..base.clone()
+                },
+            ),
+            (
+                "no_improvement",
+                RouterOptions {
+                    pass_no_progress_limit: 0,
+                    pass_no_ripup_limit: 0,
+                    pass_no_improvement_limit: 1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "cycle",
+                RouterOptions {
+                    pass_no_progress_limit: 0,
+                    pass_no_ripup_limit: 0,
+                    ..base.clone()
+                },
+            ),
+            (
+                "max_passes",
+                RouterOptions {
+                    pass_no_progress_limit: 0,
+                    pass_no_ripup_limit: 0,
+                    cycle_detection: false,
+                    max_passes: 1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "unlimited_cycle",
+                RouterOptions {
+                    pass_no_progress_limit: 0,
+                    pass_no_ripup_limit: 0,
+                    max_passes: 0,
+                    ..base.clone()
+                },
+            ),
+        ];
+        for (name, options) in cases {
+            let result = route_board(&board, &options);
+            assert_eq!(result.stats.rounds.len(), 1, "{name}");
+            let round = &result.stats.rounds[0];
+            match name {
+                "default" | "no_ripup" => {
+                    assert_eq!(round.stopped_by, RoundStopReason::NoRipup, "{name}");
+                    assert_eq!(round.passes, 1, "{name}");
+                }
+                "no_progress" => {
+                    assert_eq!(round.stopped_by, RoundStopReason::NoProgress, "{name}");
+                    assert_eq!(round.passes, 2, "{name}");
+                }
+                "no_improvement" => {
+                    assert_eq!(round.stopped_by, RoundStopReason::NoImprovement, "{name}");
+                    assert_eq!(round.passes, 2, "{name}");
+                }
+                "cycle" | "unlimited_cycle" => {
+                    assert_eq!(round.stopped_by, RoundStopReason::Cycle, "{name}");
+                    assert_eq!(round.passes, 2, "{name}");
+                }
+                "max_passes" => {
+                    assert_eq!(round.stopped_by, RoundStopReason::MaxPasses, "{name}");
+                    assert_eq!(round.passes, 1, "{name}");
+                }
+                other => panic!("unexpected case {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn unlimited_passes_ends_on_completion() {
+        let board = two_pin_board();
+        let result = route_board(
+            &board,
+            &RouterOptions {
+                map: crate::grid::MapOptions {
+                    gpu: false,
+                    pitch: Some(100),
+                    copper_to_edge: 0,
+                    plane_as_obstacle: false,
+                    max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                },
+                optimizer: false,
+                max_threads: 1,
+                negotiation_rounds: 1,
+                max_passes: 0,
+                ..RouterOptions::default()
+            },
+        );
+        assert_eq!(result.stats.routed, 1);
+        assert_eq!(result.stats.rounds.len(), 1);
+        let round = &result.stats.rounds[0];
+        assert_eq!(round.stopped_by, RoundStopReason::Completed);
+        assert_eq!(round.passes, 1);
+        assert_eq!(round.end_routed, 1);
+        assert_eq!(round.best_routed, 1);
+    }
+
+    #[test]
+    fn cycle_state_includes_remaining_ripup_budget() {
+        let routes = vec![None];
+        let mut seen = Vec::new();
+        assert!(!round_state_seen(&mut seen, &routes, &[0], Some(2)));
+        assert!(
+            !round_state_seen(&mut seen, &routes, &[0], Some(1)),
+            "a different remaining rip-up budget is a different state"
+        );
+        assert!(round_state_seen(&mut seen, &routes, &[0], Some(2)));
+        assert!(
+            !round_state_seen(&mut seen, &routes, &[0], None),
+            "unlimited rip-ups are a distinct state"
+        );
+        assert!(round_state_seen(&mut seen, &routes, &[0], None));
+    }
+
+    #[test]
+    fn best_pass_retention_replaces_a_regressed_final_state() {
+        let route = |x: i64| RouteCopper {
+            traces: vec![Trace {
+                net: 0,
+                layer: 0,
+                width: 250,
+                points: vec![Point::new(x, 0), Point::new(x + 100, 0)],
+                protected: false,
+            }],
+            vias: Vec::new(),
+        };
+        let mut routes = vec![Some(route(0)), None];
+        let best = vec![Some(route(0)), Some(route(1000))];
+        assert!(adopt_best_pass(&mut routes, Some(best), 2, 1));
+        assert_eq!(routes.iter().filter(|route| route.is_some()).count(), 2);
+
+        let mut unchanged = vec![Some(route(0)), None];
+        assert!(!adopt_best_pass(
+            &mut unchanged,
+            Some(vec![Some(route(0)), None]),
+            1,
+            1
+        ));
+        assert_eq!(unchanged.iter().filter(|route| route.is_some()).count(), 1);
     }
 
     #[test]

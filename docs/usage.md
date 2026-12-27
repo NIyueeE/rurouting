@@ -126,7 +126,21 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `-drc <file>`: write a JSON clearance report. With `-do` the report includes
   the newly routed copper; without it the report checks the input board.
 - `-mp`, `--router.autorouter.max_passes <n>`: routing passes per negotiation
-  round (default 10).
+  round (default 10; 0 removes the pass ceiling).
+- `--router.autorouter.max_ripups <n>`: rip-up events allowed per round
+  (default 200; 0 removes the cap).
+- `--router.autorouter.pass_no_progress_limit <n>`: end a round after this many
+  consecutive passes without a newly routed connection (default 1; 0 disables).
+- `--router.autorouter.pass_no_ripup_limit <n>`: end a round after this many
+  consecutive passes without a rip-up or deferred parallel conflict (default
+  1; 0 disables).
+- `--router.autorouter.pass_no_improvement_limit <n>`: end a round after this
+  many consecutive passes that do not beat the round's best routed count
+  (default 0 = disabled).
+- `--router.autorouter.cycle_detection <true|false>`: end a round when the
+  route, pending set and remaining rip-up budget repeat (default true).
+- `--router.autorouter.keep_best_pass <true|false>`: return and optimize the
+  best pass state of each round instead of its final pass (default false).
 - `--router.autorouter.negotiation_rounds <n>`: negotiated-congestion rounds;
   1 disables negotiation (default 4).
 - `--router.autorouter.stagnation_round_limit <n>`: stop when this many
@@ -207,7 +221,8 @@ The server starts with built-in defaults and accepts an optional
   "max_total_memory_mb": 8192,
   "max_job_time_budget_ms": 600000,
   "default_job_time_budget_ms": 300000,
-  "log_level": "info"
+  "log_level": "info",
+  "log_progress_interval_ms": 60000
 }
 ```
 
@@ -229,11 +244,17 @@ are listed by `rurouting mcp --help`.
 Server logs are written to stderr, never stdout, so stdio JSON-RPC stays
 clean. `log_level` (default `info`) controls route-job lifecycle messages: at
 `info` the server logs when a job is accepted or queued, when it starts with a
-compact effective-settings summary, phase changes, and the terminal result
+compact effective-settings summary (including the effective `log_level`),
+phase changes, and the terminal result
 (`completed`, `partial`, `cancelled` or `failed`) with routed/connections,
 unrouted count, DRC violations, GPU use and fallback, elapsed time and output
-paths. `debug` adds bounded per-round and per-pass progress; `trace` logs every
-progress event. Synchronous `/mcp` route calls use a `[route]` label and
+paths. During an active routing phase, `info` also emits a bounded heartbeat
+on round changes and at most once per `log_progress_interval_ms` (default
+60000; 0 disables the time-based heartbeat). `debug` adds one line per
+changed `(round, pass)` and one round-end line with `stopped_by`, `passes`,
+`end_routed` and `best_routed`; `trace` logs every progress event once. A
+phase-change line is never repeated at a higher verbosity. Synchronous
+`/mcp` route calls use a `[route]` label and
 asynchronous `/jobs` jobs use `[job <id>]`; both follow the same level
 thresholds. `error` and `warn` stay quiet for normal lifecycle messages. Logs
 never include authentication tokens or inline design text.
@@ -269,6 +290,12 @@ do not belong in the file.
   "time_budget_ms": 300000,
   "memory_budget_mb": 2048,
   "max_passes": 10,
+  "max_ripups": 200,
+  "pass_no_progress_limit": 1,
+  "pass_no_ripup_limit": 1,
+  "pass_no_improvement_limit": 0,
+  "cycle_detection": true,
+  "keep_best_pass": false,
   "negotiation_rounds": 4,
   "stagnation_round_limit": 2,
   "max_grid_cells_per_layer": 4000000,
@@ -300,6 +327,17 @@ Negotiation also stops early after `stagnation_round_limit` consecutive rounds
 without improvement (default 2; 0 disables it); that stop is reported as
 `routing.negotiation_stopped: "stagnation"` and a `negotiation_stagnated`
 diagnostic with the rounds used and best routed count.
+
+`routing.rounds` reports one object per negotiation round with `round`,
+`passes`, `end_routed`, `best_routed`, `stopped_by` and `elapsed_ms`.
+`stopped_by` is one of `completed`, `max_passes`, `max_ripups`,
+`no_progress`, `no_ripup`, `no_improvement`, `cycle`, `time_budget` or
+`cancelled`. A pass ceiling of 0 removes the ceiling; the run is then bounded
+by the other guards, `time_budget_ms` and cancellation. Set the progress
+heuristics to 0 to keep only completion, true cycle, time-budget and
+cancellation stops. `keep_best_pass` is opt-in: when enabled, a round returns
+the best pass state even if a later rip-up regressed, and the optimizer runs
+on that retained state.
 
 Over stdio, `tools/call` accepts `_meta.progressToken` and emits standard
 `notifications/progress` for grid, routing passes, refinement, optimizer, DRC

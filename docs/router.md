@@ -102,16 +102,25 @@ reports `"stagnation"` with the rounds used and best routed count.
 `--router.autorouter.priority_net_classes` lists net class names, matched
 case-insensitively, that are routed before other classes in every round.
 
-Within a negotiation round, a pass that leaves pending connections ends the
-round when it removed no copper through rip-up and deferred no speculative
-candidate because of a conflict with copper accepted earlier in its parallel
-batch; with no removed copper, further passes can only add obstacles, while a
-conflict-deferred candidate must re-search against the updated batch map. The
-pass loop also hashes the deterministic routed trace/via geometry plus the
-sorted pending set after each pass and ends the round when a hash repeats,
-preventing rip-up/reroute oscillation from consuming every pass attempt. The
-next negotiation round still starts from a fresh map with corridor history and
-failed-first order.
+Within a negotiation round, the pass loop is controlled by named guards.
+`--router.autorouter.max_passes` (default 10; `0` removes the ceiling) bounds
+passes per round, and `--router.autorouter.max_ripups` (default 200; `0`
+removes the cap) bounds rip-up events. `pass_no_progress_limit` (default 1)
+ends the round after that many consecutive passes without a newly routed
+connection; `pass_no_ripup_limit` (default 1) ends it after passes that neither
+ripped up copper nor deferred a parallel-batch conflict. Setting either to 0
+disables that heuristic. `pass_no_improvement_limit` (default 0) ends the
+round after passes whose routed count does not beat the round's best. With
+the pass ceiling removed and the heuristics disabled, the only in-round stops
+are completion, a true full-state cycle, the time budget and cancellation.
+Cycle detection is enabled by default and compares routes, the sorted pending
+set and, when `max_ripups` is finite, the remaining rip-up budget; set
+`cycle_detection` to false to disable it. Each round reports its
+`end_routed`, `best_routed`, `passes` and `stopped_by` reason through
+`routing.rounds`. `keep_best_pass` (default false) returns a round's best pass
+instead of its final pass, even if a later rip-up regressed, and the optimizer
+uses that retained state. The next negotiation round still starts from a fresh
+map with corridor history and failed-first order.
 
 The post-route optimizer runs after the routing passes. A connection with vias
 or a route more than 50% longer than its pin-to-pin Manhattan distance is

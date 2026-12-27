@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Configurable within-round routing guards: `max_ripups`,
+  `pass_no_progress_limit`, `pass_no_ripup_limit`,
+  `pass_no_improvement_limit`, `cycle_detection` and `keep_best_pass`;
+  `max_passes=0` now removes the pass ceiling. Cycle identity includes the
+  remaining rip-up budget, and `routing.rounds` reports each round's
+  `end_routed`, `best_routed`, `passes`, `stopped_by` reason and `elapsed_ms`.
+- MCP server `info` logging now emits bounded routing heartbeats on round
+  changes and at a configurable `log_progress_interval_ms`; `debug` includes
+  one line per changed pass and a round-end summary, and `trace`/`debug` no
+  longer duplicate phase-change lines. Server startup logs the effective
+  `log_level`.
+
 ### Fixed
 
 - Raw EasyEDA Pro-style DSN files that emit fixed footprint copper as

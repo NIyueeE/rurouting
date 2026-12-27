@@ -22,6 +22,18 @@ pub const DEFAULT_COPPER_TO_EDGE_UM: f64 = 250.0;
 pub struct RouteConfig {
     /// Maximum routing passes.
     pub max_passes: u32,
+    /// Maximum rip-up events per round; 0 removes the cap.
+    pub max_ripups: u32,
+    /// Consecutive passes without a new route before ending a round; 0 disables.
+    pub pass_no_progress_limit: u32,
+    /// Consecutive passes without a rip-up before ending a round; 0 disables.
+    pub pass_no_ripup_limit: u32,
+    /// Consecutive passes without beating the round best before ending it; 0 disables.
+    pub pass_no_improvement_limit: u32,
+    /// Stop a round when the full route, pending and rip-up-budget state repeats.
+    pub cycle_detection: bool,
+    /// Keep and return the best pass of a round instead of its final pass.
+    pub keep_best_pass: bool,
     /// Optional explicit grid pitch in micrometres.
     pub grid_pitch_um: Option<f64>,
     /// Maximum grid cells on one layer before automatic coarsening.
@@ -66,6 +78,12 @@ impl Default for RouteConfig {
     fn default() -> Self {
         Self {
             max_passes: 10,
+            max_ripups: 200,
+            pass_no_progress_limit: 1,
+            pass_no_ripup_limit: 1,
+            pass_no_improvement_limit: 0,
+            cycle_detection: true,
+            keep_best_pass: false,
             grid_pitch_um: None,
             max_grid_cells_per_layer: DEFAULT_MAX_CELLS_PER_LAYER,
             max_grid_refinements: 2,
@@ -100,6 +118,12 @@ impl RouteConfig {
         let copper_to_edge = round_to_i64(self.copper_to_edge_um * units_per_micrometer).max(0);
         RouterOptions {
             max_passes: self.max_passes,
+            max_ripups: self.max_ripups,
+            pass_no_progress_limit: self.pass_no_progress_limit,
+            pass_no_ripup_limit: self.pass_no_ripup_limit,
+            pass_no_improvement_limit: self.pass_no_improvement_limit,
+            cycle_detection: self.cycle_detection,
+            keep_best_pass: self.keep_best_pass,
             map: MapOptions {
                 pitch,
                 copper_to_edge,

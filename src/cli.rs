@@ -15,6 +15,12 @@ struct Cli {
     output: Option<PathBuf>,
     drc: Option<PathBuf>,
     max_passes: Option<u32>,
+    max_ripups: Option<u32>,
+    pass_no_progress_limit: Option<u32>,
+    pass_no_ripup_limit: Option<u32>,
+    pass_no_improvement_limit: Option<u32>,
+    cycle_detection: Option<bool>,
+    keep_best_pass: Option<bool>,
     max_threads: Option<usize>,
     optimizer: Option<bool>,
     optimizer_passes: Option<u32>,
@@ -93,6 +99,12 @@ pub fn run(args: &[String]) -> ExitCode {
     );
     let config = RouteConfig {
         max_passes: cli.max_passes.unwrap_or(10),
+        max_ripups: cli.max_ripups.unwrap_or(200),
+        pass_no_progress_limit: cli.pass_no_progress_limit.unwrap_or(1),
+        pass_no_ripup_limit: cli.pass_no_ripup_limit.unwrap_or(1),
+        pass_no_improvement_limit: cli.pass_no_improvement_limit.unwrap_or(0),
+        cycle_detection: cli.cycle_detection.unwrap_or(true),
+        keep_best_pass: cli.keep_best_pass.unwrap_or(false),
         grid_pitch_um: cli.grid_pitch_um,
         max_grid_cells_per_layer: cli.max_grid_cells_per_layer.unwrap_or(4_000_000),
         max_grid_refinements: cli.max_grid_refinements.unwrap_or(2),
@@ -159,6 +171,21 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         if let Some(reason) = &stats.negotiation_stopped {
             println!("negotiation: stopped early by {reason}");
+        }
+        for round in &stats.rounds {
+            if round.end_routed != round.best_routed
+                || round.stopped_by != router::RoundStopReason::Completed
+            {
+                println!(
+                    "round {}: {} pass(es), ended {}/{}, best {}, stopped by {}",
+                    round.round,
+                    round.passes,
+                    round.end_routed,
+                    stats.connections,
+                    round.best_routed,
+                    round.stopped_by.as_str()
+                );
+            }
         }
         if stats.grid_refinement_attempts > 0 || stats.grid_refinement_skipped > 0 {
             println!(
@@ -259,6 +286,29 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 }
                 "router.autorouter.max_passes" => {
                     cli.max_passes = Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.max_ripups" => {
+                    cli.max_ripups = Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.pass_no_progress_limit" => {
+                    cli.pass_no_progress_limit =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.pass_no_ripup_limit" => {
+                    cli.pass_no_ripup_limit =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.pass_no_improvement_limit" => {
+                    cli.pass_no_improvement_limit =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.cycle_detection" => {
+                    cli.cycle_detection =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.keep_best_pass" => {
+                    cli.keep_best_pass =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
                 }
                 "router.max_threads" => {
                     cli.max_threads =
@@ -490,7 +540,18 @@ OPTIONS:
   -de <file>[+<extra>...]     input DSN or KiCad JSON, plus .rules/.kicad_dru/.kicad_pro/.kicad_pcb
   -do <file>                  output Specctra SES
   -drc <file>                 write a JSON DRC report
-  -mp, --router.autorouter.max_passes <n>   routing passes (default 10)
+  -mp, --router.autorouter.max_passes <n>   routing passes per round (default 10; 0 = unlimited)
+  --router.autorouter.max_ripups <n>        rip-up ceiling per round (default 200; 0 = unlimited)
+  --router.autorouter.pass_no_progress_limit <n>
+                                            no-progress passes before ending a round (default 1; 0 = off)
+  --router.autorouter.pass_no_ripup_limit <n>
+                                            no-ripup passes before ending a round (default 1; 0 = off)
+  --router.autorouter.pass_no_improvement_limit <n>
+                                            non-improving passes before ending a round (default 0 = off)
+  --router.autorouter.cycle_detection <true|false>
+                                            stop a round on a repeated full state (default true)
+  --router.autorouter.keep_best_pass <true|false>
+                                            return the best pass of a round (default false)
   -mt, --router.max_threads <n>             worker threads (0/auto = all available)
   -inc, --router.autorouter.ignore_net_classes <a,b>
                               skip nets in these net classes

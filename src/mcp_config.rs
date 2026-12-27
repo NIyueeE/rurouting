@@ -82,6 +82,9 @@ pub struct ServerConfig {
     pub default_job_time_budget_ms: Option<u64>,
     /// Logging threshold.
     pub log_level: LogLevel,
+    /// Minimum interval between `info` routing progress heartbeats, in
+    /// milliseconds; 0 disables time-based heartbeats.
+    pub log_progress_interval_ms: u64,
 }
 
 impl Default for ServerConfig {
@@ -100,6 +103,7 @@ impl Default for ServerConfig {
             max_job_time_budget_ms: None,
             default_job_time_budget_ms: None,
             log_level: LogLevel::Info,
+            log_progress_interval_ms: 60_000,
         }
     }
 }
@@ -168,6 +172,7 @@ impl ServerConfig {
                 "max_job_time_budget_ms",
                 "default_job_time_budget_ms",
                 "log_level",
+                "log_progress_interval_ms",
             ],
             "server config",
         )?;
@@ -220,6 +225,9 @@ impl ServerConfig {
         if let Some(level) = optional_string(object, "log_level", "server config")? {
             config.log_level = LogLevel::parse(&level)?;
         }
+        if let Some(value) = optional_u64(object, "log_progress_interval_ms", "server config")? {
+            config.log_progress_interval_ms = value;
+        }
         config.validate()?;
         Ok(config)
     }
@@ -268,6 +276,9 @@ impl ServerConfig {
         }
         if let Some(level) = overrides.log_level {
             self.log_level = level;
+        }
+        if let Some(value) = overrides.log_progress_interval_ms {
+            self.log_progress_interval_ms = value;
         }
         self.validate()
     }
@@ -348,6 +359,8 @@ pub struct ServerConfigOverrides {
     pub default_job_time_budget_ms: Option<u64>,
     /// Log level override.
     pub log_level: Option<LogLevel>,
+    /// Log progress interval override.
+    pub log_progress_interval_ms: Option<u64>,
 }
 
 /// Parsed MCP subcommand arguments before combining with a config file.
@@ -423,6 +436,9 @@ pub fn parse_mcp_arguments(args: &[String]) -> Result<McpArguments, String> {
             }
             "log-level" => {
                 parsed.overrides.log_level = Some(LogLevel::parse(&value(name)?)?);
+            }
+            "log-progress-interval-ms" => {
+                parsed.overrides.log_progress_interval_ms = Some(parse_u64(&value(name)?, name)?);
             }
             other => return Err(format!("unknown argument '--{other}'")),
         }
@@ -515,11 +531,13 @@ mod tests {
             "max_job_time_budget_ms": 600_000,
             "default_job_time_budget_ms": 300_000,
             "log_level": "debug",
+            "log_progress_interval_ms": 15_000,
         }))?;
         assert_eq!(config.http.as_deref(), Some("127.0.0.1:8765"));
         assert_eq!(config.max_active_jobs, 2);
         assert_eq!(config.max_queue_length, 4);
         assert_eq!(config.log_level, LogLevel::Debug);
+        assert_eq!(config.log_progress_interval_ms, 15_000);
         let parsed = parse_mcp_arguments(&[
             "--config".to_string(),
             "server.json".to_string(),
@@ -528,6 +546,8 @@ mod tests {
             "warn".to_string(),
             "--max-total-memory-mb".to_string(),
             "4096".to_string(),
+            "--log-progress-interval-ms".to_string(),
+            "5000".to_string(),
         ])?;
         assert_eq!(
             parsed.config.as_deref(),
@@ -536,13 +556,16 @@ mod tests {
         assert_eq!(parsed.overrides.max_active_jobs, Some(3));
         assert_eq!(parsed.overrides.log_level, Some(LogLevel::Warn));
         assert_eq!(parsed.overrides.max_total_memory_mb, Some(4096));
+        assert_eq!(parsed.overrides.log_progress_interval_ms, Some(5000));
         config.apply_overrides(&ServerConfigOverrides {
             max_active_jobs: Some(3),
             log_level: Some(LogLevel::Warn),
+            log_progress_interval_ms: Some(5000),
             ..ServerConfigOverrides::default()
         })?;
         assert_eq!(config.max_active_jobs, 3);
         assert_eq!(config.log_level, LogLevel::Warn);
+        assert_eq!(config.log_progress_interval_ms, 5000);
         Ok(())
     }
 
