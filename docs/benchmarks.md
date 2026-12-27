@@ -39,8 +39,8 @@ violations. The harness and exact reproduction commands are in
 
 Published peer rows below are from PCBWorld v1.2.2 / arXiv:2607.05915 Table 3.
 They were not rerun locally. Each cell is `CP / Pot. / Rout. / Time (s)` for the
-D2, D3-A and D3-B columns. The local row is the upcoming release's default-GPU
-build, uses the paper's reward, and is not an official leaderboard submission.
+D2, D3-A and D3-B columns. The local row is the v0.2.0 default-GPU build, uses
+the paper's reward, and is not an official leaderboard submission.
 Local times are process wall time on the 20-logical-CPU container and not
 directly comparable to the paper's engine and hardware.
 
