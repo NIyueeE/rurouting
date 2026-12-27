@@ -18,9 +18,10 @@ The main comparison is:
 | D3-A | 0.94 | 22.71 | 1.00 | 23.73 |
 | D3-B | 0.78 | 61.06 | 1.00 | 66.05 |
 
-The local row is the v0.1.1 release. The published rows come from PCBWorld
-v1.2.2, Table 3. The local potential uses the paper-era `drc_dense_promoted`
-reward and the independent scorer in `bench/pcbworld/score.py`.
+The local row is the upcoming release's default-GPU build. The published rows
+come from PCBWorld v1.2.2, Table 3. The local potential uses the paper-era
+`drc_dense_promoted` reward and the independent scorer in
+`bench/pcbworld/score.py`.
 
 ## Why completion comes first
 

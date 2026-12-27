@@ -45,13 +45,20 @@ what is still open.
   the default build and runtime, with CPU fallback.
 - Issue #6 is fixed: duplicate DSN boundaries are normalized, `wire_keepout`
   is parsed, `(type protect)` survives SES output, and per-class `use_via`
-  selects the via padstack. The full 237-board benchmark rerun is deferred to
-  the next release; current docs still record the v0.1.1 run.
+  selects the via padstack.
 - Issue #7 is implemented: `rurouting-server/1` and `rurouting-job/1` strict
   configuration, shared queue/thread/memory admission, deadline and
   cancellation control with partial snapshots, stdio progress/cancel
   notifications, async HTTP `/jobs` plus JSON `/health`, unambiguous `inspect`
   counts, diagnostics/effective options, and workflow instructions in MCP.
+- The full 237-board PCBWorld-Bench run was completed with the default GPU
+  release build: 128/128 D2, 99/99 D3-A and 10/10 D3-B Clean Pass, zero DRC
+  errors, zero unconnected, and identical split potential/routability scores
+  to the previous CPU-default run. Mean times are 1.40/0.84/2.89 s; only
+  `0010_cat-trainer_teensy_base_pcb` changed wirelength (+0.167 mm) from the
+  issue #6 via fix, with potential unchanged. Fixed results are recorded in
+  [benchmarks](docs/benchmarks.md) and the `reference/` result checkouts are
+  git-ignored.
 - `just check` and `just verify` are green. The release review is separate:
   run `just tag-check` on the release commit.
 - Local reference checkouts under `reference/` are git-ignored. They are used
@@ -80,6 +87,9 @@ what is still open.
   and cancellation notifications work; HTTP `/mcp` stays synchronous JSON and
   async HTTP clients use `/jobs`, `GET /jobs/<id>` and
   `POST /jobs/<id>/cancel`.
+- Fixed benchmark scores use the default GPU release build; there is no
+  separate CPU/GPU benchmark row. Small-board mean time includes the one-time
+  GPU initialization cost.
 - GPL-3.0-only applies from the license-change commit onward. Earlier releases
   keep their published MIT OR Apache-2.0 terms.
 - Releases are deliberate. Do not create a `v*` tag without an explicit request.
@@ -94,9 +104,6 @@ home there:
   objective. Only locked-component metadata is implemented today.
 - Full BGA escape/fanout and necked-width routing for dense pad fields.
 - GPU work beyond base map rasterization, and wider validation on Windows DX12.
-- Rerun the full 237-board PCBWorld-Bench set with the next release build and
-  update the README/benchmark tables; it was intentionally not run during the
-  issue-fix session.
 - More ways to spend a large search budget only on the last few open
   connections.
 

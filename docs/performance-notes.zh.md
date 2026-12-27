@@ -16,7 +16,8 @@
 | D3-A | 0.94 | 22.71 | 1.00 | 23.73 |
 | D3-B | 0.78 | 61.06 | 1.00 | 66.05 |
 
-本地行是 v0.1.1 发布。已发表行来自 PCBWorld v1.2.2 Table 3。本地
+本地行是下一个版本发布用的默认 GPU 构建。已发表行来自 PCBWorld v1.2.2
+Table 3。本地
 Potential 使用论文时期的 `drc_dense_promoted` 奖励和
 `bench/pcbworld/score.py` 中的独立评分器。
 
