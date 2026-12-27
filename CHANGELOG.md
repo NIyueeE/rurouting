@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Explicit `grid_pitch_um` now disables only automatic finer-grid refinement;
+  the same-grid sequential retry still runs when a multithreaded attempt
+  leaves connections unrouted.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

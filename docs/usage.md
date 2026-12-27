@@ -132,7 +132,8 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `-inc`, `--router.autorouter.ignore_net_classes <a,b>`: skip nets in these
   classes.
 - `--router.grid_pitch_um <um>`: override the adaptive grid pitch and disable
-  the automatic finer-grid retries.
+  the automatic finer-grid retries; the same-grid sequential retry still runs
+  when a multithreaded attempt leaves connections unrouted.
 - `--router.copper_to_edge_clearance_um <um>`: board-edge clearance (default
   250 um).
 - `--router.plane_as_obstacle <true|false>`: treat planes as obstacles for
@@ -154,7 +155,8 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 
 When adaptive grid refinement runs, a successful retry prints
 `refinement: N finer-grid retry(s) improved the route`. An explicit
-`--router.grid_pitch_um` disables those retries. With octilinear cleanup
+`--router.grid_pitch_um` disables those finer-grid retries but keeps the
+same-grid sequential retry. With octilinear cleanup
 enabled, a changed result prints
 `style: N trace(s) rewritten with octilinear segments`.
 

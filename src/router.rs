@@ -407,7 +407,7 @@ pub fn route_board_with_control(
     if best.status != RouteStatus::Completed {
         return best;
     }
-    if best.stats.unrouted == 0 || options.map.pitch.is_some() {
+    if best.stats.unrouted == 0 {
         return best;
     }
     let base_pitch = build_grid(board, &options.map).pitch;
@@ -455,7 +455,7 @@ pub fn route_board_with_control(
             return best;
         }
     }
-    for level in 0..MAX_GRID_REFINEMENTS {
+    for level in 0..refinement_level_count(options) {
         if let Some(stop) = control.check_stop() {
             status = stop;
             break;
@@ -506,6 +506,14 @@ pub fn route_board_with_control(
     best.stats.grid_refinements = refinements;
     best.status = status;
     best
+}
+
+fn refinement_level_count(options: &RouterOptions) -> u32 {
+    if options.map.pitch.is_some() {
+        0
+    } else {
+        MAX_GRID_REFINEMENTS
+    }
 }
 
 fn refined_options(
@@ -3774,6 +3782,49 @@ mod tests {
         );
         assert_eq!(result.stats.routed, 0);
         assert_eq!(result.stats.negotiation_rounds, 3);
+    }
+
+    #[test]
+    fn explicit_pitch_still_retries_the_same_grid_sequentially() {
+        let mut board = two_pin_board();
+        board.keepouts.push(Keepout {
+            layers: vec![0],
+            shape: Shape::Polygon {
+                points: vec![
+                    Point::new(14_000, 0),
+                    Point::new(20_000, 0),
+                    Point::new(20_000, 20_000),
+                    Point::new(14_000, 20_000),
+                ],
+            },
+        });
+        let options = RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: false,
+                pitch: Some(100),
+                copper_to_edge: 0,
+                plane_as_obstacle: false,
+            },
+            max_threads: 1,
+            negotiation_rounds: 1,
+            ..RouterOptions::default()
+        };
+        let single = route_board(&board, &options);
+        let parallel = route_board(
+            &board,
+            &RouterOptions {
+                max_threads: 2,
+                ..options
+            },
+        );
+        assert_eq!(single.stats.routed, 0);
+        assert_eq!(parallel.stats.routed, 0);
+        assert!(
+            parallel.stats.passes > single.stats.passes,
+            "explicit pitch must still take the sequential retry: single={} parallel={}",
+            single.stats.passes,
+            parallel.stats.passes
+        );
     }
 
     #[test]

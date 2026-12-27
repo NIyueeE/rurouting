@@ -121,7 +121,7 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `-inc`、`--router.autorouter.ignore_net_classes <a,b>`:跳过这些网类的
   网络。
 - `--router.grid_pitch_um <um>`:覆盖自适应网格间距,同时禁用自动细网格
-  重试。
+  重试;多线程尝试后仍有未布通连接时仍会进行同网格顺序重试。
 - `--router.copper_to_edge_clearance_um <um>`:板边间距(默认 250 um)。
 - `--router.plane_as_obstacle <true|false>`:把平面作为其他网络的障碍
   (默认 false)。
@@ -139,7 +139,8 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 
 自适应细网格细化成功时会打印
 `refinement: N finer-grid retry(s) improved the route`。显式
-`--router.grid_pitch_um` 会禁用自动重试。启用 octilinear 清理且结果有改写
+`--router.grid_pitch_um` 会禁用自动细网格重试,但仍保留同网格顺序重试。
+启用 octilinear 清理且结果有改写
 时会打印 `style: N trace(s) rewritten with octilinear segments`。
 
 ## MCP 服务

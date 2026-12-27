@@ -155,7 +155,9 @@ skipping a level whose effective pitch repeats the previous one). A finer
 result replaces the current best only when it routes more connections. All
 attempts' A* nodes, passes and GPU map counts are summed, the winning grid
 geometry is reported, and `grid_refinements` counts the retries that improved
-the route. Explicit grid pitch disables these retries.
+the route. Explicit grid pitch disables these finer-grid retries; the
+same-grid sequential retry still runs when a multithreaded attempt leaves
+connections unrouted.
 
 With `--router.octilinear_style.enabled` (MCP `octilinear_style_enabled`), a
 post-optimizer pass rewrites each final route trace into octilinear segments
