@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 const SERVER_SCHEMA: &str = "rurouting-server/1";
-const MAX_SERVER_CONFIG_BYTES: u64 = 64 * 1024;
+/// Maximum accepted size of a `rurouting-server/1` file.
+pub const MAX_SERVER_CONFIG_BYTES: u64 = 64 * 1024;
 
 /// Logging threshold configured for the MCP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -85,6 +86,8 @@ pub struct ServerConfig {
     /// Minimum interval between `info` routing progress heartbeats, in
     /// milliseconds; 0 disables time-based heartbeats.
     pub log_progress_interval_ms: u64,
+    /// Maximum retained async jobs in memory, including finished jobs.
+    pub max_retained_jobs: usize,
 }
 
 impl Default for ServerConfig {
@@ -104,6 +107,7 @@ impl Default for ServerConfig {
             default_job_time_budget_ms: None,
             log_level: LogLevel::Info,
             log_progress_interval_ms: 60_000,
+            max_retained_jobs: 256,
         }
     }
 }
@@ -173,6 +177,7 @@ impl ServerConfig {
                 "default_job_time_budget_ms",
                 "log_level",
                 "log_progress_interval_ms",
+                "max_retained_jobs",
             ],
             "server config",
         )?;
@@ -228,6 +233,9 @@ impl ServerConfig {
         if let Some(value) = optional_u64(object, "log_progress_interval_ms", "server config")? {
             config.log_progress_interval_ms = value;
         }
+        if let Some(value) = optional_usize(object, "max_retained_jobs", "server config")? {
+            config.max_retained_jobs = value;
+        }
         config.validate()?;
         Ok(config)
     }
@@ -280,6 +288,9 @@ impl ServerConfig {
         if let Some(value) = overrides.log_progress_interval_ms {
             self.log_progress_interval_ms = value;
         }
+        if let Some(value) = overrides.max_retained_jobs {
+            self.max_retained_jobs = value;
+        }
         self.validate()
     }
 
@@ -295,6 +306,7 @@ impl ServerConfig {
             ("max_header_bytes", self.max_header_bytes),
             ("max_active_jobs", self.max_active_jobs),
             ("max_total_threads", self.max_total_threads),
+            ("max_retained_jobs", self.max_retained_jobs),
         ] {
             if value == 0 {
                 return Err(format!("server config '{name}' must be at least 1"));
@@ -361,6 +373,8 @@ pub struct ServerConfigOverrides {
     pub log_level: Option<LogLevel>,
     /// Log progress interval override.
     pub log_progress_interval_ms: Option<u64>,
+    /// Retained job cap override.
+    pub max_retained_jobs: Option<usize>,
 }
 
 /// Parsed MCP subcommand arguments before combining with a config file.
@@ -439,6 +453,9 @@ pub fn parse_mcp_arguments(args: &[String]) -> Result<McpArguments, String> {
             }
             "log-progress-interval-ms" => {
                 parsed.overrides.log_progress_interval_ms = Some(parse_u64(&value(name)?, name)?);
+            }
+            "max-retained-jobs" => {
+                parsed.overrides.max_retained_jobs = Some(parse_usize(&value(name)?, name)?);
             }
             other => return Err(format!("unknown argument '--{other}'")),
         }
@@ -532,12 +549,14 @@ mod tests {
             "default_job_time_budget_ms": 300_000,
             "log_level": "debug",
             "log_progress_interval_ms": 15_000,
+            "max_retained_jobs": 32,
         }))?;
         assert_eq!(config.http.as_deref(), Some("127.0.0.1:8765"));
         assert_eq!(config.max_active_jobs, 2);
         assert_eq!(config.max_queue_length, 4);
         assert_eq!(config.log_level, LogLevel::Debug);
         assert_eq!(config.log_progress_interval_ms, 15_000);
+        assert_eq!(config.max_retained_jobs, 32);
         let parsed = parse_mcp_arguments(&[
             "--config".to_string(),
             "server.json".to_string(),
@@ -548,6 +567,8 @@ mod tests {
             "4096".to_string(),
             "--log-progress-interval-ms".to_string(),
             "5000".to_string(),
+            "--max-retained-jobs".to_string(),
+            "64".to_string(),
         ])?;
         assert_eq!(
             parsed.config.as_deref(),
@@ -557,15 +578,18 @@ mod tests {
         assert_eq!(parsed.overrides.log_level, Some(LogLevel::Warn));
         assert_eq!(parsed.overrides.max_total_memory_mb, Some(4096));
         assert_eq!(parsed.overrides.log_progress_interval_ms, Some(5000));
+        assert_eq!(parsed.overrides.max_retained_jobs, Some(64));
         config.apply_overrides(&ServerConfigOverrides {
             max_active_jobs: Some(3),
             log_level: Some(LogLevel::Warn),
             log_progress_interval_ms: Some(5000),
+            max_retained_jobs: Some(64),
             ..ServerConfigOverrides::default()
         })?;
         assert_eq!(config.max_active_jobs, 3);
         assert_eq!(config.log_level, LogLevel::Warn);
         assert_eq!(config.log_progress_interval_ms, 5000);
+        assert_eq!(config.max_retained_jobs, 64);
         Ok(())
     }
 

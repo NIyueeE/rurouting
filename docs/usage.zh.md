@@ -71,6 +71,10 @@ rurouting -de tests/fixtures/two_pin.dsn \
 按项类别查询该矩阵。平面参与连通,`--router.plane_as_obstacle` 可把它们当作
 其他网络的障碍。
 
+如果 DSN 省略了 `(resolution <unit> <value>)` 的值,解析器会报告
+`default_resolution_used` 警告,并按所声明单位使用默认的 100 units,而不是
+静默选择比例。
+
 ### KiCad 与 EasyEDA 兼容性
 
 KiCad 导出的 DSN 常把 pin 局部的 `(rotate ...)` 作用域放在引脚名之前,并用
@@ -131,6 +135,16 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   提升最佳布通数时提前停止;0 表示关闭该提前停止(默认 2)。
 - `--router.autorouter.max_steps <n>`:每次 A* 搜索的确定性步数上限
   (默认 10000000;0 表示不限)。
+- `--router.autorouter.via_cost <n>`:过孔步进代价;正交步进为 10,对角步进
+  为 14(默认 80)。
+- `--router.autorouter.foreign_net_penalty <n>`:软搜索穿过异网时的额外步进
+  代价(默认 200)。
+- `--router.autorouter.history_step <n>`:沿失败连接走廊累加的历史代价
+  (默认 10)。
+- `--router.autorouter.history_band_pitches <n>`:历史走廊半宽,以网格间距
+  为单位(默认 8)。
+- `--router.autorouter.reachability_budget_cells <n>`:反向可达性剪枝预算,
+  以单元为单位;0 表示关闭剪枝(默认 2048)。
 - `--router.autorouter.priority_net_classes <a,b>`:优先布线的网类名,
   用逗号分隔。
 - `--router.optimizer.enabled <true|false>`:布线后优化器(路径拉直、减少
@@ -138,6 +152,12 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `--router.optimizer.max_passes <n>`:优化轮数(默认 2)。
 - `--router.optimizer.improvement_threshold <pct>`:某一轮加权代价改进低于
   该百分比时停止(默认 2.5)。
+- `--router.optimizer.via_penalty_pitches <n>`:优化器加权代价中的过孔惩罚,
+  以网格间距为单位(默认 10)。
+- `--router.optimizer.detour_threshold_percent <pct>`:当前路径比引脚间曼哈顿
+  直接距离长出该百分比时,优化器才考虑该连接(默认 50)。
+- `--router.optimizer.no_via_retry <true|false>`:当前路径带过孔时,额外尝试
+  一次无过孔重布(默认 true)。
 - `-mt`、`--router.max_threads <n>`:推测式布线工作线程数;0 使用全部可用
   核心。
 - `-inc`、`--router.autorouter.ignore_net_classes <a,b>`:跳过这些网类的
@@ -148,17 +168,42 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   (默认 4000000)。
 - `--router.autorouter.max_grid_refinements <n>`:自适应间距以下最多自动
   尝试的细网格层数;0 表示关闭(默认 2)。
+- `--router.adaptive_grid_pitch_divisor <n>`:最小间距除以该值得到自适应
+  间距(默认 4)。
+- `--router.adaptive_grid_pitch_min_um <um>`:自适应间距下界(默认 25)。
+- `--router.adaptive_grid_pitch_max_um <um>`:自适应间距上界,也是没有正
+  间距时的回退值(默认 100)。
+- `--router.autorouter.grid_refinement_factor <n>`:细化层之间的间距倍率
+  (默认 2)。
+- `--router.autorouter.sequential_retry_enabled <true|false>`:多线程尝试后
+  仍有未布通连接时,是否在同网格上顺序重试(默认 true)。
+- `--router.autorouter.refinement_threads <n>`:细化尝试使用的工作线程数;
+  0 使用全部可用核心(默认 1)。
 - `--router.copper_to_edge_clearance_um <um>`:板边间距(默认 250 um)。
 - `--router.plane_as_obstacle <true|false>`:把平面作为其他网络的障碍
   (默认 false)。
 - `--router.fanout.enabled <true|false>`:为引脚数不少于
   `--router.fanout.min_pins` 的元件预放过孔(默认 false,12)。
+- `--router.fanout.min_distance_cells <n>` 与
+  `--router.fanout.max_distance_cells <n>`:fanout 环搜索距离上下界,以网格
+  单元为单位(默认 2 与 16)。
 - `--router.teardrops.enabled <true|false>`:在焊盘与走线交界添加加宽的
   teardrop 短线段(默认 false)。
+- `--router.teardrops.width_ratio <n>` 与
+  `--router.teardrops.length_ratio <n>`:泪滴宽度与长度相对线宽的倍数
+  (默认均为 2)。`min_length_um`、`max_length_um`、`min_width_um` 与
+  `max_width_um` 用于夹紧几何;0 表示不设该边界。
 - `--router.octilinear_style.enabled <true|false>`:在存在清晰连接时把最终
   走线重写为经间距检查的正交/45 度线段(默认 false;可能略增线长或弯折)。
+- `--router.octilinear_style.max_iterations <n>`:每条走线的简化迭代数
+  (默认 3)。
 - `--router.gpu.enabled <true|false>`:在带 `gpu` feature 的构建中尝试 GPU
   障碍图栅格化(默认构建默认 true;不可用时回退 CPU)。
+- `--router.gpu.adapter <name>`:选择名称包含该文本的适配器,或 `auto`
+  (默认 auto)。
+- `--router.gpu.backend <auto|vulkan|dx12>`:GPU 后端选择(默认 auto)。
+- `--router.gpu.max_elements <n>` 与 `--router.gpu.max_tiles <n>`:GPU
+  层单元数与工作瓦片数上限(默认 40000000 与 4000000)。
 - `--gui.enabled=false`、`--api_server.enabled=false` 与
   `--mcp_server.enabled=false` 为兼容性接受。GUI 与 REST API 未实现。
 - `rurouting hello`:镜像 recipe 使用的冒烟测试命令。
@@ -196,7 +241,8 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   "max_job_time_budget_ms": 600000,
   "default_job_time_budget_ms": 300000,
   "log_level": "info",
-  "log_progress_interval_ms": 60000
+  "log_progress_interval_ms": 60000,
+  "max_retained_jobs": 256
 }
 ```
 
@@ -236,6 +282,9 @@ CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误�
 预算按内置默认值 → 服务器默认值/上限 → 作业请求的顺序解析,每次裁剪、默认
 应用或回退都写入 `diagnostics`。`time_budget_ms` 覆盖准入后的执行时间,
 不包含排队等待。
+`max_retained_jobs`(默认 256)限制内存中保留的已完成作业历史;`/health`
+报告 `retained_jobs`、`max_retained_jobs`,以及固定的 `max_job_config_bytes`
+(1 MiB)与 `max_server_config_bytes`(64 KiB)限制。
 
 `route` 接受现有内联参数,或指向有大小上限的 `rurouting-job/1` JSON 文件
 (最大 1 MiB)的 `job_config`。两种形式互斥。作业文件复用 route 参数名,
@@ -264,6 +313,14 @@ CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误�
   "max_grid_cells_per_layer": 4000000,
   "max_grid_refinements": 2,
   "max_steps": 10000000,
+  "via_cost": 80,
+  "optimizer_detour_threshold_percent": 50,
+  "adaptive_grid_pitch_divisor": 4,
+  "fanout_max_distance_cells": 16,
+  "teardrop_width_ratio": 2,
+  "octilinear_max_iterations": 3,
+  "gpu_backend": "auto",
+  "gpu_max_elements": 40000000,
   "optimizer_enabled": true,
   "fanout_enabled": false,
   "teardrops_enabled": false,
@@ -273,6 +330,10 @@ CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误�
   "ignore_net_classes": ["SKIP"]
 }
 ```
+
+CLI 一节列出的所有路由选项(包括成本模型、优化器、自适应网格/细化、fanout、
+泪滴、octilinear 与 GPU 策略字段)都以相同名称在作业文件中接受;示例只展示
+代表性的一部分。
 
 ### 执行生命周期
 
@@ -294,8 +355,21 @@ DRC 信息(未取消时)以及 `requested_options`/`effective_options`;请求的
 `no_improvement`、`cycle`、`time_budget` 或 `cancelled`。`max_passes` 为 0
 表示不限轮数,此时由其他保护条件、`time_budget_ms` 与取消进行约束。把进度
 启发式都设为 0 后,只会在完成、真正的循环、时间预算耗尽或取消时停止。
+不设时间预算的不限轮数运行可能在真正的循环出现前探索非常大的状态空间;
+应设置 `time_budget_ms` 作为外层边界。
 `keep_best_pass` 默认关闭;启用后,即使后续拆线让结果回退,该轮也返回最佳
 pass 状态,优化器会在这个保留状态上运行。
+
+`effective_options` 还会报告 `grid_pitch_reason`(`explicit`、`adaptive`、
+`coarsened`、`fallback` 或 `refinement`)、选中的
+`gpu_selected_adapter`/`gpu_selected_backend`/`gpu_device_type`/`gpu_driver`,
+以及使用 CPU 路径时的 `gpu_fallback_reason`。`memory_estimate_bytes` 给出
+预检内存估算的分项。诊断包含有界的 `optimizer_summary`、`fanout_summary`
+与 `teardrop_summary`,分别报告候选、改进和跳过数量;自动离开默认路径时还会
+报告 `grid_refinement_summary`、`grid_pitch_selected` 与 `sequential_retry`。
+`GET /health` 报告
+`gpu_compiled`、最近一次 GPU 适配器/后端/设备/驱动与失败原因、
+`retained_jobs`/`max_retained_jobs`、日志设置以及配置大小限制。
 
 stdio 下,`tools/call` 接受 `_meta.progressToken`,并为网格、布线 pass、
 细网格重试、优化器、DRC 与输出阶段发出标准 `notifications/progress`。事件
@@ -348,7 +422,9 @@ HTTP 传输是无状态的:不发放 `Mcp-Session-Id`,不提供 SSE 流,对 MCP 
   `job_config` 文件布线,按需写出 `output`/`drc_output`,返回 `status`、
   `success`、板级/布线统计(含 `gpu_maps`、`grid_refinements`、
   `grid_refinement_attempts`、`grid_refinement_skipped`、
-  `negotiation_stopped` 与 `style_traces`)、未布通连接、DRC 报告、已写路径、
+  `sequential_retry_attempts`、`grid_pitch_reason`、优化器代价/候选与
+  fanout/泪滴计数、`negotiation_stopped` 与 `style_traces`)、未布通连接、
+  DRC 报告、已写路径、
   `requested_options`、
   `effective_options`(最终自适应网格间距、工作线程数与回退信息)以及
   `diagnostics`。

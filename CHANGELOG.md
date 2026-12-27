@@ -20,6 +20,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one line per changed pass and a round-end summary, and `trace`/`debug` no
   longer duplicate phase-change lines. Server startup logs the effective
   `log_level`.
+- Route policy knobs that were previously hardcoded now have CLI, MCP and
+  `rurouting-job/1` options with unchanged defaults: `via_cost`,
+  `foreign_net_penalty`, `history_step`, `history_band_pitches`,
+  `reachability_budget_cells`, `optimizer_via_penalty_pitches`,
+  `optimizer_detour_threshold_percent`, `optimizer_no_via_retry`,
+  `adaptive_grid_pitch_divisor`, `adaptive_grid_pitch_min_um`,
+  `adaptive_grid_pitch_max_um`, `grid_refinement_factor`,
+  `sequential_retry_enabled`, `refinement_threads`,
+  `fanout_min_distance_cells`, `fanout_max_distance_cells`,
+  `teardrop_width_ratio`, `teardrop_length_ratio`, the teardrop min/max
+  bounds, `octilinear_max_iterations`, `gpu_adapter`, `gpu_backend`,
+  `gpu_max_elements` and `gpu_max_tiles`.
+- Route results now expose `grid_pitch_reason`, optimizer candidate/cost
+  statistics, fanout and teardrop candidate/skipped counts,
+  `sequential_retry_attempts`, a GPU
+  adapter/backend/device/driver status with an exact
+  `gpu_fallback_reason`, and a memory-estimate byte breakdown. Diagnostics
+  add bounded optimizer, fanout and teardrop summaries.
+- `rurouting-server/1` accepts `max_retained_jobs` (default 256), and
+  `/health` reports retained/retained-cap job counts, config-size limits,
+  log settings and the last GPU selection or fallback reason.
 
 ### Fixed
 
@@ -27,6 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   net-less, width-bearing keepout paths now produce a
   `fixed_copper_exported_as_keepout` diagnostic from `inspect` and `route`
   instead of silently treating that copper as a forbidden area.
+- A DSN without an explicit resolution value now reports
+  `default_resolution_used` instead of silently assuming 100 units.
+- Async job retention pruning now keeps exactly `max_retained_jobs` entries
+  instead of one fewer.
 
 ## [0.2.1] - 2026-12-27
 

@@ -102,6 +102,14 @@ reports `"stagnation"` with the rounds used and best routed count.
 `--router.autorouter.priority_net_classes` lists net class names, matched
 case-insensitively, that are routed before other classes in every round.
 
+The step-cost model uses 10 for an orthogonal step and 14 for a diagonal step.
+A via adds `via_cost` (default 80), crossing a foreign net in a soft search
+adds `foreign_net_penalty` (default 200), and a failed connection deposits
+`history_step` (default 10) across a corridor half-width of
+`history_band_pitches` (default 8) grid pitches. Reverse-reachability pruning
+stops at `reachability_budget_cells` (default 2048; 0 disables pruning). All
+of these are route options and are echoed in requested/effective options.
+
 Within a negotiation round, the pass loop is controlled by named guards.
 `--router.autorouter.max_passes` (default 10; `0` removes the ceiling) bounds
 passes per round, and `--router.autorouter.max_ripups` (default 200; `0`
@@ -133,6 +141,13 @@ when a pass improves the total cost by less than
 final obstacle maps for its first pass and rebuilds maps only when a later pass
 needs clean copper.
 
+The via penalty is `--router.optimizer.via_penalty_pitches` (default 10) grid
+pitches, and the detour cutoff is
+`--router.optimizer.detour_threshold_percent` (default 50) percent over the
+direct pin distance; `--router.optimizer.no_via_retry` (default true) controls
+the extra no-via attempt. `optimizer_candidates`, `optimizer_cost_before` and
+`optimizer_cost_after` report the optimization scope and result.
+
 With `--router.max_threads` above one (or `0`, the default, for all available
 cores), a `rayon` worker pool sized to the worker count evaluates batches of
 pending connections with distinct nets against an immutable map snapshot.
@@ -146,25 +161,38 @@ the output is deterministic.
 If a multithreaded routing round still leaves connections unrouted, the same
 grid is retried once with one worker and the result with more routed
 connections is kept; the finer-grid levels below also run single-threaded.
-This keeps speculative batch conflicts from turning into a quality loss.
+`--router.autorouter.sequential_retry_enabled` (default true) controls that
+retry, and `--router.autorouter.refinement_threads` (default 1; 0 uses all
+cores) controls refinement workers. This keeps speculative batch conflicts
+from turning into a quality loss.
 
 With `--router.fanout.enabled`, SMD pads of components with at least
 `--router.fanout.min_pins` unique pins receive a short stub to a via on the
-first free ring cell (2-16 grid cells away). With
+first free ring cell; `fanout_min_distance_cells` and
+`fanout_max_distance_cells` bound that window (defaults 2 and 16).
+`fanout_candidates` and `fanout_skipped` report considered and skipped pads.
+With
 `--router.teardrops.enabled`, routed trace endpoints touching a same-net pad
-receive a widened stub (twice the trace width, up to twice the width in
-length); a stub is accepted only after an exact clearance check against
-foreign copper.
+receive a widened stub whose width and length are trace width times
+`teardrop_width_ratio` and `teardrop_length_ratio` (defaults 2 and 2), with
+optional `teardrop_*_um` minimum/maximum bounds; a stub is accepted only after
+an exact clearance check against foreign copper. `teardrops_skipped` reports
+rejected candidates.
 
-The grid pitch is adaptive: by default it is one quarter of the smallest
-clearance, clamped to 25-100 um. A grid with more than
+The grid pitch is adaptive: by default it is the smallest clearance divided by
+`adaptive_grid_pitch_divisor` (default 4), clamped between
+`adaptive_grid_pitch_min_um` and `adaptive_grid_pitch_max_um` (defaults 25 and
+100 um); with no positive clearance the upper bound is used as a fallback. A
+grid with more than
 `--router.max_grid_cells_per_layer` cells per layer (default four million) is
-coarsened automatically.
+coarsened automatically. `grid_pitch_reason` reports `explicit`, `adaptive`,
+`coarsened`, `fallback` or `refinement`.
 
 When no explicit `--router.grid_pitch_um` is given and all negotiation rounds
 leave connections unrouted, `route_board` retries at up to
-`--router.autorouter.max_grid_refinements` finer levels (default two: half and
-quarter of the adaptive pitch). Each nominal target is snapped down to a whole
+`--router.autorouter.max_grid_refinements` finer levels (default two);
+`grid_refinement_factor` sets the per-level pitch factor (default 2). Each
+nominal target is snapped down to a whole
 micrometre, and when that nominal target exceeds the cell cap the router
 searches upward to the finest whole-micrometre pitch below the current pitch
 that still fits `max_grid_cells_per_layer`, so a feasible intermediate level is
@@ -180,7 +208,8 @@ still runs when a multithreaded attempt leaves connections unrouted.
 With `--router.octilinear_style.enabled` (MCP `octilinear_style_enabled`), a
 post-optimizer pass rewrites each final route trace into octilinear segments
 (horizontal, vertical or 45-degree) wherever a clear one- or two-segment join
-exists. A deterministic greedy scan
+exists. `octilinear_max_iterations` bounds simplification passes per trace
+(default 3). A deterministic greedy scan
 from each corner tries the farthest later polyline point and the candidate
 corners for diagonal+straight, straight+diagonal and L-shaped joins, chooses
 the lowest octilinear step cost and checks both segments with the grid's
@@ -222,6 +251,8 @@ NVIDIA Vulkan driver; the DX12 backend is selected only when that adapter
 exposes `SHADER_INT64` (otherwise execution falls back to CPU). macOS and
 other platforms without a Vulkan or DX12 adapter selection also fall back to
 the CPU in the default GPU-enabled build.
+`--router.gpu.adapter` (default `auto`) restricts selection to adapter-name
+substrings, and `--router.gpu.backend` selects `auto`, `vulkan` or `dx12`.
 
 The CPU encoder and GPU kernels share the same inflation and phase semantics.
 The CPU turns each outline edge, circle, polygon, path segment and per-layer
@@ -237,16 +268,23 @@ and compares every cell for both `plane_as_obstacle` modes.
 
 The GPU path falls back to CPU when the feature is absent, no hardware adapter
 with `SHADER_INT64` is found, limits are exceeded, coordinates leave the
-±2^29 board-unit safe range, a map target exceeds 40M layer-cells or 4M tiles,
-or an inflation is negative. There is no size or timing cutoff: when GPU
+±2^29 board-unit safe range, a map target exceeds `gpu_max_elements` (default
+40M layer-cells) or `gpu_max_tiles` (default 4M tiles), or an inflation is
+negative. There is no size or timing cutoff: when GPU
 rasterization is compiled in and enabled, every eligible map is attempted on
 the GPU, and CPU/rayon is used only as the fallback. Requesting the GPU path
 without rasterization prints a CLI note and reports zero GPU maps. CLI output adds
-`gpu: N obstacle map(s) rasterized`; MCP route results include `gpu_maps`.
+`gpu: N obstacle map(s) rasterized`; MCP route results include `gpu_maps`, and
+`effective_options` reports the selected adapter/backend/device/driver and a
+`gpu_fallback_reason`. Each fallback reason is recorded in diagnostics, and
+`GET /health` reports the last GPU selection or failure plus
+`retained_jobs`/`max_retained_jobs` and config-size limits. The signed
+±2^29 board-unit range remains a fixed safety invariant.
 
 Only base map rasterization runs on the GPU; A*, rip-up/reroute, optimization,
-DRC and SES writing remain exact CPU code. The feature needs no CUDA toolkit
-and does not support multiple GPUs. It is compile-checked for
+DRC and SES writing remain exact CPU code. The feature needs no CUDA toolkit;
+one adapter is selected per route and work is not split across multiple GPUs.
+It is compile-checked for
 `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-musl`; runtime validation
 used Linux Vulkan on the RTX 2060 host.
 

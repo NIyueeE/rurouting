@@ -33,6 +33,10 @@ and caveats.
   progress/cancellation (async `/jobs` over HTTP).
 - GPU obstacle-map rasterization is enabled by default in the `gpu` Cargo
   feature, with automatic CPU fallback when no supported adapter is available.
+- Route policy is configurable through the CLI, MCP and `rurouting-job/1`:
+  round/pass guards, cost model, optimizer, adaptive grid/refinement, fanout
+  and teardrop geometry, octilinear cleanup, GPU adapter/backend/limits, and
+  server job-retention limits, with structured diagnostics.
 
 ## Quick start
 

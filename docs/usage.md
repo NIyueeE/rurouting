@@ -77,6 +77,10 @@ classes. The router and DRC query the matrix by item class. Planes take part
 in connectivity, and `--router.plane_as_obstacle` can treat them as obstacles
 for foreign nets.
 
+If a DSN omits its `(resolution <unit> <value>)` value, the parser reports a
+`default_resolution_used` warning and uses the default 100 units per declared
+unit instead of silently choosing the scale.
+
 ### KiCad and EasyEDA compatibility
 
 KiCad-exported DSNs often put a pin-local `(rotate ...)` scope before the pin
@@ -148,6 +152,16 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   0 disables the early stop (default 2).
 - `--router.autorouter.max_steps <n>`: deterministic per-search A* step limit
   (default 10000000; 0 removes the limit).
+- `--router.autorouter.via_cost <n>`: step cost added for a via; orthogonal
+  steps cost 10 and diagonal steps 14 (default 80).
+- `--router.autorouter.foreign_net_penalty <n>`: extra step cost for crossing
+  a foreign net in the soft search (default 200).
+- `--router.autorouter.history_step <n>`: history cost added along a failed
+  connection's corridor (default 10).
+- `--router.autorouter.history_band_pitches <n>`: history corridor half-width
+  in grid pitches (default 8).
+- `--router.autorouter.reachability_budget_cells <n>`: reverse-reachability
+  pruning budget in cells; 0 disables pruning (default 2048).
 - `--router.autorouter.priority_net_classes <a,b>`: comma-separated net class
   names routed before other classes.
 - `--router.optimizer.enabled <true|false>`: post-route optimizer (path
@@ -155,6 +169,13 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `--router.optimizer.max_passes <n>`: optimizer passes (default 2).
 - `--router.optimizer.improvement_threshold <pct>`: stop when a pass improves
   the weighted route cost by less than this percent (default 2.5).
+- `--router.optimizer.via_penalty_pitches <n>`: via penalty in the optimizer's
+  weighted cost, in grid pitches (default 10).
+- `--router.optimizer.detour_threshold_percent <pct>`: the optimizer considers
+  a connection when its route length exceeds the direct pin-to-pin Manhattan
+  distance by this percent (default 50).
+- `--router.optimizer.no_via_retry <true|false>`: also try a no-via reroute
+  when the current route has vias (default true).
 - `-mt`, `--router.max_threads <n>`: speculative routing worker threads; 0
   uses all available cores.
 - `-inc`, `--router.autorouter.ignore_net_classes <a,b>`: skip nets in these
@@ -166,20 +187,48 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   the pitch is coarsened (default 4000000).
 - `--router.autorouter.max_grid_refinements <n>`: maximum automatic finer-grid
   levels below the adaptive pitch; 0 disables them (default 2).
+- `--router.adaptive_grid_pitch_divisor <n>`: divisor applied to the minimum
+  clearance for the adaptive pitch (default 4).
+- `--router.adaptive_grid_pitch_min_um <um>`: lower adaptive pitch bound
+  (default 25).
+- `--router.adaptive_grid_pitch_max_um <um>`: upper adaptive pitch bound and
+  the no-clearance fallback (default 100).
+- `--router.autorouter.grid_refinement_factor <n>`: pitch factor between
+  refinement levels (default 2).
+- `--router.autorouter.sequential_retry_enabled <true|false>`: retry the same
+  grid sequentially after a multithreaded attempt leaves connections unrouted
+  (default true).
+- `--router.autorouter.refinement_threads <n>`: worker threads used by
+  refinement attempts; 0 uses all available (default 1).
 - `--router.copper_to_edge_clearance_um <um>`: board-edge clearance (default
   250 um).
 - `--router.plane_as_obstacle <true|false>`: treat planes as obstacles for
   foreign nets (default false).
 - `--router.fanout.enabled <true|false>`: pre-place fanout vias for components
   with at least `--router.fanout.min_pins` pins (default false, 12).
+- `--router.fanout.min_distance_cells <n>` and
+  `--router.fanout.max_distance_cells <n>`: fanout ring distance bounds in grid
+  cells (defaults 2 and 16).
 - `--router.teardrops.enabled <true|false>`: add widened teardrop stubs at
   pad-to-trace junctions (default false).
+- `--router.teardrops.width_ratio <n>` and
+  `--router.teardrops.length_ratio <n>`: teardrop width and length as multiples
+  of the trace width (defaults 2 and 2). `min_length_um`, `max_length_um`,
+  `min_width_um` and `max_width_um` clamp the geometry; 0 removes that bound.
 - `--router.octilinear_style.enabled <true|false>`: rewrite final traces into
   clearance-checked octilinear segments where a clear join exists (default
   false; may lengthen traces or add bends).
+- `--router.octilinear_style.max_iterations <n>`: simplification iterations per
+  trace (default 3).
 - `--router.gpu.enabled <true|false>`: try GPU obstacle-map rasterization when
   built with the `gpu` feature (default true in the default build; CPU
   fallback when unavailable).
+- `--router.gpu.adapter <name>`: select an adapter whose name contains this
+  text, or `auto` (default auto).
+- `--router.gpu.backend <auto|vulkan|dx12>`: GPU backend selection (default
+  auto).
+- `--router.gpu.max_elements <n>` and `--router.gpu.max_tiles <n>`: GPU
+  layer-cell and work-tile ceilings (defaults 40000000 and 4000000).
 - `--gui.enabled=false`, `--api_server.enabled=false` and
   `--mcp_server.enabled=false` are accepted for compatibility. The GUI and
   REST API are not implemented.
@@ -222,7 +271,8 @@ The server starts with built-in defaults and accepts an optional
   "max_job_time_budget_ms": 600000,
   "default_job_time_budget_ms": 300000,
   "log_level": "info",
-  "log_progress_interval_ms": 60000
+  "log_progress_interval_ms": 60000,
+  "max_retained_jobs": 256
 }
 ```
 
@@ -264,6 +314,9 @@ never include authentication tokens or inline design text.
 `max_active_jobs` and `max_queue_length` bound running and waiting route jobs.
 A shared thread budget (`max_total_threads`) is reserved per job; a job cannot
 exceed the server ceiling and waits when no worker budget is free.
+`max_retained_jobs` (default 256) bounds the in-memory finished-job history;
+`/health` reports `retained_jobs`, `max_retained_jobs`, and the fixed
+`max_job_config_bytes` (1 MiB) and `max_server_config_bytes` (64 KiB) limits.
 `max_total_memory_mb` is a soft admission budget: active jobs reserve their
 effective budget, and a deterministic grid/search preflight rejects a job
 whose estimated working set exceeds its effective `memory_budget_mb`. It is
@@ -301,6 +354,14 @@ do not belong in the file.
   "max_grid_cells_per_layer": 4000000,
   "max_grid_refinements": 2,
   "max_steps": 10000000,
+  "via_cost": 80,
+  "optimizer_detour_threshold_percent": 50,
+  "adaptive_grid_pitch_divisor": 4,
+  "fanout_max_distance_cells": 16,
+  "teardrop_width_ratio": 2,
+  "octilinear_max_iterations": 3,
+  "gpu_backend": "auto",
+  "gpu_max_elements": 40000000,
   "optimizer_enabled": true,
   "fanout_enabled": false,
   "teardrops_enabled": false,
@@ -310,6 +371,11 @@ do not belong in the file.
   "ignore_net_classes": ["SKIP"]
 }
 ```
+
+All route options listed in the CLI section—including the cost model,
+optimizer, adaptive grid/refinement, fanout, teardrop, octilinear and GPU
+policy fields—are accepted with the same names in job files; the example shows
+a representative subset.
 
 ### Execution lifecycle
 
@@ -335,9 +401,24 @@ diagnostic with the rounds used and best routed count.
 `cancelled`. A pass ceiling of 0 removes the ceiling; the run is then bounded
 by the other guards, `time_budget_ms` and cancellation. Set the progress
 heuristics to 0 to keep only completion, true cycle, time-budget and
-cancellation stops. `keep_best_pass` is opt-in: when enabled, a round returns
+cancellation stops. An unlimited run without a time budget can explore a very
+large state space before a true cycle repeats; set `time_budget_ms` as an outer
+bound. `keep_best_pass` is opt-in: when enabled, a round returns
 the best pass state even if a later rip-up regressed, and the optimizer runs
 on that retained state.
+
+`effective_options` reports `grid_pitch_reason` (`explicit`, `adaptive`,
+`coarsened`, `fallback` or `refinement`), the selected GPU
+`gpu_selected_adapter`, `gpu_selected_backend`, `gpu_device_type` and
+`gpu_driver`, plus `gpu_fallback_reason` whenever the CPU path was used.
+`memory_estimate_bytes` gives the preflight estimate breakdown. Diagnostics
+include bounded `optimizer_summary`, `fanout_summary` and `teardrop_summary`
+entries with candidate, improved and skipped counts, plus
+`grid_refinement_summary`, `grid_pitch_selected` and `sequential_retry` when
+those automatic paths run. `GET /health` reports
+`gpu_compiled`, the last GPU adapter/backend/device/driver and failure,
+`retained_jobs`/`max_retained_jobs`, logging settings and the config-size
+limits.
 
 Over stdio, `tools/call` accepts `_meta.progressToken` and emits standard
 `notifications/progress` for grid, routing passes, refinement, optimizer, DRC
@@ -402,7 +483,9 @@ tool results.
   overrides or a `job_config` file, write `output`/`drc_output` if given, and
   return `status`, `success`, board/routing statistics (including `gpu_maps`,
   `grid_refinements`, `grid_refinement_attempts`,
-  `grid_refinement_skipped`, `negotiation_stopped` and `style_traces`), unrouted
+  `grid_refinement_skipped`, `sequential_retry_attempts`, `grid_pitch_reason`,
+  optimizer cost/candidate and fanout/teardrop counts, `negotiation_stopped`
+  and `style_traces`), unrouted
   connections, the DRC report,
   written paths, `requested_options`, `effective_options` (final adaptive
   grid pitch, worker count and fallback diagnostics) and `diagnostics`.

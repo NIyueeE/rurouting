@@ -20,8 +20,8 @@ use serde_json::{Map, Value, json};
 
 use crate::drc;
 use crate::engine::{
-    self, DEFAULT_COPPER_TO_EDGE_UM, RouteConfig, estimate_routing_memory_mb,
-    parse_board_text_with_diagnostics,
+    self, DEFAULT_COPPER_TO_EDGE_UM, RouteConfig, RoutingMemoryEstimate,
+    estimate_routing_memory_breakdown, parse_board_text_with_diagnostics,
 };
 use crate::mcp_config::{LogLevel, ServerConfig, parse_mcp_arguments};
 use crate::model::{Board, Diagnostic};
@@ -53,6 +53,8 @@ Route behavior:
 - max_grid_refinements bounds automatic finer-grid levels (0 disables them); max_grid_cells_per_layer caps the grid and selects the finest feasible pitch under that cap.
 - stagnation_round_limit defaults to 2 consecutive non-improving negotiation rounds; 0 disables that early stop so negotiation_rounds and time_budget_ms bound the run.
 - max_passes=0 removes the pass ceiling; max_ripups and the pass_no_*_limit guards bound each round, and routing.rounds reports end_routed, best_routed and stopped_by. keep_best_pass retains the best pass state for the optimizer.
+- Cost-model, optimizer, adaptive-grid, refinement, fanout/teardrop and octilinear policies are options (for example via_cost, foreign_net_penalty, history_step, history_band_pitches, reachability_budget_cells, optimizer_via_penalty_pitches, optimizer_detour_threshold_percent, adaptive_grid_pitch_divisor, grid_refinement_factor, fanout_max_distance_cells, teardrop_width_ratio and octilinear_max_iterations); requested_options and effective_options echo them.
+- GPU policy is explicit through gpu_adapter, gpu_backend, gpu_max_elements and gpu_max_tiles; effective_options.gpu_fallback_reason and diagnostics explain CPU fallback, and /health reports the last selected adapter/backend plus retained_jobs, max_retained_jobs and config-size limits.
 - The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. GPU obstacle-map rasterization is enabled by default when built with the gpu feature and falls back to CPU; it accelerates obstacle maps only.
 - time_budget_ms is a cooperative wall-clock budget; when it expires route returns status partial with the best complete snapshot. memory_budget_mb is a soft admission/preflight budget.
 - Routing is deterministic; prefer changing placement or options over repeating identical runs.
@@ -61,7 +63,6 @@ Route behavior:
 const MCP_PATHS: [&str; 2] = ["/mcp", "/v1/mcp"];
 const MAX_JOB_CONFIG_BYTES: u64 = 1024 * 1024;
 const JOB_SCHEMA: &str = "rurouting-job/1";
-const MAX_RETAINED_JOBS: usize = 256;
 
 type NotificationSink = Arc<dyn Fn(Value) + Send + Sync>;
 type RouteProgressSink = Arc<dyn Fn(RouteProgress) + Send + Sync>;
@@ -1538,11 +1539,24 @@ fn send_json_response(
 }
 
 fn health_value(state: &ServerState) -> Value {
+    let retained_jobs = match state.jobs.lock() {
+        Ok(jobs) => jobs.len(),
+        Err(poisoned) => poisoned.into_inner().len(),
+    };
+    let mut jobs = state.limiter.snapshot();
+    if let Some(object) = jobs.as_object_mut() {
+        object.insert("retained_jobs".to_string(), json!(retained_jobs));
+        object.insert(
+            "max_retained_jobs".to_string(),
+            json!(state.config.max_retained_jobs),
+        );
+    }
     json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "protocol_version": PROTOCOL_VERSION,
         "gpu_compiled": cfg!(feature = "gpu"),
+        "gpu": gpu_health_value(),
         "capabilities": {
             "tools": ["route", "drc", "inspect"],
             "stdio_progress": true,
@@ -1564,9 +1578,42 @@ fn health_value(state: &ServerState) -> Value {
             "default_job_time_budget_ms": state.config.default_job_time_budget_ms,
             "log_level": state.config.log_level.as_str(),
             "log_progress_interval_ms": state.config.log_progress_interval_ms,
+            "max_retained_jobs": state.config.max_retained_jobs,
+            "max_job_config_bytes": MAX_JOB_CONFIG_BYTES,
+            "max_server_config_bytes": crate::mcp_config::MAX_SERVER_CONFIG_BYTES,
         },
-        "jobs": state.limiter.snapshot(),
+        "jobs": jobs,
     })
+}
+
+fn gpu_health_value() -> Value {
+    #[cfg(feature = "gpu")]
+    {
+        let status = crate::gpu::last_status();
+        json!({
+            "compiled": true,
+            "attempted": status.attempted,
+            "used": status.used,
+            "adapter": status.adapter,
+            "backend": status.backend,
+            "device_type": status.device_type,
+            "driver": status.driver,
+            "failure": status.failure,
+        })
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        json!({
+            "compiled": false,
+            "attempted": false,
+            "used": false,
+            "adapter": null,
+            "backend": null,
+            "device_type": null,
+            "driver": null,
+            "failure": null,
+        })
+    }
 }
 
 fn job_id_from_path(path: &str) -> Option<&str> {
@@ -1579,8 +1626,8 @@ fn cancel_job_id_from_path(path: &str) -> Option<&str> {
     (!id.is_empty() && !id.contains('/')).then_some(id)
 }
 
-fn prune_finished_jobs(jobs: &mut HashMap<String, Arc<AsyncJob>>) {
-    if jobs.len() < MAX_RETAINED_JOBS {
+fn prune_finished_jobs(jobs: &mut HashMap<String, Arc<AsyncJob>>, max_retained: usize) {
+    if jobs.len() <= max_retained {
         return;
     }
     let finished: Vec<String> = jobs
@@ -1589,7 +1636,7 @@ fn prune_finished_jobs(jobs: &mut HashMap<String, Arc<AsyncJob>>) {
         .map(|(id, _)| id.clone())
         .collect();
     for id in finished {
-        if jobs.len() < MAX_RETAINED_JOBS {
+        if jobs.len() <= max_retained {
             break;
         }
         jobs.remove(&id);
@@ -1656,7 +1703,7 @@ fn handle_job_submit(
             Ok(jobs) => jobs,
             Err(poisoned) => poisoned.into_inner(),
         };
-        prune_finished_jobs(&mut jobs);
+        prune_finished_jobs(&mut jobs, state.config.max_retained_jobs);
         let active = jobs.values().filter(|entry| entry.is_active()).count();
         let capacity = state
             .config
@@ -2086,7 +2133,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "route",
             "title": "Route PCB",
-            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied. Success requires status=completed, routing.unrouted empty and drc.violations empty; partial/cancelled results return the best snapshot, requested/effective options and diagnostics.",
+            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied. Success requires status=completed, routing.unrouted empty and drc.violations empty; partial/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear and GPU policy options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names.",
             "inputSchema": route_input_schema(),
             "outputSchema": route_output_schema(),
             "annotations": {
@@ -2099,7 +2146,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "drc",
             "title": "Run DRC",
-            "description": "Run design-rule checking on an existing Specctra DSN or KiCad JSON design without routing; writes files only when output is supplied.",
+            "description": "Run design-rule checking on an existing Specctra DSN or KiCad JSON design without routing; writes files only when output is supplied. Routing and policy options belong to the route tool; drc reports input diagnostics.",
             "inputSchema": drc_input_schema(),
             "outputSchema": drc_report_schema(),
             "annotations": {
@@ -2112,7 +2159,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "inspect",
             "title": "Inspect PCB",
-            "description": "Read-only preflight: parse a design and return layers, classes, keepouts, existing copper and unambiguous counts (placements, footprint_images, physical_pads, pad_layer_shapes, via_definitions, placed_vias), plus diagnostics.",
+            "description": "Read-only preflight: parse a design and return layers, classes, keepouts, existing copper and unambiguous counts (placements, footprint_images, physical_pads, pad_layer_shapes, via_definitions, placed_vias), plus diagnostics such as fixed copper exported as keepouts. Use the route schema for cost/optimizer/grid/fanout/teardrop/GPU policy knobs.",
             "inputSchema": inspect_input_schema(),
             "outputSchema": inspect_output_schema(),
             "annotations": {
@@ -2239,6 +2286,60 @@ fn routing_options_schema() -> Value {
             "minimum": 0,
             "description": "Maximum automatic finer-grid refinement levels; 0 disables them (default 2)."
         },
+        "adaptive_grid_pitch_divisor": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Divisor applied to the minimum clearance for the adaptive pitch (default 4)."
+        },
+        "adaptive_grid_pitch_min_um": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Lower adaptive grid pitch bound in micrometres (default 25)."
+        },
+        "adaptive_grid_pitch_max_um": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Upper adaptive grid pitch bound and no-clearance fallback in micrometres (default 100)."
+        },
+        "grid_refinement_factor": {
+            "type": "integer",
+            "minimum": 2,
+            "description": "Pitch factor between adaptive refinement levels (default 2)."
+        },
+        "sequential_retry_enabled": {
+            "type": "boolean",
+            "description": "Retry the same grid sequentially after a multithreaded attempt leaves connections unrouted (default true)."
+        },
+        "refinement_threads": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Worker threads for refinement attempts; 0 uses all available (default 1)."
+        },
+        "via_cost": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Step cost added for a via; orthogonal steps cost 10 and diagonal steps 14 (default 80)."
+        },
+        "foreign_net_penalty": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Extra step cost for crossing a foreign net in a soft search (default 200)."
+        },
+        "history_step": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "History cost added per failed connection along its corridor (default 10)."
+        },
+        "history_band_pitches": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "History corridor half-width in grid pitches (default 8)."
+        },
+        "reachability_budget_cells": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Reverse-reachability pruning budget in cells; 0 disables pruning (default 2048)."
+        },
         "copper_to_edge_um": {
             "type": "number",
             "minimum": 0,
@@ -2262,6 +2363,20 @@ fn routing_options_schema() -> Value {
             "minimum": 0,
             "description": "Stop optimizing when a pass improves weighted cost by less than this percent (default 2.5)."
         },
+        "optimizer_via_penalty_pitches": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Weighted via penalty used by the optimizer in grid pitches (default 10)."
+        },
+        "optimizer_detour_threshold_percent": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Optimizer reroutes a connection when its route length exceeds the direct length by this percent (default 50)."
+        },
+        "optimizer_no_via_retry": {
+            "type": "boolean",
+            "description": "Try a no-via optimizer reroute when the current route has vias (default true)."
+        },
         "max_threads": {
             "type": "integer",
             "minimum": 0,
@@ -2276,9 +2391,49 @@ fn routing_options_schema() -> Value {
             "minimum": 2,
             "description": "Minimum unique pins for fanout via placement (default 12)."
         },
+        "fanout_min_distance_cells": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Minimum fanout ring distance in grid cells (default 2)."
+        },
+        "fanout_max_distance_cells": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Maximum fanout ring distance in grid cells (default 16)."
+        },
         "teardrops_enabled": {
             "type": "boolean",
             "description": "Add widened teardrop stubs at pad-to-trace junctions (default false)."
+        },
+        "teardrop_width_ratio": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Teardrop width as a multiple of the trace width (default 2)."
+        },
+        "teardrop_length_ratio": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Teardrop length as a multiple of the trace width (default 2)."
+        },
+        "teardrop_min_length_um": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Minimum teardrop length in micrometres; 0 removes the lower bound (default 0)."
+        },
+        "teardrop_max_length_um": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Maximum teardrop length in micrometres; 0 removes the upper bound (default 0)."
+        },
+        "teardrop_min_width_um": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Minimum teardrop width in micrometres; 0 removes the lower bound (default 0)."
+        },
+        "teardrop_max_width_um": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Maximum teardrop width in micrometres; 0 removes the upper bound (default 0)."
         },
         "negotiation_rounds": {
             "type": "integer",
@@ -2299,9 +2454,34 @@ fn routing_options_schema() -> Value {
             "type": "boolean",
             "description": "Use GPU obstacle-map rasterization when the build has the gpu feature; defaults to true when compiled with it, with CPU fallback."
         },
+        "gpu_adapter": {
+            "type": "string",
+            "minLength": 1,
+            "description": "GPU adapter name substring, or 'auto' for automatic selection (default auto)."
+        },
+        "gpu_backend": {
+            "type": "string",
+            "enum": ["auto", "vulkan", "dx12"],
+            "description": "GPU backend selection (default auto)."
+        },
+        "gpu_max_elements": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Maximum layer-cells allowed on the GPU (default 40000000)."
+        },
+        "gpu_max_tiles": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Maximum GPU work tiles per rasterization (default 4000000)."
+        },
         "octilinear_style_enabled": {
             "type": "boolean",
             "description": "Rewrite final traces into clearance-checked octilinear segments (default false)."
+        },
+        "octilinear_max_iterations": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Maximum octilinear simplification iterations per trace (default 3)."
         },
         "time_budget_ms": {
             "type": "integer",
@@ -2473,6 +2653,10 @@ fn round_stats_schema() -> Value {
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the route output schema is the public result contract"
+)]
 fn route_output_schema() -> Value {
     json!({
         "type": "object",
@@ -2503,11 +2687,14 @@ fn route_output_schema() -> Value {
                 "additionalProperties": false,
                 "required": [
                     "connections", "routed", "unrouted", "passes", "nodes",
-                    "optimizer_improved", "optimizer_vias_saved", "fanout_vias",
-                    "teardrops", "negotiation_rounds", "negotiation_stopped",
-                    "grid_pitch", "grid_width", "grid_height", "gpu_maps",
+                    "optimizer_improved", "optimizer_vias_saved", "optimizer_candidates",
+                    "optimizer_cost_before", "optimizer_cost_after", "fanout_vias",
+                    "fanout_candidates", "fanout_skipped", "teardrops",
+                    "teardrops_skipped", "negotiation_rounds", "negotiation_stopped",
+                    "grid_pitch", "grid_pitch_reason", "grid_width", "grid_height", "gpu_maps",
                     "grid_refinements", "grid_refinement_attempts",
-                    "grid_refinement_skipped", "style_traces", "rounds"
+                    "grid_refinement_skipped", "sequential_retry_attempts",
+                    "style_traces", "rounds"
                 ],
                 "properties": {
                     "connections": {"type": "integer"},
@@ -2517,17 +2704,28 @@ fn route_output_schema() -> Value {
                     "nodes": {"type": "integer"},
                     "optimizer_improved": {"type": "integer"},
                     "optimizer_vias_saved": {"type": "integer"},
+                    "optimizer_candidates": {"type": "integer"},
+                    "optimizer_cost_before": {"type": "integer"},
+                    "optimizer_cost_after": {"type": "integer"},
                     "fanout_vias": {"type": "integer"},
+                    "fanout_candidates": {"type": "integer"},
+                    "fanout_skipped": {"type": "integer"},
                     "teardrops": {"type": "integer"},
+                    "teardrops_skipped": {"type": "integer"},
                     "negotiation_rounds": {"type": "integer"},
                     "negotiation_stopped": {"type": ["string", "null"]},
                     "grid_pitch": {"type": "integer"},
+                    "grid_pitch_reason": {
+                        "type": "string",
+                        "enum": ["explicit", "adaptive", "coarsened", "fallback", "refinement"]
+                    },
                     "grid_width": {"type": "integer"},
                     "grid_height": {"type": "integer"},
                     "gpu_maps": {"type": "integer"},
                     "grid_refinements": {"type": "integer"},
                     "grid_refinement_attempts": {"type": "integer"},
                     "grid_refinement_skipped": {"type": "integer"},
+                    "sequential_retry_attempts": {"type": "integer"},
                     "style_traces": {"type": "integer"},
                     "rounds": round_stats_schema(),
                 },
@@ -2875,6 +3073,10 @@ fn describe_types(expected: &Value) -> String {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "flat option parsing mirrors the public route schema"
+)]
 fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     let mut config = RouteConfig::default();
     if let Some(value) = arg_u32(args, "max_passes")? {
@@ -2908,6 +3110,41 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_u32(args, "max_grid_refinements")? {
         config.max_grid_refinements = value;
     }
+    if let Some(value) = arg_f64(args, "adaptive_grid_pitch_divisor")? {
+        config.adaptive_grid_pitch_divisor = value;
+    }
+    if let Some(value) = arg_f64(args, "adaptive_grid_pitch_min_um")? {
+        config.adaptive_grid_pitch_min_um = value;
+    }
+    if let Some(value) = arg_f64(args, "adaptive_grid_pitch_max_um")? {
+        config.adaptive_grid_pitch_max_um = value;
+    }
+    if let Some(value) = arg_u32(args, "grid_refinement_factor")? {
+        config.grid_refinement_factor = value;
+    }
+    if let Some(value) = arg_bool(args, "sequential_retry_enabled")? {
+        config.sequential_retry_enabled = value;
+    }
+    if let Some(value) = arg_u32(args, "refinement_threads")? {
+        config.refinement_threads =
+            usize::try_from(value).map_err(|_| "refinement_threads too large")?;
+    }
+    if let Some(value) = arg_u32(args, "via_cost")? {
+        config.via_cost = value;
+    }
+    if let Some(value) = arg_u32(args, "foreign_net_penalty")? {
+        config.foreign_net_penalty = value;
+    }
+    if let Some(value) = arg_u32(args, "history_step")? {
+        config.history_step = value;
+    }
+    if let Some(value) = arg_u32(args, "history_band_pitches")? {
+        config.history_band_pitches = value;
+    }
+    if let Some(value) = arg_u32(args, "reachability_budget_cells")? {
+        config.reachability_budget_cells =
+            usize::try_from(value).map_err(|_| "reachability_budget_cells too large")?;
+    }
     if let Some(value) = arg_f64(args, "copper_to_edge_um")? {
         config.copper_to_edge_um = value;
     }
@@ -2923,6 +3160,15 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_f64(args, "optimizer_improvement_threshold")? {
         config.optimizer_improvement_threshold = value;
     }
+    if let Some(value) = arg_u32(args, "optimizer_via_penalty_pitches")? {
+        config.optimizer_via_penalty_pitches = value;
+    }
+    if let Some(value) = arg_f64(args, "optimizer_detour_threshold_percent")? {
+        config.optimizer_detour_threshold_percent = value;
+    }
+    if let Some(value) = arg_bool(args, "optimizer_no_via_retry")? {
+        config.optimizer_no_via_retry = value;
+    }
     if let Some(value) = arg_u32(args, "max_threads")? {
         config.max_threads = usize::try_from(value).map_err(|_| "max_threads too large")?;
     }
@@ -2932,8 +3178,32 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_u32(args, "fanout_min_pins")? {
         config.fanout_min_pins = usize::try_from(value).map_err(|_| "fanout_min_pins too large")?;
     }
+    if let Some(value) = arg_u32(args, "fanout_min_distance_cells")? {
+        config.fanout_min_distance_cells = value;
+    }
+    if let Some(value) = arg_u32(args, "fanout_max_distance_cells")? {
+        config.fanout_max_distance_cells = value;
+    }
     if let Some(value) = arg_bool(args, "teardrops_enabled")? {
         config.teardrops = value;
+    }
+    if let Some(value) = arg_f64(args, "teardrop_width_ratio")? {
+        config.teardrop_width_ratio = value;
+    }
+    if let Some(value) = arg_f64(args, "teardrop_length_ratio")? {
+        config.teardrop_length_ratio = value;
+    }
+    if let Some(value) = arg_f64(args, "teardrop_min_length_um")? {
+        config.teardrop_min_length_um = value;
+    }
+    if let Some(value) = arg_f64(args, "teardrop_max_length_um")? {
+        config.teardrop_max_length_um = value;
+    }
+    if let Some(value) = arg_f64(args, "teardrop_min_width_um")? {
+        config.teardrop_min_width_um = value;
+    }
+    if let Some(value) = arg_f64(args, "teardrop_max_width_um")? {
+        config.teardrop_max_width_um = value;
     }
     if let Some(value) = arg_u32(args, "negotiation_rounds")? {
         config.negotiation_rounds = value;
@@ -2954,12 +3224,28 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_bool(args, "gpu_enabled")? {
         config.gpu = value;
     }
+    if let Some(value) = arg_str(args, "gpu_adapter") {
+        config.gpu_adapter = value.to_string();
+    }
+    if let Some(value) = arg_str(args, "gpu_backend") {
+        config.gpu_backend = value.to_string();
+    }
+    if let Some(value) = arg_u32(args, "gpu_max_elements")? {
+        config.gpu_max_elements = value;
+    }
+    if let Some(value) = arg_u32(args, "gpu_max_tiles")? {
+        config.gpu_max_tiles = usize::try_from(value).map_err(|_| "gpu_max_tiles too large")?;
+    }
     if let Some(value) = arg_bool(args, "octilinear_style_enabled")? {
         config.octilinear_style = value;
+    }
+    if let Some(value) = arg_u32(args, "octilinear_max_iterations")? {
+        config.octilinear_max_iterations = value;
     }
     if let Some(value) = arg_string_list(args, "ignore_net_classes")? {
         config.ignore_net_classes = value;
     }
+    config.validate()?;
     Ok(config)
 }
 
@@ -3104,27 +3390,71 @@ fn requested_options_json(
         "grid_pitch_um": config.grid_pitch_um,
         "max_grid_cells_per_layer": config.max_grid_cells_per_layer,
         "max_grid_refinements": config.max_grid_refinements,
+        "adaptive_grid_pitch_divisor": config.adaptive_grid_pitch_divisor,
+        "adaptive_grid_pitch_min_um": config.adaptive_grid_pitch_min_um,
+        "adaptive_grid_pitch_max_um": config.adaptive_grid_pitch_max_um,
+        "grid_refinement_factor": config.grid_refinement_factor,
+        "sequential_retry_enabled": config.sequential_retry_enabled,
+        "refinement_threads": config.refinement_threads,
+        "via_cost": config.via_cost,
+        "foreign_net_penalty": config.foreign_net_penalty,
+        "history_step": config.history_step,
+        "history_band_pitches": config.history_band_pitches,
+        "reachability_budget_cells": config.reachability_budget_cells,
         "copper_to_edge_um": config.copper_to_edge_um,
         "plane_as_obstacle": config.plane_as_obstacle,
         "optimizer_enabled": config.optimizer,
         "optimizer_passes": config.optimizer_passes,
         "optimizer_improvement_threshold": config.optimizer_improvement_threshold,
+        "optimizer_via_penalty_pitches": config.optimizer_via_penalty_pitches,
+        "optimizer_detour_threshold_percent": config.optimizer_detour_threshold_percent,
+        "optimizer_no_via_retry": config.optimizer_no_via_retry,
         "max_threads": config.max_threads,
         "fanout_enabled": config.fanout,
         "fanout_min_pins": config.fanout_min_pins,
+        "fanout_min_distance_cells": config.fanout_min_distance_cells,
+        "fanout_max_distance_cells": config.fanout_max_distance_cells,
         "teardrops_enabled": config.teardrops,
+        "teardrop_width_ratio": config.teardrop_width_ratio,
+        "teardrop_length_ratio": config.teardrop_length_ratio,
+        "teardrop_min_length_um": config.teardrop_min_length_um,
+        "teardrop_max_length_um": config.teardrop_max_length_um,
+        "teardrop_min_width_um": config.teardrop_min_width_um,
+        "teardrop_max_width_um": config.teardrop_max_width_um,
         "negotiation_rounds": config.negotiation_rounds,
         "stagnation_round_limit": config.stagnation_round_limit,
         "max_steps": config.max_steps,
         "priority_net_classes": config.priority_net_classes,
         "ignore_net_classes": config.ignore_net_classes,
         "gpu_enabled": config.gpu,
+        "gpu_adapter": config.gpu_adapter,
+        "gpu_backend": config.gpu_backend,
+        "gpu_max_elements": config.gpu_max_elements,
+        "gpu_max_tiles": config.gpu_max_tiles,
         "octilinear_style_enabled": config.octilinear_style,
+        "octilinear_max_iterations": config.octilinear_max_iterations,
         "time_budget_ms": time_budget_ms,
         "memory_budget_mb": memory_budget_mb,
     })
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "grid pitch in board units is a small integer rendered as micrometres"
+)]
+fn grid_pitch_micrometres(grid_pitch: i64, board: &Board) -> f64 {
+    let units_per_micrometer = board.resolution.units_per_micrometer();
+    if units_per_micrometer > 0.0 {
+        grid_pitch as f64 / units_per_micrometer
+    } else {
+        0.0
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "effective options report resolved route, memory, thread and GPU state"
+)]
 fn effective_options_json(
     config: &RouteConfig,
     time_budget_ms: Option<u64>,
@@ -3133,18 +3463,9 @@ fn effective_options_json(
     board: &Board,
     threads: usize,
     estimated_memory_mb: Option<u64>,
+    memory_estimate: Option<RoutingMemoryEstimate>,
 ) -> Value {
-    let units_per_micrometer = board.resolution.units_per_micrometer();
-    let grid_pitch_um = if units_per_micrometer > 0.0 {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "grid pitch in board units is a small integer rendered as micrometres"
-        )]
-        let value = routing.stats.grid_pitch as f64 / units_per_micrometer;
-        value
-    } else {
-        0.0
-    };
+    let grid_pitch_um = grid_pitch_micrometres(routing.stats.grid_pitch, board);
     json!({
         "max_passes": config.max_passes,
         "max_ripups": config.max_ripups,
@@ -3155,27 +3476,69 @@ fn effective_options_json(
         "keep_best_pass": config.keep_best_pass,
         "grid_pitch_um": grid_pitch_um,
         "grid_pitch": routing.stats.grid_pitch,
+        "grid_pitch_reason": routing.stats.grid_pitch_reason.as_str(),
+        "adaptive_grid_pitch_divisor": config.adaptive_grid_pitch_divisor,
+        "adaptive_grid_pitch_min_um": config.adaptive_grid_pitch_min_um,
+        "adaptive_grid_pitch_max_um": config.adaptive_grid_pitch_max_um,
+        "grid_refinement_factor": config.grid_refinement_factor,
+        "sequential_retry_enabled": config.sequential_retry_enabled,
+        "refinement_threads": config.refinement_threads,
+        "via_cost": config.via_cost,
+        "foreign_net_penalty": config.foreign_net_penalty,
+        "history_step": config.history_step,
+        "history_band_pitches": config.history_band_pitches,
+        "reachability_budget_cells": config.reachability_budget_cells,
         "copper_to_edge_um": config.copper_to_edge_um,
         "plane_as_obstacle": config.plane_as_obstacle,
         "optimizer_enabled": config.optimizer,
         "optimizer_passes": config.optimizer_passes,
         "optimizer_improvement_threshold": config.optimizer_improvement_threshold,
+        "optimizer_via_penalty_pitches": config.optimizer_via_penalty_pitches,
+        "optimizer_detour_threshold_percent": config.optimizer_detour_threshold_percent,
+        "optimizer_no_via_retry": config.optimizer_no_via_retry,
         "max_threads": threads,
         "worker_threads": threads,
         "fanout_enabled": config.fanout,
         "fanout_min_pins": config.fanout_min_pins,
+        "fanout_min_distance_cells": config.fanout_min_distance_cells,
+        "fanout_max_distance_cells": config.fanout_max_distance_cells,
         "teardrops_enabled": config.teardrops,
+        "teardrop_width_ratio": config.teardrop_width_ratio,
+        "teardrop_length_ratio": config.teardrop_length_ratio,
+        "teardrop_min_length_um": config.teardrop_min_length_um,
+        "teardrop_max_length_um": config.teardrop_max_length_um,
+        "teardrop_min_width_um": config.teardrop_min_width_um,
+        "teardrop_max_width_um": config.teardrop_max_width_um,
         "negotiation_rounds": config.negotiation_rounds,
         "stagnation_round_limit": config.stagnation_round_limit,
         "max_steps": config.max_steps,
         "priority_net_classes": config.priority_net_classes,
         "ignore_net_classes": config.ignore_net_classes,
         "gpu_enabled": config.gpu,
+        "gpu_adapter": config.gpu_adapter,
+        "gpu_backend": config.gpu_backend,
+        "gpu_max_elements": config.gpu_max_elements,
+        "gpu_max_tiles": config.gpu_max_tiles,
         "gpu_used": routing.stats.gpu_maps > 0,
+        "gpu_attempted": routing.stats.gpu_status.attempted,
+        "gpu_selected_adapter": routing.stats.gpu_status.adapter,
+        "gpu_selected_backend": routing.stats.gpu_status.backend,
+        "gpu_device_type": routing.stats.gpu_status.device_type,
+        "gpu_driver": routing.stats.gpu_status.driver,
+        "gpu_fallback_reason": routing.stats.gpu_status.failure,
         "octilinear_style_enabled": config.octilinear_style,
+        "octilinear_max_iterations": config.octilinear_max_iterations,
         "time_budget_ms": time_budget_ms,
         "memory_budget_mb": memory_budget_mb,
         "estimated_memory_mb": estimated_memory_mb,
+        "memory_estimate_bytes": memory_estimate.map(|estimate| {
+            json!({
+                "maps": estimate.map_bytes,
+                "history": estimate.history_bytes,
+                "worker_search": estimate.searcher_bytes,
+                "fixed": estimate.fixed_bytes,
+            })
+        }),
     })
 }
 
@@ -3357,27 +3720,28 @@ fn run_route_with_prepared_inner(
         context.server.config.log_level.as_str()
     ));
     let options = effective_config.to_router_options(&board);
-    let estimated_memory_mb = if permit.is_some() {
-        effective_memory_mb.map(|budget| {
-            let estimate = estimate_routing_memory_mb(&board, &options, effective_threads);
-            (estimate, budget)
-        })
-    } else {
-        None
-    };
-    let estimated_mb = estimated_memory_mb.map(|(estimate, _)| estimate);
-    if let Some((estimate, budget)) = estimated_memory_mb {
-        if estimate > u64::try_from(budget).unwrap_or(u64::MAX) {
+    let memory_estimate = permit
+        .is_some()
+        .then(|| estimate_routing_memory_breakdown(&board, &options, effective_threads));
+    let estimated_mb = memory_estimate.map(|estimate| estimate.total_mb);
+    if let (Some(estimate), Some(budget)) = (memory_estimate, effective_memory_mb) {
+        if estimate.total_mb > u64::try_from(budget).unwrap_or(u64::MAX) {
             return Err(format!(
-                "estimated routing memory {estimate} MiB exceeds effective memory_budget_mb {budget} MiB"
+                "estimated routing memory {} MiB exceeds effective memory_budget_mb {budget} MiB",
+                estimate.total_mb
             ));
         }
         diagnostics.push(Diagnostic {
             code: "memory_budget_soft".to_string(),
             severity: "info".to_string(),
-            message:
-                "memory_budget_mb is a soft admission and preflight budget, not an OS hard limit"
-                    .to_string(),
+            message: format!(
+                "memory_budget_mb is a soft admission and preflight budget, not an OS hard limit; estimate {} MiB = maps {} B + history {} B + worker search {} B + fixed {} B",
+                estimate.total_mb,
+                estimate.map_bytes,
+                estimate.history_bytes,
+                estimate.searcher_bytes,
+                estimate.fixed_bytes
+            ),
         });
     }
     let progress_sink: Option<RouteProgressSink> =
@@ -3421,6 +3785,80 @@ fn run_route_with_prepared_inner(
             ),
         });
     }
+    if effective_config.optimizer && effective_config.optimizer_passes > 0 {
+        diagnostics.push(Diagnostic {
+            code: "optimizer_summary".to_string(),
+            severity: "info".to_string(),
+            message: format!(
+                "optimizer considered {} candidate(s), improved {} connection(s) and saved {} via(s); weighted cost {} -> {}",
+                routing.stats.optimizer_candidates,
+                routing.stats.optimizer_improved,
+                routing.stats.optimizer_vias_saved,
+                routing.stats.optimizer_cost_before,
+                routing.stats.optimizer_cost_after
+            ),
+        });
+    }
+    if effective_config.fanout {
+        diagnostics.push(Diagnostic {
+            code: "fanout_summary".to_string(),
+            severity: "info".to_string(),
+            message: format!(
+                "fanout considered {} candidate pad(s), placed {} via(s) and skipped {}",
+                routing.stats.fanout_candidates,
+                routing.stats.fanout_vias,
+                routing.stats.fanout_skipped
+            ),
+        });
+    }
+    if effective_config.teardrops {
+        diagnostics.push(Diagnostic {
+            code: "teardrop_summary".to_string(),
+            severity: "info".to_string(),
+            message: format!(
+                "teardrops accepted {} and skipped {}",
+                routing.stats.teardrops, routing.stats.teardrops_skipped
+            ),
+        });
+    }
+    if routing.stats.grid_refinement_attempts > 0 || routing.stats.grid_refinement_skipped > 0 {
+        diagnostics.push(Diagnostic {
+            code: "grid_refinement_summary".to_string(),
+            severity: "info".to_string(),
+            message: format!(
+                "grid refinement attempted {}, accepted {} and skipped {}; final grid pitch {:.3} um ({})",
+                routing.stats.grid_refinement_attempts,
+                routing.stats.grid_refinements,
+                routing.stats.grid_refinement_skipped,
+                grid_pitch_micrometres(routing.stats.grid_pitch, &board),
+                routing.stats.grid_pitch_reason.as_str()
+            ),
+        });
+    }
+    if routing.stats.sequential_retry_attempts > 0 {
+        diagnostics.push(Diagnostic {
+            code: "sequential_retry".to_string(),
+            severity: "info".to_string(),
+            message: format!(
+                "performed {} same-grid sequential retry attempt(s) after a multithreaded routing pass",
+                routing.stats.sequential_retry_attempts
+            ),
+        });
+    }
+    if matches!(
+        routing.stats.grid_pitch_reason.as_str(),
+        "coarsened" | "fallback"
+    ) {
+        diagnostics.push(Diagnostic {
+            code: "grid_pitch_selected".to_string(),
+            severity: "info".to_string(),
+            message: format!(
+                "grid pitch {:.3} um selected because of {}",
+                grid_pitch_micrometres(routing.stats.grid_pitch, &board),
+                routing.stats.grid_pitch_reason.as_str()
+            ),
+        });
+    }
     if routing.status == RouteStatus::TimeBudgetExceeded {
         diagnostics.push(Diagnostic::warning(
             "time_budget_exhausted",
@@ -3433,14 +3871,34 @@ fn run_route_with_prepared_inner(
             "routing was cancelled; returning the best complete snapshot reached so far",
         ));
     }
-    if effective_config.gpu
-        && routing.status == RouteStatus::Completed
-        && routing.stats.gpu_maps == 0
-    {
-        diagnostics.push(Diagnostic::warning(
-            "gpu_fallback",
-            "GPU rasterization was requested but no obstacle map was rasterized on the GPU; CPU fallback was used",
-        ));
+    if effective_config.gpu {
+        let gpu = &routing.stats.gpu_status;
+        if gpu.used {
+            if let Some(adapter) = &gpu.adapter {
+                diagnostics.push(Diagnostic {
+                    code: "gpu_adapter".to_string(),
+                    severity: "info".to_string(),
+                    message: format!(
+                        "GPU obstacle maps used adapter '{}' (backend {}, device {}, driver {})",
+                        adapter,
+                        gpu.backend.as_deref().unwrap_or("unknown"),
+                        gpu.device_type.as_deref().unwrap_or("unknown"),
+                        gpu.driver.as_deref().unwrap_or("unknown")
+                    ),
+                });
+            }
+        } else if gpu.attempted {
+            let reason = gpu
+                .failure
+                .as_deref()
+                .unwrap_or("GPU onboarding failed for an unknown reason");
+            diagnostics.push(Diagnostic::warning(
+                "gpu_fallback",
+                format!(
+                    "GPU rasterization was requested but not used; CPU fallback was used: {reason}"
+                ),
+            ));
+        }
     }
     let report = if routing.status == RouteStatus::Cancelled {
         diagnostics.push(Diagnostic {
@@ -3517,17 +3975,25 @@ fn run_route_with_prepared_inner(
             "nodes": routing_stats.nodes,
             "optimizer_improved": routing_stats.optimizer_improved,
             "optimizer_vias_saved": routing_stats.optimizer_vias_saved,
+            "optimizer_candidates": routing_stats.optimizer_candidates,
+            "optimizer_cost_before": routing_stats.optimizer_cost_before,
+            "optimizer_cost_after": routing_stats.optimizer_cost_after,
             "fanout_vias": routing_stats.fanout_vias,
+            "fanout_candidates": routing_stats.fanout_candidates,
+            "fanout_skipped": routing_stats.fanout_skipped,
             "teardrops": routing_stats.teardrops,
+            "teardrops_skipped": routing_stats.teardrops_skipped,
             "negotiation_rounds": routing_stats.negotiation_rounds,
             "negotiation_stopped": routing_stats.negotiation_stopped,
             "grid_pitch": routing_stats.grid_pitch,
             "grid_width": routing_stats.grid_width,
             "grid_height": routing_stats.grid_height,
+            "grid_pitch_reason": routing_stats.grid_pitch_reason.as_str(),
             "gpu_maps": routing_stats.gpu_maps,
             "grid_refinements": routing_stats.grid_refinements,
             "grid_refinement_attempts": routing_stats.grid_refinement_attempts,
             "grid_refinement_skipped": routing_stats.grid_refinement_skipped,
+            "sequential_retry_attempts": routing_stats.sequential_retry_attempts,
             "style_traces": routing_stats.style_traces,
             "rounds": routing_stats
                 .rounds
@@ -3563,6 +4029,7 @@ fn run_route_with_prepared_inner(
             &board,
             effective_threads,
             estimated_mb,
+            memory_estimate,
         ),
         "diagnostics": diagnostics_json(&diagnostics),
     });
@@ -3604,17 +4071,25 @@ fn cancelled_summary(board: &Board, config: &RouteConfig) -> Value {
             "nodes": 0,
             "optimizer_improved": 0,
             "optimizer_vias_saved": 0,
+            "optimizer_candidates": 0,
+            "optimizer_cost_before": 0,
+            "optimizer_cost_after": 0,
             "fanout_vias": 0,
+            "fanout_candidates": 0,
+            "fanout_skipped": 0,
             "teardrops": 0,
+            "teardrops_skipped": 0,
             "negotiation_rounds": 0,
             "negotiation_stopped": null,
             "grid_pitch": 0,
             "grid_width": 0,
             "grid_height": 0,
+            "grid_pitch_reason": "adaptive",
             "gpu_maps": 0,
             "grid_refinements": 0,
             "grid_refinement_attempts": 0,
             "grid_refinement_skipped": 0,
+            "sequential_retry_attempts": 0,
             "style_traces": 0,
             "rounds": [],
         },
@@ -3845,6 +4320,7 @@ SERVER OPTIONS (CLI values override --config):
   --default-job-time-budget-ms <n>   default job wall-clock budget
   --log-level <level>                stderr log level: error, warn, info, debug or trace
   --log-progress-interval-ms <n>     info routing heartbeat interval in ms (default 60000; 0 = off)
+  --max-retained-jobs <n>            retained async jobs in memory (default 256)
 
 TOOLS:
   route     route a DSN/KiCad design, optionally write SES/DRC files
@@ -3862,6 +4338,7 @@ HTTP ENDPOINTS:
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::fs;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -3873,14 +4350,27 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        JobAcquireError, JobLimiter, JobResources, JobTicket, NotificationSink, PROTOCOL_VERSION,
-        RequestContext, RouteLogger, ServerConfig, ServerState, cancellation_request_id,
-        handle_http, handle_payload, handle_payload_with_context, route_output_schema,
-        route_request_id, validate_schema,
+        AsyncJob, JobAcquireError, JobLimiter, JobResources, JobTicket, NotificationSink,
+        PROTOCOL_VERSION, RequestContext, RouteLogger, ServerConfig, ServerState,
+        cancellation_request_id, handle_http, handle_payload, handle_payload_with_context,
+        prune_finished_jobs, route_output_schema, route_request_id, validate_schema,
     };
 
     fn fixture(name: &str) -> String {
         format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    #[test]
+    fn retained_job_cap_prunes_finished_jobs() {
+        let mut jobs = HashMap::new();
+        for index in 0..4 {
+            let job = Arc::new(AsyncJob::new(format!("job-{index}")));
+            job.finish(Ok(json!({"status": "completed"})));
+            jobs.insert(format!("job-{index}"), job);
+        }
+        prune_finished_jobs(&mut jobs, 2);
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.values().all(|job| job.is_terminal()));
     }
 
     fn temp_dir(name: &str) -> Result<PathBuf, String> {
@@ -4114,6 +4604,275 @@ mod tests {
     #[test]
     #[expect(
         clippy::too_many_lines,
+        reason = "one fixture round-trips every new route policy option"
+    )]
+    fn route_exposes_cost_optimizer_grid_and_geometry_options() -> Result<(), String> {
+        let result = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "gpu_adapter": "Auto Adapter",
+                "gpu_backend": "dx12",
+                "gpu_max_elements": 123_456,
+                "gpu_max_tiles": 7_890,
+                "via_cost": 100,
+                "foreign_net_penalty": 300,
+                "history_step": 20,
+                "history_band_pitches": 4,
+                "reachability_budget_cells": 0,
+                "optimizer_via_penalty_pitches": 20,
+                "optimizer_detour_threshold_percent": 25.0,
+                "optimizer_no_via_retry": false,
+                "adaptive_grid_pitch_divisor": 5.0,
+                "adaptive_grid_pitch_min_um": 30.0,
+                "adaptive_grid_pitch_max_um": 90.0,
+                "grid_refinement_factor": 3,
+                "sequential_retry_enabled": false,
+                "refinement_threads": 2,
+                "fanout_enabled": true,
+                "fanout_min_distance_cells": 1,
+                "fanout_max_distance_cells": 4,
+                "teardrops_enabled": true,
+                "teardrop_width_ratio": 3.0,
+                "teardrop_length_ratio": 1.5,
+                "teardrop_min_length_um": 10.0,
+                "teardrop_max_length_um": 500.0,
+                "teardrop_min_width_um": 5.0,
+                "teardrop_max_width_um": 400.0,
+                "octilinear_style_enabled": true,
+                "octilinear_max_iterations": 1,
+            }),
+        )?;
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        for (key, expected) in [
+            ("via_cost", 100_u64),
+            ("foreign_net_penalty", 300),
+            ("history_step", 20),
+            ("history_band_pitches", 4),
+            ("reachability_budget_cells", 0),
+            ("optimizer_via_penalty_pitches", 20),
+            ("grid_refinement_factor", 3),
+            ("refinement_threads", 2),
+            ("fanout_min_distance_cells", 1),
+            ("fanout_max_distance_cells", 4),
+            ("octilinear_max_iterations", 1),
+            ("gpu_max_elements", 123_456),
+            ("gpu_max_tiles", 7_890),
+        ] {
+            assert_eq!(
+                structured
+                    .pointer(&format!("/requested_options/{key}"))
+                    .and_then(Value::as_u64),
+                Some(expected),
+                "requested {key}"
+            );
+            assert_eq!(
+                structured
+                    .pointer(&format!("/effective_options/{key}"))
+                    .and_then(Value::as_u64),
+                Some(expected),
+                "effective {key}"
+            );
+        }
+        for (key, expected) in [
+            ("optimizer_detour_threshold_percent", 25.0),
+            ("adaptive_grid_pitch_divisor", 5.0),
+            ("adaptive_grid_pitch_min_um", 30.0),
+            ("adaptive_grid_pitch_max_um", 90.0),
+            ("teardrop_width_ratio", 3.0),
+            ("teardrop_length_ratio", 1.5),
+            ("teardrop_min_length_um", 10.0),
+            ("teardrop_max_length_um", 500.0),
+            ("teardrop_min_width_um", 5.0),
+            ("teardrop_max_width_um", 400.0),
+        ] {
+            assert_eq!(
+                structured
+                    .pointer(&format!("/requested_options/{key}"))
+                    .and_then(Value::as_f64),
+                Some(expected),
+                "requested {key}"
+            );
+            assert_eq!(
+                structured
+                    .pointer(&format!("/effective_options/{key}"))
+                    .and_then(Value::as_f64),
+                Some(expected),
+                "effective {key}"
+            );
+        }
+        assert_eq!(
+            structured
+                .pointer("/effective_options/optimizer_no_via_retry")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/sequential_retry_enabled")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/gpu_adapter")
+                .and_then(Value::as_str),
+            Some("Auto Adapter")
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/gpu_backend")
+                .and_then(Value::as_str),
+            Some("dx12")
+        );
+        let diagnostics = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?;
+        for code in ["optimizer_summary", "fanout_summary", "teardrop_summary"] {
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|entry| entry.get("code").and_then(Value::as_str) == Some(code)),
+                "missing {code} diagnostic"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn route_rejects_inconsistent_policy_ranges() -> Result<(), String> {
+        let cases = [
+            (
+                json!({"design": fixture("two_pin.dsn"), "adaptive_grid_pitch_min_um": 100, "adaptive_grid_pitch_max_um": 50}),
+                "adaptive_grid_pitch_max_um must not be below",
+            ),
+            (
+                json!({"design": fixture("two_pin.dsn"), "fanout_min_distance_cells": 8, "fanout_max_distance_cells": 2}),
+                "fanout_max_distance_cells must not be below",
+            ),
+            (
+                json!({"design": fixture("two_pin.dsn"), "grid_refinement_factor": 1}),
+                "grid_refinement_factor must be at least 2",
+            ),
+            (
+                json!({"design": fixture("two_pin.dsn"), "teardrop_max_width_um": 10, "teardrop_min_width_um": 20}),
+                "teardrop_max_width_um must not be below",
+            ),
+        ];
+        for (arguments, expected) in cases {
+            let response = dispatch(&json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "route", "arguments": arguments},
+            }))?;
+            let text = if let Some(error) = response.get("error") {
+                error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("missing error message: {response}"))?
+                    .to_string()
+            } else {
+                let result = response
+                    .get("result")
+                    .ok_or_else(|| format!("missing result: {response}"))?;
+                assert_eq!(result.get("isError"), Some(&json!(true)), "{result}");
+                result
+                    .pointer("/content/0/text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing error text".to_string())?
+                    .to_string()
+            };
+            assert!(text.contains(expected), "expected '{expected}' in '{text}'");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn route_reports_gpu_element_limit_fallback() -> Result<(), String> {
+        let result = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": true,
+                "gpu_max_elements": 1,
+            }),
+        )?;
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        assert_eq!(
+            structured.pointer("/effective_options/gpu_selected_adapter"),
+            Some(&Value::Null)
+        );
+        let reason = structured
+            .pointer("/effective_options/gpu_fallback_reason")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing gpu_fallback_reason".to_string())?;
+        assert!(
+            reason.contains("gpu_max_elements 1"),
+            "unexpected GPU fallback reason: {reason}"
+        );
+        let diagnostics = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?;
+        assert!(diagnostics.iter().any(|entry| {
+            entry.get("code").and_then(Value::as_str) == Some("gpu_fallback")
+                && entry
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|message| message.contains("gpu_max_elements 1"))
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn route_reports_memory_estimate_breakdown() -> Result<(), String> {
+        let result = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "memory_budget_mb": 256,
+            }),
+        )?;
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        let breakdown = structured
+            .pointer("/effective_options/memory_estimate_bytes")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "missing memory_estimate_bytes".to_string())?;
+        for field in ["maps", "history", "worker_search", "fixed"] {
+            assert!(
+                breakdown.get(field).and_then(Value::as_u64).is_some(),
+                "missing memory breakdown field {field}"
+            );
+        }
+        assert!(
+            structured
+                .pointer("/effective_options/estimated_memory_mb")
+                .and_then(Value::as_u64)
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
         reason = "one test validates every published tool schema and annotation"
     )]
     fn tools_list_publishes_schemas_and_annotations() -> Result<(), String> {
@@ -4212,12 +4971,40 @@ mod tests {
             "max_grid_cells_per_layer",
             "max_grid_refinements",
             "stagnation_round_limit",
+            "via_cost",
+            "foreign_net_penalty",
+            "optimizer_detour_threshold_percent",
+            "adaptive_grid_pitch_divisor",
+            "grid_refinement_factor",
+            "fanout_max_distance_cells",
+            "teardrop_width_ratio",
+            "octilinear_max_iterations",
+            "gpu_adapter",
+            "gpu_backend",
+            "gpu_max_elements",
+            "gpu_max_tiles",
         ] {
             assert!(
                 route
                     .pointer(&format!("/inputSchema/properties/{property}"))
                     .is_some(),
                 "route input schema missing {property}"
+            );
+        }
+        let job = super::job_file_schema();
+        for property in [
+            "schema",
+            "design",
+            "via_cost",
+            "max_ripups",
+            "max_grid_refinements",
+            "ignore_net_classes",
+            "gpu_max_elements",
+            "octilinear_max_iterations",
+        ] {
+            assert!(
+                job.pointer(&format!("/properties/{property}")).is_some(),
+                "job schema missing {property}"
             );
         }
         Ok(())
@@ -4598,7 +5385,13 @@ mod tests {
         assert_eq!(health.get("status").and_then(Value::as_str), Some("ok"));
         assert!(health.get("gpu_compiled").is_some_and(Value::is_boolean));
         assert!(health.pointer("/limits/max_active_jobs").is_some());
+        assert!(health.pointer("/limits/max_retained_jobs").is_some());
+        assert!(health.pointer("/limits/max_job_config_bytes").is_some());
+        assert!(health.pointer("/limits/max_server_config_bytes").is_some());
         assert!(health.pointer("/jobs/active_jobs").is_some());
+        assert!(health.pointer("/jobs/retained_jobs").is_some());
+        assert!(health.pointer("/jobs/max_retained_jobs").is_some());
+        assert!(health.get("gpu").is_some_and(Value::is_object));
         assert_eq!(
             health
                 .pointer("/capabilities/async_jobs")
@@ -5076,6 +5869,7 @@ mod tests {
                 "max_threads": 8,
                 "time_budget_ms": 100_000,
                 "memory_budget_mb": 256,
+                "gpu_enabled": false,
                 "max_passes": 2,
                 "negotiation_rounds": 1,
                 "ignore_net_classes": ["SKIP"],
@@ -5651,6 +6445,11 @@ mod tests {
             "deterministic",
             "manufacturing sign-off",
             "fixed_copper_exported_as_keepout",
+            "via_cost",
+            "optimizer_detour_threshold_percent",
+            "teardrop_width_ratio",
+            "gpu_fallback_reason",
+            "max_retained_jobs",
         ] {
             assert!(instructions.contains(term), "instructions missing '{term}'");
         }
@@ -5667,6 +6466,9 @@ mod tests {
             "drc.violations",
             "partial",
             "requested/effective",
+            "cost-model",
+            "adaptive-grid",
+            "gpu policy",
         ] {
             assert!(
                 route_description.contains(term),

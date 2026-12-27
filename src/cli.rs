@@ -38,8 +38,35 @@ struct Cli {
     negotiation_rounds: Option<u32>,
     stagnation_round_limit: Option<u32>,
     max_steps: Option<u64>,
+    via_cost: Option<u32>,
+    foreign_net_penalty: Option<u32>,
+    history_step: Option<u32>,
+    history_band_pitches: Option<u32>,
+    reachability_budget_cells: Option<usize>,
+    optimizer_via_penalty_pitches: Option<u32>,
+    optimizer_detour_threshold_percent: Option<f64>,
+    optimizer_no_via_retry: Option<bool>,
+    adaptive_grid_pitch_divisor: Option<f64>,
+    adaptive_grid_pitch_min_um: Option<f64>,
+    adaptive_grid_pitch_max_um: Option<f64>,
+    grid_refinement_factor: Option<u32>,
+    sequential_retry_enabled: Option<bool>,
+    refinement_threads: Option<usize>,
+    fanout_min_distance_cells: Option<u32>,
+    fanout_max_distance_cells: Option<u32>,
+    teardrop_width_ratio: Option<f64>,
+    teardrop_length_ratio: Option<f64>,
+    teardrop_min_length_um: Option<f64>,
+    teardrop_max_length_um: Option<f64>,
+    teardrop_min_width_um: Option<f64>,
+    teardrop_max_width_um: Option<f64>,
+    octilinear_max_iterations: Option<u32>,
     priority_net_classes: Vec<String>,
     gpu: Option<bool>,
+    gpu_adapter: Option<String>,
+    gpu_backend: Option<String>,
+    gpu_max_elements: Option<u32>,
+    gpu_max_tiles: Option<usize>,
     octilinear_style: Option<bool>,
     help: bool,
     version: bool,
@@ -124,10 +151,45 @@ pub fn run(args: &[String]) -> ExitCode {
         negotiation_rounds: cli.negotiation_rounds.unwrap_or(4),
         stagnation_round_limit: cli.stagnation_round_limit.unwrap_or(2),
         max_steps: cli.max_steps.unwrap_or(10_000_000),
+        via_cost: cli.via_cost.unwrap_or(80),
+        foreign_net_penalty: cli.foreign_net_penalty.unwrap_or(200),
+        history_step: cli.history_step.unwrap_or(10),
+        history_band_pitches: cli.history_band_pitches.unwrap_or(8),
+        reachability_budget_cells: cli.reachability_budget_cells.unwrap_or(2048),
+        optimizer_via_penalty_pitches: cli.optimizer_via_penalty_pitches.unwrap_or(10),
+        optimizer_detour_threshold_percent: cli.optimizer_detour_threshold_percent.unwrap_or(50.0),
+        optimizer_no_via_retry: cli.optimizer_no_via_retry.unwrap_or(true),
+        adaptive_grid_pitch_divisor: cli.adaptive_grid_pitch_divisor.unwrap_or(4.0),
+        adaptive_grid_pitch_min_um: cli.adaptive_grid_pitch_min_um.unwrap_or(25.0),
+        adaptive_grid_pitch_max_um: cli.adaptive_grid_pitch_max_um.unwrap_or(100.0),
+        grid_refinement_factor: cli.grid_refinement_factor.unwrap_or(2),
+        sequential_retry_enabled: cli.sequential_retry_enabled.unwrap_or(true),
+        refinement_threads: cli.refinement_threads.unwrap_or(1),
+        fanout_min_distance_cells: cli.fanout_min_distance_cells.unwrap_or(2),
+        fanout_max_distance_cells: cli.fanout_max_distance_cells.unwrap_or(16),
+        teardrop_width_ratio: cli.teardrop_width_ratio.unwrap_or(2.0),
+        teardrop_length_ratio: cli.teardrop_length_ratio.unwrap_or(2.0),
+        teardrop_min_length_um: cli.teardrop_min_length_um.unwrap_or(0.0),
+        teardrop_max_length_um: cli.teardrop_max_length_um.unwrap_or(0.0),
+        teardrop_min_width_um: cli.teardrop_min_width_um.unwrap_or(0.0),
+        teardrop_max_width_um: cli.teardrop_max_width_um.unwrap_or(0.0),
+        octilinear_max_iterations: cli.octilinear_max_iterations.unwrap_or(3),
         priority_net_classes: cli.priority_net_classes.clone(),
         gpu: cli.gpu.unwrap_or(cfg!(feature = "gpu")),
+        gpu_adapter: cli.gpu_adapter.unwrap_or_else(|| "auto".to_string()),
+        gpu_backend: cli.gpu_backend.unwrap_or_else(|| "auto".to_string()),
+        gpu_max_elements: cli
+            .gpu_max_elements
+            .unwrap_or(crate::grid::DEFAULT_GPU_MAX_ELEMENTS),
+        gpu_max_tiles: cli
+            .gpu_max_tiles
+            .unwrap_or(crate::grid::DEFAULT_GPU_MAX_TILES),
         octilinear_style: cli.octilinear_style.unwrap_or(false),
     };
+    if let Err(error) = config.validate() {
+        eprintln!("rurouting: {error}");
+        return ExitCode::from(2);
+    }
     let router_options = config.to_router_options(&board);
     let copper_to_edge = router_options.map.copper_to_edge;
     let routing = if cli.routing_enabled.unwrap_or(true) && cli.output.is_some() {
@@ -145,26 +207,37 @@ pub fn run(args: &[String]) -> ExitCode {
     if let Some(result) = &routing {
         let stats = &result.stats;
         println!(
-            "routing: {}/{} connections routed in {} passes, {} A* nodes, grid {}x{} at pitch {}",
+            "routing: {}/{} connections routed in {} passes, {} A* nodes, grid {}x{} at pitch {} ({})",
             stats.routed,
             stats.connections,
             stats.passes,
             stats.nodes,
             stats.grid_width,
             stats.grid_height,
-            stats.grid_pitch
+            stats.grid_pitch,
+            stats.grid_pitch_reason.as_str()
         );
-        if stats.optimizer_improved > 0 {
+        if stats.optimizer_candidates > 0 || stats.optimizer_improved > 0 {
             println!(
-                "optimizer: {} connection(s) improved, {} via(s) removed",
-                stats.optimizer_improved, stats.optimizer_vias_saved
+                "optimizer: {} candidate(s) considered, {} connection(s) improved, {} via(s) removed, weighted cost {} -> {}",
+                stats.optimizer_candidates,
+                stats.optimizer_improved,
+                stats.optimizer_vias_saved,
+                stats.optimizer_cost_before,
+                stats.optimizer_cost_after
             );
         }
         if stats.fanout_vias > 0 {
-            println!("fanout: {} via(s) placed", stats.fanout_vias);
+            println!(
+                "fanout: {} via(s) placed from {} candidate(s), {} skipped",
+                stats.fanout_vias, stats.fanout_candidates, stats.fanout_skipped
+            );
         }
-        if stats.teardrops > 0 {
-            println!("teardrops: {} stub(s) added", stats.teardrops);
+        if stats.teardrops > 0 || stats.teardrops_skipped > 0 {
+            println!(
+                "teardrops: {} stub(s) added, {} skipped",
+                stats.teardrops, stats.teardrops_skipped
+            );
         }
         if stats.negotiation_rounds > 1 {
             println!("negotiation: {} round(s) used", stats.negotiation_rounds);
@@ -193,6 +266,12 @@ pub fn run(args: &[String]) -> ExitCode {
                 stats.grid_refinement_attempts,
                 stats.grid_refinements,
                 stats.grid_refinement_skipped
+            );
+        }
+        if stats.sequential_retry_attempts > 0 {
+            println!(
+                "retry: {} same-grid sequential attempt(s)",
+                stats.sequential_retry_attempts
             );
         }
         if stats.style_traces > 0 {
@@ -376,12 +455,117 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 "router.autorouter.max_steps" => {
                     cli.max_steps = Some(parse_u64(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "router.autorouter.via_cost" => {
+                    cli.via_cost = Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.foreign_net_penalty" => {
+                    cli.foreign_net_penalty =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.history_step" => {
+                    cli.history_step =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.history_band_pitches" => {
+                    cli.history_band_pitches =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.reachability_budget_cells" => {
+                    cli.reachability_budget_cells =
+                        Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.optimizer.via_penalty_pitches" => {
+                    cli.optimizer_via_penalty_pitches =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.optimizer.detour_threshold_percent" => {
+                    cli.optimizer_detour_threshold_percent =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.optimizer.no_via_retry" => {
+                    cli.optimizer_no_via_retry =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.adaptive_grid_pitch_divisor" => {
+                    cli.adaptive_grid_pitch_divisor =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.adaptive_grid_pitch_min_um" => {
+                    cli.adaptive_grid_pitch_min_um =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.adaptive_grid_pitch_max_um" => {
+                    cli.adaptive_grid_pitch_max_um =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.grid_refinement_factor" => {
+                    cli.grid_refinement_factor =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.sequential_retry_enabled" => {
+                    cli.sequential_retry_enabled =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.refinement_threads" => {
+                    cli.refinement_threads =
+                        Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.fanout.min_distance_cells" => {
+                    cli.fanout_min_distance_cells =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.fanout.max_distance_cells" => {
+                    cli.fanout_max_distance_cells =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.teardrops.width_ratio" => {
+                    cli.teardrop_width_ratio =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.teardrops.length_ratio" => {
+                    cli.teardrop_length_ratio =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.teardrops.min_length_um" => {
+                    cli.teardrop_min_length_um =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.teardrops.max_length_um" => {
+                    cli.teardrop_max_length_um =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.teardrops.min_width_um" => {
+                    cli.teardrop_min_width_um =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.teardrops.max_width_um" => {
+                    cli.teardrop_max_width_um =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.octilinear_style.max_iterations" => {
+                    cli.octilinear_max_iterations =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
                 "router.autorouter.priority_net_classes" => {
                     cli.priority_net_classes =
                         split_list(&take_value(args, &mut index, inline, name)?);
                 }
                 "router.gpu.enabled" => {
                     cli.gpu = Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.gpu.adapter" => {
+                    cli.gpu_adapter = Some(take_value(args, &mut index, inline, name)?);
+                }
+                "router.gpu.backend" => {
+                    cli.gpu_backend = Some(take_value(args, &mut index, inline, name)?);
+                }
+                "router.gpu.max_elements" => {
+                    cli.gpu_max_elements =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.gpu.max_tiles" => {
+                    cli.gpu_max_tiles =
+                        Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
                 }
                 "router.octilinear_style.enabled" => {
                     cli.octilinear_style =
@@ -573,9 +757,46 @@ OPTIONS:
   --router.autorouter.stagnation_round_limit <n>
                                             stop after n stagnant rounds (default 2; 0 = off)
   --router.autorouter.max_steps <n>         deterministic per-search step limit (default 10000000; 0 = unlimited)
+  --router.autorouter.via_cost <n>          via step cost (default 80)
+  --router.autorouter.foreign_net_penalty <n>
+                                            soft-search foreign-net step penalty (default 200)
+  --router.autorouter.history_step <n>      history cost per failed connection (default 10)
+  --router.autorouter.history_band_pitches <n>
+                                            history corridor half-width in pitches (default 8)
+  --router.autorouter.reachability_budget_cells <n>
+                                            reverse-reachability pruning budget; 0 = off (default 2048)
+  --router.optimizer.via_penalty_pitches <n>
+                                            optimizer via penalty in grid pitches (default 10)
+  --router.optimizer.detour_threshold_percent <pct>
+                                            optimizer reroute threshold over direct length (default 50)
+  --router.optimizer.no_via_retry <true|false>
+                                            try a no-via optimizer reroute (default true)
+  --router.adaptive_grid_pitch_divisor <n>  adaptive clearance divisor (default 4)
+  --router.adaptive_grid_pitch_min_um <um>  adaptive pitch lower bound (default 25 um)
+  --router.adaptive_grid_pitch_max_um <um>  adaptive pitch upper bound/fallback (default 100 um)
+  --router.autorouter.grid_refinement_factor <n>
+                                            pitch factor between refinement levels (default 2)
+  --router.autorouter.sequential_retry_enabled <true|false>
+                                            same-grid sequential retry after parallel conflicts (default true)
+  --router.autorouter.refinement_threads <n>
+                                            refinement worker threads (default 1; 0 = all)
+  --router.fanout.min_distance_cells <n>    minimum fanout ring distance (default 2)
+  --router.fanout.max_distance_cells <n>    maximum fanout ring distance (default 16)
+  --router.teardrops.width_ratio <n>        teardrop width / trace width (default 2)
+  --router.teardrops.length_ratio <n>       teardrop length / trace width (default 2)
+  --router.teardrops.min_length_um <um>     minimum teardrop length; 0 = no bound
+  --router.teardrops.max_length_um <um>     maximum teardrop length; 0 = no bound
+  --router.teardrops.min_width_um <um>      minimum teardrop width; 0 = no bound
+  --router.teardrops.max_width_um <um>      maximum teardrop width; 0 = no bound
+  --router.octilinear_style.max_iterations <n>
+                                            octilinear simplification iterations (default 3)
   --router.autorouter.priority_net_classes <a,b>
                                             net classes routed first
   --router.gpu.enabled <true|false>         GPU obstacle-map rasterization when built with the gpu feature (default true with the feature; CPU fallback)
+  --router.gpu.adapter <name>               GPU adapter name substring or auto (default auto)
+  --router.gpu.backend <auto|vulkan|dx12>   GPU backend selection (default auto)
+  --router.gpu.max_elements <n>             maximum GPU layer-cells (default 40000000)
+  --router.gpu.max_tiles <n>                maximum GPU work tiles per rasterization (default 4000000)
   --gui.enabled=false         accepted; the GUI is not supported
   --api_server.enabled=false  accepted; the API server is not supported
   --mcp_server.enabled=false  accepted; start the server with 'rurouting mcp'

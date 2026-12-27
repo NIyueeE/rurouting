@@ -48,9 +48,18 @@ pub fn parse_dsn_with_diagnostics(
         .and_then(Sexp::atom)
         .unwrap_or(fallback_name)
         .to_string();
-    let resolution = find_resolution(items);
+    let (resolution, resolution_defaulted) = find_resolution(items);
     let scale = i64::from(resolution.value.max(1));
     let mut raw = RawDsn::default();
+    if resolution_defaulted {
+        raw.diagnostics.push(Diagnostic::warning(
+            "default_resolution_used",
+            format!(
+                "DSN has no explicit resolution value; using the default 100 units per {}",
+                resolution.unit.as_str()
+            ),
+        ));
+    }
     for scope in items.iter().skip(2) {
         match scope.head() {
             Some("structure") => parse_structure(scope, scale, &mut raw)?,
@@ -205,9 +214,10 @@ struct ShapeInfo {
     shape: Shape,
 }
 
-fn find_resolution(items: &[Sexp]) -> Resolution {
+fn find_resolution(items: &[Sexp]) -> (Resolution, bool) {
     let mut unit = Unit::Um;
     let mut value = DEFAULT_RESOLUTION;
+    let mut explicit = false;
     for item in items {
         match item.head() {
             Some("unit") => {
@@ -221,12 +231,13 @@ fn find_resolution(items: &[Sexp]) -> Resolution {
                 }
                 if let Some(parsed) = item.atom_at(2).and_then(parse_u32) {
                     value = parsed;
+                    explicit = true;
                 }
             }
             _ => {}
         }
     }
-    Resolution { unit, value }
+    (Resolution { unit, value }, !explicit)
 }
 
 fn parse_u32(text: &str) -> Option<u32> {
@@ -1829,6 +1840,13 @@ mod tests {
             copper_to_edge: 0,
             plane_as_obstacle: false,
             max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+            adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+            adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+            adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+            gpu_adapter: None,
+            gpu_backend: crate::grid::GpuBackend::Auto,
+            gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+            gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
             gpu: false,
         };
         let maps = crate::grid::build_mapset(&board, &options);
@@ -1865,6 +1883,26 @@ mod tests {
             diagnostics
                 .iter()
                 .any(|entry| entry.code == "fixed_copper_exported_as_keepout"),
+            "diagnostics: {diagnostics:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn warns_when_resolution_defaults_to_100() -> Result<(), String> {
+        let dsn = r"(pcb default_resolution
+  (unit um)
+  (structure
+    (layer F.Cu (type signal) (property (index 0)))
+    (boundary (rect pcb 0 0 1000 1000))
+  )
+)";
+        let (board, diagnostics) = parse_dsn_with_diagnostics(dsn, "default_resolution")?;
+        assert_eq!(board.resolution.value, 100);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|entry| entry.code == "default_resolution_used"),
             "diagnostics: {diagnostics:?}"
         );
         Ok(())
