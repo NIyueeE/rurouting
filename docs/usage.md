@@ -95,6 +95,17 @@ classification. `wire_keepout` shapes enter the obstacle model like `keepout`
 shapes, existing copper marked `(type protect)` keeps that marker in SES
 output, and new vias use the net class's selected `use_via` padstack.
 
+Raw EasyEDA Pro DSN exports can also emit fixed footprint copper (power rings,
+QFN escape copper and similar) as width-bearing `keepout` paths without a net.
+That copper then blocks every net, including the net that owns it; the router
+cannot infer the missing net ownership from the DSN alone. Normalize fixed
+footprint copper to net-owned wiring before routing, for example as protected
+`(wire ... (net ...) (type protect))` entries reconstructed from the source
+project or a sidecar. When the parser sees many width-bearing keepout paths and
+few existing traces, `inspect` and `route` report the
+`fixed_copper_exported_as_keepout` warning so the limitation is visible rather
+than silently changing connectivity.
+
 ### Supplemental files
 
 Specctra `.rules` updates widths, typed clearances, classes and via padstacks.

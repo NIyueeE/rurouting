@@ -44,6 +44,7 @@ Input and paths:
 - design paths are interpreted by the server OS; use paths valid on that host and join supplemental .rules/.kicad_dru/.kicad_pro/.kicad_pcb files with '+'.
 - job_config paths are relative to the job file. Do not put credentials in job files; use RURUTING_MCP_TOKEN for server authentication.
 - DSN/.rules define design geometry and electrical rules. Route and job options control execution policy such as workers, passes, optimization, fanout and output paths.
+- Raw EasyEDA Pro DSN exports can emit fixed footprint copper as net-less keepout paths. Inspect diagnostics report this as fixed_copper_exported_as_keepout; normalize that copper to protected, net-owned wiring before routing.
 - Unknown or unsupported fields are rejected; do not pass CLI-only or unsupported FreeRouting fields.
 
 Route behavior:
@@ -5398,6 +5399,7 @@ mod tests {
             "cancel",
             "deterministic",
             "manufacturing sign-off",
+            "fixed_copper_exported_as_keepout",
         ] {
             assert!(instructions.contains(term), "instructions missing '{term}'");
         }

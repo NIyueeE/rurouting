@@ -85,6 +85,14 @@ EasyEDA Pro 导出可能为同一板框同时写入两个 `boundary`;相同闭�
 再做内外判定。`wire_keepout` 与 `keepout` 一样进入障碍模型;已有铜上的
 `(type protect)` 会保留到 SES 输出;新过孔使用网类选定的 `use_via` 焊盘栈。
 
+原始 EasyEDA Pro DSN 导出还可能把固定的封装铜(电源环、QFN 逃逸铜等)写成
+不带 net 的带宽 `keepout` 路径。这类铜会阻挡所有网络(包括它所属的网络),
+而路由器无法仅凭 DSN 推断缺失的 net 归属。布线前应把固定封装铜归一化为
+带 net 的走线,例如从源工程或 sidecar 重建为受保护的
+`(wire ... (net ...) (type protect))` 条目。当解析器看到大量带宽 keepout
+路径而现有走线很少时,`inspect` 与 `route` 会报告
+`fixed_copper_exported_as_keepout` 警告,让这一限制可见,避免静默改变连通性。
+
 ### 补充文件
 
 Specctra `.rules` 更新宽度、带类型的间距、网类和过孔焊盘栈。`.kicad_pro`

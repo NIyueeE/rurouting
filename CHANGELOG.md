@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Raw EasyEDA Pro-style DSN files that emit fixed footprint copper as
+  net-less, width-bearing keepout paths now produce a
+  `fixed_copper_exported_as_keepout` diagnostic from `inspect` and `route`
+  instead of silently treating that copper as a forbidden area.
+
 ## [0.2.1] - 2026-12-27
 
 ### Added

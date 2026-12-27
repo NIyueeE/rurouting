@@ -1090,7 +1090,7 @@ fn build_board(
         .enumerate()
         .map(|(index, via)| (via.name.as_str(), index))
         .collect();
-    let traces = raw
+    let traces: Vec<Trace> = raw
         .raw_traces
         .iter()
         .filter_map(|trace| {
@@ -1121,6 +1121,29 @@ fn build_board(
             })
         })
         .collect();
+    let width_keepout_paths = raw
+        .keepouts
+        .iter()
+        .filter(|keepout| {
+            matches!(
+                keepout.shape,
+                Shape::Path { radius, .. } if radius > 0
+            )
+        })
+        .count();
+    if width_keepout_paths >= 8 && width_keepout_paths > traces.len().saturating_mul(4) {
+        diagnostics.push(Diagnostic::warning(
+            "fixed_copper_exported_as_keepout",
+            format!(
+                "found {width_keepout_paths} width-bearing keepout path(s) but only {} existing \
+                 trace(s); raw EasyEDA Pro-style exports can emit fixed footprint copper as \
+                 net-less keepouts, which this router treats as forbidden areas instead of \
+                 net-owned copper. Normalize fixed copper to protected wiring entries before \
+                 routing.",
+                traces.len()
+            ),
+        ));
+    }
     let planes = raw
         .planes
         .iter()
@@ -1626,7 +1649,7 @@ fn round_to_i64(value: f64) -> i64 {
 mod tests {
     use crate::model::ClearanceItem;
 
-    use super::parse_dsn;
+    use super::{parse_dsn, parse_dsn_with_diagnostics};
 
     #[test]
     fn builds_typed_and_class_pair_clearances() -> Result<(), String> {
@@ -1814,6 +1837,36 @@ mod tests {
             .cell_of(crate::geom::Point::new(7_000, 7_000))
             .ok_or_else(|| "board center is outside the grid".to_string())?;
         assert_eq!(maps.for_class(0).value(0, cell), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn warns_when_width_keepouts_look_like_fixed_copper() -> Result<(), String> {
+        let dsn = r"(pcb raw_easyeda
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer TopLayer (type signal) (property (index 0)))
+    (layer BottomLayer (type signal) (property (index 1)))
+    (boundary (path pcb 0 0 0 10000 0 10000 10000 0 10000 0 0))
+    (keepout k1 (path TopLayer 15.75 709 900 800 900))
+    (keepout k2 (path TopLayer 15.75 900 1000 1000 1000))
+    (keepout k3 (path TopLayer 15.75 1000 1100 1100 1100))
+    (keepout k4 (path TopLayer 15.75 1100 1200 1200 1200))
+    (keepout k5 (path TopLayer 5.91 431 1000 434 1000))
+    (keepout k6 (path TopLayer 5.91 534 1000 537 1000))
+    (keepout k7 (path TopLayer 5.91 637 1000 640 1000))
+    (keepout k8 (path TopLayer 5.91 740 1000 743 1000))
+  )
+)";
+        let (board, diagnostics) = parse_dsn_with_diagnostics(dsn, "raw_easyeda")?;
+        assert_eq!(board.traces.len(), 0);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|entry| entry.code == "fixed_copper_exported_as_keepout"),
+            "diagnostics: {diagnostics:?}"
+        );
         Ok(())
     }
 }
