@@ -5377,7 +5377,9 @@ mod tests {
         let via_links = super::build_via_links(&board);
         let planes_by_net = super::plane_indices_by_net(&board);
         let maps = super::build_maps(&board, &options.map, None, &options.dfm);
-        let control = RouteControl::new(Some(Duration::from_millis(5)), None, None);
+        // Keep the budget above process-startup jitter; the 500-connection
+        // board still cannot finish inside it.
+        let control = RouteControl::new(Some(Duration::from_millis(200)), None, None);
         let context = super::RoundContext {
             board: &board,
             options: &options,
