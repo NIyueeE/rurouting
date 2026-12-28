@@ -65,7 +65,7 @@ the Freerouting `KiCad` JSON schema, not a `.kicad_pcb` file renamed to
 
 | Scope | Supported |
 |-------|-----------|
-| `structure` | layers, boundary shapes (duplicate representations are normalized), via names, width/clearance rules, keepouts including `wire_keepout`, planes |
+| `structure` | layers, boundary shapes (duplicate representations are normalized), via names, width/clearance rules, named keepouts including `wire_keepout`, planes; no-op `grid` scopes are skipped without warnings |
 | `placement` | components, placements, rotation, front/back, `lock_type position`, `place_control` flip style |
 | `library` | images, pins (including pin-local rotation) and image keepouts; padstacks with circle, rect, polygon and path shapes |
 | `network` | nets with pins and `fromto`, net classes with width/clearance rules and `(circuit (use_via ...))` selections |
@@ -101,15 +101,36 @@ shapes, existing copper marked `(type protect)` keeps that marker in SES
 output, and new vias use the net class's selected `use_via` padstack.
 
 Raw EasyEDA Pro DSN exports can also emit fixed footprint copper (power rings,
-QFN escape copper and similar) as width-bearing `keepout` paths without a net.
-That copper then blocks every net, including the net that owns it; the router
-cannot infer the missing net ownership from the DSN alone. Normalize fixed
-footprint copper to net-owned wiring before routing, for example as protected
-`(wire ... (net ...) (type protect))` entries reconstructed from the source
-project or a sidecar. When the parser sees many width-bearing keepout paths and
-few existing traces, `inspect` and `route` report the
-`fixed_copper_exported_as_keepout` warning so the limitation is visible rather
-than silently changing connectivity.
+QFN escape copper and similar) as width-bearing `keepout` paths without a net,
+and sometimes as named net-less `wire` or `via` entries. That copper then
+blocks every net, including the net that owns it, and the router cannot infer
+the missing net ownership from the DSN alone. Supply an optional fixed-copper
+net map instead of rewriting the DSN:
+
+- CLI: `--fixed_copper_nets '{"kodb323fcdf258a34fe127_p1":"1.2V", ...}'` or
+  `--fixed_copper_map <file>` (a JSON file with the same object, optionally
+  wrapped as `{"fixed_copper_nets": {...}}`).
+- MCP `inspect`, `drc` and `route`: `fixed_copper_nets` object or
+  `fixed_copper_map` path; `rurouting-job/1` files accept both and resolve a
+  relative `fixed_copper_map` from the job file directory.
+
+Keys match structure names: `(keepout <name> ...)`/`(wire_keepout <name> ...)`
+entries and, when present, named net-less wiring entries (`(name <key>)` in a
+`wire` or `via` scope, or a leading identifier on `wire`). Each matched
+width-bearing keepout path is removed from keepout handling and becomes
+protected net-owned copper (`(wire ... (net <net>) (type protect))` semantics),
+per layer; named net-less wires and vias are assigned the mapped net and marked
+protected. Unmapped keepouts stay keepouts. Unknown map keys, target nets that
+do not exist, non-width keepouts, conflicting existing wiring and keys that
+match more than one item are reported explicitly (`fixed_copper_map_unknown_key`,
+`fixed_copper_map_net_unknown`, `fixed_copper_map_unconverted`,
+`fixed_copper_map_multiple_matches`); converted counts per net are reported by
+`fixed_copper_map_applied` and the structured `fixed_copper` object in
+`inspect`, `drc` and `route` results, including `converted_keepout_paths`,
+`converted_wires`, `converted_vias`, `converted_by_net` and
+`remaining_width_keepout_paths`. When width-bearing keepouts remain unmapped,
+`inspect` and `route` still report `fixed_copper_exported_as_keepout` so the
+limitation is visible rather than silently changing connectivity.
 
 ### Supplemental files
 
@@ -242,6 +263,15 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `--default_via_drill_um <um>`: fallback via drill diameter when the input and
   mapping carry no drill value. Missing drill data still reports
   `via_drill_unknown`.
+- `--via_dfm_fixed_copper <error|warn|ignore>`: policy for via DFM findings
+  that exist entirely in fixed input copper (default `warn`). `warn` reports
+  them separately in `fixed_input_violations` and they do not block success;
+  `error` counts them as blocking `violations`; `ignore` omits them while a
+  diagnostic still reports their count. New-copper via DFM constraints stay
+  enforced under every policy.
+- `--fixed_copper_nets <json>`: fixed-copper net map for DSN keepout/wire/via
+  names, as described under EasyEDA compatibility.
+- `--fixed_copper_map <file>`: JSON file containing the fixed-copper net map.
 - `--checkpoint_on_best <true|false>`: write a live-best checkpoint when a pass
   or round improves the retained global-best routed count (default false).
 - `--checkpoint_interval_ms <n>`: minimum interval between live checkpoint
@@ -279,6 +309,10 @@ enabled, a changed result prints
 `style: N trace(s) rewritten with octilinear segments`.
 Fixed input traces outside the active angle rule print a `fixed copper:`
 warning; missing DSN drill data prints a `via drill data is missing` warning.
+Fixed-copper map conversions print `fixed copper: ...`; unknown or unconvertible
+keys print a warning. `-drc` writes a JSON report containing `violations`,
+`fixed_input_violations`, `diagnostics`, `fixed_copper` and the DRC
+`effective_options`; only blocking `violations` make the command exit nonzero.
 
 Checkpoint files are written to a sibling temporary file, synced and renamed
 atomically; a `<output>.status.json` sidecar records status, round, pass,
@@ -375,8 +409,10 @@ to a bounded `rurouting-job/1` JSON file (maximum 1 MiB). The forms are
 mutually exclusive. Job files reuse route option names and add `design`,
 `output`, `drc_output`, `include_session`, `checkpoint_output`,
 `checkpoint_drc_output`, `time_budget_ms` and `memory_budget_mb`; relative
-paths resolve from the job file directory, unknown fields and unsupported
-schema versions are rejected, and credentials do not belong in the file.
+paths (including `fixed_copper_map`) resolve from the job file directory,
+`fixed_copper_nets` and `via_dfm_fixed_copper` use the route option names,
+unknown fields and unsupported schema versions are rejected, and credentials
+do not belong in the file.
 
 ```json
 {
@@ -441,8 +477,10 @@ best complete snapshot reached so far with `status: "partial"`, final
 counters, unrouted connections, DRC information (unless cancelled) and
 `requested_options`/`effective_options`; requested outputs contain that
 snapshot. A route is successful only when `status` is `completed`,
-`routing.unrouted` is empty and `drc.violations` is empty; `success` reflects
-that rule. Cancellation returns `status: "cancelled"` with the best snapshot
+`routing.unrouted` is empty and `drc.violations` is empty; fixed-input via DFM
+findings live in `drc.fixed_input_violations` and do not block success under
+the default `via_dfm_fixed_copper: "warn"` policy. `success` reflects that
+rule. Cancellation returns `status: "cancelled"` with the best snapshot
 and skips DRC/output writing. Failure remains an `isError: true` tool result.
 Negotiation also stops early after `stagnation_round_limit` consecutive rounds
 without improvement (default 2; 0 disables it); that stop is reported as
@@ -498,12 +536,17 @@ drill holes separated for every via pair, including same-net pairs. DSN
 padstacks normally carry copper shape but no drill, so DSN inputs can supply
 `via_drills_um` per padstack or `default_via_drill_um`; KiCad projects read
 `via_drill` from net classes and KiCad JSON via definitions carry `drill` when
-present. Route DRC includes `via_in_pad`, `via_touching_pad`, `hole_to_hole`
-and `hole_clearance` violations, so a configured violation makes `success`
-false. When drill data is missing, diagnostics report `via_drill_unknown` and
-`effective_options.via_dfm_checked` is false instead of silently claiming the
-hole checks passed; `effective_options` also reports resolved/total drill
-coverage.
+present. DRC includes `via_in_pad`, `via_touching_pad`, `hole_to_hole` and
+`hole_clearance` violations. New-copper findings always appear in `violations`
+and make `success` false. Findings that involve only fixed input copper are
+governed by `via_dfm_fixed_copper`: the default `warn` puts them in
+`fixed_input_violations` without blocking success, `error` keeps them in
+`violations`, and `ignore` omits them; a `fixed_input_via_dfm` diagnostic
+always reports the policy and count. A mixed pair (fixed and newly routed
+copper) is a blocking `violations` entry. When drill data is missing,
+diagnostics report `via_drill_unknown` and `effective_options.via_dfm_checked`
+is false instead of silently claiming the hole checks passed;
+`effective_options` also reports resolved/total drill coverage.
 
 `checkpoint_on_best` / `checkpoint_interval_ms` persist the live global-best
 snapshot while routing. Snapshots are offered from inside a negotiation round
@@ -542,9 +585,9 @@ on that retained state.
 `gpu_selected_adapter`, `gpu_selected_backend`, `gpu_device_type` and
 `gpu_driver`, plus `gpu_fallback_reason` whenever the CPU path was used.
 It also echoes the resolved `angle_restriction`, `via_in_pad`,
-`via_touching_pad`, hole clearances and drill mapping, and adds
-`fixed_non_octilinear_copper`, `via_drills_resolved`, `via_drills_total` and
-`via_dfm_checked`.
+`via_touching_pad`, `via_dfm_fixed_copper`, fixed-copper map, hole clearances
+and drill mapping, and adds `fixed_non_octilinear_copper`,
+`via_drills_resolved`, `via_drills_total` and `via_dfm_checked`.
 `memory_estimate_bytes` gives the preflight estimate breakdown. Diagnostics
 include bounded `optimizer_summary`, `fanout_summary` and `teardrop_summary`
 entries with candidate, improved and skipped counts, plus
@@ -555,11 +598,26 @@ those automatic paths run. Partial snapshots also report
 diagnostics
 (`checkpoint_summary` or `checkpoint_failed`). Angle and DFM diagnostics add
 `fixed_non_octilinear_copper`, `angle_restriction_unrouted`,
-`via_drill_unknown` and `via_drill_mapping_unused`; an automatic pad-escape
-retry adds `escape_width_neckdown`. `GET /health` reports
+`via_drill_unknown`, `via_drill_mapping_unused` and `fixed_input_via_dfm`;
+fixed-copper map diagnostics add `fixed_copper_map_applied`,
+`fixed_copper_map_unknown_key`, `fixed_copper_map_net_unknown`,
+`fixed_copper_map_unconverted` and `fixed_copper_map_multiple_matches`; an
+automatic pad-escape retry adds `escape_width_neckdown`. `GET /health` reports
 `gpu_compiled`, the last GPU adapter/backend/device/driver and failure,
 `retained_jobs`/`max_retained_jobs`, logging settings, the config-size limits
 and the `graceful_stop`/`checkpoints` capabilities.
+
+`inspect` returns the board summary plus `fixed_copper` conversion counts and
+input `diagnostics`. `drc` returns `violations`, `fixed_input_violations`,
+the same `diagnostics` shape as `inspect`/`route`, `fixed_copper` and a compact
+`effective_options` object (`copper_to_edge_um`, `via_in_pad`,
+`via_touching_pad`, `hole_to_hole_clearance_um`, `hole_clearance_um`,
+`via_dfm_fixed_copper`, `fixed_copper_nets`, `via_drills_um`,
+`default_via_drill_um`, `via_drills_resolved`, `via_drills_total` and
+`via_dfm_checked`). If `output` is supplied, the tool writes exactly the JSON
+it returns. `drc` accepts `fixed_copper_nets` or `fixed_copper_map` and
+`via_dfm_fixed_copper` so DRC-only callers see the same input diagnostics,
+fixed-copper conversion and drill coverage as `inspect` and `route`.
 
 Over stdio, `tools/call` accepts `_meta.progressToken` and emits standard
 `notifications/progress` for grid, routing passes, refinement, optimizer, DRC

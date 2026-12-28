@@ -1,6 +1,6 @@
 //! Board, net, rule and copper model produced by the DSN reader.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::geom::{Point, Shape};
 
@@ -324,10 +324,43 @@ impl ViaDef {
 /// A keepout area on one or more layers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keepout {
+    /// Structure name from the DSN (`(keepout <name> ...)`), when present.
+    pub name: String,
     /// Layers blocked by the keepout.
     pub layers: Vec<usize>,
     /// Area shape.
     pub shape: Shape,
+}
+
+/// Result of applying a fixed-copper net map to a parsed design.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FixedCopperSummary {
+    /// Number of mapping entries requested.
+    pub mapping_entries: usize,
+    /// Width-bearing keepout paths converted to protected traces.
+    pub converted_keepout_paths: usize,
+    /// Named net-less wires assigned to a mapped net.
+    pub converted_wires: usize,
+    /// Named net-less vias assigned to a mapped net.
+    pub converted_vias: usize,
+    /// Converted copper-item counts keyed by target net name.
+    pub converted_by_net: BTreeMap<String, usize>,
+    /// Mapping keys that matched no structure item.
+    pub unknown_keys: Vec<String>,
+    /// Mapping keys that matched items that could not be converted.
+    pub unconverted_keys: Vec<String>,
+    /// Mapping keys that matched more than one structure item.
+    pub multiple_matches: Vec<String>,
+    /// Width-bearing keepout paths left after conversion.
+    pub remaining_width_keepout_paths: usize,
+}
+
+impl FixedCopperSummary {
+    /// Returns the number of copper items converted from keepouts, wires and vias.
+    #[must_use]
+    pub const fn total_converted(&self) -> usize {
+        self.converted_keepout_paths + self.converted_wires + self.converted_vias
+    }
 }
 
 /// A copper plane declared by a `(plane ...)` scope.

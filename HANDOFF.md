@@ -89,6 +89,22 @@ what is still open.
   affected net classes reroute at 90% width, then every legal segment is
   widened back. This resolves D3-A board 0024 under the strict via-DFM defaults
   without enabling via-in-pad.
+- Issues #40, #41 and #42 are implemented on `fix/open-issues-40-42`:
+  `fixed_copper_nets`/`fixed_copper_map` normalize named net-less EasyEDA
+  keepout paths and named net-less wires/vias into protected net-owned copper
+  (per-net counts and unknown/unconvertible keys reported by `inspect`, `drc`
+  and `route`; `(grid ...)` scopes are silent); `via_dfm_fixed_copper`
+  (default `warn`) reports fixed-input via DFM findings separately in
+  `fixed_input_violations` without blocking success while new/mixed copper
+  stays in `violations`; and MCP `drc` now returns input diagnostics,
+  `fixed_copper` counts and compact DRC `effective_options` (including drill
+  coverage and `via_dfm_checked`). `drc` accepts the fixed-copper map and
+  `via_dfm_fixed_copper` as well.
+- D3-C (the 10 hard.test boards from `d3.json`) was prepared locally under
+  `reference/pcbworld_data_d3c/` with the official PCBench prep chain and the
+  prebuilt KiCad 9.0.8 AppImage; `make_guide` hit no DRC truncation
+  (`truncated: false` for all trials). The local D3-C run and the consolidated
+  PCBWorld-protocol comparison table are tracked under issue #43.
 - `v0.2.3` includes the lifecycle/checkpoint fixes and a 237-board benchmark
   rerun on the v0.2.3 codebase: 128/128 D2, 99/99 D3-A and 10/10 D3-B Clean
   Pass, zero DRC errors, zero unconnected, and identical split

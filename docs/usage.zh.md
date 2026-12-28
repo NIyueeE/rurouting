@@ -60,7 +60,7 @@ rurouting -de tests/fixtures/two_pin.dsn \
 
 | 作用域 | 支持内容 |
 |--------|----------|
-| `structure` | 层、板框形状(重复表示会归一化)、过孔名、width/clearance 规则、含 `wire_keepout` 的禁布区、平面 |
+| `structure` | 层、板框形状(重复表示会归一化)、过孔名、width/clearance 规则、具名禁布区(含 `wire_keepout`)、平面;无实际作用的 `grid` 作用域会被静默跳过 |
 | `placement` | 元件、放置、旋转、正反面、`lock_type position`、`place_control` 翻转风格 |
 | `library` | 封装、引脚(含 pin 局部旋转)与 image keepout;焊盘栈(circle、rect、polygon、path 形状) |
 | `network` | 带 pins/fromto 的网络、带 width/clearance 规则与 `(circuit (use_via ...))` 选择的网类 |
@@ -91,11 +91,30 @@ EasyEDA Pro 导出可能为同一板框同时写入两个 `boundary`;相同闭�
 `(type protect)` 会保留到 SES 输出;新过孔使用网类选定的 `use_via` 焊盘栈。
 
 原始 EasyEDA Pro DSN 导出还可能把固定的封装铜(电源环、QFN 逃逸铜等)写成
-不带 net 的带宽 `keepout` 路径。这类铜会阻挡所有网络(包括它所属的网络),
-而路由器无法仅凭 DSN 推断缺失的 net 归属。布线前应把固定封装铜归一化为
-带 net 的走线,例如从源工程或 sidecar 重建为受保护的
-`(wire ... (net ...) (type protect))` 条目。当解析器看到大量带宽 keepout
-路径而现有走线很少时,`inspect` 与 `route` 会报告
+不带 net 的带宽 `keepout` 路径,有时也会写成具名的无 net `wire` 或 `via`
+条目。这类铜会阻挡所有网络(包括它所属的网络),而路由器无法仅凭 DSN 推断
+缺失的 net 归属。此时无需改写 DSN,可提供可选的固定铜网表:
+
+- CLI:`--fixed_copper_nets '{"kodb323fcdf258a34fe127_p1":"1.2V", ...}'` 或
+  `--fixed_copper_map <file>`(内容为同一 JSON 对象,也可包一层
+  `{"fixed_copper_nets": {...}}`)。
+- MCP `inspect`、`drc`、`route`:`fixed_copper_nets` 对象或
+  `fixed_copper_map` 路径;`rurouting-job/1` 文件两者都接受,相对的
+  `fixed_copper_map` 从作业文件所在目录解析。
+
+键匹配结构名:`(keepout <name> ...)`/`(wire_keepout <name> ...)` 条目,
+以及存在名称的无 net 布线条目(`wire`/`via` 作用域内的 `(name <key>)`,
+或 `wire` 前的首标识符)。每个匹配的带宽 keepout 路径都会从禁布处理中移除,
+逐层转换为带 net 的受保护铜(`(wire ... (net <net>) (type protect))` 语义);
+匹配的具名无 net 走线与过孔会被赋予映射的 net 并标记为 protect。未映射的
+keepout 仍保持禁布。未知键、目标 net 不存在、非带宽 keepout、与已有布线
+冲突以及一个键匹配多个条目都会显式报告(`fixed_copper_map_unknown_key`、
+`fixed_copper_map_net_unknown`、`fixed_copper_map_unconverted`、
+`fixed_copper_map_multiple_matches`);按 net 的转换计数通过
+`fixed_copper_map_applied` 与 `inspect`/`drc`/`route` 结果中的结构化
+`fixed_copper` 对象报告,包含 `converted_keepout_paths`、`converted_wires`、
+`converted_vias`、`converted_by_net` 与 `remaining_width_keepout_paths`。
+仍有未映射的带宽 keepout 时,`inspect` 与 `route` 仍会报告
 `fixed_copper_exported_as_keepout` 警告,让这一限制可见,避免静默改变连通性。
 
 ### 补充文件
@@ -214,6 +233,13 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   对象格式,例如 `'{"via_pwr":400}'`。DSN padstack 本身不携带钻孔数据。
 - `--default_via_drill_um <um>`:输入与映射都没有钻孔值时的回退钻孔直径。
   仍缺少钻孔数据时会报告 `via_drill_unknown`。
+- `--via_dfm_fixed_copper <error|warn|ignore>`:完全位于固定输入铜中的过孔
+  DFM 发现策略(默认 `warn`)。`warn` 将其单独报告在 `fixed_input_violations`
+  且不阻挡成功;`error` 计入阻塞的 `violations`;`ignore` 省略但诊断仍报告
+  数量。所有策略下新布铜的过孔 DFM 约束都保持生效。
+- `--fixed_copper_nets <json>`:DSN keepout/wire/via 名称到 net 的固定铜网表,
+  详见 EasyEDA 兼容性一节。
+- `--fixed_copper_map <file>`:包含固定铜网表的 JSON 文件。
 - `--checkpoint_on_best <true|false>`:pass 或协商轮提升保留的全局最佳布通数
   时写实时最佳检查点(默认 false)。
 - `--checkpoint_interval_ms <n>`:跨 pass 的实时检查点写入最小间隔(毫秒);
@@ -241,7 +267,10 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 保留同网格顺序重试。启用可选 octilinear 清理且结果有改写
 时会打印 `style: N trace(s) rewritten with octilinear segments`。
 不符合当前角度规则的固定输入走线会打印 `fixed copper:` 警告;DSN 缺少钻孔
-数据时会打印 `via drill data is missing` 警告。
+数据时会打印 `via drill data is missing` 警告。固定铜映射转换会打印
+`fixed copper: ...`;未知或无法转换的键会打印警告。`-drc` 写出的 JSON 报告
+包含 `violations`、`fixed_input_violations`、`diagnostics`、`fixed_copper`
+以及 DRC 的 `effective_options`;只有阻塞的 `violations` 才让命令以非零退出。
 
 检查点文件先写入同目录临时文件、同步后再原子重命名;`<output>.status.json`
 sidecar 记录状态、轮次、pass、已布通/连接数、已用时间、`updated_at` 与 DRC
@@ -326,8 +355,9 @@ CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误�
 (最大 1 MiB)的 `job_config`。两种形式互斥。作业文件复用 route 参数名,
 并增加 `design`、`output`、`drc_output`、`include_session`、
 `checkpoint_output`、`checkpoint_drc_output`、`time_budget_ms` 与
-`memory_budget_mb`;相对路径从作业文件所在目录解析,未知字段和不支持的
-schema 版本会被拒绝,凭据不应写入该文件。
+`memory_budget_mb`;相对路径(包括 `fixed_copper_map`)从作业文件所在目录
+解析,`fixed_copper_nets` 与 `via_dfm_fixed_copper` 使用 route 参数名,
+未知字段和不支持的 schema 版本会被拒绝,凭据不应写入该文件。
 
 ```json
 {
@@ -390,7 +420,9 @@ CLI 一节列出的所有路由选项(包括成本模型、优化器、自适应
 目前达到的最佳完整快照,`status: "partial"`,并带最终计数、未布通连接、
 DRC 信息(未取消时)以及 `requested_options`/`effective_options`;请求的
 输出文件包含该快照。只有 `status` 为 `completed`、`routing.unrouted` 为空
-且 `drc.violations` 为空时布线才算成功;`success` 反映该规则。取消会返回
+且 `drc.violations` 为空时布线才算成功;固定输入的过孔 DFM 发现位于
+`drc.fixed_input_violations`,在默认 `via_dfm_fixed_copper: "warn"` 策略下
+不阻挡成功。`success` 反映该规则。取消会返回
 `status: "cancelled"` 与最佳快照,并跳过 DRC 与输出写入。失败仍是
 `isError: true` 的工具结果。协商连续 `stagnation_round_limit` 轮没有提升时
 也会提前停止(默认 2;0 表示关闭),并以
@@ -434,9 +466,13 @@ partial、优雅停止与检查点)都遵守该规则;`90_degree` 把搜索限�
 `hole_to_hole_clearance_um` 保证所有过孔对的钻孔间距,包括同网对。DSN
 padstack 通常只有铜形状而没有钻孔数据,因此 DSN 输入可按 padstack 提供
 `via_drills_um` 或提供 `default_via_drill_um`;KiCad 工程会从网类读取
-`via_drill`,KiCad JSON 过孔定义在存在 `drill` 时也会读取。route DRC 包含
-`via_in_pad`、`via_touching_pad`、`hole_to_hole` 与 `hole_clearance` 违规,
-因此配置了规则且被违反时 `success` 为 false。缺少钻孔数据时诊断会报告
+`via_drill`,KiCad JSON 过孔定义在存在 `drill` 时也会读取。DRC 包含
+`via_in_pad`、`via_touching_pad`、`hole_to_hole` 与 `hole_clearance` 违规。
+涉及新布铜的发现始终进入 `violations` 并使 `success` 为 false。完全位于
+固定输入铜中的发现由 `via_dfm_fixed_copper` 控制:默认 `warn` 放入
+`fixed_input_violations` 且不阻挡成功,`error` 仍放入 `violations`,而
+`ignore` 省略它们;`fixed_input_via_dfm` 诊断始终报告策略与数量。固定与
+新布铜混合的过孔对属于阻塞的 `violations`。缺少钻孔数据时诊断会报告
 `via_drill_unknown`,且 `effective_options.via_dfm_checked` 为 false,不会
 静默声称钻孔检查通过;`effective_options` 还报告已解析/总钻孔覆盖数。
 
@@ -473,9 +509,10 @@ pass 状态,优化器会在这个保留状态上运行。
 `gpu_selected_adapter`/`gpu_selected_backend`/`gpu_device_type`/`gpu_driver`,
 以及使用 CPU 路径时的 `gpu_fallback_reason`。`memory_estimate_bytes` 给出
 预检内存估算的分项。它还会回显解析后的 `angle_restriction`、
-`via_in_pad`、`via_touching_pad`、钻孔间距与钻孔映射,并增加
-`fixed_non_octilinear_copper`、`via_drills_resolved`、`via_drills_total` 与
-`via_dfm_checked`。诊断包含有界的 `optimizer_summary`、`fanout_summary`
+`via_in_pad`、`via_touching_pad`、`via_dfm_fixed_copper`、固定铜网表、
+钻孔间距与钻孔映射,并增加 `fixed_non_octilinear_copper`、
+`via_drills_resolved`、`via_drills_total` 与 `via_dfm_checked`。诊断包含
+有界的 `optimizer_summary`、`fanout_summary`
 与 `teardrop_summary`,分别报告候选、改进和跳过数量;自动离开默认路径时还会
 报告 `grid_refinement_summary`、`grid_pitch_selected` 与 `sequential_retry`。
 partial 快照还会报告 `optimizer_skipped_partial`、`octilinear_cleanup`(或
@@ -483,11 +520,25 @@ partial 快照还会报告 `optimizer_skipped_partial`、`octilinear_cleanup`(�
 诊断(`checkpoint_summary` 或
 `checkpoint_failed`)。角度与 DFM 诊断还会报告
 `fixed_non_octilinear_copper`、`angle_restriction_unrouted`、
-`via_drill_unknown` 与 `via_drill_mapping_unused`;自动焊盘逃逸重试会报告
-`escape_width_neckdown`。`GET /health` 报告
+`via_drill_unknown`、`via_drill_mapping_unused` 与 `fixed_input_via_dfm`;
+固定铜映射诊断还会报告 `fixed_copper_map_applied`、
+`fixed_copper_map_unknown_key`、`fixed_copper_map_net_unknown`、
+`fixed_copper_map_unconverted` 与 `fixed_copper_map_multiple_matches`;
+自动焊盘逃逸重试会报告 `escape_width_neckdown`。`GET /health` 报告
 `gpu_compiled`、最近一次 GPU 适配器/后端/设备/驱动与失败原因、
 `retained_jobs`/`max_retained_jobs`、日志设置、配置大小限制以及
 `graceful_stop`/`checkpoints` 能力。
+
+`inspect` 返回板级摘要、`fixed_copper` 转换计数与输入 `diagnostics`。
+`drc` 返回 `violations`、`fixed_input_violations`、与 `inspect`/`route`
+相同形状的 `diagnostics`、`fixed_copper` 以及紧凑的 `effective_options`
+(`copper_to_edge_um`、`via_in_pad`、`via_touching_pad`、
+`hole_to_hole_clearance_um`、`hole_clearance_um`、`via_dfm_fixed_copper`、
+`fixed_copper_nets`、`via_drills_um`、`default_via_drill_um`、
+`via_drills_resolved`、`via_drills_total` 与 `via_dfm_checked`)。提供
+`output` 时,工具写出的 JSON 与返回值完全一致。`drc` 同样接受
+`fixed_copper_nets`/`fixed_copper_map` 与 `via_dfm_fixed_copper`,让仅调用
+DRC 的集成方看到与 `inspect`/`route` 相同的输入诊断、固定铜转换与钻孔覆盖。
 
 stdio 下,`tools/call` 接受 `_meta.progressToken`,并为网格、布线 pass、
 细网格重试、优化器、DRC 与输出阶段发出标准 `notifications/progress`。事件
@@ -552,13 +603,16 @@ HTTP 传输是无状态的:不发放 `Mcp-Session-Id`,不提供 SSE 流,对 MCP 
   `stop_reason`、未布通连接、DRC 报告、已写路径、
   `requested_options`、
   `effective_options`(最终自适应网格间距、工作线程数、应用标记、检查点
-  路径与回退信息)以及
+  路径与回退信息)、`fixed_copper` 转换计数以及
   `diagnostics`。
-- `drc`:对已有设计运行间距检查,可按需把报告写到 `output`,并返回 JSON 报告。
+- `drc`:对已有设计运行间距检查,可按需把报告写到 `output`,并返回包含
+  `violations`、`fixed_input_violations`、`diagnostics`、`fixed_copper` 与
+  DRC `effective_options` 的 JSON 结果。
 - `inspect`:解析设计并返回层、网络、网类、平面与计数。新增显式计数字段
   `placements`、`footprint_images`、`physical_pads`、`pad_layer_shapes`、
   `via_definitions` 与 `placed_vias`;旧字段 `components`、`pads`、`vias`
-  保留以兼容。`diagnostics` 报告重复板框归一化等非致命输入偏差。
+  保留以兼容。`fixed_copper` 报告固定铜映射转换计数;`diagnostics` 报告
+  重复板框归一化、固定铜导出等非致命输入偏差。
 
 MCP 层遵循 MCP 2025-06-18 的
 [生命周期](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle)、

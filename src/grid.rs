@@ -1674,10 +1674,12 @@ mod tests {
         ];
         board.keepouts = vec![
             Keepout {
+                name: String::new(),
                 layers: vec![0, 1],
                 shape: rect(26_000, 17_000, 4_000, 2_500),
             },
             Keepout {
+                name: String::new(),
                 layers: vec![0],
                 shape: Shape::Polygon {
                     points: vec![
