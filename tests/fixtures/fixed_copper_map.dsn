@@ -1,0 +1,46 @@
+(pcb fixed_copper_map
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer TopLayer (type signal) (property (index 0)))
+    (layer BottomLayer (type signal) (property (index 1)))
+    (boundary (rect pcb 0 0 30000 20000))
+    (via pvia)
+    (grid via (clearance 100))
+    (grid wire (clearance 100))
+    (grid place (clearance 100))
+    (rule (width 250) (clearance 200))
+    (keepout kodb_pwr (path TopLayer 400 4000 4000 16000 4000))
+    (keepout kodb_gnd (path TopLayer 400 4000 10000 16000 10000))
+    (keepout k_unmapped (path TopLayer 400 22000 4000 22000 16000))
+    (keepout k_poly (polygon TopLayer 0 20000 14000 22000 14000 22000 18000 20000 18000))
+  )
+  (placement
+    (component PadF (place U1 4000 4000 front 0))
+    (component PadF (place U2 16000 4000 front 0))
+    (component PadF (place U3 4000 10000 front 0))
+    (component PadF (place U4 16000 10000 front 0))
+    (component PadF (place U5 4000 16000 front 0))
+    (component PadF (place U6 16000 16000 front 0))
+  )
+  (library
+    (image PadF (pin PadF 1 0 0))
+    (padstack PadF (shape (circle TopLayer 800)) (attach off))
+    (padstack pvia
+      (shape (circle TopLayer 1200))
+      (shape (circle BottomLayer 1200))
+      (attach off))
+  )
+  (network
+    (net PWR (pins U1-1 U2-1))
+    (net GND (pins U3-1 U4-1))
+    (net SIG (pins U5-1 U6-1))
+    (class default PWR GND SIG
+      (rule (width 250) (clearance 200))
+      (circuit (use_via pvia)))
+  )
+  (wiring
+    (wire (name w_fixed) (path TopLayer 400 4000 13000 10000 13000))
+    (via pvia 24000 13000 (name v_fixed))
+  )
+)

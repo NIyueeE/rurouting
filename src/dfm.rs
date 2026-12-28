@@ -7,6 +7,43 @@ pub const DEFAULT_HOLE_TO_HOLE_CLEARANCE_UM: f64 = 250.0;
 /// Suggested KiCad/Freerouting hole-to-copper clearance in micrometres.
 pub const DEFAULT_HOLE_CLEARANCE_UM: f64 = 250.0;
 
+/// Policy for via DFM findings that exist entirely in fixed input copper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FixedInputDfmPolicy {
+    /// Report fixed-input findings as blocking `violations`, like new copper.
+    Error,
+    /// Report fixed-input findings separately in `fixed_input_violations`
+    /// without blocking a route; this is the default.
+    #[default]
+    Warn,
+    /// Omit fixed-input findings from the report while still summarizing their
+    /// count in diagnostics.
+    Ignore,
+}
+
+impl FixedInputDfmPolicy {
+    /// Parses the policy name used by CLI, MCP and job options.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "error" => Some(Self::Error),
+            "warn" | "warning" => Some(Self::Warn),
+            "ignore" => Some(Self::Ignore),
+            _ => None,
+        }
+    }
+
+    /// Returns the stable lowercase policy name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Ignore => "ignore",
+        }
+    }
+}
+
 /// Resolved via DFM constraints and per-padstack drill knowledge.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DfmOptions {
@@ -20,6 +57,8 @@ pub struct DfmOptions {
     pub hole_clearance: i64,
     /// Resolved drill diameter (not radius) per via definition, in board units.
     pub via_drills: Vec<Option<i64>>,
+    /// How fixed-input via DFM findings are reported and weighted.
+    pub fixed_copper_policy: FixedInputDfmPolicy,
 }
 
 impl DfmOptions {

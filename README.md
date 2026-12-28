@@ -24,7 +24,8 @@ and caveats.
 - Single headless Rust binary. The CLI and MCP server share the same engine;
   no JVM or Python runtime is needed.
 - Reads Specctra DSN and KiCad/EasyEDA exports with net classes, vias,
-  keepouts, planes, locked placements and supplemental KiCad 9 rules.
+  keepouts, planes, locked placements, supplemental KiCad 9 rules and an
+  optional fixed-copper net map for net-less EasyEDA keepouts/wiring.
 - Deterministic grid maze router with iterative rip-up, automatic fine-grid
   refinement (two levels by default), a default 45-degree angle rule, via
   DFM checks (via-in-pad, pad touching and hole spacing), an automatic
@@ -34,7 +35,9 @@ and caveats.
   `inspect` through MCP over stdio or HTTP, with bounded job configuration,
   shared server resource limits, partial-result time budgets, graceful stop
   with saved outputs, atomic live-best checkpoints and cooperative
-  progress/cancellation (async `/jobs` over HTTP).
+  progress/cancellation (async `/jobs` over HTTP); `drc` returns input
+  diagnostics, fixed-copper counts and effective DRC scope, and separates
+  fixed-input via DFM findings from blocking new-copper violations.
 - GPU obstacle-map rasterization is enabled by default in the `gpu` Cargo
   feature, with automatic CPU fallback when no supported adapter is available.
 - Route policy is configurable through the CLI, MCP and `rurouting-job/1`:

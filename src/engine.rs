@@ -4,11 +4,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::dfm::DfmOptions;
-use crate::dsn::parse_dsn_with_diagnostics;
+use serde_json::{Value, json};
+
+use crate::dfm::{DfmOptions, FixedInputDfmPolicy};
+use crate::drc::DrcReport;
+use crate::dsn::parse_dsn_with_fixed_copper_map;
 use crate::grid::{DEFAULT_MAX_CELLS_PER_LAYER, MapOptions, build_grid};
 use crate::kicad;
-use crate::model::{Board, Diagnostic};
+use crate::model::{Board, Diagnostic, FixedCopperSummary};
 use crate::router::RouterOptions;
 use crate::specctra_rules;
 
@@ -142,6 +145,10 @@ pub struct RouteConfig {
     pub via_drills_um: BTreeMap<String, f64>,
     /// Fallback via drill diameter in micrometres when no mapping applies.
     pub default_via_drill_um: Option<f64>,
+    /// Policy for fixed-input via DFM findings: `error`, `warn` or `ignore`.
+    pub via_dfm_fixed_copper: String,
+    /// Mapping from DSN keepout/wire/via names to net names for fixed copper.
+    pub fixed_copper_nets: BTreeMap<String, String>,
     /// Write a checkpoint on every global-best routed-count gain.
     pub checkpoint_on_best: bool,
     /// Minimum interval between interval-throttled checkpoint writes in
@@ -218,6 +225,8 @@ impl Default for RouteConfig {
             hole_clearance_um: crate::dfm::DEFAULT_HOLE_CLEARANCE_UM,
             via_drills_um: BTreeMap::new(),
             default_via_drill_um: None,
+            via_dfm_fixed_copper: "warn".to_string(),
+            fixed_copper_nets: BTreeMap::new(),
             checkpoint_on_best: false,
             checkpoint_interval_ms: 0,
             checkpoint_drc: false,
@@ -362,6 +371,19 @@ impl RouteConfig {
         {
             return Err("default_via_drill_um must be a positive finite number".to_string());
         }
+        if FixedInputDfmPolicy::parse(&self.via_dfm_fixed_copper).is_none() {
+            return Err("via_dfm_fixed_copper must be error, warn or ignore".to_string());
+        }
+        for (key, net) in &self.fixed_copper_nets {
+            if key.trim().is_empty() {
+                return Err("fixed_copper_nets keys must be non-empty names".to_string());
+            }
+            if net.trim().is_empty() {
+                return Err(format!(
+                    "fixed_copper_nets['{key}'] must be a non-empty net name"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -495,6 +517,8 @@ pub fn resolve_dfm_options(board: &Board, config: &RouteConfig) -> DfmOptions {
         hole_to_hole_clearance: convert(config.hole_to_hole_clearance_um),
         hole_clearance: convert(config.hole_clearance_um),
         via_drills,
+        fixed_copper_policy: FixedInputDfmPolicy::parse(&config.via_dfm_fixed_copper)
+            .unwrap_or_default(),
     }
 }
 
@@ -505,16 +529,17 @@ fn validate_checkpoint_path(name: &str, value: Option<&str>) -> Result<(), Strin
     Ok(())
 }
 
-/// Parses a DSN document and returns non-fatal input diagnostics.
+/// Parses inline DSN text with an optional fixed-copper net map.
 ///
 /// # Errors
 ///
 /// Returns a human-readable error when the design cannot be parsed.
-pub fn parse_board_text_with_diagnostics(
+pub fn parse_board_text_with_fixed_copper(
     text: &str,
     name: &str,
-) -> Result<(Board, Vec<Diagnostic>), String> {
-    parse_dsn_with_diagnostics(text, name)
+    fixed_copper_nets: &BTreeMap<String, String>,
+) -> Result<(Board, Vec<Diagnostic>, FixedCopperSummary), String> {
+    parse_dsn_with_fixed_copper_map(text, name, fixed_copper_nets)
 }
 
 /// A loaded design plus supplemental settings.
@@ -528,16 +553,20 @@ pub struct LoadedDesign {
     pub copper_to_edge_um: Option<f64>,
     /// Non-fatal input diagnostics from the primary design.
     pub diagnostics: Vec<Diagnostic>,
+    /// Fixed-copper net map conversion counts and issues.
+    pub fixed_copper: FixedCopperSummary,
 }
 
-/// Loads a primary design (`.dsn` or `KiCad` `.json`) and optional supplemental
-/// `.rules`, `.kicad_dru`, `.kicad_pro` and `.kicad_pcb` files.
+/// Loads a primary design and applies an optional fixed-copper net map.
 ///
 /// # Errors
 ///
 /// Returns a human-readable error when a file cannot be read, parsed or
 /// applied.
-pub fn load_design(paths: &[PathBuf]) -> Result<LoadedDesign, String> {
+pub fn load_design_with_fixed_copper(
+    paths: &[PathBuf],
+    fixed_copper_nets: &BTreeMap<String, String>,
+) -> Result<LoadedDesign, String> {
     if paths.is_empty() {
         return Err("no design input file specified".to_string());
     }
@@ -554,15 +583,28 @@ pub fn load_design(paths: &[PathBuf]) -> Result<LoadedDesign, String> {
         .and_then(|stem| stem.to_str())
         .unwrap_or("design")
         .to_string();
-    let (mut board, diagnostics) = if extension(primary) == "json" {
-        (
-            kicad::parse_kicad_json(&text, &session_name)
-                .map_err(|error| format!("cannot parse {}: {error}", primary.display()))?,
-            Vec::new(),
-        )
-    } else {
-        parse_dsn_with_diagnostics(&text, &session_name)
+    let mut diagnostics = Vec::new();
+    let mut fixed_copper = FixedCopperSummary {
+        mapping_entries: fixed_copper_nets.len(),
+        ..FixedCopperSummary::default()
+    };
+    let mut board = if extension(primary) == "json" {
+        if !fixed_copper_nets.is_empty() {
+            fixed_copper.unknown_keys = fixed_copper_nets.keys().cloned().collect();
+            diagnostics.push(Diagnostic::warning(
+                "fixed_copper_map_unsupported_input",
+                "fixed_copper_nets applies to named DSN structure items; the KiCad JSON input has no named keepouts, wires or vias, so no mapping was applied",
+            ));
+        }
+        kicad::parse_kicad_json(&text, &session_name)
             .map_err(|error| format!("cannot parse {}: {error}", primary.display()))?
+    } else {
+        let (board, dsn_diagnostics, summary) =
+            parse_dsn_with_fixed_copper_map(&text, &session_name, fixed_copper_nets)
+                .map_err(|error| format!("cannot parse {}: {error}", primary.display()))?;
+        diagnostics = dsn_diagnostics;
+        fixed_copper = summary;
+        board
     };
     let mut copper_to_edge_um = None;
     for (index, path) in paths.iter().enumerate() {
@@ -598,7 +640,227 @@ pub fn load_design(paths: &[PathBuf]) -> Result<LoadedDesign, String> {
         session_name,
         copper_to_edge_um,
         diagnostics,
+        fixed_copper,
     })
+}
+
+/// Parses a fixed-copper net map from JSON.
+///
+/// Accepts either a bare `{"name": "net"}` object or a wrapper object with a
+/// single `fixed_copper_nets` member.
+///
+/// # Errors
+///
+/// Returns a human-readable error for invalid JSON, non-string entries or empty
+/// keys and values.
+pub fn parse_fixed_copper_map_text(
+    text: &str,
+    context: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|error| format!("{context} is not valid JSON: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("{context} must be a JSON object mapping names to nets"))?;
+    let entries = if object.len() == 1
+        && object
+            .get("fixed_copper_nets")
+            .is_some_and(Value::is_object)
+    {
+        object
+            .get("fixed_copper_nets")
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("{context} fixed_copper_nets must be an object"))?
+    } else {
+        object
+    };
+    let mut map = BTreeMap::new();
+    for (key, value) in entries {
+        let net = value
+            .as_str()
+            .ok_or_else(|| format!("{context} value for '{key}' must be a net name string"))?;
+        if key.trim().is_empty() {
+            return Err(format!("{context} keys must be non-empty names"));
+        }
+        if net.trim().is_empty() {
+            return Err(format!(
+                "{context} value for '{key}' must be a non-empty net name"
+            ));
+        }
+        map.insert(key.clone(), net.to_string());
+    }
+    Ok(map)
+}
+
+/// Loads a fixed-copper net map from a JSON file.
+///
+/// # Errors
+///
+/// Returns a human-readable error when the file cannot be read or parsed.
+pub fn load_fixed_copper_map_file(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|error| format!("cannot read fixed copper map {}: {error}", path.display()))?;
+    parse_fixed_copper_map_text(&text, &format!("fixed copper map {}", path.display()))
+}
+
+/// Merges inline and file-provided fixed-copper maps, rejecting conflicting
+/// duplicate keys.
+///
+/// # Errors
+///
+/// Returns a human-readable error when a key maps to two different net names.
+pub fn merge_fixed_copper_maps(
+    inline: BTreeMap<String, String>,
+    from_file: Option<BTreeMap<String, String>>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut merged = inline;
+    if let Some(file_map) = from_file {
+        for (key, net) in file_map {
+            if let Some(existing) = merged.get(&key) {
+                if existing != &net {
+                    return Err(format!(
+                        "fixed copper mapping key '{key}' is mapped to both '{existing}' and '{net}'"
+                    ));
+                }
+            } else {
+                merged.insert(key, net);
+            }
+        }
+    }
+    Ok(merged)
+}
+
+/// Serialises diagnostics in the shape shared by inspect, route and drc.
+#[must_use]
+pub fn diagnostics_json(diagnostics: &[Diagnostic]) -> Vec<Value> {
+    diagnostics
+        .iter()
+        .map(|diagnostic| {
+            json!({
+                "code": diagnostic.code,
+                "severity": diagnostic.severity,
+                "message": diagnostic.message,
+            })
+        })
+        .collect()
+}
+
+/// Serialises fixed-copper map conversion counts and issues.
+#[must_use]
+pub fn fixed_copper_json(summary: &FixedCopperSummary) -> Value {
+    json!({
+        "mapping_entries": summary.mapping_entries,
+        "converted_keepout_paths": summary.converted_keepout_paths,
+        "converted_wires": summary.converted_wires,
+        "converted_vias": summary.converted_vias,
+        "converted_by_net": summary.converted_by_net,
+        "unknown_keys": summary.unknown_keys,
+        "unconverted_keys": summary.unconverted_keys,
+        "multiple_matches": summary.multiple_matches,
+        "remaining_width_keepout_paths": summary.remaining_width_keepout_paths,
+    })
+}
+
+/// Returns the effective DRC-relevant options echoed by the MCP `drc` tool and
+/// CLI DRC reports.
+#[must_use]
+pub fn drc_effective_options_json(board: &Board, config: &RouteConfig) -> Value {
+    let dfm = resolve_dfm_options(board, config);
+    let (resolved, total) = dfm.drill_coverage(board);
+    let policy = FixedInputDfmPolicy::parse(&config.via_dfm_fixed_copper).unwrap_or_default();
+    json!({
+        "copper_to_edge_um": config.copper_to_edge_um,
+        "via_in_pad": config.via_in_pad,
+        "via_touching_pad": config.via_touching_pad,
+        "hole_to_hole_clearance_um": config.hole_to_hole_clearance_um,
+        "hole_clearance_um": config.hole_clearance_um,
+        "via_dfm_fixed_copper": policy.as_str(),
+        "fixed_copper_nets": config.fixed_copper_nets,
+        "via_drills_um": config.via_drills_um,
+        "default_via_drill_um": config.default_via_drill_um,
+        "via_drills_resolved": resolved,
+        "via_drills_total": total,
+        "via_dfm_checked": resolved == total,
+    })
+}
+
+/// Builds the route/DRC diagnostic describing fixed-input via DFM findings
+/// under the active `via_dfm_fixed_copper` policy.
+#[must_use]
+pub fn fixed_input_dfm_diagnostic(report: &DrcReport, config: &RouteConfig) -> Option<Diagnostic> {
+    if report.fixed_input_dfm_findings == 0 {
+        return None;
+    }
+    let policy = FixedInputDfmPolicy::parse(&config.via_dfm_fixed_copper).unwrap_or_default();
+    let message = match policy {
+        FixedInputDfmPolicy::Error => format!(
+            "{} fixed-input via DFM finding(s) count as blocking violations under via_dfm_fixed_copper=error; new-copper via DFM constraints remain enforced",
+            report.fixed_input_dfm_findings
+        ),
+        FixedInputDfmPolicy::Warn => format!(
+            "{} fixed-input via DFM finding(s) were reported separately in fixed_input_violations under via_dfm_fixed_copper=warn and do not block route success; new-copper via DFM constraints remain enforced",
+            report.fixed_input_dfm_findings
+        ),
+        FixedInputDfmPolicy::Ignore => format!(
+            "{} fixed-input via DFM finding(s) were omitted under via_dfm_fixed_copper=ignore; new-copper via DFM constraints remain enforced",
+            report.fixed_input_dfm_findings
+        ),
+    };
+    Some(Diagnostic {
+        code: "fixed_input_via_dfm".to_string(),
+        severity: match policy {
+            FixedInputDfmPolicy::Ignore => "info".to_string(),
+            FixedInputDfmPolicy::Error | FixedInputDfmPolicy::Warn => "warning".to_string(),
+        },
+        message,
+    })
+}
+
+/// Appends DRC-specific diagnostics for missing drills, unused drill mappings
+/// and fixed-input via DFM findings. Existing input diagnostics are preserved.
+pub fn append_drc_diagnostics(
+    board: &Board,
+    config: &RouteConfig,
+    report: &DrcReport,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let options = config.to_router_options(board);
+    let (resolved, total) = options.dfm.drill_coverage(board);
+    if resolved < total {
+        let missing = options.dfm.missing_drills(board);
+        diagnostics.push(Diagnostic::warning(
+            "via_drill_unknown",
+            format!(
+                "via drill data is missing for {}/{} via padstack(s) ({}); hole_to_hole_clearance_um and hole_clearance_um are not checked for routes using them",
+                missing.len(),
+                total,
+                missing.join(", ")
+            ),
+        ));
+    }
+    let unused_mappings: Vec<&str> = config
+        .via_drills_um
+        .keys()
+        .filter(|name| {
+            !board
+                .vias
+                .iter()
+                .any(|definition| definition.name == **name)
+        })
+        .map(String::as_str)
+        .collect();
+    if !unused_mappings.is_empty() {
+        diagnostics.push(Diagnostic::warning(
+            "via_drill_mapping_unused",
+            format!(
+                "via_drills_um contains padstack name(s) not present in the design: {}",
+                unused_mappings.join(", ")
+            ),
+        ));
+    }
+    if let Some(diagnostic) = fixed_input_dfm_diagnostic(report, config) {
+        diagnostics.push(diagnostic);
+    }
 }
 
 fn extension(path: &Path) -> String {

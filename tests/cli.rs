@@ -110,12 +110,140 @@ fn cli_via_dfm_reports_drill_rule_violations() -> Result<(), Box<dyn Error>> {
         .arg("0")
         .output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "fixed-input findings must not block the default warn policy: {stderr}"
+    );
     assert!(!stderr.contains("via drill data is missing"), "{stderr}");
     let drc = std::fs::read_to_string(&drc_path)?;
-    assert!(drc.contains("\"type\": \"hole_to_hole\""), "{drc}");
+    let value: serde_json::Value = serde_json::from_str(&drc)?;
+    assert!(
+        value["violations"].as_array().is_some_and(Vec::is_empty),
+        "{value}"
+    );
+    assert!(
+        value["fixed_input_violations"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["type"] == "hole_to_hole")),
+        "{value}"
+    );
+    assert!(
+        value["diagnostics"].as_array().is_some_and(|items| items
+            .iter()
+            .any(|item| item["code"] == "fixed_input_via_dfm")),
+        "{value}"
+    );
     let _ = std::fs::remove_file(&ses_path);
     let _ = std::fs::remove_file(&drc_path);
+
+    let strict_ses = temp_path("via-dfm-strict", "ses");
+    let strict_drc = temp_path("via-dfm-strict", "json");
+    let strict = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("via_dfm.dsn"))
+        .arg("-do")
+        .arg(&strict_ses)
+        .arg("-drc")
+        .arg(&strict_drc)
+        .arg("--via_drills_um")
+        .arg(r#"{"via_pwr":400}"#)
+        .arg("--hole_to_hole_clearance_um")
+        .arg("254")
+        .arg("--hole_clearance_um")
+        .arg("0")
+        .arg("--via_dfm_fixed_copper")
+        .arg("error")
+        .output()?;
+    assert_eq!(strict.status.code(), Some(1));
+    let strict_value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&strict_drc)?)?;
+    assert!(
+        strict_value["violations"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["type"] == "hole_to_hole")),
+        "{strict_value}"
+    );
+    assert_eq!(
+        strict_value["effective_options"]["via_dfm_fixed_copper"],
+        "error"
+    );
+    let _ = std::fs::remove_file(&strict_ses);
+    let _ = std::fs::remove_file(&strict_drc);
+    Ok(())
+}
+
+#[test]
+fn cli_fixed_copper_map_converts_and_reports_counts() -> Result<(), Box<dyn Error>> {
+    let ses_path = temp_path("fixed-copper", "ses");
+    let drc_path = temp_path("fixed-copper", "json");
+    let map = r#"{"kodb_pwr":"PWR","kodb_gnd":"GND","w_fixed":"GND","v_fixed":"PWR","k_poly":"GND","missing_key":"PWR"}"#;
+    let output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("fixed_copper_map.dsn"))
+        .arg("-do")
+        .arg(&ses_path)
+        .arg("-drc")
+        .arg(&drc_path)
+        .arg("--fixed_copper_nets")
+        .arg(map)
+        .arg("--via_drills_um")
+        .arg(r#"{"pvia":304.8}"#)
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("fixed copper:"), "{stdout}");
+    assert!(
+        stderr.contains("fixed copper mapping key(s) match no named keepout"),
+        "{stderr}"
+    );
+    let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&drc_path)?)?;
+    assert_eq!(value["fixed_copper"]["converted_keepout_paths"], 2);
+    assert_eq!(value["fixed_copper"]["converted_wires"], 1);
+    assert_eq!(value["fixed_copper"]["converted_vias"], 1);
+    assert_eq!(value["fixed_copper"]["converted_by_net"]["PWR"], 2);
+    assert_eq!(value["fixed_copper"]["converted_by_net"]["GND"], 2);
+    assert_eq!(value["fixed_copper"]["unknown_keys"][0], "missing_key");
+    assert_eq!(value["fixed_copper"]["unconverted_keys"][0], "k_poly");
+    assert!(value["diagnostics"].as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| item["code"] == "fixed_copper_map_applied")
+            && items
+                .iter()
+                .any(|item| item["code"] == "fixed_copper_map_unknown_key")
+            && items
+                .iter()
+                .any(|item| item["code"] == "fixed_copper_map_unconverted")
+    }));
+    assert_eq!(value["effective_options"]["via_dfm_checked"], true);
+    let _ = std::fs::remove_file(&ses_path);
+    let _ = std::fs::remove_file(&drc_path);
+
+    let map_path = temp_path("fixed-copper-map", "json");
+    std::fs::write(&map_path, map)?;
+    let from_file_drc = temp_path("fixed-copper-from-file", "json");
+    let from_file = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("fixed_copper_map.dsn"))
+        .arg("-drc")
+        .arg(&from_file_drc)
+        .arg("--fixed_copper_map")
+        .arg(&map_path)
+        .output()?;
+    let stdout = String::from_utf8_lossy(&from_file.stdout);
+    assert!(
+        from_file.status.success(),
+        "stdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&from_file.stderr)
+    );
+    assert!(stdout.contains("fixed copper:"), "{stdout}");
+    let _ = std::fs::remove_file(&map_path);
+    let _ = std::fs::remove_file(&from_file_drc);
     Ok(())
 }
 

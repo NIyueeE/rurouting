@@ -4,12 +4,12 @@
 //! routing: structure, placement, library, network and wiring. Unsupported
 //! scopes are skipped instead of rejecting the whole file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::geom::{Point, Shape, rotate_point};
 use crate::model::{
-    Board, ClearanceMatrix, ComponentPlacement, Diagnostic, Keepout, Layer, Net, NetClass, Pad,
-    PinKey, Place, Plane, Resolution, Trace, Unit, Via, ViaDef,
+    Board, ClearanceMatrix, ComponentPlacement, Diagnostic, FixedCopperSummary, Keepout, Layer,
+    Net, NetClass, Pad, PinKey, Place, Plane, Resolution, Trace, Unit, Via, ViaDef,
 };
 use crate::sexpr::{Sexp, parse_with_quote};
 
@@ -32,10 +32,27 @@ pub fn parse_dsn(text: &str, fallback_name: &str) -> Result<Board, String> {
 ///
 /// Returns an error when the S-expression is malformed or the board has no
 /// usable outline, layers or library data.
+#[cfg(test)]
 pub fn parse_dsn_with_diagnostics(
     text: &str,
     fallback_name: &str,
 ) -> Result<(Board, Vec<Diagnostic>), String> {
+    parse_dsn_with_fixed_copper_map(text, fallback_name, &BTreeMap::new())
+        .map(|(board, diagnostics, _)| (board, diagnostics))
+}
+
+/// Parses a DSN document, applies an optional fixed-copper net map and returns
+/// non-fatal input diagnostics plus conversion counts.
+///
+/// # Errors
+///
+/// Returns an error when the S-expression is malformed or the board has no
+/// usable outline, layers or library data.
+pub fn parse_dsn_with_fixed_copper_map(
+    text: &str,
+    fallback_name: &str,
+    fixed_copper_nets: &BTreeMap<String, String>,
+) -> Result<(Board, Vec<Diagnostic>, FixedCopperSummary), String> {
     let root = parse_document(text)?;
     let items = root
         .list()
@@ -70,7 +87,7 @@ pub fn parse_dsn_with_diagnostics(
             _ => {}
         }
     }
-    build_board(name, resolution, raw)
+    build_board(name, resolution, raw, fixed_copper_nets)
 }
 
 /// Parses a Specctra S-expression document, honoring its `string_quote` setting.
@@ -156,6 +173,7 @@ struct RawClass {
 }
 
 struct RawTrace {
+    name: Option<String>,
     net_name: String,
     layer: usize,
     width: i64,
@@ -164,6 +182,7 @@ struct RawTrace {
 }
 
 struct RawVia {
+    name: Option<String>,
     padstack: String,
     center: Point,
     net_name: Option<String>,
@@ -294,11 +313,13 @@ fn parse_structure(scope: &Sexp, scale: i64, raw: &mut RawDsn) -> Result<(), Str
             Some("keepout" | "wire_keepout") => parse_keepout(parts, scale, raw)?,
             Some("plane") => parse_plane(parts, scale, raw)?,
             Some("place_control") => parse_place_control(parts, raw),
+            // `(grid via|wire|place ...)` scopes carry no copper geometry and
+            // have no effect on routing; EasyEDA exports emit them routinely.
+            Some("grid") | None => {}
             Some(other) => raw.diagnostics.push(Diagnostic::warning(
                 "ignored_structure_construct",
                 format!("ignored unsupported structure construct '{other}'"),
             )),
-            None => {}
         }
     }
     Ok(())
@@ -359,6 +380,11 @@ fn parse_clearance_rule(part: &Sexp, scale: i64) -> Result<Option<ClearanceSpec>
 }
 
 fn parse_keepout(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), String> {
+    let name = parts
+        .get(1)
+        .and_then(Sexp::atom)
+        .unwrap_or_default()
+        .to_string();
     for shape_scope in parts.iter().skip(1) {
         if shape_scope.list().is_none() {
             continue;
@@ -367,6 +393,7 @@ fn parse_keepout(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), Str
         let layers = resolve_layers(&info.layer, &raw.layers);
         if !layers.is_empty() {
             raw.keepouts.push(Keepout {
+                name: name.clone(),
                 layers,
                 shape: info.shape,
             });
@@ -744,6 +771,7 @@ fn parse_wiring(scope: &Sexp, scale: i64, raw: &mut RawDsn) -> Result<(), String
 }
 
 fn parse_wire(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), String> {
+    let name = wiring_entry_name(parts, true);
     let mut net_name = None;
     for item in parts.iter().skip(1) {
         if item.head() == Some("net") {
@@ -771,6 +799,7 @@ fn parse_wire(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), String
             continue;
         }
         raw.raw_traces.push(RawTrace {
+            name: name.clone(),
             net_name: net_name.clone().unwrap_or_default(),
             layer,
             width: scale_value(parse_f64(width)?, scale),
@@ -782,6 +811,7 @@ fn parse_wire(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), String
 }
 
 fn parse_wiring_via(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), String> {
+    let name = wiring_entry_name(parts, false);
     let Some(padstack) = parts.get(1).and_then(Sexp::atom) else {
         return Ok(());
     };
@@ -798,6 +828,7 @@ fn parse_wiring_via(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), 
         }
     }
     raw.raw_vias.push(RawVia {
+        name,
         padstack: padstack.to_string(),
         center: Point::new(
             scale_value(parse_f64(x)?, scale),
@@ -807,6 +838,23 @@ fn parse_wiring_via(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), 
         protected: is_protected(parts),
     });
     Ok(())
+}
+
+fn wiring_entry_name(parts: &[Sexp], allow_leading_atom: bool) -> Option<String> {
+    for item in parts.iter().skip(1) {
+        if item.head() == Some("name")
+            && let Some(name) = item.atom_at(1)
+        {
+            return Some(name.to_string());
+        }
+    }
+    if allow_leading_atom
+        && let Some(atom) = parts.get(1).and_then(Sexp::atom)
+        && !matches!(atom, "type" | "net" | "path" | "width" | "clearance")
+    {
+        return Some(atom.to_string());
+    }
+    None
 }
 
 fn is_protected(parts: &[Sexp]) -> bool {
@@ -1022,7 +1070,8 @@ fn build_board(
     name: String,
     resolution: Resolution,
     mut raw: RawDsn,
-) -> Result<(Board, Vec<Diagnostic>), String> {
+    fixed_copper_nets: &BTreeMap<String, String>,
+) -> Result<(Board, Vec<Diagnostic>, FixedCopperSummary), String> {
     if raw.layers.is_empty() {
         return Err("DSN has no layers".to_string());
     }
@@ -1094,6 +1143,8 @@ fn build_board(
         .enumerate()
         .map(|(index, net)| (net.name.as_str(), index))
         .collect();
+    let fixed_copper =
+        apply_fixed_copper_map(&mut raw, &net_by_name, fixed_copper_nets, &mut diagnostics);
     let net_by_pin = build_net_pin_map(&nets);
     let pads = build_pads(&raw, &net_by_pin);
     let via_by_name: HashMap<&str, usize> = via_defs
@@ -1150,7 +1201,7 @@ fn build_board(
                  trace(s); raw EasyEDA Pro-style exports can emit fixed footprint copper as \
                  net-less keepouts, which this router treats as forbidden areas instead of \
                  net-owned copper. Normalize fixed copper to protected wiring entries before \
-                 routing.",
+                 routing, or supply a fixed_copper_nets map keyed by keepout name.",
                 traces.len()
             ),
         ));
@@ -1203,7 +1254,250 @@ fn build_board(
             default_clearance: raw.default_clearance,
         },
         diagnostics,
+        fixed_copper,
     ))
+}
+
+struct FixedCopperMapper<'a, 'b> {
+    net_by_name: &'a HashMap<&'b str, usize>,
+    map: &'a BTreeMap<String, String>,
+    diagnostics: &'a mut Vec<Diagnostic>,
+    summary: FixedCopperSummary,
+    matches: BTreeMap<String, usize>,
+    unconverted: BTreeSet<String>,
+    unknown_nets: BTreeSet<String>,
+}
+
+impl<'a, 'b> FixedCopperMapper<'a, 'b> {
+    fn new(
+        net_by_name: &'a HashMap<&'b str, usize>,
+        map: &'a BTreeMap<String, String>,
+        diagnostics: &'a mut Vec<Diagnostic>,
+    ) -> Self {
+        Self {
+            net_by_name,
+            map,
+            diagnostics,
+            summary: FixedCopperSummary {
+                mapping_entries: map.len(),
+                ..FixedCopperSummary::default()
+            },
+            matches: BTreeMap::new(),
+            unconverted: BTreeSet::new(),
+            unknown_nets: BTreeSet::new(),
+        }
+    }
+
+    fn net_known(&self, target: &str) -> bool {
+        self.net_by_name.contains_key(target)
+    }
+
+    fn record_net_unknown(&mut self, key: &str, target: &str) {
+        self.unconverted.insert(key.to_string());
+        if self.unknown_nets.insert(target.to_string()) {
+            self.diagnostics.push(Diagnostic::warning(
+                "fixed_copper_map_net_unknown",
+                format!(
+                    "fixed copper mapping target net '{target}' is not defined in the design (key '{key}')"
+                ),
+            ));
+        }
+    }
+
+    fn record_unconverted(&mut self, key: &str, message: String) {
+        self.unconverted.insert(key.to_string());
+        self.diagnostics
+            .push(Diagnostic::warning("fixed_copper_map_unconverted", message));
+    }
+
+    fn apply_keepouts(&mut self, raw: &mut RawDsn) {
+        let mut keepouts = std::mem::take(&mut raw.keepouts);
+        let mut remaining = Vec::with_capacity(keepouts.len());
+        let mut converted_traces = Vec::new();
+        for keepout in keepouts.drain(..) {
+            let Some(target) = self.map.get(&keepout.name).cloned() else {
+                remaining.push(keepout);
+                continue;
+            };
+            *self.matches.entry(keepout.name.clone()).or_default() += 1;
+            if !self.net_known(&target) {
+                self.record_net_unknown(&keepout.name, &target);
+                remaining.push(keepout);
+                continue;
+            }
+            let Shape::Path { points, radius } = &keepout.shape else {
+                self.record_unconverted(
+                    &keepout.name,
+                    format!(
+                        "mapped keepout '{}' is not a width-bearing path and remains a keepout",
+                        keepout.name
+                    ),
+                );
+                remaining.push(keepout);
+                continue;
+            };
+            if *radius <= 0 || points.len() < 2 {
+                self.record_unconverted(
+                    &keepout.name,
+                    format!(
+                        "mapped keepout '{}' has no usable path geometry and remains a keepout",
+                        keepout.name
+                    ),
+                );
+                remaining.push(keepout);
+                continue;
+            }
+            for layer in &keepout.layers {
+                converted_traces.push(RawTrace {
+                    name: None,
+                    net_name: target.clone(),
+                    layer: *layer,
+                    width: radius.saturating_mul(2),
+                    points: points.clone(),
+                    protected: true,
+                });
+                self.summary.converted_keepout_paths += 1;
+                *self
+                    .summary
+                    .converted_by_net
+                    .entry(target.clone())
+                    .or_default() += 1;
+            }
+        }
+        raw.keepouts = remaining;
+        raw.raw_traces.extend(converted_traces);
+    }
+
+    fn apply_wires(&mut self, raw: &mut RawDsn) {
+        for trace in &mut raw.raw_traces {
+            let Some(key) = trace.name.clone() else {
+                continue;
+            };
+            let Some(target) = self.map.get(&key).cloned() else {
+                continue;
+            };
+            *self.matches.entry(key.clone()).or_default() += 1;
+            if trace.net_name.is_empty() {
+                if !self.net_known(&target) {
+                    self.record_net_unknown(&key, &target);
+                    continue;
+                }
+                trace.net_name.clone_from(&target);
+                trace.protected = true;
+                self.summary.converted_wires += 1;
+                *self.summary.converted_by_net.entry(target).or_default() += 1;
+            } else if trace.net_name != target {
+                let message = format!(
+                    "named wire '{key}' already belongs to net '{}' and was not remapped to '{target}'",
+                    trace.net_name
+                );
+                self.record_unconverted(&key, message);
+            }
+        }
+    }
+
+    fn apply_vias(&mut self, raw: &mut RawDsn) {
+        for via in &mut raw.raw_vias {
+            let Some(key) = via.name.clone() else {
+                continue;
+            };
+            let Some(target) = self.map.get(&key).cloned() else {
+                continue;
+            };
+            *self.matches.entry(key.clone()).or_default() += 1;
+            match via.net_name.as_deref() {
+                None | Some("") => {
+                    if !self.net_known(&target) {
+                        self.record_net_unknown(&key, &target);
+                        continue;
+                    }
+                    via.net_name = Some(target.clone());
+                    via.protected = true;
+                    self.summary.converted_vias += 1;
+                    *self.summary.converted_by_net.entry(target).or_default() += 1;
+                }
+                Some(net) if net == target => {}
+                Some(net) => {
+                    let message = format!(
+                        "named via '{key}' already belongs to net '{net}' and was not remapped to '{target}'"
+                    );
+                    self.record_unconverted(&key, message);
+                }
+            }
+        }
+    }
+
+    fn finish(mut self, raw: &RawDsn) -> FixedCopperSummary {
+        self.summary.remaining_width_keepout_paths = raw
+            .keepouts
+            .iter()
+            .filter(|keepout| matches!(keepout.shape, Shape::Path { radius, .. } if radius > 0))
+            .count();
+        for key in self.map.keys() {
+            if !self.matches.contains_key(key) {
+                self.summary.unknown_keys.push(key.clone());
+            }
+        }
+        if !self.summary.unknown_keys.is_empty() {
+            self.diagnostics.push(Diagnostic::warning(
+                "fixed_copper_map_unknown_key",
+                format!(
+                    "fixed copper mapping key(s) match no named keepout, wire or via in the design and were ignored: {}",
+                    self.summary.unknown_keys.join(", ")
+                ),
+            ));
+        }
+        self.summary.unconverted_keys = std::mem::take(&mut self.unconverted).into_iter().collect();
+        for (key, count) in &self.matches {
+            if *count > 1 {
+                self.summary.multiple_matches.push(key.clone());
+            }
+        }
+        if !self.summary.multiple_matches.is_empty() {
+            self.diagnostics.push(Diagnostic::warning(
+                "fixed_copper_map_multiple_matches",
+                format!(
+                    "fixed copper mapping key(s) matched more than one structure item: {}; all convertible matches were applied",
+                    self.summary.multiple_matches.join(", ")
+                ),
+            ));
+        }
+        if self.summary.total_converted() > 0 || !self.summary.unconverted_keys.is_empty() {
+            let per_net = self
+                .summary
+                .converted_by_net
+                .iter()
+                .map(|(net, count)| format!("{net}={count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let per_net = if per_net.is_empty() { "none" } else { &per_net };
+            self.diagnostics.push(Diagnostic {
+                code: "fixed_copper_map_applied".to_string(),
+                severity: "info".to_string(),
+                message: format!(
+                    "fixed copper net map converted {} keepout path(s), {} wire(s) and {} via(s) to protected net-owned copper (by net: {per_net}); {} width-bearing keepout path(s) remain",
+                    self.summary.converted_keepout_paths,
+                    self.summary.converted_wires,
+                    self.summary.converted_vias,
+                    self.summary.remaining_width_keepout_paths
+                ),
+            });
+        }
+        self.summary
+    }
+}
+
+fn apply_fixed_copper_map(
+    raw: &mut RawDsn,
+    net_by_name: &HashMap<&str, usize>,
+    fixed_copper_nets: &BTreeMap<String, String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> FixedCopperSummary {
+    let mut mapper = FixedCopperMapper::new(net_by_name, fixed_copper_nets, diagnostics);
+    mapper.apply_keepouts(raw);
+    mapper.apply_wires(raw);
+    mapper.apply_vias(raw);
+    mapper.finish(raw)
 }
 
 fn build_image_keepouts(raw: &RawDsn) -> Vec<Keepout> {
@@ -1240,6 +1534,7 @@ fn build_image_keepouts(raw: &RawDsn) -> Vec<Keepout> {
                 raw.flip_style_rotate_first,
             );
             result.push(Keepout {
+                name: String::new(),
                 layers: vec![layer],
                 shape,
             });
@@ -1663,7 +1958,9 @@ fn round_to_i64(value: f64) -> i64 {
 mod tests {
     use crate::model::ClearanceItem;
 
-    use super::{parse_dsn, parse_dsn_with_diagnostics};
+    use std::collections::BTreeMap;
+
+    use super::{parse_dsn, parse_dsn_with_diagnostics, parse_dsn_with_fixed_copper_map};
 
     #[test]
     fn builds_typed_and_class_pair_clearances() -> Result<(), String> {
@@ -1908,6 +2205,163 @@ mod tests {
                 .any(|entry| entry.code == "default_resolution_used"),
             "diagnostics: {diagnostics:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn converts_mapped_fixed_copper_and_reports_counts() -> Result<(), String> {
+        let dsn = include_str!("../tests/fixtures/fixed_copper_map.dsn");
+        let map = BTreeMap::from([
+            ("kodb_pwr".to_string(), "PWR".to_string()),
+            ("kodb_gnd".to_string(), "GND".to_string()),
+            ("w_fixed".to_string(), "GND".to_string()),
+            ("v_fixed".to_string(), "PWR".to_string()),
+            ("k_poly".to_string(), "GND".to_string()),
+            ("missing_key".to_string(), "PWR".to_string()),
+        ]);
+        let (board, diagnostics, summary) =
+            parse_dsn_with_fixed_copper_map(dsn, "fixed_copper_map", &map)?;
+        assert_eq!(summary.mapping_entries, 6);
+        assert_eq!(summary.converted_keepout_paths, 2);
+        assert_eq!(summary.converted_wires, 1);
+        assert_eq!(summary.converted_vias, 1);
+        assert_eq!(summary.converted_by_net.get("PWR"), Some(&2));
+        assert_eq!(summary.converted_by_net.get("GND"), Some(&2));
+        assert_eq!(summary.remaining_width_keepout_paths, 1);
+        assert_eq!(summary.unknown_keys, vec!["missing_key".to_string()]);
+        assert_eq!(summary.unconverted_keys, vec!["k_poly".to_string()]);
+        assert!(
+            board
+                .keepouts
+                .iter()
+                .any(|keepout| keepout.name == "k_unmapped")
+        );
+        assert!(
+            board
+                .keepouts
+                .iter()
+                .any(|keepout| keepout.name == "k_poly")
+        );
+        let pwr = board
+            .nets
+            .iter()
+            .position(|net| net.name == "PWR")
+            .ok_or_else(|| "PWR net missing".to_string())?;
+        let gnd = board
+            .nets
+            .iter()
+            .position(|net| net.name == "GND")
+            .ok_or_else(|| "GND net missing".to_string())?;
+        assert!(
+            board
+                .traces
+                .iter()
+                .any(|trace| trace.net == pwr && trace.protected && trace.width == 4_000)
+        );
+        assert!(
+            board
+                .traces
+                .iter()
+                .any(|trace| trace.net == gnd && trace.protected && trace.width == 4_000)
+        );
+        assert!(
+            board
+                .placed_vias
+                .iter()
+                .any(|via| via.net == pwr && via.protected)
+        );
+        let codes: Vec<&str> = diagnostics
+            .iter()
+            .map(|entry| entry.code.as_str())
+            .collect();
+        assert!(codes.contains(&"fixed_copper_map_applied"), "{codes:?}");
+        assert!(codes.contains(&"fixed_copper_map_unknown_key"), "{codes:?}");
+        assert!(codes.contains(&"fixed_copper_map_unconverted"), "{codes:?}");
+        assert!(!codes.contains(&"ignored_structure_construct"), "{codes:?}");
+        assert!(
+            !codes.contains(&"fixed_copper_exported_as_keepout"),
+            "{codes:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn warns_on_multiple_matches_for_one_fixed_copper_key() -> Result<(), String> {
+        let dsn = r"(pcb duplicate_fixed_copper
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer TopLayer (type signal) (property (index 0)))
+    (layer BottomLayer (type signal) (property (index 1)))
+    (boundary (rect pcb 0 0 20000 20000))
+    (rule (width 250) (clearance 200))
+    (keepout dup (path TopLayer 400 2000 2000 8000 2000))
+    (keepout dup (path TopLayer 400 2000 8000 8000 8000))
+  )
+  (placement (component PadF (place U1 2000 2000 front 0)) (component PadF (place U2 8000 2000 front 0)))
+  (library
+    (image PadF (pin PadF 1 0 0))
+    (padstack PadF (shape (circle TopLayer 800)) (attach off)))
+  (network
+    (net PWR (pins U1-1 U2-1))
+    (class default PWR (rule (width 250) (clearance 200))))
+  (wiring)
+)";
+        let map = BTreeMap::from([("dup".to_string(), "PWR".to_string())]);
+        let (board, diagnostics, summary) =
+            parse_dsn_with_fixed_copper_map(dsn, "duplicate_fixed_copper", &map)?;
+        assert_eq!(summary.converted_keepout_paths, 2);
+        assert_eq!(summary.multiple_matches, vec!["dup".to_string()]);
+        assert_eq!(board.keepouts.len(), 0);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|entry| entry.code == "fixed_copper_map_multiple_matches")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn leaves_unknown_and_non_width_keys_as_keepouts() -> Result<(), String> {
+        let dsn = r"(pcb fixed_copper_errors
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer TopLayer (type signal) (property (index 0)))
+    (layer BottomLayer (type signal) (property (index 1)))
+    (boundary (rect pcb 0 0 20000 20000))
+    (rule (width 250) (clearance 200))
+    (keepout area (polygon TopLayer 0 2000 2000 8000 2000 8000 8000 2000 8000))
+  )
+  (placement (component PadF (place U1 1000 1000 front 0)))
+  (library
+    (image PadF (pin PadF 1 0 0))
+    (padstack PadF (shape (circle TopLayer 800)) (attach off)))
+  (network
+    (net PWR (pins U1-1))
+    (class default PWR (rule (width 250) (clearance 200))))
+  (wiring)
+)";
+        let map = BTreeMap::from([
+            ("area".to_string(), "PWR".to_string()),
+            ("missing".to_string(), "PWR".to_string()),
+            ("area2".to_string(), "NOPE".to_string()),
+        ]);
+        let (board, diagnostics, summary) =
+            parse_dsn_with_fixed_copper_map(dsn, "fixed_copper_errors", &map)?;
+        assert_eq!(summary.converted_keepout_paths, 0);
+        assert_eq!(summary.unconverted_keys, vec!["area".to_string()]);
+        assert_eq!(
+            summary.unknown_keys,
+            vec!["area2".to_string(), "missing".to_string()]
+        );
+        assert_eq!(board.keepouts.len(), 1);
+        let codes: Vec<&str> = diagnostics
+            .iter()
+            .map(|entry| entry.code.as_str())
+            .collect();
+        assert!(codes.contains(&"fixed_copper_map_unconverted"), "{codes:?}");
+        assert!(codes.contains(&"fixed_copper_map_unknown_key"), "{codes:?}");
         Ok(())
     }
 }
