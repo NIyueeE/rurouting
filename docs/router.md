@@ -232,6 +232,23 @@ winning grid geometry is reported, `grid_refinements` counts accepted levels,
 grid pitch disables these finer-grid retries; the same-grid sequential retry
 still runs when a multithreaded attempt leaves connections unrouted.
 
+If a completed route, including its refinement levels, still leaves
+connections unrouted, the router makes one automatic pad-escape retry. It
+reroutes the board with the widths of the affected net classes reduced to 90%
+(floored by the narrowest class width in the board), then widens each trace
+segment back to the nominal class width wherever the grid cell remains legal at
+that width. Only segments that cannot use the nominal width, such as trapped
+SMD pad escapes or other locally tight spots, keep the reduced escape width.
+The retry uses the current angle restriction, via DFM and grid-refinement
+options; it skips fanout, teardrops and octilinear style cleanup, and for
+`any_angle` it keeps raw grid points so every segment can be checked cell by
+cell. It never enables via-in-pad. The result replaces the previous route only
+when it routes more connections; a stop, cancellation or time budget during the
+retry determines the final status instead of silently keeping the earlier
+snapshot. CLI output adds a `neckdown: N trace(s) keep a reduced pad-escape
+width` line and MCP adds an `escape_width_neckdown` diagnostic; the traces
+themselves carry their reduced escape widths.
+
 The default `45_degree` rule above already constructs strictly octilinear new
 copper, including partial and stopped snapshots. With
 `--router.octilinear_style.enabled` (MCP `octilinear_style_enabled`), an

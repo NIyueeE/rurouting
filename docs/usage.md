@@ -477,6 +477,19 @@ completed-only; a partial or stopped route reports `optimizer_skipped_partial`
 and `effective_options.optimizer_applied: false`, while
 `effective_options.octilinear_applied` reflects whether cleanup ran.
 
+When a completed route still leaves connections unrouted, the router makes one
+automatic pad-escape retry. It reroutes with the widths of the affected net
+classes reduced by 10% (never below the narrowest class width), then widens
+every trace segment back to the nominal class width wherever that width remains
+legal. Only pad-escape or other locally unavoidable segments keep the reduced
+width. The retry uses the current angle, via-DFM and grid-refinement options
+without enabling via-in-pad; it skips fanout, teardrops and octilinear style
+cleanup, and keeps raw grid points for `any_angle`. It starts only from a
+completed route, and a stop, cancel or time budget during the retry sets the
+result status accordingly. The CLI prints
+`neckdown: N trace(s) keep a reduced pad-escape width`; the trace objects carry
+their individual widths.
+
 Via DFM defaults are `via_in_pad: false`, `via_touching_pad: false`,
 `hole_to_hole_clearance_um: 250` and `hole_clearance_um: 250`. With the first
 two disabled, via placement rejects centers inside same-net SMD pads and via
@@ -542,7 +555,8 @@ those automatic paths run. Partial snapshots also report
 diagnostics
 (`checkpoint_summary` or `checkpoint_failed`). Angle and DFM diagnostics add
 `fixed_non_octilinear_copper`, `angle_restriction_unrouted`,
-`via_drill_unknown` and `via_drill_mapping_unused`. `GET /health` reports
+`via_drill_unknown` and `via_drill_mapping_unused`; an automatic pad-escape
+retry adds `escape_width_neckdown`. `GET /health` reports
 `gpu_compiled`, the last GPU adapter/backend/device/driver and failure,
 `retained_jobs`/`max_retained_jobs`, logging settings, the config-size limits
 and the `graceful_stop`/`checkpoints` capabilities.

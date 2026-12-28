@@ -90,10 +90,9 @@ potential,而不是论文口径。
 每个输出目录包含 `ses/`、`routed/`、`results.json`、`results.tsv` 和
 `summary.json`。布线时间是 rurouting 子进程墙钟时间,不包含转换和 DRC 评分。
 
-记录中的 v0.2.4 默认运行 D3-A 为 98/99:剩余板
-`0024_memsarray_mems_modules` 的 MIC1 焊盘只能通过盘内过孔逃逸,而默认严格
-DFM 策略禁止这样做。用 `--via_in_pad true --via_touching_pad true` 单独运行
-该板可恢复 10/10 与 0 DRC 记录。默认运行才是记录中的基准结果;详见
+记录中的 v0.2.4 默认运行 D3-A 为 99/99。原先被困焊盘的
+`0024_memsarray_mems_modules` 由自动焊盘逃逸降宽回退布通,不需要显式启用
+`via_in_pad`。无法保持网类标称宽度的走线会由 CLI 的 `neckdown` 行报告。详见
 [基准与性能](../../docs/benchmarks.zh.md)。
 
 ## 评分与数据准备

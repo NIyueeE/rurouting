@@ -406,6 +406,10 @@ pub fn run(args: &[String]) -> ExitCode {
                 stats.style_traces
             );
         }
+        let neckdown = router::reduced_width_trace_count(&board, &result.traces);
+        if neckdown > 0 {
+            println!("neckdown: {neckdown} trace(s) keep a reduced pad-escape width");
+        }
         if stats.gpu_maps > 0 {
             println!("gpu: {} obstacle map(s) rasterized", stats.gpu_maps);
         } else if cli.gpu.unwrap_or(cfg!(feature = "gpu")) {

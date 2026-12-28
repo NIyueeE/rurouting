@@ -9,14 +9,13 @@ second results table.
 ## What the result covers
 
 The local run uses the same defaults for all 237 boards. It reaches 100%
-Clean Pass on D2 and D3-B and 98/99 on D3-A; the single D3-A miss is the
-via-in-pad-only board. The two DRC records on that board are its two missing
-connections. The main comparison is:
+Clean Pass on D2, D3-A and D3-B with zero error-level KiCad DRC records. The
+main comparison is:
 
 | Split | Best published CP | Best published Pot. (non-reference) | Local CP | Local Pot. |
 |-------|-------------------|-------------------------------------|----------|------------|
 | D2 | 1.00 | 16.24 | 1.00 | 17.25 |
-| D3-A | 0.94 | 22.71 | 0.99 | 23.66 |
+| D3-A | 0.94 | 22.71 | 1.00 | 23.73 |
 | D3-B | 0.78 | 61.06 | 1.00 | 66.05 |
 
 The local row is the v0.2.4 codebase rerun; it used GPU obstacle maps on the
@@ -73,10 +72,10 @@ priority net classes.
 The default round cap is four. Some boards that route all but one or two
 connections after the first pass only close on a later round. Increasing the
 cap to 4 and adding the finer grids closed the last routable D3-A and D3-B
-connections in the v0.2.3 run; the v0.2.4 record leaves only the
-via-in-pad-only board open. No board-specific rule was added and DRC rules
-were not loosened; the only source-board change was the duplicate-outline
-repair that leaves the physical geometry unchanged.
+connections; the v0.2.4 automatic pad-escape retry resolves the remaining
+trapped-pad D3-A board. No board-specific rule was added and DRC rules were
+not loosened; the only source-board change was the duplicate-outline repair
+that leaves the physical geometry unchanged.
 
 The round loop also stops on a repeated route state or a pass that neither
 ripped copper nor deferred a conflict. This keeps a hard board from spending
@@ -105,20 +104,22 @@ names.
 ## What the new defaults change
 
 The default 45-degree rule changes the geometry of every new trace. Mean
-wirelength rose from 325.0 to 341.5 mm on D2, from 117.0 to 122.7 mm on D3-A
+wirelength rose from 325.0 to 341.5 mm on D2, from 117.0 to 122.8 mm on D3-A
 and from 418.0 to 437.8 mm on D3-B; mean via counts moved from 3.70 to 3.80 on
-D2 and 3.11 to 2.87 on D3-A, and stayed at 17.7 on D3-B. The paper-era reward
-has no wirelength or via term, so potential and routability are unchanged on D2
-and D3-B. D3-A loses only the one failing board and 0.0675 mean potential.
+D2 and from 3.11 to 2.89 on D3-A, and stayed at 17.7 on D3-B. The paper-era
+reward has no wirelength or via term, so potential and routability are
+unchanged, and the automatic pad-escape retry below keeps Clean Pass at 100%.
 
-The strict via DFM defaults make one D3-A board unroutable. In
-`0024_memsarray_mems_modules`, the MIC1 signal pads are enclosed by a DGND
-guard ring with 0.35-0.4 mm gaps, below the 0.559 mm needed for a 0.254 mm
-trace plus 0.1524 mm clearance on both sides. The only legal escape is a
-same-net via inside the pad, which the new defaults forbid. The board routes
-8/10. With `via_in_pad` and `via_touching_pad` explicitly enabled it routes
-10/10 with zero DRC records and would restore the v0.2.3 D3-A totals. That
-trade-off is reported rather than hidden behind a board-specific exception.
+The strict via DFM defaults would leave one D3-A board unroutable without a
+pad escape. In `0024_memsarray_mems_modules`, the MIC1 signal pads are enclosed
+by a DGND guard ring with 0.35-0.4 mm direct gaps; the widest diagonal corner
+opening is about 0.566 mm, only a few micrometres above the 0.5588 mm required
+for a 0.254 mm guide trace with 0.1524 mm clearance on each side. The normal
+grid's cell inflation closes that margin. The automatic pad-escape retry
+reroutes affected net classes at 90% width, then widens every segment that
+remains legal at nominal width; the board reaches 10/10 with zero DRC records
+while `via_in_pad` and `via_touching_pad` stay false. The retry is reported as
+`escape_width_neckdown` and is not a board-specific exception.
 
 ## Parallel search does not decide the result
 

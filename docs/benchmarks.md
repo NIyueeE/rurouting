@@ -26,26 +26,25 @@ Each board was routed from its DSN with the matching unrouted `.kicad_pcb` and
 rule, the strict via DFM defaults (`via_in_pad` and `via_touching_pad` off,
 250 um hole clearances), optimizer, four negotiation rounds, automatic grid
 refinement, 20 logical CPUs, and default GPU obstacle-map rasterization with
-CPU fallback. The SES was converted with PCBWorld's `ses_to_kicadpcb.py` and
-scored with the stock KiCad 9.0.8 AppImage. Clean Pass means every connection
-is routed and no error-level DRC violation remains. Routability is the routed
-share of required connections. Potential gain uses the paper-era
-`drc_dense_promoted` reward and the independent equivalent scorer in
-`bench/pcbworld/score.py`.
+CPU fallback, plus the automatic pad-escape neckdown retry for any board left
+with unrouted connections. The SES was converted with PCBWorld's
+`ses_to_kicadpcb.py` and scored with the stock KiCad 9.0.8 AppImage. Clean Pass
+means every connection is routed and no error-level DRC violation remains.
+Routability is the routed share of required connections. Potential gain uses
+the paper-era `drc_dense_promoted` reward and the independent equivalent scorer
+in `bench/pcbworld/score.py`.
 
 | Split | Boards | Clean Pass | DRC errors | Routability | Pot. | Mean WL | Mean vias | Mean time |
 |-------|--------|------------|------------|-------------|------|---------|-----------|-----------|
-| D2, synthetic | 128 | 128/128 (100%) | 0 | 1.00 | 17.25 | 341.5 mm | 3.80 | 1.44 s |
-| D3-A, real | 99 | 98/99 (98.99%) | 2 | 0.998 | 23.66 | 122.7 mm | 2.87 | 1.61 s |
-| D3-B, real | 10 | 10/10 (100%) | 0 | 1.00 | 66.05 | 437.8 mm | 17.7 | 4.72 s |
+| D2, synthetic | 128 | 128/128 (100%) | 0 | 1.00 | 17.25 | 341.5 mm | 3.80 | 1.36 s |
+| D3-A, real | 99 | 99/99 (100%) | 0 | 1.00 | 23.73 | 122.8 mm | 2.89 | 1.50 s |
+| D3-B, real | 10 | 10/10 (100%) | 0 | 1.00 | 66.05 | 437.8 mm | 17.7 | 4.41 s |
 
-All 236 passing boards route every connection with zero error-level KiCad DRC
-records. The single failure, D3-A `0024_memsarray_mems_modules`, leaves two
-connections open because its SMD pads can only escape through via-in-pad; its
-two DRC records are those two missing connections, not clearance violations.
-With `via_in_pad` and `via_touching_pad` explicitly enabled, that board routes
-10/10 with zero DRC records. The harness and exact reproduction commands are in
-[`bench/pcbworld/README.md`](../bench/pcbworld/README.md).
+All 237 boards route every connection with zero error-level KiCad DRC records.
+The formerly trapped-pad D3-A board `0024_memsarray_mems_modules` is resolved
+by the automatic pad-escape neckdown retry under the strict default via rules;
+no `via_in_pad` opt-in is needed. The harness and exact reproduction commands
+are in [`bench/pcbworld/README.md`](../bench/pcbworld/README.md).
 
 Published peer rows below are from PCBWorld v1.2.2 / arXiv:2607.05915 Table 3.
 They were not rerun locally. Each cell is `CP / Pot. / Rout. / Time (s)` for the
@@ -72,7 +71,7 @@ paper's engine and hardware.
 | GRPO (RL) | 1.00 / 14.03 / 1.00 / 1.16 | 0.85 / 18.83 / 0.98 / 3.54 | 0.10 / 30.00 / 0.69 / 11.20 |
 | PPO terminal (RL) | 0.92 / 15.61 / 0.98 / 1.37 | 0.82 / 21.02 / 0.95 / 2.58 | 0.38 / 44.33 / 0.81 / 12.60 |
 | PPO w/o finish (RL) | 1.00 / 16.21 / 1.00 / 0.88 | 0.94 / 21.78 / 0.99 / 3.05 | 0.42 / 46.45 / 0.87 / 14.44 |
-| **rurouting (v0.2.4, local)** | **1.00 / 17.25 / 1.00 / 1.44** | **0.99 / 23.66 / 0.998 / 1.61** | **1.00 / 66.05 / 1.00 / 4.72** |
+| **rurouting (v0.2.4, local)** | **1.00 / 17.25 / 1.00 / 1.36** | **1.00 / 23.73 / 1.00 / 1.50** | **1.00 / 66.05 / 1.00 / 4.41** |
 
 In this local reproduction, the default build matches or beats the published
 best Clean Pass and Potential gain in every split. Its D2 runtime is still
@@ -124,19 +123,17 @@ process) can exceed the map work; in a 12-board sample the GPU was faster only
 on that large board. A* and DRC still run on the CPU.
 
 The full 237-board rerun on the v0.2.4 codebase finished with D2 128/128,
-D3-A 98/99 and D3-B 10/10 Clean Pass. The only failure is
-`0024_memsarray_mems_modules` on D3-A; its two DRC records are its two missing
-connections, not clearance violations. The run used GPU obstacle maps on the
-NVIDIA GeForce RTX 2060 (Vulkan). Mean wall time was 1.44 s (D2), 1.61 s
-(D3-A) and 4.72 s (D3-B); the v0.2.3 record used CPU maps after GPU device
-creation failed, so those times are not directly comparable. The default
-45-degree rule raised mean wirelength from 325.0 to 341.5 mm on D2, from 117.0
-to 122.7 mm on D3-A and from 418.0 to 437.8 mm on D3-B; D2 and D3-B potential
-and routability are unchanged, while D3-A loses the two open connections and
-0.0675 mean potential. In an isolated opt-in rerun with `via_in_pad` and
-`via_touching_pad` explicitly enabled, `0024_memsarray_mems_modules` routes
-10/10 with zero DRC records. See [Performance notes](performance-notes.md) for
-the pad-escape explanation.
+D3-A 99/99 and D3-B 10/10 Clean Pass and zero error-level DRC records. The run
+used GPU obstacle maps on the NVIDIA GeForce RTX 2060 (Vulkan). Mean wall time
+was 1.36 s (D2), 1.50 s (D3-A) and 4.41 s (D3-B); the v0.2.3 record used CPU
+maps after GPU device creation failed, so those times are not directly
+comparable. The default 45-degree rule raised mean wirelength from 325.0 to
+341.5 mm on D2, from 117.0 to 122.8 mm on D3-A and from 418.0 to 437.8 mm on
+D3-B; potential and routability are unchanged. The formerly trapped-pad D3-A
+board `0024_memsarray_mems_modules` is resolved by the automatic pad-escape
+neckdown retry, which reroutes the affected class at 90% width and widens all
+legal segments; no via-in-pad or other policy relaxation is used. See
+[Performance notes](performance-notes.md) for the pad-escape explanation.
 
 The previous v0.2.3 rerun finished with 128/128, 99/99 and 10/10 Clean Pass and
 zero error-level DRC violations. The default GPU-capable build attempted GPU
@@ -217,10 +214,9 @@ For each board `score.py` does the following:
 The local DRC kernel is the stock KiCad 9.0.8 AppImage. It is not PCBWorld
 Engine's patched fork of that version. The official Engine lifts KiCad's
 per-type DRC report caps and patches PNS determinism. No board in this run hit
-the cap, and the final boards have no error-level DRC records except the two
-missing connections on the single unrouted D3-A board. Treat the numbers as a
-reproducible local comparison, not as an official leaderboard submission made
-by the PCBWorld authors.
+the cap, and all final boards have zero error-level DRC records. Treat the
+numbers as a reproducible local comparison, not as an official leaderboard
+submission made by the PCBWorld authors.
 
 ## Dataset preparation
 

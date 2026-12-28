@@ -30,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A regression fixture (`tests/fixtures/via_dfm.dsn`) covers a same-net SMD
   pad with two nearby same-net power vias, drill-mapping diagnostics and
   hole-to-hole DRC.
+- Completed routes that still leave connections unrouted now get one automatic
+  pad-escape retry: affected net classes route at 90% width (never below the
+  narrowest class width), then every segment that remains legal at the nominal
+  width is widened back. This restores trapped-pad boards, including the D3-A
+  `0024_memsarray_mems_modules` board, without enabling via-in-pad. Reduced
+  traces are reported by CLI output and the `escape_width_neckdown` diagnostic.
 
 ### Changed
 
@@ -42,11 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   terminal sidecar always records the final round/pass instead of reusing
   stale checkpoint metadata.
 - Refreshed the PCBWorld-Bench record with a full 237-board rerun on the
-  v0.2.4 codebase using the official KiCad 9.0.8 AppImage: D2 128/128 and
-  D3-B 10/10 remain Clean Pass, D3-A is 98/99 because board 0024 requires
-  via-in-pad under the new strict DFM defaults, and the new default 45-degree
-  rule raises mean wirelength. Enabling `via_in_pad` and `via_touching_pad`
-  explicitly restores that board to 10/10.
+  v0.2.4 codebase using the official KiCad 9.0.8 AppImage: all three splits
+  keep 100% Clean Pass with zero DRC records. The new automatic pad-escape
+  neckdown retry resolves the formerly trapped D3-A board without enabling
+  via-in-pad, and the default 45-degree rule raises mean wirelength.
 
 ### Fixed
 

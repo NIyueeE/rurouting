@@ -844,6 +844,15 @@ pub fn route_board_with_control(
     options: &RouterOptions,
     control: &RouteControl,
 ) -> RoutingResult {
+    route_board_with_control_impl(board, options, control, true)
+}
+
+fn route_board_with_control_impl(
+    board: &Board,
+    options: &RouterOptions,
+    control: &RouteControl,
+    allow_neckdown: bool,
+) -> RoutingResult {
     let mut best = route_board_once(board, options, control);
     if best.status != RouteStatus::Completed {
         return best;
@@ -931,7 +940,231 @@ pub fn route_board_with_control(
         }
     }
     totals.finish(&mut best, status);
+    if allow_neckdown && best.status == RouteStatus::Completed && best.stats.unrouted > 0 {
+        apply_neckdown_fallback(board, options, control, &mut best);
+    }
     best
+}
+
+/// Retries a board with reduced widths only when normal routing leaves
+/// connections open. Traces are widened back wherever the normal class width
+/// remains legal, so only pad escapes that genuinely need a narrower neckdown
+/// keep the reduced width.
+fn apply_neckdown_fallback(
+    board: &Board,
+    options: &RouterOptions,
+    control: &RouteControl,
+    best: &mut RoutingResult,
+) {
+    if let Some(status) = control.check_stop() {
+        best.status = status;
+        return;
+    }
+    let open_nets: HashSet<&str> = best
+        .unrouted
+        .iter()
+        .map(|entry| entry.net.as_str())
+        .collect();
+    let classes: HashSet<usize> = board
+        .nets
+        .iter()
+        .filter(|net| open_nets.contains(net.name.as_str()))
+        .map(|net| net.class)
+        .collect();
+    if classes.is_empty() {
+        return;
+    }
+    let mut recovery_board = board.clone();
+    let floor = recovery_board
+        .classes
+        .iter()
+        .map(|class| class.width)
+        .min()
+        .unwrap_or(recovery_board.default_width)
+        .max(1);
+    let mut reduced = false;
+    for (index, class) in recovery_board.classes.iter_mut().enumerate() {
+        if !classes.contains(&index) {
+            continue;
+        }
+        let target = class
+            .width
+            .saturating_mul(9)
+            .saturating_div(10)
+            .max(floor)
+            .max(1);
+        if target < class.width {
+            class.width = target;
+            reduced = true;
+        }
+    }
+    if !reduced {
+        return;
+    }
+    let mut recovery_options = options.clone();
+    // Arbitrary-angle shortcuts cannot be validated cell by cell; keep the
+    // raw grid path so the widening pass can still restore legal segments.
+    recovery_options.optimizer =
+        options.optimizer && options.angle_restriction != AngleRestriction::AnyAngle;
+    recovery_options.fanout = false;
+    recovery_options.teardrops = false;
+    recovery_options.octilinear_style = false;
+    let mut recovery =
+        route_board_with_control_impl(&recovery_board, &recovery_options, control, false);
+    if recovery.status != RouteStatus::Completed {
+        best.status = recovery.status;
+        return;
+    }
+    if recovery.stats.routed <= best.stats.routed {
+        return;
+    }
+
+    let mut nominal_board = board.clone();
+    for class in &mut nominal_board.classes {
+        class.width = class.width.max(nominal_board.default_width).max(1);
+    }
+    let mut map_options = options.map.clone();
+    map_options.pitch = Some(recovery.stats.grid_pitch);
+    let mut maps = build_maps(&nominal_board, &map_options, None, &options.dfm);
+    // Seed every escape-width trace before widening any of them so a trace
+    // cannot widen into the clearance shadow of a neighbour that has not been
+    // visited yet.
+    maps.add_copper(&nominal_board, &recovery.traces, &recovery.vias);
+    let widened = widen_neckdown_traces(
+        &nominal_board,
+        &recovery,
+        &mut maps,
+        options.angle_restriction,
+    );
+    recovery.traces = widened;
+    *best = recovery;
+}
+
+fn widen_neckdown_traces(
+    board: &Board,
+    recovery: &RoutingResult,
+    maps: &mut MapSet,
+    angle_restriction: AngleRestriction,
+) -> Vec<Trace> {
+    let mut result = Vec::new();
+    for trace in &recovery.traces {
+        let Some(net) = board.nets.get(trace.net) else {
+            continue;
+        };
+        let wide_width = board.class_width(net.class).max(board.default_width).max(1);
+        let pieces = if trace.width >= wide_width {
+            vec![trace.clone()]
+        } else if let Some(points) = expand_grid_trace_points(&maps.grid, &trace.points) {
+            let map = maps.for_class(net.class);
+            let mut groups: Vec<(i64, Vec<Point>)> = Vec::new();
+            for pair in points.windows(2) {
+                let Some((first, second)) = grid_cells(maps, pair) else {
+                    push_width_run(&mut groups, trace.width, pair[0], pair[1]);
+                    continue;
+                };
+                let wide = map.trace_passable(trace.layer, first, trace.net)
+                    && map.trace_passable(trace.layer, second, trace.net);
+                let width = if wide { wide_width } else { trace.width };
+                push_width_run(&mut groups, width, pair[0], pair[1]);
+            }
+            groups
+                .into_iter()
+                .filter(|(_, points)| points.len() >= 2)
+                .map(|(width, points)| {
+                    let points = remove_collinear(points);
+                    let points = if width == wide_width && points.len() > 2 {
+                        match angle_restriction {
+                            AngleRestriction::AnyAngle => {
+                                simplify_path(points, &maps.grid, map, trace.layer, trace.net)
+                            }
+                            AngleRestriction::FortyFiveDegree => simplify_path_octilinear(
+                                points,
+                                &maps.grid,
+                                map,
+                                trace.layer,
+                                trace.net,
+                            ),
+                            AngleRestriction::NinetyDegree => simplify_path_axis_aligned(
+                                points,
+                                &maps.grid,
+                                map,
+                                trace.layer,
+                                trace.net,
+                            ),
+                        }
+                    } else {
+                        points
+                    };
+                    Trace {
+                        net: trace.net,
+                        layer: trace.layer,
+                        width,
+                        points,
+                        protected: false,
+                    }
+                })
+                .collect()
+        } else {
+            // Non-grid-aligned shortcuts cannot be checked cell by cell; keep
+            // them narrow rather than risk a clearance regression.
+            vec![trace.clone()]
+        };
+        if !pieces.is_empty() {
+            maps.add_copper(board, &pieces, &[]);
+            result.extend(pieces);
+        }
+    }
+    result
+}
+
+fn expand_grid_trace_points(grid: &crate::grid::Grid, points: &[Point]) -> Option<Vec<Point>> {
+    let mut result = Vec::with_capacity(points.len());
+    result.push(*points.first()?);
+    for pair in points.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if start == end {
+            continue;
+        }
+        let start_cell = grid.cell_of(start)?;
+        let end_cell = grid.cell_of(end)?;
+        let (start_x, start_y) = grid.cell_xy(start_cell);
+        let (end_x, end_y) = grid.cell_xy(end_cell);
+        let dx = isize::try_from(end_x).ok()? - isize::try_from(start_x).ok()?;
+        let dy = isize::try_from(end_y).ok()? - isize::try_from(start_y).ok()?;
+        if !(dx == 0 || dy == 0 || dx.abs() == dy.abs()) {
+            return None;
+        }
+        let steps = dx.abs().max(dy.abs());
+        let step_x = dx.signum();
+        let step_y = dy.signum();
+        for step in 1..=steps {
+            let next_x = isize::try_from(start_x).ok()?.checked_add(step_x * step)?;
+            let next_y = isize::try_from(start_y).ok()?.checked_add(step_y * step)?;
+            let next_x = usize::try_from(next_x).ok()?;
+            let next_y = usize::try_from(next_y).ok()?;
+            let point = grid.center(next_y.checked_mul(grid.width)?.checked_add(next_x)?);
+            if result.last() != Some(&point) {
+                result.push(point);
+            }
+        }
+    }
+    Some(result)
+}
+
+fn grid_cells(maps: &MapSet, pair: &[Point]) -> Option<(usize, usize)> {
+    let first = *pair.first()?;
+    let second = *pair.get(1)?;
+    Some((maps.grid.cell_of(first)?, maps.grid.cell_of(second)?))
+}
+
+fn push_width_run(groups: &mut Vec<(i64, Vec<Point>)>, width: i64, start: Point, end: Point) {
+    if let Some((last_width, points)) = groups.last_mut()
+        && *last_width == width
+    {
+        points.push(end);
+        return;
+    }
+    groups.push((width, vec![start, end]));
 }
 
 fn refinement_level_count(options: &RouterOptions) -> u32 {
@@ -3513,6 +3746,20 @@ pub fn non_compliant_fixed_trace_count(board: &Board, angle: AngleRestriction) -
         .count()
 }
 
+/// Counts routed traces that are narrower than their net class's nominal width.
+#[must_use]
+pub fn reduced_width_trace_count(board: &Board, traces: &[Trace]) -> usize {
+    traces
+        .iter()
+        .filter(|trace| {
+            board.nets.get(trace.net).is_some_and(|net| {
+                let nominal = board.class_width(net.class).max(board.default_width).max(1);
+                trace.width < nominal
+            })
+        })
+        .count()
+}
+
 enum AxisAlignedShortcut {
     Direct,
     Corner(Point),
@@ -4398,6 +4645,129 @@ mod tests {
             board.classes[0].nets.push(index);
         }
         board
+    }
+
+    fn rect_shape(x0: i64, y0: i64, x1: i64, y1: i64) -> Shape {
+        Shape::Polygon {
+            points: vec![
+                Point::new(x0, y0),
+                Point::new(x1, y0),
+                Point::new(x1, y1),
+                Point::new(x0, y1),
+            ],
+        }
+    }
+
+    fn smd_pad(net: usize, pin: PinKey, shape: Shape) -> Pad {
+        Pad {
+            net: Some(net),
+            pin,
+            layer: 0,
+            is_smd: true,
+            shape,
+        }
+    }
+
+    fn neckdown_board() -> Board {
+        let source = PinKey {
+            component: "MIC1".to_string(),
+            pin: "1".to_string(),
+        };
+        let target = PinKey {
+            component: "P3".to_string(),
+            pin: "1".to_string(),
+        };
+        let mut pads = vec![
+            smd_pad(
+                0,
+                source.clone(),
+                rect_shape(339_020, 339_820, 348_520, 344_320),
+            ),
+            smd_pad(
+                0,
+                target.clone(),
+                rect_shape(322_580, 381_160, 337_820, 401_160),
+            ),
+        ];
+        let guards = [
+            (352_520, 331_320, 362_020, 335_820),
+            (339_020, 331_320, 348_520, 335_820),
+            (352_520, 339_820, 362_020, 344_320),
+            (339_020, 323_320, 362_020, 327_820),
+            (339_020, 348_320, 362_020, 352_820),
+            (330_520, 331_320, 335_020, 344_320),
+            (366_020, 331_320, 370_520, 344_320),
+        ];
+        let mut nets = vec![Net {
+            name: "SIG".to_string(),
+            class: 1,
+            pins: vec![source, target],
+            fromto: Vec::new(),
+        }];
+        let mut default_nets = Vec::new();
+        for (index, (x0, y0, x1, y1)) in guards.into_iter().enumerate() {
+            let net = index + 1;
+            let pin = PinKey {
+                component: format!("G{net}"),
+                pin: "1".to_string(),
+            };
+            pads.push(smd_pad(net, pin.clone(), rect_shape(x0, y0, x1, y1)));
+            nets.push(Net {
+                name: format!("G{net}"),
+                class: 0,
+                pins: vec![pin],
+                fromto: Vec::new(),
+            });
+            default_nets.push(net);
+        }
+        Board {
+            name: "neckdown".to_string(),
+            resolution: Resolution {
+                unit: Unit::Um,
+                value: 10,
+            },
+            layers: vec![Layer {
+                name: "F.Cu".to_string(),
+                signal: true,
+            }],
+            outlines: vec![vec![
+                Point::new(300_000, 310_000),
+                Point::new(380_000, 310_000),
+                Point::new(380_000, 410_000),
+                Point::new(300_000, 410_000),
+            ]],
+            pads,
+            nets,
+            classes: vec![
+                NetClass {
+                    name: "default".to_string(),
+                    width: 1_524,
+                    clearance: 1_524,
+                    nets: default_nets,
+                    explicit_clearance: false,
+                    use_via: None,
+                    via_drill: None,
+                },
+                NetClass {
+                    name: "guide_W0.254".to_string(),
+                    width: 2_540,
+                    clearance: 1_524,
+                    nets: vec![0],
+                    explicit_clearance: false,
+                    use_via: None,
+                    via_drill: None,
+                },
+            ],
+            clearance_matrix: crate::model::ClearanceMatrix::default(),
+            vias: Vec::new(),
+            keepouts: Vec::new(),
+            planes: Vec::new(),
+            traces: Vec::new(),
+            placed_vias: Vec::new(),
+            components: Vec::new(),
+            default_width: 1_524,
+            default_clearance: 1_524,
+        }
     }
 
     fn blocked_round_board() -> Board {
@@ -5767,6 +6137,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn neckdown_fallback_routes_trapped_smd_pad_and_widens_the_rest() {
+        let board = neckdown_board();
+        let mut options = RouterOptions::default();
+        options.map.gpu = false;
+        options.map.pitch = Some(90);
+        options.max_threads = 1;
+        options.negotiation_rounds = 4;
+        let result = route_board(&board, &options);
+        assert_eq!(result.stats.unrouted, 0, "unrouted: {:?}", result.unrouted);
+        assert_eq!(result.stats.routed, 1);
+        assert!(
+            result
+                .traces
+                .iter()
+                .filter(|trace| trace.net == 0)
+                .any(|trace| trace.width < 2_540),
+            "expected a reduced escape width: {:?}",
+            result.traces
+        );
+        assert!(
+            result
+                .traces
+                .iter()
+                .filter(|trace| trace.net == 0)
+                .any(|trace| trace.width == 2_540),
+            "expected nominal-width copper outside the escape: {:?}",
+            result.traces
+        );
+        assert!(super::reduced_width_trace_count(&board, &result.traces) > 0);
+        let report = crate::drc::check_board_with_options(
+            &board,
+            &result.traces,
+            &result.vias,
+            0,
+            &options.dfm,
+        );
+        assert!(report.is_clean(), "violations: {:?}", report.violations);
     }
 
     #[test]

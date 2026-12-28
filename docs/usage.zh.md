@@ -419,6 +419,15 @@ partial、优雅停止与检查点)都遵守该规则;`90_degree` 把搜索限�
 `effective_options.optimizer_applied: false`,
 `effective_options.octilinear_applied` 反映清理是否执行。
 
+当 `completed` 的布线仍留下未布通连接时,布线器会再做一次自动的焊盘逃逸
+降宽重试。它把受影响网类的宽度降低 10%(不低于最窄网类宽度)后重布,再把每个
+在标称网类宽度下仍然合法的线段恢复为标称宽度;只有焊盘逃逸或其他局部不可
+避免的线段保留降宽宽度。重试沿用当前角度、过孔 DFM 与网格细化选项,不启用
+盘内过孔;它跳过 fanout、teardrop 与 octilinear 清理,并对 `any_angle`
+保留原始网格点。它只从 `completed` 布线开始;重试期间发生 stop、取消或时间
+预算耗尽会让最终状态如实反映。CLI 输出
+`neckdown: N trace(s) keep a reduced pad-escape width`;走线对象各自带有宽度。
+
 过孔 DFM 默认值为 `via_in_pad: false`、`via_touching_pad: false`、
 `hole_to_hole_clearance_um: 250` 与 `hole_clearance_um: 250`。前两项关闭时,
 过孔放置会拒绝中心落在同网 SMD 焊盘内以及过孔铜接触同网 SMD 焊盘铜;
@@ -474,7 +483,8 @@ partial 快照还会报告 `optimizer_skipped_partial`、`octilinear_cleanup`(�
 诊断(`checkpoint_summary` 或
 `checkpoint_failed`)。角度与 DFM 诊断还会报告
 `fixed_non_octilinear_copper`、`angle_restriction_unrouted`、
-`via_drill_unknown` 与 `via_drill_mapping_unused`。`GET /health` 报告
+`via_drill_unknown` 与 `via_drill_mapping_unused`;自动焊盘逃逸重试会报告
+`escape_width_neckdown`。`GET /health` 报告
 `gpu_compiled`、最近一次 GPU 适配器/后端/设备/驱动与失败原因、
 `retained_jobs`/`max_retained_jobs`、日志设置、配置大小限制以及
 `graceful_stop`/`checkpoints` 能力。

@@ -97,11 +97,10 @@ Each output directory contains `ses/`, `routed/`, `results.json`,
 `results.tsv` and `summary.json`. Routing time is the rurouting child-process
 wall time, excluding conversion and DRC scoring.
 
-The recorded v0.2.4 default run reports D3-A 98/99: the remaining board,
-`0024_memsarray_mems_modules`, can only escape its MIC1 pads through
-via-in-pad, which the default strict DFM policy forbids. Routing that board
-with `--via_in_pad true --via_touching_pad true` restores 10/10 and zero DRC
-records. The default run is the recorded benchmark result; see
+The recorded v0.2.4 default run reports D3-A 99/99. The formerly trapped-pad
+board `0024_memsarray_mems_modules` is routed by the automatic pad-escape
+neckdown fallback; no `via_in_pad` opt-in is required. Traces that cannot keep
+the nominal class width are reported by the CLI `neckdown` line. See
 [Benchmarks and performance](../../docs/benchmarks.md).
 
 ## Scoring and data preparation

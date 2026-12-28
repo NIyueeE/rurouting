@@ -4378,6 +4378,16 @@ fn run_route_with_prepared_inner(
             "routing was cancelled; returning the best complete snapshot reached so far",
         ));
     }
+    let neckdown = crate::router::reduced_width_trace_count(&board, &routing.traces);
+    if neckdown > 0 {
+        diagnostics.push(Diagnostic {
+            code: "escape_width_neckdown".to_string(),
+            severity: "info".to_string(),
+            message: format!(
+                "{neckdown} routed trace(s) keep a reduced pad-escape width; segments were widened back to the net-class width wherever legal"
+            ),
+        });
+    }
     if routing.stats.unrouted > 0
         && options.angle_restriction != crate::router::AngleRestriction::AnyAngle
     {
