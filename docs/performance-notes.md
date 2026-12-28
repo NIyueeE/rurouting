@@ -9,8 +9,8 @@ second results table.
 ## What the result covers
 
 The local run uses the same defaults for all 237 boards. It reaches 100%
-Clean Pass on D2, D3-A and D3-B, with zero error-level KiCad DRC violations.
-The main comparison is:
+Clean Pass on D2, D3-A and D3-B with zero error-level KiCad DRC records. The
+main comparison is:
 
 | Split | Best published CP | Best published Pot. (non-reference) | Local CP | Local Pot. |
 |-------|-------------------|-------------------------------------|----------|------------|
@@ -18,9 +18,10 @@ The main comparison is:
 | D3-A | 0.94 | 22.71 | 1.00 | 23.73 |
 | D3-B | 0.78 | 61.06 | 1.00 | 66.05 |
 
-The local row is the v0.2.3 codebase rerun (the default GPU-capable build fell
-back to CPU obstacle maps in the rerun container). The published rows come from
-PCBWorld v1.2.2, Table 3. The local potential uses the paper-era
+The local row is the v0.2.4 codebase rerun; it used GPU obstacle maps on the
+container's NVIDIA GeForce RTX 2060. The earlier v0.2.3 record fell back to CPU
+obstacle maps, so the time columns are not directly comparable. The published
+rows come from PCBWorld v1.2.2, Table 3. The local potential uses the paper-era
 `drc_dense_promoted` reward and the independent scorer in
 `bench/pcbworld/score.py`.
 
@@ -48,7 +49,8 @@ that commonly appear in real exports:
 - KiCad pin-local `(rotate ...)` scopes and quoted references with `-pin`
   suffixes;
 - image keepouts for mounting holes and connector shields;
-- copper `gr_text` keepouts and canonical KiCad copper-layer names;
+- copper `gr_text` keepouts, with multiline text bounded by its longest line,
+  and canonical KiCad copper-layer names;
 - explicit zero copper-to-edge clearance from `.kicad_pro`.
 
 All of these change what a legal route is. A router that drops a keepout, a
@@ -69,10 +71,11 @@ priority net classes.
 
 The default round cap is four. Some boards that route all but one or two
 connections after the first pass only close on a later round. Increasing the
-cap to 4 and adding the finer grids closed the last D3-A and D3-B connections
-in the local run. No board-specific rule was added and DRC rules were not
-loosened; the only source-board change was the duplicate-outline repair that
-leaves the physical geometry unchanged.
+cap to 4 and adding the finer grids closed the last routable D3-A and D3-B
+connections; the v0.2.4 automatic pad-escape retry resolves the remaining
+trapped-pad D3-A board. No board-specific rule was added and DRC rules were
+not loosened; the only source-board change was the duplicate-outline repair
+that leaves the physical geometry unchanged.
 
 The round loop also stops on a repeated route state or a pass that neither
 ripped copper nor deferred a conflict. This keeps a hard board from spending
@@ -98,6 +101,26 @@ The fine-grid retry also runs after lower-level failures in the same generic
 way as the first pass. It does not add per-board rules or hard-code package
 names.
 
+## What the new defaults change
+
+The default 45-degree rule changes the geometry of every new trace. Mean
+wirelength rose from 325.0 to 341.5 mm on D2, from 117.0 to 122.8 mm on D3-A
+and from 418.0 to 437.8 mm on D3-B; mean via counts moved from 3.70 to 3.80 on
+D2 and from 3.11 to 2.89 on D3-A, and stayed at 17.7 on D3-B. The paper-era
+reward has no wirelength or via term, so potential and routability are
+unchanged, and the automatic pad-escape retry below keeps Clean Pass at 100%.
+
+The strict via DFM defaults would leave one D3-A board unroutable without a
+pad escape. In `0024_memsarray_mems_modules`, the MIC1 signal pads are enclosed
+by a DGND guard ring with 0.35-0.4 mm direct gaps; the widest diagonal corner
+opening is about 0.566 mm, only a few micrometres above the 0.5588 mm required
+for a 0.254 mm guide trace with 0.1524 mm clearance on each side. The normal
+grid's cell inflation closes that margin. The automatic pad-escape retry
+reroutes affected net classes at 90% width, then widens every segment that
+remains legal at nominal width; the board reaches 10/10 with zero DRC records
+while `via_in_pad` and `via_touching_pad` stay false. The retry is reported as
+`escape_width_neckdown` and is not a board-specific exception.
+
 ## Parallel search does not decide the result
 
 The default multi-threaded pass evaluates distinct-net batches against one
@@ -117,10 +140,10 @@ The local comparison is not an official PCBWorld Engine leaderboard run.
 Three details differ from the published protocol and are kept in view:
 
 - The D3-A set includes 99 boards. Three PCBench boards with duplicate
-  `Edge.Cuts` segments were repaired so stock KiCad 9.0.2 accepts them; the
-  official PCBWorld Engine uses its patched KiCad 9.0.8.
-- The scorer uses stock KiCad 9.0.2 DRC and the paper-era reward formula. It
-  does not load the GPL Engine or use its patched DRC reporting.
+  `Edge.Cuts` segments use geometry-preserving repaired copies; the official
+  PCBWorld Engine uses its patched KiCad 9.0.8.
+- The scorer uses the stock KiCad 9.0.8 AppImage DRC and the paper-era reward
+  formula. It does not load the GPL Engine or use its patched DRC reporting.
 - The local router is deterministic and was run once per board. Stochastic
   baselines in the paper report an @5 selection. Local times are process wall
   time on a 20-logical-CPU container, not an engine measurement.

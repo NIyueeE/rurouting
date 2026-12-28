@@ -7,17 +7,18 @@ the result without building PCBWorld's GPL Engine:
   the SES with PCBWorld's own
   `methods/baselines/rule_based/_converters/ses_to_kicadpcb.py`, and writes
   per-board rows plus an aggregate summary.
-- `score.py` implements the official scoring rubric locally: KiCad 9's
+- `score.py` implements the official scoring rubric locally: KiCad 9.0.8's
   `kicad-cli` supplies DRC records, `pcbnew` supplies board metadata, and the
   reward terms are evaluated from the paper-era
   `experiments/kdd/configs/reward/drc_dense_promoted.yaml`.
 - `dedupe_outline.py` removes exact duplicate `Edge.Cuts` primitives. Three
   PCBench D3-A boards (`kitspace_sop8breakout` and the two `rufs*` boards)
-  carry duplicates that stock KiCad 9.0.2 rejects as `invalid_outline`;
-  removing them lets the official preprocessing chain keep all 99 D3-A
-  boards. The helper skips non-shape `Edge.Cuts` markers such as `PCB_TARGET`.
-  Point `--boards-root` at a root prepared for exactly the split you intend to
-  score: the runner walks every board folder under that root.
+  carry duplicates; the local inputs use the deduplicated copies so every
+  board has one canonical outline. The helper skips non-shape `Edge.Cuts`
+  markers such as `PCB_TARGET`. Older stock KiCad 9.0.2 rejected these files
+  as `invalid_outline`; the 9.0.8 AppImage used for the recorded run accepts
+  both forms. Point `--boards-root` at a root prepared for exactly the split
+  you intend to score: the runner walks every board folder under that root.
 
 The benchmark results, scoring method, dataset preparation and caveats are
 documented in [Benchmarks and performance](../../docs/benchmarks.md). This
@@ -30,13 +31,29 @@ page covers how to run the harness.
   `cargo build --release --no-default-features` for a CPU-only baseline.
 - A PCBWorld checkout with its `experiments/kdd/` reward configs and the SES
   converter. No Engine library or Python training dependencies are needed.
-- KiCad 9 system tools: `kicad-cli` on `PATH` and a `python3` that imports
-  `pcbnew`. On Debian/Ubuntu: `sudo apt-get install kicad` (9.0.2 in Debian 13).
-- `uv` to supply PyYAML to the system interpreter:
+- KiCad 9.0.8 tools matching PCBWorld's pinned version. The recorded run used
+  the official `kicad-9.0.8-x86_64.AppImage` bundle, which provides both
+  `kicad-cli` and a Python 3.11 with the `pcbnew` module:
+
+```bash
+tar -xf kicad-9.0.8-x86_64.AppImage.tar
+chmod +x kicad-9.0.8-x86_64.AppImage
+./kicad-9.0.8-x86_64.AppImage --appimage-extract
+export KICAD9="$PWD/squashfs-root"
+export PATH="$KICAD9/bin:$PATH"
+"$KICAD9/bin/kicad-cli" --version   # 9.0.8
+"$KICAD9/bin/python3.11" -c 'import pcbnew; print(pcbnew.GetBuildVersion())'
+```
+
+  A PCBWorld Engine build of the patched 9.0.8 tree can be used instead by
+  pointing `PATH` and `PYTHONPATH` at its `build_rl/kicad` and
+  `build_rl/pcbnew` directories. The Debian 13 `kicad` package is 9.0.2 and
+  is not the recorded runtime.
+- `uv` to supply PyYAML to the KiCad Python interpreter:
 
 ```bash
 cargo build --release
-uv run --python /usr/bin/python3 --with pyyaml \
+uv run --python "$KICAD9/bin/python3.11" --with pyyaml \
   bench/pcbworld/run.py --help
 ```
 
@@ -47,7 +64,7 @@ reported run they were:
 
 ```bash
 # D2: 128 synthetic two-layer test boards
-uv run --python /usr/bin/python3 --with pyyaml \
+uv run --python "$KICAD9/bin/python3.11" --with pyyaml \
   bench/pcbworld/run.py --dataset d2 \
   --pcbworld-root reference/pcbworld \
   --boards-root reference/pcbworld_data/synthetic/synth_2L_v2/test \
@@ -55,7 +72,7 @@ uv run --python /usr/bin/python3 --with pyyaml \
   --out reference/pcbworld_data/rurouting_results_final_d2 --split-name d2
 
 # D3-A: 99 small PCBench boards
-uv run --python /usr/bin/python3 --with pyyaml \
+uv run --python "$KICAD9/bin/python3.11" --with pyyaml \
   bench/pcbworld/run.py --dataset pcbench \
   --pcbworld-root reference/pcbworld \
   --boards-root reference/pcbworld_data/pcbench/exacad_sorted \
@@ -63,7 +80,7 @@ uv run --python /usr/bin/python3 --with pyyaml \
   --out reference/pcbworld_data/rurouting_results_final_d3a --split-name d3a
 
 # D3-B: 10 medium PCBench boards (the local run used a separate data root)
-uv run --python /usr/bin/python3 --with pyyaml \
+uv run --python "$KICAD9/bin/python3.11" --with pyyaml \
   bench/pcbworld/run.py --dataset pcbench \
   --pcbworld-root reference/pcbworld \
   --boards-root reference/pcbworld_data_d3b/pcbench/exacad_sorted \
@@ -79,6 +96,12 @@ shipped potential instead of the paper one.
 Each output directory contains `ses/`, `routed/`, `results.json`,
 `results.tsv` and `summary.json`. Routing time is the rurouting child-process
 wall time, excluding conversion and DRC scoring.
+
+The recorded v0.2.4 default run reports D3-A 99/99. The formerly trapped-pad
+board `0024_memsarray_mems_modules` is routed by the automatic pad-escape
+neckdown fallback; no `via_in_pad` opt-in is required. Traces that cannot keep
+the nominal class width are reported by the CLI `neckdown` line. See
+[Benchmarks and performance](../../docs/benchmarks.md).
 
 ## Scoring and data preparation
 

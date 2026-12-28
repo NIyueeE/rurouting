@@ -2,8 +2,9 @@
 
 use std::fmt::Write;
 
+use crate::dfm::DfmOptions;
 use crate::geom::{BBox, Shape};
-use crate::model::{Board, ClearanceItem, Trace, Via};
+use crate::model::{Board, ClearanceItem, Trace, Via, ViaDef};
 
 /// One clearance violation.
 #[derive(Debug, Clone)]
@@ -82,13 +83,15 @@ struct Item {
     label: &'static str,
 }
 
-/// Runs DRC on the existing board copper plus the newly routed copper.
+/// Runs DRC on the existing board copper plus the newly routed copper,
+/// including the configured via manufacturing constraints.
 #[must_use]
-pub fn check_board(
+pub fn check_board_with_options(
     board: &Board,
     traces: &[Trace],
     vias: &[Via],
     copper_to_edge: i64,
+    dfm: &DfmOptions,
 ) -> DrcReport {
     let mut items = Vec::new();
     for pad in &board.pads {
@@ -147,8 +150,215 @@ pub fn check_board(
     for layer in 0..board.layers.len() {
         check_layer(board, &items, layer, max_clearance, &mut report);
     }
+    check_via_dfm(board, traces, vias, dfm, &mut report);
     check_outline(board, &items, copper_to_edge, &mut report);
     report
+}
+
+fn check_via_dfm(
+    board: &Board,
+    traces: &[Trace],
+    routed_vias: &[Via],
+    dfm: &DfmOptions,
+    report: &mut DrcReport,
+) {
+    let all_vias: Vec<&Via> = board.placed_vias.iter().chain(routed_vias.iter()).collect();
+    check_via_pad_rules(board, &all_vias, dfm, report);
+    let holes: Vec<(&Via, &ViaDef, i64)> = all_vias
+        .iter()
+        .filter_map(|via| {
+            let definition = board.vias.get(via.def)?;
+            let radius = dfm.hole_radius_for(board, via.def)?;
+            Some((*via, definition, radius))
+        })
+        .collect();
+    check_via_hole_spacing(board, &holes, dfm, report);
+    if dfm.hole_clearance > 0 {
+        check_via_hole_clearance(board, traces, &all_vias, &holes, dfm, report);
+    }
+}
+
+fn check_via_pad_rules(board: &Board, all_vias: &[&Via], dfm: &DfmOptions, report: &mut DrcReport) {
+    if dfm.via_in_pad && dfm.via_touching_pad {
+        return;
+    }
+    for via in all_vias {
+        let Some(definition) = board.vias.get(via.def) else {
+            continue;
+        };
+        let via_shape = Shape::Circle {
+            center: via.center,
+            radius: definition.radius,
+        };
+        for pad in &board.pads {
+            if !pad.is_smd || pad.net != Some(via.net) {
+                continue;
+            }
+            if !definition
+                .shapes
+                .iter()
+                .any(|(layer, _)| *layer == pad.layer)
+            {
+                continue;
+            }
+            let layer = board
+                .layers
+                .get(pad.layer)
+                .map_or_else(String::new, |entry| entry.name.clone());
+            if !dfm.via_in_pad && pad.shape.contains_point(via.center) {
+                report.violations.push(Violation {
+                    kind: "via_in_pad",
+                    layer: layer.clone(),
+                    net: net_name(board, via.net),
+                    net2: net_name(board, via.net),
+                    item: "via",
+                    item2: "pad",
+                    x: via.center.x,
+                    y: via.center.y,
+                    required: 0,
+                });
+            }
+            if !dfm.via_touching_pad && via_shape.violates(&pad.shape, 0) {
+                report.violations.push(Violation {
+                    kind: "via_touching_pad",
+                    layer,
+                    net: net_name(board, via.net),
+                    net2: net_name(board, via.net),
+                    item: "via",
+                    item2: "pad",
+                    x: via.center.x,
+                    y: via.center.y,
+                    required: 0,
+                });
+            }
+        }
+    }
+}
+
+fn check_via_hole_spacing(
+    board: &Board,
+    holes: &[(&Via, &ViaDef, i64)],
+    dfm: &DfmOptions,
+    report: &mut DrcReport,
+) {
+    for (index, &(first, _, first_radius)) in holes.iter().enumerate() {
+        for &(second, _, second_radius) in holes.iter().skip(index + 1) {
+            if !dfm.vias_conflict_hole_spacing(board, first, second) {
+                continue;
+            }
+            report.violations.push(Violation {
+                kind: "hole_to_hole",
+                layer: "all".to_string(),
+                net: net_name(board, first.net),
+                net2: net_name(board, second.net),
+                item: "via_hole",
+                item2: "via_hole",
+                x: first.center.x,
+                y: first.center.y,
+                required: first_radius
+                    .saturating_add(second_radius)
+                    .saturating_add(dfm.hole_to_hole_clearance.max(0)),
+            });
+        }
+    }
+}
+
+fn check_via_hole_clearance(
+    board: &Board,
+    traces: &[Trace],
+    all_vias: &[&Via],
+    holes: &[(&Via, &ViaDef, i64)],
+    dfm: &DfmOptions,
+    report: &mut DrcReport,
+) {
+    for &(via, definition, hole_radius) in holes {
+        let hole = Shape::Circle {
+            center: via.center,
+            radius: hole_radius,
+        };
+        for pad in &board.pads {
+            if pad.net == Some(via.net)
+                || !definition
+                    .shapes
+                    .iter()
+                    .any(|(layer, _)| *layer == pad.layer)
+                || !hole.violates(&pad.shape, dfm.hole_clearance)
+            {
+                continue;
+            }
+            report.violations.push(Violation {
+                kind: "hole_clearance",
+                layer: board
+                    .layers
+                    .get(pad.layer)
+                    .map_or_else(String::new, |entry| entry.name.clone()),
+                net: net_name(board, via.net),
+                net2: pad.net.and_then(|net| net_name(board, net)),
+                item: "via_hole",
+                item2: "pad",
+                x: via.center.x,
+                y: via.center.y,
+                required: dfm.hole_clearance,
+            });
+        }
+        for trace in board.traces.iter().chain(traces.iter()) {
+            if trace.net == via.net
+                || !definition
+                    .shapes
+                    .iter()
+                    .any(|(layer, _)| *layer == trace.layer)
+            {
+                continue;
+            }
+            let trace_shape = Shape::Path {
+                points: trace.points.clone(),
+                radius: trace.width / 2,
+            };
+            if !hole.violates(&trace_shape, dfm.hole_clearance) {
+                continue;
+            }
+            report.violations.push(Violation {
+                kind: "hole_clearance",
+                layer: board
+                    .layers
+                    .get(trace.layer)
+                    .map_or_else(String::new, |entry| entry.name.clone()),
+                net: net_name(board, via.net),
+                net2: net_name(board, trace.net),
+                item: "via_hole",
+                item2: "trace",
+                x: via.center.x,
+                y: via.center.y,
+                required: dfm.hole_clearance,
+            });
+        }
+        for other in all_vias {
+            if other.net == via.net {
+                continue;
+            }
+            let Some(other_definition) = board.vias.get(other.def) else {
+                continue;
+            };
+            let other_shape = Shape::Circle {
+                center: other.center,
+                radius: other_definition.radius,
+            };
+            if !hole.violates(&other_shape, dfm.hole_clearance) {
+                continue;
+            }
+            report.violations.push(Violation {
+                kind: "hole_clearance",
+                layer: "all".to_string(),
+                net: net_name(board, via.net),
+                net2: net_name(board, other.net),
+                item: "via_hole",
+                item2: "via",
+                x: via.center.x,
+                y: via.center.y,
+                required: dfm.hole_clearance,
+            });
+        }
+    }
 }
 
 /// Returns true when a candidate copper shape of `net` on `layer` keeps the
@@ -353,7 +563,7 @@ mod tests {
     use crate::geom::{Point, Shape};
     use crate::model::{Board, Layer, Net, NetClass, Pad, PinKey, Resolution, Unit};
 
-    use super::check_board;
+    use super::check_board_with_options;
 
     fn board_with_two_pads() -> Board {
         Board {
@@ -421,6 +631,7 @@ mod tests {
                 nets: vec![0, 1],
                 explicit_clearance: false,
                 use_via: None,
+                via_drill: None,
             }],
             clearance_matrix: crate::model::ClearanceMatrix::default(),
             vias: Vec::new(),
@@ -437,8 +648,91 @@ mod tests {
     #[test]
     fn detects_pad_clearance_violation() {
         let board = board_with_two_pads();
-        let report = check_board(&board, &[], &[], 0);
+        let report =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
         assert!(!report.is_clean());
         assert!(report.to_json().contains("clearance"));
+    }
+
+    #[test]
+    fn reports_configured_via_dfm_violations() {
+        use crate::dfm::DfmOptions;
+        use crate::model::ViaDef;
+
+        let mut board = board_with_two_pads();
+        board.layers.push(Layer {
+            name: "B.Cu".to_string(),
+            signal: true,
+        });
+        board.vias.push(ViaDef {
+            name: "via_pwr".to_string(),
+            shapes: vec![
+                (
+                    0,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 800,
+                    },
+                ),
+                (
+                    1,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 800,
+                    },
+                ),
+            ],
+            radius: 800,
+            drill: Some(400),
+        });
+        board.placed_vias = vec![
+            crate::model::Via {
+                net: 0,
+                def: 0,
+                center: Point::new(0, 0),
+                protected: false,
+            },
+            crate::model::Via {
+                net: 0,
+                def: 0,
+                center: Point::new(1_000, 0),
+                protected: false,
+            },
+            crate::model::Via {
+                net: 0,
+                def: 0,
+                center: Point::new(1_600, 0),
+                protected: false,
+            },
+        ];
+        let dfm = DfmOptions {
+            via_in_pad: false,
+            via_touching_pad: false,
+            hole_to_hole_clearance: 2_540,
+            hole_clearance: 0,
+            via_drills: vec![Some(400)],
+        };
+        let report = check_board_with_options(&board, &[], &[], 0, &dfm);
+        let kinds: Vec<&str> = report
+            .violations
+            .iter()
+            .map(|violation| violation.kind)
+            .collect();
+        assert!(kinds.contains(&"via_in_pad"), "{kinds:?}");
+        assert!(kinds.contains(&"via_touching_pad"), "{kinds:?}");
+        assert!(kinds.contains(&"hole_to_hole"), "{kinds:?}");
+
+        let relaxed = DfmOptions {
+            via_in_pad: true,
+            via_touching_pad: true,
+            hole_to_hole_clearance: 0,
+            hole_clearance: 0,
+            via_drills: vec![Some(400)],
+        };
+        let report = check_board_with_options(&board, &[], &[], 0, &relaxed);
+        assert!(!report.violations.iter().any(|violation| matches!(
+            violation.kind,
+            "via_in_pad" | "via_touching_pad" | "hole_to_hole" | "hole_clearance"
+        )));
     }
 }

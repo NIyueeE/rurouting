@@ -59,6 +59,7 @@ fn apply_class(board: &mut Board, parts: &[Sexp], scale: i64) -> Result<(), Stri
             nets: Vec::new(),
             explicit_clearance: false,
             use_via: None,
+            via_drill: None,
         });
         index
     };
@@ -194,6 +195,7 @@ fn apply_padstack(board: &mut Board, parts: &[Sexp], scale: i64) {
             name: name.to_string(),
             shapes,
             radius,
+            drill: None,
         });
     }
 }
@@ -312,6 +314,7 @@ mod tests {
                 nets: vec![0],
                 explicit_clearance: false,
                 use_via: None,
+                via_drill: None,
             }],
             clearance_matrix: crate::model::ClearanceMatrix::default(),
             vias: Vec::new(),

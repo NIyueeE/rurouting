@@ -17,39 +17,45 @@ chain. Split membership matches the official test lists (D2 is the 128-board
 `d2a.json` test split; D3-A is the 99-board easy list and D3-B the 10-board
 medium list in `d3.json`). Three D3-A boards (`kitspace_sop8breakout` and the
 two `rufs*` boards) had duplicate `Edge.Cuts` segments and were repaired with
-the helper in `bench/pcbworld/`. Stock KiCad 9.0.2 rejects those boards as
-`invalid_outline`; the official 9.0.8 Engine includes them. A fourth source
-board (`firefly-jar_solar_lamp`) also carries one duplicate primitive but stock
-KiCad accepts it, so it was left unchanged.
+the helper in `bench/pcbworld/`. A fourth source board
+(`firefly-jar_solar_lamp`) also carries one duplicate primitive but was left
+unchanged. These edits only remove duplicate primitives, not geometry.
 
 Each board was routed from its DSN with the matching unrouted `.kicad_pcb` and
-`.kicad_pro` supplements under default router settings: optimizer, four
-negotiation rounds, automatic grid refinement, 20 logical CPUs, octilinear
-style off, and default GPU obstacle-map rasterization with CPU fallback. The
-SES was converted with PCBWorld's `ses_to_kicadpcb.py` and scored with stock
-KiCad 9.0.2. Clean Pass means every connection is routed and no error-level DRC
-violation remains. Routability is the routed share of required connections.
-Potential gain uses the paper-era `drc_dense_promoted` reward and the
-independent equivalent scorer in `bench/pcbworld/score.py`.
+`.kicad_pro` supplements under default router settings: the `45_degree` angle
+rule, the strict via DFM defaults (`via_in_pad` and `via_touching_pad` off,
+250 um hole clearances), optimizer, four negotiation rounds, automatic grid
+refinement, 20 logical CPUs, and default GPU obstacle-map rasterization with
+CPU fallback, plus the automatic pad-escape neckdown retry for any board left
+with unrouted connections. The SES was converted with PCBWorld's
+`ses_to_kicadpcb.py` and scored with the stock KiCad 9.0.8 AppImage. Clean Pass
+means every connection is routed and no error-level DRC violation remains.
+Routability is the routed share of required connections. Potential gain uses
+the paper-era `drc_dense_promoted` reward and the independent equivalent scorer
+in `bench/pcbworld/score.py`.
 
 | Split | Boards | Clean Pass | DRC errors | Routability | Pot. | Mean WL | Mean vias | Mean time |
 |-------|--------|------------|------------|-------------|------|---------|-----------|-----------|
-| D2, synthetic | 128 | 128/128 (100%) | 0 | 1.00 | 17.25 | 325.0 mm | 3.70 | 1.34 s |
-| D3-A, real | 99 | 99/99 (100%) | 0 | 1.00 | 23.73 | 117.0 mm | 3.11 | 1.09 s |
-| D3-B, real | 10 | 10/10 (100%) | 0 | 1.00 | 66.05 | 418.0 mm | 17.7 | 3.05 s |
+| D2, synthetic | 128 | 128/128 (100%) | 0 | 1.00 | 17.25 | 341.5 mm | 3.80 | 1.36 s |
+| D3-A, real | 99 | 99/99 (100%) | 0 | 1.00 | 23.73 | 122.8 mm | 2.89 | 1.50 s |
+| D3-B, real | 10 | 10/10 (100%) | 0 | 1.00 | 66.05 | 437.8 mm | 17.7 | 4.41 s |
 
-All 237 boards route every connection with zero error-level KiCad DRC
-violations. The harness and exact reproduction commands are in
-[`bench/pcbworld/README.md`](../bench/pcbworld/README.md).
+All 237 boards route every connection with zero error-level KiCad DRC records.
+The formerly trapped-pad D3-A board `0024_memsarray_mems_modules` is resolved
+by the automatic pad-escape neckdown retry under the strict default via rules;
+no `via_in_pad` opt-in is needed. The harness and exact reproduction commands
+are in [`bench/pcbworld/README.md`](../bench/pcbworld/README.md).
 
 Published peer rows below are from PCBWorld v1.2.2 / arXiv:2607.05915 Table 3.
 They were not rerun locally. Each cell is `CP / Pot. / Rout. / Time (s)` for the
-D2, D3-A and D3-B columns. The local row is the v0.2.3 codebase rerun; the
-default GPU-capable build attempted GPU rasterization, but the rerun container
-could not create a GPU device (`Not enough memory left`), so every board used
-CPU obstacle maps. It uses the paper's reward and is not an official
-leaderboard submission. Local times are process wall time on the 20-logical-CPU
-container and not directly comparable to the paper's engine and hardware.
+D2, D3-A and D3-B columns. The local row is the v0.2.4 codebase rerun; the
+default GPU-capable build rasterized obstacle maps on the container's NVIDIA
+GeForce RTX 2060 through Vulkan. The earlier v0.2.3 record used CPU obstacle
+maps because the container could not create a GPU device, so the time columns
+are not directly comparable across those two records. It uses the paper's
+reward and is not an official leaderboard submission. Local times are process
+wall time on the 20-logical-CPU container and not directly comparable to the
+paper's engine and hardware.
 
 | Method | D2 (CP / Pot. / Rout. / Time) | D3-A (CP / Pot. / Rout. / Time) | D3-B (CP / Pot. / Rout. / Time) |
 |--------|-------------------------------|----------------------------------|----------------------------------|
@@ -65,7 +71,7 @@ container and not directly comparable to the paper's engine and hardware.
 | GRPO (RL) | 1.00 / 14.03 / 1.00 / 1.16 | 0.85 / 18.83 / 0.98 / 3.54 | 0.10 / 30.00 / 0.69 / 11.20 |
 | PPO terminal (RL) | 0.92 / 15.61 / 0.98 / 1.37 | 0.82 / 21.02 / 0.95 / 2.58 | 0.38 / 44.33 / 0.81 / 12.60 |
 | PPO w/o finish (RL) | 1.00 / 16.21 / 1.00 / 0.88 | 0.94 / 21.78 / 0.99 / 3.05 | 0.42 / 46.45 / 0.87 / 14.44 |
-| **rurouting (v0.2.3, local)** | **1.00 / 17.25 / 1.00 / 1.34** | **1.00 / 23.73 / 1.00 / 1.09** | **1.00 / 66.05 / 1.00 / 3.05** |
+| **rurouting (v0.2.4, local)** | **1.00 / 17.25 / 1.00 / 1.36** | **1.00 / 23.73 / 1.00 / 1.50** | **1.00 / 66.05 / 1.00 / 4.41** |
 
 In this local reproduction, the default build matches or beats the published
 best Clean Pass and Potential gain in every split. Its D2 runtime is still
@@ -116,20 +122,33 @@ the one-time GPU device and pipeline initialization (about 0.23-0.30 s per
 process) can exceed the map work; in a 12-board sample the GPU was faster only
 on that large board. A* and DRC still run on the CPU.
 
-The full 237-board rerun on the v0.2.3 codebase finished with 128/128, 99/99
-and 10/10 Clean Pass and zero error-level DRC violations. The default
-GPU-capable build attempted GPU rasterization on every map, but the rerun
-container could not create a GPU device (`Not enough memory left`), so all
-boards fell back to CPU obstacle maps. Every split's mean potential gain,
-routability, unconnected count and DRC count matched the previous v0.2.0
-results, and mean wall time was 1.34 s (D2), 1.09 s (D3-A) and 3.05 s (D3-B);
-these times are from the CPU-fallback container and are not directly comparable
-to the earlier GPU run. Four boards changed geometry relative to the v0.2.0
-run: `0010_cat-trainer_teensy_base_pcb` wirelength 771.119 -> 771.286 mm after
-the issue #6 protected/net-class via fixes, `0006_NiMH-Charger_NiMH Charger`
-785.202 -> 783.398 mm, D3-A `0052_breakout-boards_50-to-100` 116.238 ->
-136.002 mm and `0083_DustSensorShield_DustSensorShield` 580.969 -> 613.921 mm.
-All four keep Clean Pass, routability and potential unchanged.
+The full 237-board rerun on the v0.2.4 codebase finished with D2 128/128,
+D3-A 99/99 and D3-B 10/10 Clean Pass and zero error-level DRC records. The run
+used GPU obstacle maps on the NVIDIA GeForce RTX 2060 (Vulkan). Mean wall time
+was 1.36 s (D2), 1.50 s (D3-A) and 4.41 s (D3-B); the v0.2.3 record used CPU
+maps after GPU device creation failed, so those times are not directly
+comparable. The default 45-degree rule raised mean wirelength from 325.0 to
+341.5 mm on D2, from 117.0 to 122.8 mm on D3-A and from 418.0 to 437.8 mm on
+D3-B; potential and routability are unchanged. The formerly trapped-pad D3-A
+board `0024_memsarray_mems_modules` is resolved by the automatic pad-escape
+neckdown retry, which reroutes the affected class at 90% width and widens all
+legal segments; no via-in-pad or other policy relaxation is used. See
+[Performance notes](performance-notes.md) for the pad-escape explanation.
+
+The previous v0.2.3 rerun finished with 128/128, 99/99 and 10/10 Clean Pass and
+zero error-level DRC violations. The default GPU-capable build attempted GPU
+rasterization on every map, but that rerun container could not create a GPU
+device (`Not enough memory left`), so all boards fell back to CPU obstacle
+maps. Every split's mean potential gain, routability, unconnected count and DRC
+count matched the previous v0.2.0 results, and mean wall time was 1.34 s (D2),
+1.09 s (D3-A) and 3.05 s (D3-B); these times are from the CPU-fallback
+container and are not directly comparable to the earlier GPU run. Four boards
+changed geometry relative to the v0.2.0 run: `0010_cat-trainer_teensy_base_pcb`
+wirelength 771.119 -> 771.286 mm after the issue #6 protected/net-class via
+fixes, `0006_NiMH-Charger_NiMH Charger` 785.202 -> 783.398 mm, D3-A
+`0052_breakout-boards_50-to-100` 116.238 -> 136.002 mm and
+`0083_DustSensorShield_DustSensorShield` 580.969 -> 613.921 mm. All four keep
+Clean Pass, routability and potential unchanged.
 
 In a local single-threaded corpus run over 167 DSN fixtures (15 s timeout),
 all 55 baseline exit-0 fixtures kept the same exit status, routed count and
@@ -192,12 +211,12 @@ For each board `score.py` does the following:
    completion log/pad-group bonus, unconnected penalty, DRC penalty, optional
    net completion/clean terms, clean-completion bonus, wirelength and via.
 
-The local DRC kernel is stock KiCad 9.0.2. It is not PCBWorld Engine's patched
-KiCad 9.0.8. The official Engine lifts KiCad's per-type DRC report caps and
-patches PNS determinism. No board in this run hit the cap, and all final
-boards have zero error-level DRC records. Treat the numbers as a reproducible
-local comparison, not as an official leaderboard submission made by the
-PCBWorld authors.
+The local DRC kernel is the stock KiCad 9.0.8 AppImage. It is not PCBWorld
+Engine's patched fork of that version. The official Engine lifts KiCad's
+per-type DRC report caps and patches PNS determinism. No board in this run hit
+the cap, and all final boards have zero error-level DRC records. Treat the
+numbers as a reproducible local comparison, not as an official leaderboard
+submission made by the PCBWorld authors.
 
 ## Dataset preparation
 

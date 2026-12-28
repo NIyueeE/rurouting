@@ -20,7 +20,9 @@ For installation, input formats, the CLI and the MCP server, see
    planes and existing wiring.
 3. `src/grid.rs` builds one clearance-aware obstacle map per net class,
    rasterized on the GPU by `src/gpu.rs`/`src/gpu.wgsl` when the default `gpu`
-   feature is enabled and a suitable adapter is available, with CPU fallback.
+   feature is enabled and a suitable adapter is available, with CPU fallback;
+   `src/dfm.rs` shares resolved via drill and pad/hole rules with routing and
+   DRC.
 4. `src/router.rs` decomposes nets into two-pin connections and routes them
    with A*, including vias, rip-up and path straightening.
 5. `src/drc.rs` checks clearances with a sweep line over each layer.
@@ -51,9 +53,16 @@ are rasterized by scanning a row-wise corridor around each segment instead of
 its full bounding box, and per-class maps are built in parallel on the worker
 pool when multiple classes and workers are available.
 
-The A* search uses eight grid directions (45-degree routing), a via transition
-for every layer reachable through a via definition, an octile heuristic and a
-via cost. Its open set is a reusable monotone radix heap with packed 64-bit
+The A* search uses eight grid directions by default
+(`angle_restriction: 45_degree`), a via transition for every layer reachable
+through a via definition, an octile heuristic and a via cost.
+`angle_restriction` is enforced while constructing and optimizing paths:
+`90_degree` filters diagonal moves out of the forward and reverse search and
+uses axis-aligned path simplification, `45_degree` uses octilinear
+simplification, and `any_angle` keeps the arbitrary-angle line-of-sight
+shortcut path. Fixed input traces outside the active rule are counted and
+reported as `fixed_non_octilinear_copper` but are never rewritten. Its open
+set is a reusable monotone radix heap with packed 64-bit
 `(f, g)` keys; the consistent octile heuristic and non-negative edge/history
 costs keep keys monotone. Search state packs generation and g into one `u64`
 per state plus a parent array, and those buffers are reused between
@@ -70,6 +79,19 @@ the fallback when no class selection exists. Existing DSN copper marked
 `(type protect)` retains that marker through routing and SES output; newly
 routed copper is unprotected.
 
+Via DFM is applied to the same obstacle maps. With `via_in_pad: false` (the
+default), cells whose centers fall inside a same-net SMD pad are blocked for
+vias; with `via_touching_pad: false`, via copper is also kept from touching
+same-net SMD pad copper. When drill diameters are known, every placed or
+routed via marks a hole keepout whose radius is the existing hole radius plus
+`hole_to_hole_clearance_um` plus the largest candidate hole radius, so
+same-net vias cannot stack or overlap. Candidate routes are also checked
+pairwise for within-route hole spacing. Drill data comes from an explicit
+`via_drills_um` padstack mapping, `default_via_drill_um`, KiCad JSON via
+`drill`, or KiCad project net-class `via_drill` values; DSN padstacks
+otherwise lack drill information and report `via_drill_unknown` with
+`via_dfm_checked: false`.
+
 Before a search (except plane-target searches), a bounded reverse reachability
 BFS starts from the target states and mirrors the forward orthogonal,
 diagonal-side and via passability rules. If it exhausts the target component
@@ -83,7 +105,8 @@ A failed connection falls back to a soft search that may cross foreign nets at
 a high cost. The crossed nets are ripped up, the maps are rebuilt, and the
 pass loop retries them. `--router.autorouter.max_passes` bounds the passes in
 one negotiation round. Routed paths are straightened with a line-of-sight pass
-over the obstacle map, then collinear points are removed.
+over the obstacle map using the active angle restriction, then collinear
+points are removed.
 
 After a round leaves connections unrouted, the router deposits an integer
 history cost on the grid cells along the Manhattan corridor between each failed
@@ -209,10 +232,29 @@ winning grid geometry is reported, `grid_refinements` counts accepted levels,
 grid pitch disables these finer-grid retries; the same-grid sequential retry
 still runs when a multithreaded attempt leaves connections unrouted.
 
-With `--router.octilinear_style.enabled` (MCP `octilinear_style_enabled`), a
-post-route pass rewrites each serialized final route trace into octilinear
-segments (horizontal, vertical or 45-degree) wherever a clear one- or
-two-segment join exists. It covers completed, time-budget partial and
+If a completed route, including its refinement levels, still leaves
+connections unrouted, the router makes one automatic pad-escape retry. It
+reroutes the board with the widths of the affected net classes reduced to 90%
+(floored by the narrowest class width in the board), then widens each trace
+segment back to the nominal class width wherever the grid cell remains legal at
+that width. Only segments that cannot use the nominal width, such as trapped
+SMD pad escapes or other locally tight spots, keep the reduced escape width.
+The retry uses the current angle restriction, via DFM and grid-refinement
+options; it skips fanout, teardrops and octilinear style cleanup, and for
+`any_angle` it keeps raw grid points so every segment can be checked cell by
+cell. It never enables via-in-pad. The result replaces the previous route only
+when it routes more connections; a stop, cancellation or time budget during the
+retry determines the final status instead of silently keeping the earlier
+snapshot. CLI output adds a `neckdown: N trace(s) keep a reduced pad-escape
+width` line and MCP adds an `escape_width_neckdown` diagnostic; the traces
+themselves carry their reduced escape widths.
+
+The default `45_degree` rule above already constructs strictly octilinear new
+copper, including partial and stopped snapshots. With
+`--router.octilinear_style.enabled` (MCP `octilinear_style_enabled`), an
+additional post-route pass rewrites each serialized final route trace into
+octilinear segments (horizontal, vertical or 45-degree) wherever a clear one-
+or two-segment join exists. It covers completed, time-budget partial and
 graceful-stop snapshots; hard cancellation still skips cleanup and writes no
 output. `octilinear_max_iterations` bounds simplification passes per trace
 (default 3). A deterministic greedy scan
@@ -232,11 +274,14 @@ statistics expose `style_traces`; route results also emit an
 cancellation and `octilinear_skipped_disabled` when the option is off).
 
 Global-best checkpoints use a separate callback fired only when the run's
-strict routed-count best improves after a negotiation round; a regressed pass
-is never offered to the sink. The optional MCP/CLI writer serializes that
-retained copper atomically, can run checkpoint DRC, and writes a
-`<output>.status.json` sidecar; final or graceful-stop output replaces the
-last checkpoint and updates the sidecar.
+strict routed-count best improves. The callback is offered from inside a
+negotiation round as soon as a pass improves the retained best, as well as at
+round boundaries; a regressed pass is never offered to the sink. The optional
+MCP/CLI writer serializes that retained copper atomically, can run checkpoint
+DRC, applies `checkpoint_interval_ms` as a minimum interval across passes
+(including on-best writes), and writes a `<output>.status.json` sidecar;
+final or graceful-stop output replaces the last checkpoint and records the
+final result round/pass in the sidecar.
 
 `(lock_type position)` is parsed into the placement model and written back by
 the SES writer; other lock types are ignored. This records which components
@@ -308,8 +353,10 @@ used Linux Vulkan on the RTX 2060 host.
 `src/drc.rs` checks different-net pads, traces and vias on each layer with
 exact shape distances. A sweep line keeps the candidate set small. It also
 checks copper against the board outline using the configured copper-to-edge
-clearance. The result is a JSON document with the layer, nets, item types,
-position and required clearance.
+clearance, and checks the configured via DFM rules: same-net SMD via-in-pad
+and touching-pad violations, every via pair's hole-to-hole spacing (including
+same-net pairs) and via-hole to foreign-copper clearance. The result is a JSON
+document with the layer, nets, item types, position and required clearance.
 
 Pads that intentionally sit on or near the board outline are reported as edge
 clearance violations, as they are in a full DRC. Pass
@@ -366,9 +413,15 @@ vendored.
 - Placement is fixed during routing. Locked component positions survive
   parsing and SES output, but no automatic component micro-adjustment is
   implemented.
-- Octilinear style cleanup is opt-in and geometric only: it rewrites a trace
+- The default 45-degree rule is enforced during route construction and
+  optimization. Octilinear style cleanup is an additional opt-in geometric
+  pass: it rewrites a trace
   only where a one- or two-segment octilinear shortcut is clear, can increase
   length or bend count, and does not change routing decisions or via count.
+- Via DFM hole checks only cover padstacks with resolved drill data; a DSN
+  without `via_drills_um`, `default_via_drill_um` or connector-supplied drill
+  data reports `via_drill_unknown` and cannot check hole spacing. Via-in-pad
+  and touching-pad checks target SMD pads, not through-hole pad drills.
 - Keepout clearances are simplified to the keepout shape plus half a trace
   width.
 - Negotiated congestion is a coarse grid-cell history heuristic, not a full

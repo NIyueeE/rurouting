@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 
+use crate::dfm::DfmOptions;
 use crate::drc::{self, DrcReport};
 use crate::model::{Board, Trace, Via};
 use crate::router::RouteSnapshot;
@@ -26,9 +27,10 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 /// Resolved checkpoint destinations and write policy for one route.
 #[derive(Debug, Clone)]
 pub struct CheckpointConfig {
-    /// Write on every global-best transition regardless of the interval.
+    /// Enable global-best triggered writes; a nonzero interval still
+    /// throttles them.
     pub on_best: bool,
-    /// Minimum wall-clock interval between interval-throttled writes, in
+    /// Minimum wall-clock interval between live checkpoint writes, in
     /// milliseconds. Zero disables interval throttling.
     pub interval_ms: u64,
     /// Run and write a checkpoint DRC report.
@@ -39,6 +41,8 @@ pub struct CheckpointConfig {
     pub drc_output: Option<PathBuf>,
     /// Async job id when the route runs under `/jobs`.
     pub job_id: Option<String>,
+    /// Via manufacturing constraints used for checkpoint DRC.
+    pub dfm: DfmOptions,
 }
 
 impl CheckpointConfig {
@@ -163,7 +167,10 @@ impl CheckpointWriter {
     /// elapsed yet.
     #[must_use]
     pub fn write_best(&self, snapshot: &RouteSnapshot) -> Option<CheckpointStatus> {
-        if !self.config.on_best {
+        if !self.config.on_best && self.config.interval_ms == 0 {
+            return None;
+        }
+        if self.config.interval_ms > 0 {
             let interval = Duration::from_millis(self.config.interval_ms);
             let too_soon = {
                 let state = self.lock_state();
@@ -205,6 +212,8 @@ impl CheckpointWriter {
         connections: usize,
         status: &str,
         stop_reason: Option<&str>,
+        round: Option<u32>,
+        pass: Option<u32>,
         elapsed_ms: u64,
         report: Option<&DrcReport>,
     ) -> Option<CheckpointStatus> {
@@ -222,16 +231,6 @@ impl CheckpointWriter {
             state.last_status = Some(previous.clone());
             return Some(previous);
         }
-        let round = self
-            .lock_state()
-            .last_status
-            .as_ref()
-            .and_then(|status| status.round);
-        let pass = self
-            .lock_state()
-            .last_status
-            .as_ref()
-            .and_then(|status| status.pass);
         self.write_snapshot(
             traces,
             vias,
@@ -266,7 +265,13 @@ impl CheckpointWriter {
         let ses_text = ses::write_ses(&self.board, traces, vias, &self.session_name);
         let checkpoint_report = if self.config.drc {
             Some(report.cloned().unwrap_or_else(|| {
-                drc::check_board(&self.board, traces, vias, self.copper_to_edge)
+                drc::check_board_with_options(
+                    &self.board,
+                    traces,
+                    vias,
+                    self.copper_to_edge,
+                    &self.config.dfm,
+                )
             }))
         } else {
             None
@@ -389,4 +394,175 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&temp_path);
     }
     write_result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    use crate::dfm::DfmOptions;
+    use crate::geom::Point;
+    use crate::model::{Board, Layer, NetClass, Resolution, Unit};
+
+    use super::{CheckpointConfig, CheckpointWriter, RouteSnapshot};
+
+    fn empty_board() -> Board {
+        Board {
+            name: "checkpoint-test".to_string(),
+            resolution: Resolution {
+                unit: Unit::Um,
+                value: 10,
+            },
+            layers: vec![Layer {
+                name: "F.Cu".to_string(),
+                signal: true,
+            }],
+            outlines: vec![vec![
+                Point::new(0, 0),
+                Point::new(10_000, 0),
+                Point::new(10_000, 10_000),
+                Point::new(0, 10_000),
+            ]],
+            pads: Vec::new(),
+            nets: Vec::new(),
+            classes: vec![NetClass {
+                name: "default".to_string(),
+                width: 100,
+                clearance: 100,
+                nets: Vec::new(),
+                explicit_clearance: false,
+                use_via: None,
+                via_drill: None,
+            }],
+            clearance_matrix: crate::model::ClearanceMatrix::default(),
+            vias: Vec::new(),
+            keepouts: Vec::new(),
+            planes: Vec::new(),
+            traces: Vec::new(),
+            placed_vias: Vec::new(),
+            components: Vec::new(),
+            default_width: 100,
+            default_clearance: 100,
+        }
+    }
+
+    fn temp_dir(name: &str) -> Result<std::path::PathBuf, String> {
+        let dir = std::env::temp_dir().join(format!(
+            "rurouting-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        Ok(dir)
+    }
+
+    fn snapshot(routed: usize, round: u32, pass: u32) -> RouteSnapshot {
+        RouteSnapshot {
+            traces: Vec::new(),
+            vias: Vec::new(),
+            connections: 3,
+            routed,
+            round: Some(round),
+            pass: Some(pass),
+            elapsed_ms: 12,
+        }
+    }
+
+    #[test]
+    fn interval_throttles_on_best_writes_across_passes() -> Result<(), String> {
+        let dir = temp_dir("checkpoint-interval")?;
+        let output = dir.join("live.ses");
+        let writer = CheckpointWriter::new(
+            &empty_board(),
+            "demo".to_string(),
+            0,
+            CheckpointConfig {
+                on_best: true,
+                interval_ms: 1_000,
+                drc: false,
+                output: output.clone(),
+                drc_output: None,
+                job_id: None,
+                dfm: DfmOptions::default(),
+            },
+        );
+        assert!(writer.write_best(&snapshot(1, 1, 1)).is_some());
+        assert!(
+            writer.write_best(&snapshot(2, 1, 2)).is_none(),
+            "a second best gain inside the interval must be throttled"
+        );
+        {
+            let mut state = writer.lock_state();
+            let now = Instant::now();
+            state.last_write = Some(now.checked_sub(Duration::from_secs(2)).unwrap_or(now));
+        }
+        assert!(
+            writer.write_best(&snapshot(2, 1, 2)).is_some(),
+            "a best gain after the interval must be written"
+        );
+        let status = writer
+            .lock_state()
+            .last_status
+            .clone()
+            .ok_or_else(|| "last checkpoint status missing".to_string())?;
+        assert_eq!(status.round, Some(1));
+        assert_eq!(status.pass, Some(2));
+        assert_eq!(status.routed, 2);
+        fs::remove_dir_all(&dir).map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn finalize_uses_explicit_round_and_pass_without_a_prior_checkpoint() -> Result<(), String> {
+        let dir = temp_dir("checkpoint-finalize")?;
+        let output = dir.join("live.ses");
+        let writer = CheckpointWriter::new(
+            &empty_board(),
+            "demo".to_string(),
+            0,
+            CheckpointConfig {
+                on_best: false,
+                interval_ms: 0,
+                drc: false,
+                output: output.clone(),
+                drc_output: None,
+                job_id: Some("job-1".to_string()),
+                dfm: DfmOptions::default(),
+            },
+        );
+        assert!(
+            writer.write_best(&snapshot(1, 1, 1)).is_none(),
+            "disabled checkpoint triggers must not write"
+        );
+        let status = writer
+            .finalize(
+                &[],
+                &[],
+                2,
+                3,
+                "completed",
+                None,
+                Some(4),
+                Some(2),
+                99,
+                None,
+            )
+            .ok_or_else(|| "terminal checkpoint missing".to_string())?;
+        assert_eq!(status.round, Some(4));
+        assert_eq!(status.pass, Some(2));
+        let sidecar_text = fs::read_to_string(output.with_file_name("live.ses.status.json"))
+            .map_err(|error| error.to_string())?;
+        let sidecar: serde_json::Value =
+            serde_json::from_str(&sidecar_text).map_err(|error| error.to_string())?;
+        assert_eq!(sidecar.get("round"), Some(&serde_json::json!(4)));
+        assert_eq!(sidecar.get("pass"), Some(&serde_json::json!(2)));
+        assert_eq!(sidecar.get("routed"), Some(&serde_json::json!(2)));
+        assert_eq!(sidecar.get("connections"), Some(&serde_json::json!(3)));
+        fs::remove_dir_all(&dir).map_err(|error| error.to_string())?;
+        Ok(())
+    }
 }

@@ -8,6 +8,7 @@
 use rayon::ThreadPool;
 use rayon::prelude::*;
 
+use crate::dfm::DfmOptions;
 use crate::geom::{BBox, Point, Shape, point_segment_within, polygon_edges};
 use crate::model::{Board, ClearanceItem, Trace, Via};
 
@@ -477,9 +478,17 @@ pub struct MapSet {
     pub gpu_maps: usize,
     /// GPU adapter and fallback details.
     pub gpu_status: GpuStatus,
+    /// Via DFM policy active for this map set.
+    dfm: DfmOptions,
 }
 
 impl MapSet {
+    /// Active via DFM policy.
+    #[must_use]
+    pub fn dfm(&self) -> &DfmOptions {
+        &self.dfm
+    }
+
     /// Returns the map for a net class, falling back to the default class.
     #[must_use]
     pub fn for_class(&self, class: usize) -> &ObstacleMap {
@@ -555,6 +564,7 @@ impl MapSet {
                 );
             }
         }
+        self.mark_via_hole(board, via);
     }
 
     /// Adds routed traces and vias to every class map.
@@ -564,6 +574,73 @@ impl MapSet {
         }
         for via in vias {
             self.add_via(board, via);
+        }
+    }
+
+    /// Applies via-in-pad, pad-touching and hole-spacing constraints to every
+    /// class map. Existing placed vias get their drill keepout rasterized so
+    /// later via transitions cannot overlap their holes.
+    pub fn apply_dfm(&mut self, board: &Board, dfm: &DfmOptions) {
+        self.dfm = dfm.clone();
+        if !dfm.via_touching_pad || !dfm.via_in_pad {
+            let via_radius = self.via_radius.saturating_add(1);
+            let grid = self.grid;
+            for map in &mut self.maps {
+                for pad in &board.pads {
+                    if !pad.is_smd {
+                        continue;
+                    }
+                    if !dfm.via_touching_pad {
+                        map.mark_via(pad.layer, &pad.shape, via_radius, HARD_BLOCK, true);
+                    } else if !dfm.via_in_pad
+                        && let Some((x0, x1, y0, y1)) = grid.bbox_cells(pad.shape.bbox())
+                    {
+                        let base = pad.layer.saturating_mul(grid.cells());
+                        for y in y0..=y1 {
+                            for x in x0..=x1 {
+                                let cell = y * grid.width + x;
+                                if pad.shape.contains_point(grid.center(cell))
+                                    && let Some(slot) =
+                                        map.via_blocked.get_mut(base.saturating_add(cell))
+                                {
+                                    *slot = HARD_BLOCK;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let placed_vias = board.placed_vias.clone();
+        for via in &placed_vias {
+            self.mark_via_hole(board, via);
+        }
+    }
+
+    fn mark_via_hole(&mut self, board: &Board, via: &Via) {
+        let Some(definition) = board.vias.get(via.def) else {
+            return;
+        };
+        let Some(hole_radius) = self.dfm.hole_radius_for(board, via.def) else {
+            return;
+        };
+        let Some(max_hole_radius) = self.dfm.max_hole_radius(board) else {
+            return;
+        };
+        let reach = hole_radius
+            .saturating_add(self.dfm.hole_to_hole_clearance.max(0))
+            .saturating_add(max_hole_radius);
+        if reach <= 0 {
+            return;
+        }
+        let shape = Shape::Circle {
+            center: via.center,
+            radius: reach,
+        };
+        for (layer, _) in &definition.shapes {
+            for map in &mut self.maps {
+                map.mark_via(*layer, &shape, 0, HARD_BLOCK, true);
+            }
         }
     }
 }
@@ -624,6 +701,7 @@ fn build_mapset_inner(board: &Board, options: &MapOptions, pool: Option<&ThreadP
                 via_radius,
                 gpu_maps: classes,
                 gpu_status,
+                dfm: DfmOptions::default(),
             };
         }
     }
@@ -654,6 +732,7 @@ fn build_mapset_inner(board: &Board, options: &MapOptions, pool: Option<&ThreadP
         via_radius,
         gpu_maps: 0,
         gpu_status,
+        dfm: DfmOptions::default(),
     }
 }
 
@@ -1235,6 +1314,7 @@ mod tests {
                 nets: Vec::new(),
                 explicit_clearance: false,
                 use_via: None,
+                via_drill: None,
             });
         }
         let options = MapOptions {
@@ -1373,6 +1453,7 @@ mod tests {
             nets: Vec::new(),
             explicit_clearance: false,
             use_via: None,
+            via_drill: None,
         });
         board.nets.push(crate::model::Net {
             name: "A".to_string(),
@@ -1483,6 +1564,7 @@ mod tests {
                 nets: vec![0, 1],
                 explicit_clearance: false,
                 use_via: None,
+                via_drill: None,
             },
             NetClass {
                 name: "power".to_string(),
@@ -1491,6 +1573,7 @@ mod tests {
                 nets: vec![2],
                 explicit_clearance: true,
                 use_via: None,
+                via_drill: None,
             },
             NetClass {
                 name: "fine".to_string(),
@@ -1499,6 +1582,7 @@ mod tests {
                 nets: vec![3],
                 explicit_clearance: true,
                 use_via: None,
+                via_drill: None,
             },
         ];
         board.clearance_matrix = ClearanceMatrix::default();
@@ -1532,6 +1616,7 @@ mod tests {
             name: "via0".to_string(),
             shapes: vec![(0, circle(0, 0, 300)), (1, circle(0, 0, 300))],
             radius: 300,
+            drill: None,
         }];
         board.pads = vec![
             Pad {

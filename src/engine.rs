@@ -1,8 +1,10 @@
 //! Shared routing engine used by the CLI and the MCP server.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::dfm::DfmOptions;
 use crate::dsn::parse_dsn_with_diagnostics;
 use crate::grid::{DEFAULT_MAX_CELLS_PER_LAYER, MapOptions, build_grid};
 use crate::kicad;
@@ -126,6 +128,20 @@ pub struct RouteConfig {
     pub gpu: bool,
     /// Rewrite final traces into clearance-checked octilinear segments.
     pub octilinear_style: bool,
+    /// Board-level trace angle policy: `45_degree`, `90_degree` or `any_angle`.
+    pub angle_restriction: String,
+    /// Allow a via center inside a same-net SMD pad.
+    pub via_in_pad: bool,
+    /// Allow via copper to touch same-net SMD pad copper.
+    pub via_touching_pad: bool,
+    /// Minimum edge-to-edge drill spacing between every pair of vias.
+    pub hole_to_hole_clearance_um: f64,
+    /// Minimum edge-to-edge spacing between a via drill and foreign copper.
+    pub hole_clearance_um: f64,
+    /// Per-via-padstack drill diameters in micrometres.
+    pub via_drills_um: BTreeMap<String, f64>,
+    /// Fallback via drill diameter in micrometres when no mapping applies.
+    pub default_via_drill_um: Option<f64>,
     /// Write a checkpoint on every global-best routed-count gain.
     pub checkpoint_on_best: bool,
     /// Minimum interval between interval-throttled checkpoint writes in
@@ -195,6 +211,13 @@ impl Default for RouteConfig {
             priority_net_classes: Vec::new(),
             gpu: cfg!(feature = "gpu"),
             octilinear_style: false,
+            angle_restriction: "45_degree".to_string(),
+            via_in_pad: false,
+            via_touching_pad: false,
+            hole_to_hole_clearance_um: crate::dfm::DEFAULT_HOLE_TO_HOLE_CLEARANCE_UM,
+            hole_clearance_um: crate::dfm::DEFAULT_HOLE_CLEARANCE_UM,
+            via_drills_um: BTreeMap::new(),
+            default_via_drill_um: None,
             checkpoint_on_best: false,
             checkpoint_interval_ms: 0,
             checkpoint_drc: false,
@@ -309,7 +332,36 @@ impl RouteConfig {
         if self.gpu_max_tiles == 0 {
             return Err("gpu_max_tiles must be at least 1".to_string());
         }
+        self.validate_dfm()?;
         self.validate_checkpoint_paths()?;
+        Ok(())
+    }
+
+    fn validate_dfm(&self) -> Result<(), String> {
+        crate::router::AngleRestriction::parse(&self.angle_restriction)?;
+        if !self.hole_to_hole_clearance_um.is_finite() || self.hole_to_hole_clearance_um < 0.0 {
+            return Err(
+                "hole_to_hole_clearance_um must be a non-negative finite number".to_string(),
+            );
+        }
+        if !self.hole_clearance_um.is_finite() || self.hole_clearance_um < 0.0 {
+            return Err("hole_clearance_um must be a non-negative finite number".to_string());
+        }
+        for (name, value) in &self.via_drills_um {
+            if name.trim().is_empty() {
+                return Err("via_drills_um keys must be non-empty padstack names".to_string());
+            }
+            if !value.is_finite() || *value <= 0.0 {
+                return Err(format!(
+                    "via_drills_um['{name}'] must be a positive finite number"
+                ));
+            }
+        }
+        if let Some(value) = self.default_via_drill_um
+            && (!value.is_finite() || value <= 0.0)
+        {
+            return Err("default_via_drill_um must be a positive finite number".to_string());
+        }
         Ok(())
     }
 
@@ -392,7 +444,57 @@ impl RouteConfig {
             max_steps: self.max_steps,
             priority_net_classes: self.priority_net_classes.clone(),
             octilinear_style: self.octilinear_style,
+            angle_restriction: crate::router::AngleRestriction::parse(&self.angle_restriction)
+                .unwrap_or_default(),
+            dfm: resolve_dfm_options(board, self),
         }
+    }
+}
+
+/// Resolves per-via-padstack drill diameters from explicit mappings, `KiCad`
+/// project data, board definitions and the configured fallback.
+#[must_use]
+pub fn resolve_dfm_options(board: &Board, config: &RouteConfig) -> DfmOptions {
+    let units_per_micrometer = board.resolution.units_per_micrometer();
+    let convert = |micrometres: f64| {
+        if units_per_micrometer > 0.0 {
+            round_to_i64(micrometres * units_per_micrometer).max(1)
+        } else {
+            0
+        }
+    };
+    let via_drills = board
+        .vias
+        .iter()
+        .enumerate()
+        .map(|(index, definition)| {
+            if let Some(value) = config.via_drills_um.get(&definition.name) {
+                return Some(convert(*value));
+            }
+            if let Some(drill) = definition.drill {
+                return Some(drill);
+            }
+            let class_drill = board
+                .classes
+                .iter()
+                .filter(|class| {
+                    class.via_drill.is_some()
+                        && (class.use_via == Some(index) || class.use_via.is_none())
+                })
+                .filter_map(|class| class.via_drill)
+                .max();
+            if class_drill.is_some() {
+                return class_drill;
+            }
+            config.default_via_drill_um.map(convert)
+        })
+        .collect();
+    DfmOptions {
+        via_in_pad: config.via_in_pad,
+        via_touching_pad: config.via_touching_pad,
+        hole_to_hole_clearance: convert(config.hole_to_hole_clearance_um),
+        hole_clearance: convert(config.hole_clearance_um),
+        via_drills,
     }
 }
 

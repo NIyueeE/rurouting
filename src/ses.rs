@@ -267,6 +267,7 @@ mod tests {
                 nets: vec![0],
                 explicit_clearance: false,
                 use_via: None,
+                via_drill: None,
             }],
             clearance_matrix: crate::model::ClearanceMatrix::default(),
             vias: vec![ViaDef {
@@ -279,6 +280,7 @@ mod tests {
                     },
                 )],
                 radius: 10,
+                drill: None,
             }],
             keepouts: Vec::new(),
             planes: Vec::new(),

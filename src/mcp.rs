@@ -6,7 +6,7 @@
 //! protocol version 2025-06-18 and exposes the `route`, `drc` and `inspect`
 //! tools with JSON Schema 2020-12 input/output contracts.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -58,9 +58,12 @@ Route behavior:
 - Cost-model, optimizer, adaptive-grid, refinement, fanout/teardrop and octilinear policies are options (for example via_cost, foreign_net_penalty, history_step, history_band_pitches, reachability_budget_cells, optimizer_via_penalty_pitches, optimizer_detour_threshold_percent, adaptive_grid_pitch_divisor, grid_refinement_factor, fanout_max_distance_cells, teardrop_width_ratio and octilinear_max_iterations); requested_options and effective_options echo them.
 - GPU policy is explicit through gpu_adapter, gpu_backend, gpu_max_elements and gpu_max_tiles; effective_options.gpu_fallback_reason and diagnostics explain CPU fallback, and /health reports the last selected adapter/backend plus retained_jobs, max_retained_jobs and config-size limits.
 - The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. The optimizer runs only on completed routes; a partial or stopped snapshot reports optimizer_skipped_partial instead of implying optimization. GPU obstacle-map rasterization is enabled by default when built with the gpu feature and falls back to CPU; it accelerates obstacle maps only.
+- angle_restriction defaults to 45_degree for newly routed copper; 90_degree and any_angle are explicit overrides. The rule is enforced while constructing and optimizing routes, not only in a post-pass. Fixed input traces outside the selected angle appear in fixed_non_octilinear_copper and are never rewritten; connections left unrouted under a non-any-angle rule report angle_restriction_unrouted.
+- Via DFM defaults are via_in_pad=false, via_touching_pad=false, hole_to_hole_clearance_um=250 and hole_clearance_um=250. DSN inputs can map drills with via_drills_um or default_via_drill_um; KiCad project net classes supply via_drill without extra mapping. Missing drill data reports via_drill_unknown and effective_options.via_dfm_checked=false instead of silently treating uncheckable holes as clean.
 - time_budget_ms is a cooperative wall-clock budget; when it expires route returns status partial with the best complete snapshot. graceful stop returns status partial with stop_reason=user_stop and writes the configured outputs; hard cancel remains no-output. memory_budget_mb is a soft admission/preflight budget.
-- checkpoint_on_best and checkpoint_interval_ms persist the live global-best snapshot atomically while routing; checkpoint_output/checkpoint_drc_output can differ from final output/drc_output, and a .status.json sidecar records status, round, pass, routed/connections and DRC count. Checkpoints never regress to a lower-routed pass.
+- checkpoint_on_best and checkpoint_interval_ms persist the live global-best snapshot atomically while routing; snapshots are offered as soon as a pass improves the retained best, and a nonzero checkpoint_interval_ms is a real minimum interval across passes. checkpoint_output/checkpoint_drc_output can differ from final output/drc_output, and a .status.json sidecar records status, final round/pass, routed/connections and DRC count. Checkpoints never regress to a lower-routed pass.
 - octilinear_style_enabled rewrites final traces on every serialized snapshot, including time-budget partial and graceful-stop snapshots; hard cancellation skips it and writes no output.
+- Async job progress preserves the last round/pass/routed/best_routed/connections values across phase-only DRC/output events and fills the terminal progress from the final result; best_routed is never behind end_routed even when a pass is interrupted by a time budget or stop.
 - Routing is deterministic; prefer changing placement or options over repeating identical runs.
 - Router DRC is not manufacturing sign-off; verify generated output with the downstream PCB workflow.
 ";
@@ -455,7 +458,8 @@ impl AsyncJob {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
-        state.progress = Some(route_progress_json(progress));
+        let next = route_progress_json(progress);
+        state.progress = Some(merge_progress(state.progress.as_ref(), next));
         if state.status == "queued" {
             state.status = "running".to_string();
         }
@@ -481,6 +485,14 @@ impl AsyncJob {
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 state.status = status;
+                let elapsed_ms = state.started.map_or(0, |start| {
+                    start.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
+                });
+                if let Some(progress) =
+                    terminal_progress(state.progress.as_ref(), &value, elapsed_ms)
+                {
+                    state.progress = Some(progress);
+                }
                 state.result = Some(value);
             }
             Err(error) => {
@@ -529,14 +541,71 @@ fn route_progress_json(progress: &RouteProgress) -> Value {
         "pass": progress.pass,
         "refinement_level": progress.refinement_level,
         "routed": progress.routed,
+        "best_routed": progress.best_routed,
         "connections": progress.connections,
         "elapsed_ms": progress.elapsed_ms,
     })
 }
 
+/// Overwrites a progress snapshot with non-null fields from the latest event,
+/// preserving counters and round/pass metadata across phase-only events.
+fn merge_progress(previous: Option<&Value>, next: Value) -> Value {
+    let mut merged = previous.cloned().unwrap_or_else(|| json!({}));
+    let (Some(target), Some(source)) = (merged.as_object_mut(), next.as_object()) else {
+        return next;
+    };
+    for (key, value) in source {
+        if key == "phase" || !value.is_null() {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    merged
+}
+
+/// Fills a terminal progress object from the route result's final state.
+fn terminal_progress(previous: Option<&Value>, result: &Value, elapsed_ms: u64) -> Option<Value> {
+    let Some(routing) = result.get("routing").and_then(Value::as_object) else {
+        return previous.cloned();
+    };
+    let mut progress = previous.cloned().unwrap_or_else(|| {
+        json!({
+            "phase": "output",
+            "round": null,
+            "pass": null,
+            "refinement_level": null,
+            "routed": null,
+            "best_routed": null,
+            "connections": null,
+            "elapsed_ms": 0,
+        })
+    });
+    let target = progress.as_object_mut()?;
+    if let Some(round) = routing
+        .get("rounds")
+        .and_then(Value::as_array)
+        .and_then(|rounds| rounds.last())
+    {
+        if let Some(value) = round.get("round") {
+            target.insert("round".to_string(), value.clone());
+        }
+        if let Some(value) = round.get("passes") {
+            target.insert("pass".to_string(), value.clone());
+        }
+    }
+    if let Some(value) = routing.get("routed") {
+        target.insert("routed".to_string(), value.clone());
+        target.insert("best_routed".to_string(), value.clone());
+    }
+    if let Some(value) = routing.get("connections") {
+        target.insert("connections".to_string(), value.clone());
+    }
+    target.insert("elapsed_ms".to_string(), json!(elapsed_ms));
+    Some(progress)
+}
+
 fn progress_message(progress: &RouteProgress) -> String {
     format!(
-        "phase={} round={} pass={} refinement={} routed={}/{} elapsed_ms={}",
+        "phase={} round={} pass={} refinement={} routed={}/{} best={} elapsed_ms={}",
         progress.phase.as_str(),
         progress
             .round
@@ -552,6 +621,9 @@ fn progress_message(progress: &RouteProgress) -> String {
             .map_or_else(String::new, |value| value.to_string()),
         progress
             .connections
+            .map_or_else(String::new, |value| value.to_string()),
+        progress
+            .best_routed
             .map_or_else(String::new, |value| value.to_string()),
         progress.elapsed_ms
     )
@@ -783,6 +855,9 @@ fn progress_log_message(progress: &RouteProgress) -> String {
             .connections
             .map_or_else(|| "?".to_string(), |value| value.to_string());
         parts.push(format!("routed={routed}/{connections}"));
+    }
+    if let Some(best) = progress.best_routed {
+        parts.push(format!("best_routed={best}"));
     }
     parts.push(format!("elapsed={}ms", progress.elapsed_ms));
     parts.join(" ")
@@ -2266,7 +2341,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "route",
             "title": "Route PCB",
-            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot. Success requires status=completed, routing.unrouted empty and drc.violations empty; partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Routing, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, checkpoint and GPU policy options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names.",
+            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Success requires status=completed, routing.unrouted empty and drc.violations empty; partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Routing, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, checkpoint and GPU policy options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names.",
             "inputSchema": route_input_schema(),
             "outputSchema": route_output_schema(),
             "annotations": {
@@ -2279,7 +2354,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "drc",
             "title": "Run DRC",
-            "description": "Run design-rule checking on an existing Specctra DSN or KiCad JSON design without routing; writes files only when output is supplied. Routing and policy options belong to the route tool; drc reports input diagnostics.",
+            "description": "Run design-rule checking on an existing Specctra DSN or KiCad JSON design without routing; writes files only when output is supplied. Checks clearances, board edges and configured via DFM rules (via-in-pad, pad touching, hole-to-hole and hole-to-copper). Routing policy options belong to the route tool; DSN drill data can be mapped with via_drills_um or default_via_drill_um, and KiCad project net classes supply via_drill.",
             "inputSchema": drc_input_schema(),
             "outputSchema": drc_report_schema(),
             "annotations": {
@@ -2616,6 +2691,42 @@ fn routing_options_schema() -> Value {
             "minimum": 0,
             "description": "Maximum octilinear simplification iterations per trace (default 3)."
         },
+        "angle_restriction": {
+            "type": "string",
+            "enum": ["45_degree", "90_degree", "any_angle"],
+            "description": "Board-level router trace angle policy (default 45_degree); fixed input copper is reported but not rewritten."
+        },
+        "via_in_pad": {
+            "type": "boolean",
+            "description": "Allow a via center inside a same-net SMD pad (default false)."
+        },
+        "via_touching_pad": {
+            "type": "boolean",
+            "description": "Allow via copper to touch same-net SMD pad copper (default false)."
+        },
+        "hole_to_hole_clearance_um": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Minimum edge-to-edge drill spacing between every pair of vias in micrometres (default 250)."
+        },
+        "hole_clearance_um": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Minimum edge-to-edge spacing between a via drill and foreign copper in micrometres (default 250)."
+        },
+        "via_drills_um": {
+            "type": "object",
+            "additionalProperties": {
+                "type": "number",
+                "exclusiveMinimum": 0
+            },
+            "description": "Per-via-padstack drill diameter mapping in micrometres, for example {\"via_sig\": 200}."
+        },
+        "default_via_drill_um": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Fallback via drill diameter in micrometres when the input carries no drill data."
+        },
         "checkpoint_on_best": {
             "type": "boolean",
             "description": "Write a live-best checkpoint on every global-best routed-count gain (default false)."
@@ -2710,6 +2821,37 @@ fn drc_input_schema() -> Value {
                 "minimum": 0,
                 "description": "Copper-to-board-edge clearance in micrometres (default 250)."
             },
+            "via_in_pad": {
+                "type": "boolean",
+                "description": "Allow a via center inside a same-net SMD pad (default false)."
+            },
+            "via_touching_pad": {
+                "type": "boolean",
+                "description": "Allow via copper to touch same-net SMD pad copper (default false)."
+            },
+            "hole_to_hole_clearance_um": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Minimum edge-to-edge drill spacing between every pair of vias in micrometres (default 250)."
+            },
+            "hole_clearance_um": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Minimum edge-to-edge spacing between a via drill and foreign copper in micrometres (default 250)."
+            },
+            "via_drills_um": {
+                "type": "object",
+                "additionalProperties": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                },
+                "description": "Per-via-padstack drill diameter mapping in micrometres."
+            },
+            "default_via_drill_um": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "description": "Fallback via drill diameter in micrometres when the input carries no drill data."
+            },
         }),
     ]);
     json!({
@@ -2748,7 +2890,7 @@ fn drc_report_schema() -> Value {
                     "additionalProperties": false,
                     "required": ["type", "layer", "net", "net2", "item", "item2", "x", "y", "required"],
                     "properties": {
-                        "type": {"type": "string", "enum": ["clearance", "edge_clearance"]},
+                        "type": {"type": "string", "enum": ["clearance", "edge_clearance", "via_in_pad", "via_touching_pad", "hole_to_hole", "hole_clearance"]},
                         "layer": {"type": "string"},
                         "net": {"type": ["string", "null"]},
                         "net2": {"type": ["string", "null"]},
@@ -3401,6 +3543,10 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_u32(args, "octilinear_max_iterations")? {
         config.octilinear_max_iterations = value;
     }
+    if let Some(value) = arg_str(args, "angle_restriction") {
+        config.angle_restriction = value.to_string();
+    }
+    apply_dfm_args(args, &mut config)?;
     if let Some(value) = arg_bool(args, "checkpoint_on_best")? {
         config.checkpoint_on_best = value;
     }
@@ -3610,6 +3756,13 @@ fn requested_options_json(
         "gpu_max_tiles": config.gpu_max_tiles,
         "octilinear_style_enabled": config.octilinear_style,
         "octilinear_max_iterations": config.octilinear_max_iterations,
+        "angle_restriction": config.angle_restriction,
+        "via_in_pad": config.via_in_pad,
+        "via_touching_pad": config.via_touching_pad,
+        "hole_to_hole_clearance_um": config.hole_to_hole_clearance_um,
+        "hole_clearance_um": config.hole_clearance_um,
+        "via_drills_um": config.via_drills_um,
+        "default_via_drill_um": config.default_via_drill_um,
         "checkpoint_on_best": config.checkpoint_on_best,
         "checkpoint_interval_ms": config.checkpoint_interval_ms,
         "checkpoint_drc": config.checkpoint_drc,
@@ -3648,6 +3801,10 @@ fn effective_options_json(
     memory_estimate: Option<RoutingMemoryEstimate>,
 ) -> Value {
     let grid_pitch_um = grid_pitch_micrometres(routing.stats.grid_pitch, board);
+    let angle =
+        crate::router::AngleRestriction::parse(&config.angle_restriction).unwrap_or_default();
+    let dfm = crate::engine::resolve_dfm_options(board, config);
+    let dfm_coverage = dfm.drill_coverage(board);
     json!({
         "max_passes": config.max_passes,
         "max_ripups": config.max_ripups,
@@ -3710,6 +3867,17 @@ fn effective_options_json(
         "gpu_fallback_reason": routing.stats.gpu_status.failure,
         "octilinear_style_enabled": config.octilinear_style,
         "octilinear_max_iterations": config.octilinear_max_iterations,
+        "angle_restriction": config.angle_restriction,
+        "via_in_pad": config.via_in_pad,
+        "via_touching_pad": config.via_touching_pad,
+        "hole_to_hole_clearance_um": config.hole_to_hole_clearance_um,
+        "hole_clearance_um": config.hole_clearance_um,
+        "via_drills_um": config.via_drills_um,
+        "default_via_drill_um": config.default_via_drill_um,
+        "fixed_non_octilinear_copper": crate::router::non_compliant_fixed_trace_count(board, angle),
+        "via_drills_resolved": dfm_coverage.0,
+        "via_drills_total": dfm_coverage.1,
+        "via_dfm_checked": dfm_coverage.0 == dfm_coverage.1,
         "optimizer_applied": routing.status == RouteStatus::Completed
             && config.optimizer
             && config.optimizer_passes > 0,
@@ -3921,6 +4089,53 @@ fn run_route_with_prepared_inner(
         context.server.config.log_level.as_str()
     ));
     let options = effective_config.to_router_options(&board);
+    let fixed_non_compliant =
+        crate::router::non_compliant_fixed_trace_count(&board, options.angle_restriction);
+    if fixed_non_compliant > 0
+        && options.angle_restriction != crate::router::AngleRestriction::AnyAngle
+    {
+        diagnostics.push(Diagnostic {
+            code: "fixed_non_octilinear_copper".to_string(),
+            severity: "warning".to_string(),
+            message: format!(
+                "{fixed_non_compliant} fixed input trace(s) do not satisfy angle_restriction={}; fixed copper is preserved unchanged",
+                options.angle_restriction.as_str()
+            ),
+        });
+    }
+    let (resolved_drills, total_drills) = options.dfm.drill_coverage(&board);
+    if resolved_drills < total_drills {
+        let missing = options.dfm.missing_drills(&board);
+        diagnostics.push(Diagnostic::warning(
+            "via_drill_unknown",
+            format!(
+                "via drill data is missing for {}/{} via padstack(s) ({}); hole_to_hole_clearance_um and hole_clearance_um are not checked for routes using them",
+                missing.len(),
+                total_drills,
+                missing.join(", ")
+            ),
+        ));
+    }
+    let unused_mappings: Vec<&str> = effective_config
+        .via_drills_um
+        .keys()
+        .filter(|name| {
+            !board
+                .vias
+                .iter()
+                .any(|definition| definition.name == **name)
+        })
+        .map(String::as_str)
+        .collect();
+    if !unused_mappings.is_empty() {
+        diagnostics.push(Diagnostic::warning(
+            "via_drill_mapping_unused",
+            format!(
+                "via_drills_um contains padstack name(s) not present in the design: {}",
+                unused_mappings.join(", ")
+            ),
+        ));
+    }
     let memory_estimate = permit
         .is_some()
         .then(|| estimate_routing_memory_breakdown(&board, &options, effective_threads));
@@ -3976,6 +4191,7 @@ fn run_route_with_prepared_inner(
                     output: PathBuf::from(path),
                     drc_output: checkpoint_drc_output.map(PathBuf::from),
                     job_id: context.job_id.clone(),
+                    dfm: options.dfm.clone(),
                 },
             ))
         });
@@ -4162,6 +4378,28 @@ fn run_route_with_prepared_inner(
             "routing was cancelled; returning the best complete snapshot reached so far",
         ));
     }
+    let neckdown = crate::router::reduced_width_trace_count(&board, &routing.traces);
+    if neckdown > 0 {
+        diagnostics.push(Diagnostic {
+            code: "escape_width_neckdown".to_string(),
+            severity: "info".to_string(),
+            message: format!(
+                "{neckdown} routed trace(s) keep a reduced pad-escape width; segments were widened back to the net-class width wherever legal"
+            ),
+        });
+    }
+    if routing.stats.unrouted > 0
+        && options.angle_restriction != crate::router::AngleRestriction::AnyAngle
+    {
+        diagnostics.push(Diagnostic::warning(
+            "angle_restriction_unrouted",
+            format!(
+                "{} connection(s) remained unrouted under angle_restriction={}",
+                routing.stats.unrouted,
+                options.angle_restriction.as_str()
+            ),
+        ));
+    }
     if effective_config.gpu {
         let gpu = &routing.stats.gpu_status;
         if gpu.used {
@@ -4202,7 +4440,7 @@ fn run_route_with_prepared_inner(
             items_checked: 0,
         }
     } else {
-        control.report(RoutePhase::Drc, None, None, None, None, None);
+        control.report(RoutePhase::Drc, None, None, None, None, None, None);
         check_routed_board(&board, &routing, &options)
     };
     let write_outputs = routing.status != RouteStatus::Cancelled;
@@ -4218,7 +4456,7 @@ fn run_route_with_prepared_inner(
     };
     if write_outputs {
         if let Some(path) = final_output {
-            control.report(RoutePhase::Output, None, None, None, None, None);
+            control.report(RoutePhase::Output, None, None, None, None, None, None);
             let text = ses_text.as_deref().unwrap_or_default();
             checkpoint::write_bytes_atomic(Path::new(path), text.as_bytes())
                 .map_err(|error| format!("cannot write {path}: {error}"))?;
@@ -4232,6 +4470,8 @@ fn run_route_with_prepared_inner(
     if let Some(writer) = &checkpoint_writer {
         let elapsed_ms = control.elapsed_ms();
         let terminal_report = (routing.status != RouteStatus::Cancelled).then_some(&report);
+        let final_round = routing.stats.rounds.last().map(|round| round.round);
+        let final_pass = routing.stats.rounds.last().map(|round| round.passes);
         if let Some(written) = writer.finalize(
             &routing.traces,
             &routing.vias,
@@ -4239,6 +4479,8 @@ fn run_route_with_prepared_inner(
             routing.stats.connections,
             status,
             stop_reason,
+            final_round,
+            final_pass,
             elapsed_ms,
             terminal_report,
         ) {
@@ -4376,11 +4618,12 @@ fn check_routed_board(
     routing: &crate::router::RoutingResult,
     options: &crate::router::RouterOptions,
 ) -> crate::drc::DrcReport {
-    crate::drc::check_board(
+    crate::drc::check_board_with_options(
         board,
         &routing.traces,
         &routing.vias,
         options.map.copper_to_edge,
+        &options.dfm,
     )
 }
 
@@ -4472,16 +4715,15 @@ fn run_drc_tool(args: &Value) -> Result<Value, String> {
     let copper_to_edge_um = arg_f64(args, "copper_to_edge_um")?
         .or(copper_override)
         .unwrap_or(DEFAULT_COPPER_TO_EDGE_UM);
-    let units_per_micrometer = board.resolution.units_per_micrometer();
-    let copper_to_edge = {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "micrometre values are small positive lengths"
-        )]
-        let value = (copper_to_edge_um * units_per_micrometer).round() as i64;
-        value.max(0)
+    let mut config = RouteConfig {
+        copper_to_edge_um,
+        ..RouteConfig::default()
     };
-    let report = drc::check_board(&board, &[], &[], copper_to_edge);
+    apply_dfm_args(args, &mut config)?;
+    config.validate()?;
+    let options = config.to_router_options(&board);
+    let report =
+        drc::check_board_with_options(&board, &[], &[], options.map.copper_to_edge, &options.dfm);
     let json = report.to_json();
     if let Some(path) = arg_str(args, "output") {
         fs::write(path, &json).map_err(|error| format!("cannot write {path}: {error}"))?;
@@ -4601,6 +4843,28 @@ fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
 }
 
+fn apply_dfm_args(args: &Value, config: &mut RouteConfig) -> Result<(), String> {
+    if let Some(value) = arg_bool(args, "via_in_pad")? {
+        config.via_in_pad = value;
+    }
+    if let Some(value) = arg_bool(args, "via_touching_pad")? {
+        config.via_touching_pad = value;
+    }
+    if let Some(value) = arg_f64(args, "hole_to_hole_clearance_um")? {
+        config.hole_to_hole_clearance_um = value;
+    }
+    if let Some(value) = arg_f64(args, "hole_clearance_um")? {
+        config.hole_clearance_um = value;
+    }
+    if let Some(value) = arg_f64_map(args, "via_drills_um")? {
+        config.via_drills_um = value;
+    }
+    if let Some(value) = arg_f64(args, "default_via_drill_um")? {
+        config.default_via_drill_um = Some(value);
+    }
+    Ok(())
+}
+
 fn arg_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -4639,6 +4903,23 @@ fn arg_f64(args: &Value, key: &str) -> Result<Option<f64>, String> {
             .as_f64()
             .map(Some)
             .ok_or_else(|| format!("'{key}' must be a number")),
+    }
+}
+
+fn arg_f64_map(args: &Value, key: &str) -> Result<Option<BTreeMap<String, f64>>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(entries)) => {
+            let mut result = BTreeMap::new();
+            for (name, value) in entries {
+                let Some(number) = value.as_f64() else {
+                    return Err(format!("'{key}' values must be numbers"));
+                };
+                result.insert(name.clone(), number);
+            }
+            Ok(Some(result))
+        }
+        Some(_) => Err(format!("'{key}' must be an object of numbers")),
     }
 }
 
@@ -4716,7 +4997,7 @@ mod tests {
         PROTOCOL_VERSION, RequestContext, RouteLogger, ServerConfig, ServerState, ToolContext,
         cancellation_request_id, handle_http, handle_http_with_state, handle_payload,
         handle_payload_with_context, prune_finished_jobs, route_output_schema, route_request_id,
-        run_route_with_prepared, stop_job_id_from_path, validate_schema,
+        run_async_job, run_route_with_prepared, stop_job_id_from_path, validate_schema,
     };
 
     fn fixture(name: &str) -> String {
@@ -5034,6 +5315,13 @@ mod tests {
                 "teardrop_max_width_um": 400.0,
                 "octilinear_style_enabled": true,
                 "octilinear_max_iterations": 1,
+                "angle_restriction": "90_degree",
+                "via_in_pad": true,
+                "via_touching_pad": true,
+                "hole_to_hole_clearance_um": 300.0,
+                "hole_clearance_um": 150.0,
+                "via_drills_um": {"unused_via": 200.0},
+                "default_via_drill_um": 275.0,
             }),
         )?;
         let structured = result
@@ -5081,6 +5369,9 @@ mod tests {
             ("teardrop_max_length_um", 500.0),
             ("teardrop_min_width_um", 5.0),
             ("teardrop_max_width_um", 400.0),
+            ("hole_to_hole_clearance_um", 300.0),
+            ("hole_clearance_um", 150.0),
+            ("default_via_drill_um", 275.0),
         ] {
             assert_eq!(
                 structured
@@ -5121,11 +5412,37 @@ mod tests {
                 .and_then(Value::as_str),
             Some("dx12")
         );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/angle_restriction")
+                .and_then(Value::as_str),
+            Some("90_degree")
+        );
+        for key in ["via_in_pad", "via_touching_pad"] {
+            assert_eq!(
+                structured
+                    .pointer(&format!("/requested_options/{key}"))
+                    .and_then(Value::as_bool),
+                Some(true),
+                "requested {key}"
+            );
+        }
+        assert_eq!(
+            structured
+                .pointer("/requested_options/via_drills_um/unused_via")
+                .and_then(Value::as_f64),
+            Some(200.0)
+        );
         let diagnostics = structured
             .get("diagnostics")
             .and_then(Value::as_array)
             .ok_or_else(|| "missing diagnostics".to_string())?;
-        for code in ["optimizer_summary", "fanout_summary", "teardrop_summary"] {
+        for code in [
+            "optimizer_summary",
+            "fanout_summary",
+            "teardrop_summary",
+            "via_drill_mapping_unused",
+        ] {
             assert!(
                 diagnostics
                     .iter()
@@ -6149,6 +6466,7 @@ mod tests {
             pass: Some(pass),
             refinement_level: None,
             routed: Some(usize::try_from(pass).unwrap_or(0)),
+            best_routed: Some(usize::try_from(pass).unwrap_or(0)),
             connections: Some(3),
             elapsed_ms: u64::from(pass),
         };
@@ -6811,6 +7129,21 @@ mod tests {
                 .and_then(Value::as_u64),
             Some(1)
         );
+        let rounds = structured
+            .pointer("/routing/rounds")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing routing.rounds".to_string())?;
+        for round in rounds {
+            let best = round
+                .get("best_routed")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let end = round.get("end_routed").and_then(Value::as_u64).unwrap_or(0);
+            assert!(
+                best >= end,
+                "best_routed {best} < end_routed {end}: {round}"
+            );
+        }
         validate_schema(&route_output_schema(), structured, "route")?;
         Ok(())
     }
@@ -7016,6 +7349,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one end-to-end test covers checkpoint files, sidecar metadata and schema output"
+    )]
     fn checkpoint_on_best_writes_atomic_snapshot_and_sidecar() -> Result<(), String> {
         let dir = std::env::temp_dir().join(format!(
             "rurouting-checkpoint-{}-{}",
@@ -7075,6 +7412,21 @@ mod tests {
             sidecar.pointer("/connections").and_then(Value::as_u64)
         );
         assert_eq!(sidecar.pointer("/drc_violations"), Some(&json!(0)));
+        let final_round = structured
+            .pointer("/routing/rounds")
+            .and_then(Value::as_array)
+            .and_then(|rounds| rounds.last())
+            .and_then(|round| round.get("round"))
+            .cloned();
+        let final_pass = structured
+            .pointer("/routing/rounds")
+            .and_then(Value::as_array)
+            .and_then(|rounds| rounds.last())
+            .and_then(|round| round.get("passes"))
+            .cloned();
+        assert_eq!(sidecar.get("round").cloned(), final_round);
+        assert_eq!(sidecar.get("pass").cloned(), final_pass);
+        assert!(sidecar.get("round").is_some_and(Value::is_u64));
         assert!(
             sidecar
                 .pointer("/elapsed_ms")
@@ -7103,6 +7455,220 @@ mod tests {
             .collect();
         assert!(codes.contains(&"checkpoint_summary"), "{codes:?}");
         validate_schema(&route_output_schema(), &structured, "route")?;
+        Ok(())
+    }
+
+    #[test]
+    fn async_job_progress_keeps_counters_and_fills_terminal_state() {
+        use crate::router::{RoutePhase, RouteProgress};
+
+        let job = AsyncJob::new("progress".to_string());
+        job.update_progress(&RouteProgress {
+            phase: RoutePhase::Routing,
+            round: Some(2),
+            pass: Some(3),
+            refinement_level: None,
+            routed: Some(5),
+            best_routed: Some(7),
+            connections: Some(9),
+            elapsed_ms: 100,
+        });
+        job.update_progress(&RouteProgress {
+            phase: RoutePhase::Drc,
+            round: None,
+            pass: None,
+            refinement_level: None,
+            routed: None,
+            best_routed: None,
+            connections: None,
+            elapsed_ms: 110,
+        });
+        let progress = job
+            .snapshot()
+            .get("progress")
+            .cloned()
+            .unwrap_or(Value::Null);
+        assert_eq!(progress.get("phase").and_then(Value::as_str), Some("drc"));
+        assert_eq!(progress.get("routed").and_then(Value::as_u64), Some(5));
+        assert_eq!(progress.get("best_routed").and_then(Value::as_u64), Some(7));
+        assert_eq!(progress.get("round").and_then(Value::as_u64), Some(2));
+        assert_eq!(progress.get("pass").and_then(Value::as_u64), Some(3));
+        job.finish(Ok(json!({
+            "status": "partial",
+            "stop_reason": "time_budget",
+            "routing": {
+                "connections": 9,
+                "routed": 6,
+                "rounds": [
+                    {"round": 1, "passes": 1},
+                    {"round": 4, "passes": 2},
+                ],
+            },
+        })));
+        let snapshot = job.snapshot();
+        let progress = snapshot.get("progress").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            snapshot.get("status").and_then(Value::as_str),
+            Some("partial")
+        );
+        assert_eq!(progress.get("routed").and_then(Value::as_u64), Some(6));
+        assert_eq!(progress.get("best_routed").and_then(Value::as_u64), Some(6));
+        assert_eq!(progress.get("connections").and_then(Value::as_u64), Some(9));
+        assert_eq!(progress.get("round").and_then(Value::as_u64), Some(4));
+        assert_eq!(progress.get("pass").and_then(Value::as_u64), Some(2));
+        assert!(progress.get("elapsed_ms").and_then(Value::as_u64).is_some());
+    }
+
+    #[test]
+    fn async_job_terminal_progress_matches_completed_and_partial_results() -> Result<(), String> {
+        let state = ServerState::default_state();
+        for (extra, expected_status) in [
+            (json!({}), "completed"),
+            (json!({"time_budget_ms": 1, "grid_pitch_um": 20}), "partial"),
+        ] {
+            let job = Arc::new(AsyncJob::new("terminal-progress".to_string()));
+            let mut arguments = json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+            });
+            if let (Some(target), Some(extra)) = (arguments.as_object_mut(), extra.as_object()) {
+                for (key, value) in extra {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            run_async_job(&state, &job, &arguments);
+            let snapshot = job.snapshot();
+            assert_eq!(
+                snapshot.get("status").and_then(Value::as_str),
+                Some(expected_status),
+                "{snapshot}"
+            );
+            let result = snapshot
+                .get("result")
+                .ok_or_else(|| format!("missing result: {snapshot}"))?;
+            let progress = snapshot
+                .get("progress")
+                .ok_or_else(|| format!("missing progress: {snapshot}"))?;
+            assert_eq!(
+                progress.get("routed"),
+                result.pointer("/routing/routed"),
+                "{snapshot}"
+            );
+            assert_eq!(
+                progress.get("connections"),
+                result.pointer("/routing/connections"),
+                "{snapshot}"
+            );
+            assert_eq!(
+                progress.get("best_routed"),
+                result.pointer("/routing/routed"),
+                "{snapshot}"
+            );
+            if let Some(round) = result
+                .pointer("/routing/rounds")
+                .and_then(Value::as_array)
+                .and_then(|rounds| rounds.last())
+            {
+                assert_eq!(progress.get("round"), round.get("round"), "{snapshot}");
+                assert_eq!(progress.get("pass"), round.get("passes"), "{snapshot}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn via_dfm_fixture_reports_hole_violations_and_missing_drill_diagnostics() -> Result<(), String>
+    {
+        let configured = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("via_dfm.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "via_drills_um": {"via_pwr": 400},
+                "hole_to_hole_clearance_um": 254,
+                "hole_clearance_um": 0,
+            }),
+        )?;
+        let structured = configured
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), &structured, "route")?;
+        assert_eq!(
+            structured.get("status").and_then(Value::as_str),
+            Some("completed")
+        );
+        assert_eq!(
+            structured.get("success").and_then(Value::as_bool),
+            Some(false)
+        );
+        let violations = structured
+            .pointer("/drc/violations")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing drc violations".to_string())?;
+        assert!(
+            violations.iter().any(|violation| {
+                violation.get("type").and_then(Value::as_str) == Some("hole_to_hole")
+            }),
+            "expected hole_to_hole violation: {violations:?}"
+        );
+        let codes: Vec<&str> = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?
+            .iter()
+            .filter_map(|entry| entry.get("code").and_then(Value::as_str))
+            .collect();
+        assert!(!codes.contains(&"via_drill_unknown"), "{codes:?}");
+        assert_eq!(
+            structured
+                .pointer("/effective_options/via_drills_resolved")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/via_dfm_checked")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            structured
+                .pointer("/requested_options/via_drills_um/via_pwr")
+                .and_then(Value::as_f64),
+            Some(400.0)
+        );
+
+        let missing = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("via_dfm.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "hole_clearance_um": 0,
+            }),
+        )?;
+        let structured = missing
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), &structured, "route")?;
+        let codes: Vec<&str> = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?
+            .iter()
+            .filter_map(|entry| entry.get("code").and_then(Value::as_str))
+            .collect();
+        assert!(codes.contains(&"via_drill_unknown"), "{codes:?}");
+        assert_eq!(
+            structured
+                .pointer("/effective_options/via_dfm_checked")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
         Ok(())
     }
 

@@ -295,6 +295,8 @@ pub struct NetClass {
     pub explicit_clearance: bool,
     /// Via definition selected by `(circuit (use_via ...))`, if any.
     pub use_via: Option<usize>,
+    /// Via drill diameter from supplemental `KiCad` project settings, if any.
+    pub via_drill: Option<i64>,
 }
 
 /// A via padstack definition.
@@ -306,6 +308,8 @@ pub struct ViaDef {
     pub shapes: Vec<(usize, Shape)>,
     /// Largest via radius, used by the router.
     pub radius: i64,
+    /// Drill diameter when the input carried it; DSN padstacks usually do not.
+    pub drill: Option<i64>,
 }
 
 impl ViaDef {

@@ -92,6 +92,34 @@ fn uses_a_via_across_layers() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn cli_via_dfm_reports_drill_rule_violations() -> Result<(), Box<dyn Error>> {
+    let ses_path = temp_path("via-dfm", "ses");
+    let drc_path = temp_path("via-dfm", "json");
+    let output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("via_dfm.dsn"))
+        .arg("-do")
+        .arg(&ses_path)
+        .arg("-drc")
+        .arg(&drc_path)
+        .arg("--via_drills_um")
+        .arg(r#"{"via_pwr":400}"#)
+        .arg("--hole_to_hole_clearance_um")
+        .arg("254")
+        .arg("--hole_clearance_um")
+        .arg("0")
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(!stderr.contains("via drill data is missing"), "{stderr}");
+    let drc = std::fs::read_to_string(&drc_path)?;
+    assert!(drc.contains("\"type\": \"hole_to_hole\""), "{drc}");
+    let _ = std::fs::remove_file(&ses_path);
+    let _ = std::fs::remove_file(&drc_path);
+    Ok(())
+}
+
+#[test]
 fn mcp_stdio_answers_initialize_and_tool_calls() -> Result<(), Box<dyn Error>> {
     let mut child = Command::new(binary())
         .arg("mcp")
