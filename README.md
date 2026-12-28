@@ -12,7 +12,7 @@ A headless autorouter for PCB designs that speak the Specctra DSN interface.
 It reads a `.dsn` design, builds the board and rule model, routes nets with a
 deterministic grid maze router, checks clearances and writes a `.ses` session.
 
-**PCBWorld-Bench (v0.2.0, default GPU, local reproduction):** 100% Clean Pass
+**PCBWorld-Bench (v0.2.2, local reproduction):** 100% Clean Pass
 on all three splits: D2 128/128, D3-A 99/99 and D3-B 10/10. All 237 boards
 finish with zero error-level KiCad DRC errors. See
 [Benchmarks and performance](docs/benchmarks.md) for the peer table, method
@@ -29,7 +29,8 @@ and caveats.
   octilinear cleanup.
 - Writes Specctra SES and JSON DRC reports, and serves `route`, `drc` and
   `inspect` through MCP over stdio or HTTP, with bounded job configuration,
-  shared server resource limits, partial-result time budgets and cooperative
+  shared server resource limits, partial-result time budgets, graceful stop
+  with saved outputs, atomic live-best checkpoints and cooperative
   progress/cancellation (async `/jobs` over HTTP).
 - GPU obstacle-map rasterization is enabled by default in the `gpu` Cargo
   feature, with automatic CPU fallback when no supported adapter is available.

@@ -12,7 +12,7 @@
 板级与规则模型,用确定性的网格迷宫布线器连接网络,检查间距并写出 `.ses`
 会话文件。
 
-**PCBWorld-Bench(v0.2.0,默认 GPU,本地复现):** 三个 split 全部 100% Clean
+**PCBWorld-Bench(v0.2.2,本地复现):** 三个 split 全部 100% Clean
 Pass:D2 128/128、D3-A 99/99、D3-B 10/10。全部 237 个板的 error 级 KiCad
 DRC 违规为 0。peer 表、评测方法与边界说明见[基准与性能](docs/benchmarks.zh.md)。
 
@@ -26,7 +26,8 @@ DRC 违规为 0。peer 表、评测方法与边界说明见[基准与性能](doc
   和可选 octilinear 清理。
 - 写出 Specctra SES 与 JSON DRC 报告,并通过 stdio 或 HTTP 的 MCP 服务提供
   `route`、`drc`、`inspect` 三个工具,并支持有界作业配置、服务器共享资源
-  限制、部分结果时间预算以及协作式进度/取消(HTTP 使用异步 `/jobs`)。
+  限制、部分结果时间预算、带输出保存的优雅停止、原子实时最佳检查点以及
+  协作式进度/取消(HTTP 使用异步 `/jobs`)。
 - GPU 障碍图栅格化默认由 `gpu` Cargo feature 启用;没有受支持的适配器时
   自动回退 CPU。
 - 路由策略可通过 CLI、MCP 与 `rurouting-job/1` 配置:轮/pass 保护条件、

@@ -126,6 +126,17 @@ pub struct RouteConfig {
     pub gpu: bool,
     /// Rewrite final traces into clearance-checked octilinear segments.
     pub octilinear_style: bool,
+    /// Write a checkpoint on every global-best routed-count gain.
+    pub checkpoint_on_best: bool,
+    /// Minimum interval between interval-throttled checkpoint writes in
+    /// milliseconds; 0 disables the interval trigger.
+    pub checkpoint_interval_ms: u64,
+    /// Run and write a DRC report with each checkpoint.
+    pub checkpoint_drc: bool,
+    /// Optional separate live-best SES path; defaults to `output`.
+    pub checkpoint_output: Option<String>,
+    /// Optional separate live-best DRC path; defaults to `drc_output`.
+    pub checkpoint_drc_output: Option<String>,
 }
 
 impl Default for RouteConfig {
@@ -184,6 +195,11 @@ impl Default for RouteConfig {
             priority_net_classes: Vec::new(),
             gpu: cfg!(feature = "gpu"),
             octilinear_style: false,
+            checkpoint_on_best: false,
+            checkpoint_interval_ms: 0,
+            checkpoint_drc: false,
+            checkpoint_output: None,
+            checkpoint_drc_output: None,
         }
     }
 }
@@ -293,7 +309,16 @@ impl RouteConfig {
         if self.gpu_max_tiles == 0 {
             return Err("gpu_max_tiles must be at least 1".to_string());
         }
+        self.validate_checkpoint_paths()?;
         Ok(())
+    }
+
+    fn validate_checkpoint_paths(&self) -> Result<(), String> {
+        validate_checkpoint_path("checkpoint_output", self.checkpoint_output.as_deref())?;
+        validate_checkpoint_path(
+            "checkpoint_drc_output",
+            self.checkpoint_drc_output.as_deref(),
+        )
     }
 
     /// Converts the configuration to board-unit router options.
@@ -369,6 +394,13 @@ impl RouteConfig {
             octilinear_style: self.octilinear_style,
         }
     }
+}
+
+fn validate_checkpoint_path(name: &str, value: Option<&str>) -> Result<(), String> {
+    if value.is_some_and(|path| path.trim().is_empty()) {
+        return Err(format!("{name} must be a non-empty path"));
+    }
+    Ok(())
 }
 
 /// Parses a DSN document and returns non-fatal input diagnostics.

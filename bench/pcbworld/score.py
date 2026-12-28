@@ -6,9 +6,13 @@ private GPL Engine build.  This module reproduces the *same* rubric locally
 without building that Engine:
 
 * KiCad's own `kicad-cli pcb drc` supplies the DRC and ratsnest records.
-* The `potential` section of `configs/reward/pcbworld_reward.yaml` is loaded
-  verbatim, and the reward terms are evaluated in the same order as
-  `pcb_world.core.reward.PotentialReward`.
+* The `potential` section of the selected reward YAML (`drc_dense_promoted`
+  by default, or `configs/reward/pcbworld_reward.yaml` via
+  `--reward-config`) is loaded verbatim, and the reward terms are evaluated
+  in the same order as `pcb_world.core.reward.PotentialReward`.
+* KiCad's `unconnected_items` list is the ratsnest MST edge count, so a net's
+  pad-group count is one plus its open-edge count; the local `routability` and
+  `success` formulas therefore match the official pad-group metric.
 * Pad connectivity, board bbox, track length and via count come from KiCad's
   Python API, which is also what the official scorer ultimately reads.
 
@@ -57,6 +61,7 @@ class BoardInfo:
     bbox_h: float
     board_net_count: int
     target_net_count: int
+    all_pad_net_names: frozenset[str]
     routable_net_names: frozenset[str]
     wirelength_mm: float
     track_count: int
@@ -111,6 +116,7 @@ def board_info(pcb: Path) -> BoardInfo:
             bbox_h=height,
             board_net_count=max(int(board.GetNetCount()), 1),
             target_net_count=len(all_pad_nets),
+            all_pad_net_names=frozenset(net_names.values()),
             routable_net_names=routable_names,
             wirelength_mm=wirelength_mm,
             track_count=len(segments),
@@ -445,10 +451,14 @@ def _score_from(
     routed_unconnected_by_net = unconnected_by_net(routed_unconnected_records)
     bare_unconnected_by_net = unconnected_by_net(bare_unconnected_records)
 
-    pad_group_sum = len(bare_info.routable_net_names) + sum(
+    # KiCad's unconnected_items list is the ratsnest MST edge count, one per
+    # missing connection: pad_groups(net) == 1 + open_edges(net) for every net
+    # that has pads.  The official initial pad-group total sums that value over
+    # all pad nets, including single-pad nets (not only routable nets).
+    pad_group_sum = len(bare_info.all_pad_net_names) + sum(
         count
         for net_name, count in bare_unconnected_by_net.items()
-        if net_name in bare_info.routable_net_names
+        if net_name in bare_info.all_pad_net_names
     )
 
     selected_mode = severity_mode

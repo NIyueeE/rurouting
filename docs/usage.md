@@ -220,6 +220,17 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   false; may lengthen traces or add bends).
 - `--router.octilinear_style.max_iterations <n>`: simplification iterations per
   trace (default 3).
+- `--checkpoint_on_best <true|false>`: write a live-best checkpoint on every
+  global-best routed-count gain (default false).
+- `--checkpoint_interval_ms <n>`: minimum interval between interval-throttled
+  checkpoint writes in milliseconds; 0 disables the interval trigger
+  (default 0).
+- `--checkpoint_drc <true|false>`: run and write a DRC report with each
+  checkpoint (default false).
+- `--checkpoint_output <file>`: live-best SES path; defaults to the `-do`
+  output.
+- `--checkpoint_drc_output <file>`: live-best DRC path; defaults to the `-drc`
+  output.
 - `--router.gpu.enabled <true|false>`: try GPU obstacle-map rasterization when
   built with the `gpu` feature (default true in the default build; CPU
   fallback when unavailable).
@@ -243,6 +254,13 @@ those finer-grid retries but keeps the same-grid sequential retry. With
 octilinear cleanup
 enabled, a changed result prints
 `style: N trace(s) rewritten with octilinear segments`.
+
+Checkpoint files are written to a sibling temporary file, synced and renamed
+atomically; a `<output>.status.json` sidecar records status, round, pass,
+routed/connections, elapsed time, `updated_at` and DRC violations. The CLI
+prints one bounded `checkpoint:` line per write. The CLI has no graceful-stop
+signal: `SIGINT` terminates the process as before, but the last valid
+checkpoint remains usable. Graceful stop is an async HTTP job operation.
 
 ## MCP server
 
@@ -306,8 +324,10 @@ changed `(round, pass)` and one round-end line with `stopped_by`, `passes`,
 phase-change line is never repeated at a higher verbosity. Synchronous
 `/mcp` route calls use a `[route]` label and
 asynchronous `/jobs` jobs use `[job <id>]`; both follow the same level
-thresholds. `error` and `warn` stay quiet for normal lifecycle messages. Logs
-never include authentication tokens or inline design text.
+thresholds. `info` also logs each checkpoint write with bounded status,
+routed/connections, round/pass and checkpoint path metadata. `error` and `warn`
+stay quiet for normal lifecycle messages. Logs never include authentication
+tokens or inline design text.
 
 ### Resource limits and jobs
 
@@ -328,10 +348,10 @@ covers execution after admission, not queue waiting.
 `route` accepts either the existing inline arguments or `job_config` pointing
 to a bounded `rurouting-job/1` JSON file (maximum 1 MiB). The forms are
 mutually exclusive. Job files reuse route option names and add `design`,
-`output`, `drc_output`, `include_session`, `time_budget_ms` and
-`memory_budget_mb`; relative paths resolve from the job file directory,
-unknown fields and unsupported schema versions are rejected, and credentials
-do not belong in the file.
+`output`, `drc_output`, `include_session`, `checkpoint_output`,
+`checkpoint_drc_output`, `time_budget_ms` and `memory_budget_mb`; relative
+paths resolve from the job file directory, unknown fields and unsupported
+schema versions are rejected, and credentials do not belong in the file.
 
 ```json
 {
@@ -368,14 +388,19 @@ do not belong in the file.
   "plane_as_obstacle": false,
   "gpu_enabled": true,
   "octilinear_style_enabled": false,
+  "checkpoint_on_best": false,
+  "checkpoint_interval_ms": 0,
+  "checkpoint_drc": false,
+  "checkpoint_output": "board.live.ses",
+  "checkpoint_drc_output": "board.live.drc.json",
   "ignore_net_classes": ["SKIP"]
 }
 ```
 
 All route options listed in the CLI section—including the cost model,
-optimizer, adaptive grid/refinement, fanout, teardrop, octilinear and GPU
-policy fields—are accepted with the same names in job files; the example shows
-a representative subset.
+optimizer, adaptive grid/refinement, fanout, teardrop, octilinear, checkpoint
+and GPU policy fields—are accepted with the same names in job files; the
+example shows a representative subset.
 
 ### Execution lifecycle
 
@@ -394,14 +419,44 @@ without improvement (default 2; 0 disables it); that stop is reported as
 `routing.negotiation_stopped: "stagnation"` and a `negotiation_stagnated`
 diagnostic with the rounds used and best routed count.
 
+A graceful stop is separate from cancellation. `POST /jobs/<id>/stop` sets
+`stop_requested`: a queued job leaves the queue without running, and a running
+job stops at the next safe boundary, retains the global-best snapshot, runs
+DRC, writes the configured `output`/`drc_output`, and returns `status:
+"partial"` with `stop_reason: "user_stop"` and populated `wrote`. Repeating
+stop or stopping an already-terminal job is a no-op. Hard cancellation keeps
+its no-output semantics and takes priority over stop; stop takes priority over
+the time-budget deadline. The CLI has no stop endpoint, and stdio
+`notifications/cancelled` remains hard cancellation. A time-budgeted snapshot
+reports `stop_reason: "time_budget"`, a hard-cancelled result reports
+`"cancelled"`, and a completed route reports null.
+
+`octilinear_style_enabled` rewrites the retained snapshot on every outcome
+that serializes copper: completed, time-budget partial and graceful stop. Hard
+cancellation skips cleanup and writes no output. The optimizer remains
+completed-only; a partial or stopped route reports `optimizer_skipped_partial`
+and `effective_options.optimizer_applied: false`, while
+`effective_options.octilinear_applied` reflects whether cleanup ran.
+
+`checkpoint_on_best` / `checkpoint_interval_ms` persist the live global-best
+snapshot while routing. Only strict global-best routed-count gains are
+checkpointed (never a regressed pass). Each write uses an atomic replace for
+the SES file, the optional checkpoint DRC (`checkpoint_drc`), and a
+`<output>.status.json` sidecar containing `job_id`, `status`, `round`, `pass`,
+`routed`, `connections`, `elapsed_ms`, `updated_at`, `stop_reason` and
+`drc_violations`; `checkpoint_output`/`checkpoint_drc_output` default to
+`output`/`drc_output`. Final or graceful-stop output atomically replaces the
+last checkpoint and updates the sidecar. `GET /jobs/<id>` reports
+`stop_requested`, `stop_reason`, `checkpoint` and `last_checkpoint_ms`.
+
 `routing.rounds` reports one object per negotiation round with `round`,
 `passes`, `end_routed`, `best_routed`, `stopped_by` and `elapsed_ms`.
 `stopped_by` is one of `completed`, `max_passes`, `max_ripups`,
-`no_progress`, `no_ripup`, `no_improvement`, `cycle`, `time_budget` or
-`cancelled`. A pass ceiling of 0 removes the ceiling; the run is then bounded
-by the other guards, `time_budget_ms` and cancellation. Set the progress
-heuristics to 0 to keep only completion, true cycle, time-budget and
-cancellation stops. An unlimited run without a time budget can explore a very
+`no_progress`, `no_ripup`, `no_improvement`, `cycle`, `time_budget`,
+`cancelled` or `stopped`. A pass ceiling of 0 removes the ceiling; the run is
+then bounded by the other guards, `time_budget_ms`, graceful stop and
+cancellation. Set the progress heuristics to 0 to keep only completion, true
+cycle, time-budget, graceful-stop and cancellation stops. An unlimited run without a time budget can explore a very
 large state space before a true cycle repeats; set `time_budget_ms` as an outer
 bound. `keep_best_pass` is opt-in: when enabled, a round returns
 the best pass state even if a later rip-up regressed, and the optimizer runs
@@ -415,10 +470,14 @@ on that retained state.
 include bounded `optimizer_summary`, `fanout_summary` and `teardrop_summary`
 entries with candidate, improved and skipped counts, plus
 `grid_refinement_summary`, `grid_pitch_selected` and `sequential_retry` when
-those automatic paths run. `GET /health` reports
+those automatic paths run. Partial snapshots also report
+`optimizer_skipped_partial`, `octilinear_cleanup` (or
+`octilinear_skipped_cancelled` / `octilinear_skipped_disabled`) and checkpoint
+diagnostics
+(`checkpoint_summary` or `checkpoint_failed`). `GET /health` reports
 `gpu_compiled`, the last GPU adapter/backend/device/driver and failure,
-`retained_jobs`/`max_retained_jobs`, logging settings and the config-size
-limits.
+`retained_jobs`/`max_retained_jobs`, logging settings, the config-size limits
+and the `graceful_stop`/`checkpoints` capabilities.
 
 Over stdio, `tools/call` accepts `_meta.progressToken` and emits standard
 `notifications/progress` for grid, routing passes, refinement, optimizer, DRC
@@ -433,13 +492,20 @@ server-to-client notification stream. For progress, status and cancellation
 over HTTP use the async job API:
 
 - `POST /jobs` with the same arguments object as the `route` tool returns
-  `202 Accepted` with `job_id`, `status`, `status_url` and `cancel_url`.
+  `202 Accepted` with `job_id`, `status`, `status_url`, `stop_url` and
+  `cancel_url`.
 - `GET /jobs/<id>` returns `status` (`queued`, `running`, `completed`,
-  `partial`, `cancelled` or `failed`), the latest `progress`, elapsed time,
-  the route result (`result`) or `error`.
-- `POST /jobs/<id>/cancel` requests cooperative cancellation; queued jobs
+  `partial`, `cancelled` or `failed`), `stop_requested`, `stop_reason`, the
+  latest `progress`, elapsed time, the latest `checkpoint` metadata and
+  `last_checkpoint_ms`, the route result (`result`) or `error`.
+- `POST /jobs/<id>/stop` requests a graceful stop: queued jobs leave the queue
+  without running, running jobs stop at the next safe boundary, retain the
+  best snapshot, run DRC, write configured outputs and finish with `status:
+  "partial"` and `stop_reason: "user_stop"`. Repeating it on a terminal job is
+  a no-op.
+- `POST /jobs/<id>/cancel` requests cooperative hard cancellation; queued jobs
   leave the queue at admission and running jobs stop at the next safe
-  boundary.
+  boundary without DRC or output writes. Cancel takes priority over stop.
 
 Async jobs share the same server limits and authentication rules as MCP.
 `GET /health` returns JSON with the version, `gpu_compiled`, capabilities,
@@ -485,10 +551,11 @@ tool results.
   `grid_refinements`, `grid_refinement_attempts`,
   `grid_refinement_skipped`, `sequential_retry_attempts`, `grid_pitch_reason`,
   optimizer cost/candidate and fanout/teardrop counts, `negotiation_stopped`
-  and `style_traces`), unrouted
+  and `style_traces`), `stop_reason`, unrouted
   connections, the DRC report,
   written paths, `requested_options`, `effective_options` (final adaptive
-  grid pitch, worker count and fallback diagnostics) and `diagnostics`.
+  grid pitch, worker count, applied flags, checkpoint paths and fallback
+  diagnostics) and `diagnostics`.
 - `drc`: run clearance checking on an existing design, optionally write the
   report to `output`, and return the JSON report.
 - `inspect`: parse a design and return layers, nets, classes, planes and

@@ -146,7 +146,11 @@ pitches, and the detour cutoff is
 `--router.optimizer.detour_threshold_percent` (default 50) percent over the
 direct pin distance; `--router.optimizer.no_via_retry` (default true) controls
 the extra no-via attempt. `optimizer_candidates`, `optimizer_cost_before` and
-`optimizer_cost_after` report the optimization scope and result.
+`optimizer_cost_after` report the optimization scope and result. The
+optimizer runs only when routing ends `completed`: a time-budget partial,
+graceful-stop or cancelled snapshot skips it, and route results report
+`optimizer_skipped_partial` with `effective_options.optimizer_applied: false`
+when optimization was requested but skipped.
 
 With `--router.max_threads` above one (or `0`, the default, for all available
 cores), a `rayon` worker pool sized to the worker count evaluates batches of
@@ -206,9 +210,11 @@ grid pitch disables these finer-grid retries; the same-grid sequential retry
 still runs when a multithreaded attempt leaves connections unrouted.
 
 With `--router.octilinear_style.enabled` (MCP `octilinear_style_enabled`), a
-post-optimizer pass rewrites each final route trace into octilinear segments
-(horizontal, vertical or 45-degree) wherever a clear one- or two-segment join
-exists. `octilinear_max_iterations` bounds simplification passes per trace
+post-route pass rewrites each serialized final route trace into octilinear
+segments (horizontal, vertical or 45-degree) wherever a clear one- or
+two-segment join exists. It covers completed, time-budget partial and
+graceful-stop snapshots; hard cancellation still skips cleanup and writes no
+output. `octilinear_max_iterations` bounds simplification passes per trace
 (default 3). A deterministic greedy scan
 from each corner tries the farthest later polyline point and the candidate
 corners for diagonal+straight, straight+diagonal and L-shaped joins, chooses
@@ -221,7 +227,16 @@ pass reuses the winning/optimizer map and adds no map build. It can lengthen
 traces and, when a 45-degree join needs another corner, add bends, so it is
 off by default. The CLI reports
 `style: N trace(s) rewritten with octilinear segments` and both CLI and MCP
-statistics expose `style_traces`.
+statistics expose `style_traces`; route results also emit an
+`octilinear_cleanup` diagnostic (or `octilinear_skipped_cancelled` on hard
+cancellation and `octilinear_skipped_disabled` when the option is off).
+
+Global-best checkpoints use a separate callback fired only when the run's
+strict routed-count best improves after a negotiation round; a regressed pass
+is never offered to the sink. The optional MCP/CLI writer serializes that
+retained copper atomically, can run checkpoint DRC, and writes a
+`<output>.status.json` sidecar; final or graceful-stop output replaces the
+last checkpoint and updates the sidecar.
 
 `(lock_type position)` is parsed into the placement model and written back by
 the SES writer; other lock types are ignored. This records which components

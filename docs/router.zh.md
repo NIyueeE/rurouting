@@ -110,7 +110,9 @@ A* 扩展。
 绕路阈值为 `--router.optimizer.detour_threshold_percent`(默认 50)个百分点;
 `--router.optimizer.no_via_retry`(默认 true)控制额外的无过孔尝试。
 `optimizer_candidates`、`optimizer_cost_before` 与 `optimizer_cost_after`
-报告优化范围和结果。
+报告优化范围和结果。优化器只在布线以 `completed` 结束时运行:时间预算
+partial、优雅停止或取消的快照会跳过优化;请求了优化但被跳过时,结果会报告
+`optimizer_skipped_partial` 且 `effective_options.optimizer_applied: false`。
 
 当 `--router.max_threads` 大于 1(或为默认值 `0`,使用全部可用核心)时,
 大小为工作线程数的 `rayon` 线程池把待布连接按不同网络分批,在不可变的障碍
@@ -157,8 +159,9 @@ A* 扩展。
 进行同网格顺序重试。
 
 启用 `--router.octilinear_style.enabled`(MCP 为 `octilinear_style_enabled`)时,
-优化器之后的一遍处理会在存在清晰的一段或两段连接时,把最终走线改写为
-正交/45 度线段(水平、垂直或 45 度)。
+布线后的一遍处理会在存在清晰的一段或两段连接时,把每个会被序列化的最终走线
+改写为正交/45 度线段(水平、垂直或 45 度)。它覆盖 completed、时间预算
+partial 与优雅停止快照;硬取消仍跳过清理且不写输出。
 `octilinear_max_iterations` 限制每条走线的简化迭代数(默认 3)。
 确定性的贪心扫描从每个拐点出发,尝试最远的后续折线点和斜线+直线、直线+斜线、
 L 形连接的候选拐点,按最低正交/45 度步进代价选择,并用网格的间距感知直线检查
@@ -167,7 +170,13 @@ L 形连接的候选拐点,按最低正交/45 度步进代价选择,并用网格
 保持保守;该处理复用胜出轮/优化器障碍图,不额外建图。它可能增加线长,并在
 45 度连接需要额外拐点时增加弯折,所以默认关闭。CLI 输出
 `style: N trace(s) rewritten with octilinear segments`,CLI 与 MCP 统计都包含
-`style_traces`。
+`style_traces`;route 结果还会发出 `octilinear_cleanup` 诊断(硬取消时为
+`octilinear_skipped_cancelled`,选项关闭时为 `octilinear_skipped_disabled`)。
+
+全局最佳检查点使用独立回调,只在协商轮后严格的已布通数最佳值提升时触发;
+回退的 pass 绝不会交给该回调。可选的 MCP/CLI writer 会原子序列化保留的铜线,
+可同时运行检查点 DRC,并写出 `<output>.status.json` sidecar;最终输出或优雅
+停止输出会替换最后的检查点并更新 sidecar。
 
 `(lock_type position)` 会被解析进布局模型,并由 SES 写出器原样写回;其他锁定
 类型忽略。它记录哪些元件不可移动,是后续可选布局微调处理的前提:只按小网格

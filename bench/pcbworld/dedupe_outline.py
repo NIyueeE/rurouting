@@ -37,6 +37,10 @@ def main() -> int:
     for drawing in list(board.GetDrawings()):
         if drawing.GetLayer() != pcbnew.Edge_Cuts:
             continue
+        # PCB_TARGET and other markers can sit on Edge.Cuts without exposing
+        # shape endpoints; they are not outline primitives to deduplicate.
+        if not hasattr(drawing, "GetStart") or not hasattr(drawing, "GetEnd"):
+            continue
         start = drawing.GetStart()
         end = drawing.GetEnd()
         center = drawing.GetCenter()

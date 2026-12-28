@@ -13,9 +13,14 @@ Local runs cover all three official PCBWorld-Bench splits: D2 (128 synthetic
 two-layer boards, official `generate_2layer_v2` task parameters, seed 9999),
 D3-A (all 99 small real `PCBench` boards) and D3-B (all 10 medium real
 `PCBench` boards). Boards were generated or preprocessed with the official
-chain. Three D3-A boards had duplicate `Edge.Cuts` segments and were repaired
-with the helper in `bench/pcbworld/`. Stock KiCad 9.0.2 rejects those boards
-as `invalid_outline`; the official 9.0.8 Engine includes them.
+chain. Split membership matches the official test lists (D2 is the 128-board
+`d2a.json` test split; D3-A is the 99-board easy list and D3-B the 10-board
+medium list in `d3.json`). Three D3-A boards (`kitspace_sop8breakout` and the
+two `rufs*` boards) had duplicate `Edge.Cuts` segments and were repaired with
+the helper in `bench/pcbworld/`. Stock KiCad 9.0.2 rejects those boards as
+`invalid_outline`; the official 9.0.8 Engine includes them. A fourth source
+board (`firefly-jar_solar_lamp`) also carries one duplicate primitive but stock
+KiCad accepts it, so it was left unchanged.
 
 Each board was routed from its DSN with the matching unrouted `.kicad_pcb` and
 `.kicad_pro` supplements under default router settings: optimizer, four
@@ -29,9 +34,9 @@ independent equivalent scorer in `bench/pcbworld/score.py`.
 
 | Split | Boards | Clean Pass | DRC errors | Routability | Pot. | Mean WL | Mean vias | Mean time |
 |-------|--------|------------|------------|-------------|------|---------|-----------|-----------|
-| D2, synthetic | 128 | 128/128 (100%) | 0 | 1.00 | 17.25 | 325.0 mm | 3.70 | 1.40 s |
-| D3-A, real | 99 | 99/99 (100%) | 0 | 1.00 | 23.73 | 116.5 mm | 3.05 | 0.84 s |
-| D3-B, real | 10 | 10/10 (100%) | 0 | 1.00 | 66.05 | 418.2 mm | 17.6 | 2.89 s |
+| D2, synthetic | 128 | 128/128 (100%) | 0 | 1.00 | 17.25 | 325.0 mm | 3.70 | 1.34 s |
+| D3-A, real | 99 | 99/99 (100%) | 0 | 1.00 | 23.73 | 117.0 mm | 3.11 | 1.09 s |
+| D3-B, real | 10 | 10/10 (100%) | 0 | 1.00 | 66.05 | 418.0 mm | 17.7 | 3.05 s |
 
 All 237 boards route every connection with zero error-level KiCad DRC
 violations. The harness and exact reproduction commands are in
@@ -39,10 +44,12 @@ violations. The harness and exact reproduction commands are in
 
 Published peer rows below are from PCBWorld v1.2.2 / arXiv:2607.05915 Table 3.
 They were not rerun locally. Each cell is `CP / Pot. / Rout. / Time (s)` for the
-D2, D3-A and D3-B columns. The local row is the v0.2.0 default-GPU build, uses
-the paper's reward, and is not an official leaderboard submission.
-Local times are process wall time on the 20-logical-CPU container and not
-directly comparable to the paper's engine and hardware.
+D2, D3-A and D3-B columns. The local row is the v0.2.2 codebase rerun; the
+default GPU-capable build attempted GPU rasterization, but the rerun container
+could not create a GPU device (`Not enough memory left`), so every board used
+CPU obstacle maps. It uses the paper's reward and is not an official
+leaderboard submission. Local times are process wall time on the 20-logical-CPU
+container and not directly comparable to the paper's engine and hardware.
 
 | Method | D2 (CP / Pot. / Rout. / Time) | D3-A (CP / Pot. / Rout. / Time) | D3-B (CP / Pot. / Rout. / Time) |
 |--------|-------------------------------|----------------------------------|----------------------------------|
@@ -58,11 +65,11 @@ directly comparable to the paper's engine and hardware.
 | GRPO (RL) | 1.00 / 14.03 / 1.00 / 1.16 | 0.85 / 18.83 / 0.98 / 3.54 | 0.10 / 30.00 / 0.69 / 11.20 |
 | PPO terminal (RL) | 0.92 / 15.61 / 0.98 / 1.37 | 0.82 / 21.02 / 0.95 / 2.58 | 0.38 / 44.33 / 0.81 / 12.60 |
 | PPO w/o finish (RL) | 1.00 / 16.21 / 1.00 / 0.88 | 0.94 / 21.78 / 0.99 / 3.05 | 0.42 / 46.45 / 0.87 / 14.44 |
-| **rurouting (default GPU, local)** | **1.00 / 17.25 / 1.00 / 1.40** | **1.00 / 23.73 / 1.00 / 0.84** | **1.00 / 66.05 / 1.00 / 2.89** |
+| **rurouting (v0.2.2, local)** | **1.00 / 17.25 / 1.00 / 1.34** | **1.00 / 23.73 / 1.00 / 1.09** | **1.00 / 66.05 / 1.00 / 3.05** |
 
-In this local reproduction, the default-GPU build matches or beats the
-published best Clean Pass and Potential gain in every split. Its D2 runtime is
-still slower than the fastest published D2 baselines, and local times are not
+In this local reproduction, the default build matches or beats the published
+best Clean Pass and Potential gain in every split. Its D2 runtime is still
+slower than the fastest published D2 baselines, and local times are not
 directly comparable across implementations.
 
 ## Local fixture performance
@@ -109,16 +116,20 @@ the one-time GPU device and pipeline initialization (about 0.23-0.30 s per
 process) can exceed the map work; in a 12-board sample the GPU was faster only
 on that large board. A* and DRC still run on the CPU.
 
-The full 237-board default-GPU run finished with 128/128, 99/99 and 10/10
-Clean Pass and zero error-level DRC violations. Every board logged at least one
-GPU-rasterized obstacle map (451 maps in total), and every split's mean
-potential gain, routability, unconnected count and DRC count matched the
-previous CPU-default results. Mean wall time was 1.40 s (D2), 0.84 s (D3-A)
-and 2.89 s (D3-B); the one-time GPU initialization adds roughly 0.3 s on small
-boards, while the largest D3-B board fell from 15.545 s to 14.617 s. The only
-per-board metric change was `0010_cat-trainer_teensy_base_pcb` wirelength
-771.119 -> 771.286 mm after the issue #6 protected/net-class via fixes, with
-its potential unchanged.
+The full 237-board rerun on the v0.2.2 codebase finished with 128/128, 99/99
+and 10/10 Clean Pass and zero error-level DRC violations. The default
+GPU-capable build attempted GPU rasterization on every map, but the rerun
+container could not create a GPU device (`Not enough memory left`), so all
+boards fell back to CPU obstacle maps. Every split's mean potential gain,
+routability, unconnected count and DRC count matched the previous v0.2.0
+results, and mean wall time was 1.34 s (D2), 1.09 s (D3-A) and 3.05 s (D3-B);
+these times are from the CPU-fallback container and are not directly comparable
+to the earlier GPU run. Four boards changed geometry relative to the v0.2.0
+run: `0010_cat-trainer_teensy_base_pcb` wirelength 771.119 -> 771.286 mm after
+the issue #6 protected/net-class via fixes, `0006_NiMH-Charger_NiMH Charger`
+785.202 -> 783.398 mm, D3-A `0052_breakout-boards_50-to-100` 116.238 ->
+136.002 mm and `0083_DustSensorShield_DustSensorShield` 580.969 -> 613.921 mm.
+All four keep Clean Pass, routability and potential unchanged.
 
 In a local single-threaded corpus run over 167 DSN fixtures (15 s timeout),
 all 55 baseline exit-0 fixtures kept the same exit status, routed count and
@@ -169,7 +180,10 @@ For each board `score.py` does the following:
 2. Treats KiCad's `unconnected_items` as error-severity "Missing connection
    between items" records and promotes `track_dangling`, `via_dangling` and
    `net_conflict` warnings. This matches `drc_severity_mode:
-   errors_and_promoted`.
+   errors_and_promoted`. The unconnected list is the ratsnest MST edge count,
+   so `pad_groups(net) = 1 + open_edges(net)`; `routability` and `success`
+   therefore match the official pad-group definition, and the pad-group total
+   includes single-pad nets as well as routable nets.
 3. Counts a DRC record against every net it mentions, or `<orphan>` when it
    names none, matching `DRCUtils` for the reward's log-per-net term.
 4. Reads board metadata from KiCad: Edge.Cuts bbox, pad-net count, board net
@@ -194,17 +208,26 @@ build the Engine. The local setup followed the official scripts:
   with `--n 128 --seed 9999 --mode grid` and the official `generate_2layer_v2.sh`
   task flags (`c+w` pitch, 80-120 mm boards, 0.3 mm clearance/trace, 2.4 mm
   pads, 1.2/0.6 mm vias, two layers, 4-6 nets, 2-5 pads/net, four-pitch
-  separation, legacy seed). Each board was loaded and saved once with KiCad 9
-  `pcbnew` to obtain the v9 `.kicad_pcb` and sibling `.kicad_pro`, then
-  `engine/pcbnew_prep/make_dsn_orp_synth.py` produced the DSN/ORP files.
+  separation, legacy seed); the raw test files match the generator output
+  bit-for-bit and the 128 names match `d2a.json`'s test split. Each board was
+  loaded and saved once with KiCad 9 `pcbnew` to obtain the v9 `.kicad_pcb`
+  and sibling `.kicad_pro`, then `engine/pcbnew_prep/make_dsn_orp_synth.py`
+  produced the DSN/ORP files.
 - **D3-A / D3-B**: the official `tools/datagen/pcbench_prep/` chain
   (`convert_v9.py`, `drc_fix_v9.py`, `make_guide.py --stem processed_v9
   --suffix _guide_v3`, `sort_prefix.py`, `make_dsn_orp.py`) over the PCBench
   `PCBs/` directories named by `configs/datasets/d3.json`. Three source boards
-  had duplicate `Edge.Cuts` segments and were repaired with
-  `dedupe_outline.py` before `drc_fix_v9.py`; the resulting D3-A set is all 99
-  boards. D3-B was processed in a separate root so its local numbering starts
-  at `0001`.
+  (`kitspace_sop8breakout` and the two `rufs*` boards) had duplicate
+  `Edge.Cuts` segments and were repaired with `dedupe_outline.py` before
+  `drc_fix_v9.py`; the resulting D3-A set is all 99 boards. Local D3-A folders
+  are renumbered `0001`-`0099` by `sort_prefix.py` after excluding the
+  out-of-split corpus board `0096`, so their numeric prefix differs from the
+  official `d3.json` easy list while the name suffix maps one-to-one. D3-B was
+  processed in a separate root with the official medium list, so its local
+  numbering is `0001`-`0010`. The upstream dataset README notes that a PCBench
+  rebuild can differ from the paper snapshot in per-net track widths and
+  netclass defaults on some boards; these local numbers use the rebuilt
+  corpus.
 
 Because the data roots are large and generated from external repositories,
 they are intentionally kept out of Git.

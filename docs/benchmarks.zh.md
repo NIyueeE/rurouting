@@ -11,9 +11,13 @@
 这里保留了覆盖 PCBWorld-Bench 全部三个官方 split 的本地运行:D2(128 个合成
 2 层板,官方 `generate_2layer_v2` 任务参数,seed 9999)、D3-A(全部 99 个小型
 真实 `PCBench` 板)和 D3-B(全部 10 个中型真实 `PCBench` 板)。数据由官方链路
-生成或预处理。D3-A 中有 3 个板的 `Edge.Cuts` 含重复线段,使用
-`bench/pcbworld/` 的辅助脚本修复。stock KiCad 9.0.2 会以 `invalid_outline`
-拒绝这些板,官方 9.0.8 Engine 包含它们。
+生成或预处理。split 成员与官方测试列表一致(D2 为 `d2a.json` 的 128 板
+test split;D3-A 为 `d3.json` 的 99 板 easy 列表,D3-B 为 10 板 medium
+列表)。D3-A 中有 3 个板(`kitspace_sop8breakout` 与两个 `rufs*` 板)的
+`Edge.Cuts` 含重复线段,使用 `bench/pcbworld/` 的辅助脚本修复。stock KiCad
+9.0.2 会以 `invalid_outline` 拒绝这些板,官方 9.0.8 Engine 包含它们;另有
+`firefly-jar_solar_lamp` 也带一条重复图元,但 stock KiCad 接受它,因此保持
+不变。
 
 每个板都用匹配的无走线 `.kicad_pcb` 与 `.kicad_pro` 补充文件从 DSN 布线,
 采用默认配置:优化器、四轮协商、自动网格细化、20 个逻辑 CPU、正交/45 度
@@ -25,18 +29,20 @@ Potential gain 使用论文时期的 `drc_dense_promoted` 奖励和
 
 | Split | 板数 | Clean Pass | DRC 错误 | Routability | Pot. | 平均线长 | 平均过孔 | 平均时间 |
 |-------|------|------------|----------|-------------|------|----------|----------|----------|
-| D2,合成 | 128 | 128/128 (100%) | 0 | 1.00 | 17.25 | 325.0 mm | 3.70 | 1.40 s |
-| D3-A,真实 | 99 | 99/99 (100%) | 0 | 1.00 | 23.73 | 116.5 mm | 3.05 | 0.84 s |
-| D3-B,真实 | 10 | 10/10 (100%) | 0 | 1.00 | 66.05 | 418.2 mm | 17.6 | 2.89 s |
+| D2,合成 | 128 | 128/128 (100%) | 0 | 1.00 | 17.25 | 325.0 mm | 3.70 | 1.34 s |
+| D3-A,真实 | 99 | 99/99 (100%) | 0 | 1.00 | 23.73 | 117.0 mm | 3.11 | 1.09 s |
+| D3-B,真实 | 10 | 10/10 (100%) | 0 | 1.00 | 66.05 | 418.0 mm | 17.7 | 3.05 s |
 
 全部 237 个板的所有连接都已布通,且 error 级 KiCad DRC 违规为 0。复现工具与
 精确命令见 [`bench/pcbworld/README.zh.md`](../bench/pcbworld/README.zh.md)。
 
 下面的已发表 peer 行取自 PCBWorld v1.2.2 / arXiv:2607.05915 Table 3,未在
 本地重跑。每个单元格为 D2、D3-A、D3-B 三列对应的
-`CP / Pot. / Rout. / Time (s)`。本地行是 `v0.2.0` 的默认 GPU 构建,使用
-论文奖励,不是官方排行榜提交。本地时间是 20 逻辑 CPU 容器上的进程墙钟时间,
-不能与论文的引擎和硬件环境直接比较。
+`CP / Pot. / Rout. / Time (s)`。本地行是 `v0.2.2` 代码库的重跑;默认构建
+支持 GPU 并尝试了 GPU 栅格化,但重跑容器无法创建 GPU 设备(`Not enough
+memory left`),所以所有板都回退到 CPU 障碍图。它使用论文奖励,不是官方
+排行榜提交。本地时间是 20 逻辑 CPU 容器上的进程墙钟时间,不能与论文的引擎
+和硬件环境直接比较。
 
 | 方法 | D2 (CP / Pot. / Rout. / Time) | D3-A (CP / Pot. / Rout. / Time) | D3-B (CP / Pot. / Rout. / Time) |
 |------|-------------------------------|----------------------------------|----------------------------------|
@@ -52,9 +58,9 @@ Potential gain 使用论文时期的 `drc_dense_promoted` 奖励和
 | GRPO(RL) | 1.00 / 14.03 / 1.00 / 1.16 | 0.85 / 18.83 / 0.98 / 3.54 | 0.10 / 30.00 / 0.69 / 11.20 |
 | PPO terminal(RL) | 0.92 / 15.61 / 0.98 / 1.37 | 0.82 / 21.02 / 0.95 / 2.58 | 0.38 / 44.33 / 0.81 / 12.60 |
 | PPO w/o finish(RL) | 1.00 / 16.21 / 1.00 / 0.88 | 0.94 / 21.78 / 0.99 / 3.05 | 0.42 / 46.45 / 0.87 / 14.44 |
-| **rurouting(默认 GPU,本地)** | **1.00 / 17.25 / 1.00 / 1.40** | **1.00 / 23.73 / 1.00 / 0.84** | **1.00 / 66.05 / 1.00 / 2.89** |
+| **rurouting(v0.2.2,本地)** | **1.00 / 17.25 / 1.00 / 1.34** | **1.00 / 23.73 / 1.00 / 1.09** | **1.00 / 66.05 / 1.00 / 3.05** |
 
-在这次本地复现中,默认 GPU 构建的 Clean Pass 与 Potential gain 在每个 split
+在这次本地复现中,默认构建的 Clean Pass 与 Potential gain 在每个 split
 上都达到或超过已发表最佳值。D2 耗时仍慢于最快的已发表 D2 基线,不同实现的
 本地耗时不能直接横向比较。
 
@@ -95,14 +101,17 @@ GPU 栅格化),SES 输出逐字节一致。小板的一次性 GPU 设备与 pipe
 (每进程约 0.23-0.30 s)可能超过建图本身;在 12 块板的抽样中,GPU 只在这块
 大板上更快。A* 与 DRC 仍在 CPU 上执行。
 
-完整的 237 板默认 GPU 运行已经完成:分别有 128/128、99/99 与 10/10 Clean
-Pass,error 级 DRC 违规为 0。每个板都至少记录一张 GPU 栅格化障碍图(合计
-451 张),每个 split 的平均 potential gain、routability、未连接数与 DRC 数
-都与之前的默认 CPU 结果一致。平均墙钟时间为 1.40 s(D2)、0.84 s(D3-A)与
-2.89 s(D3-B);一次性 GPU 初始化在小板上增加约 0.3 s,而最大的 D3-B 板从
-15.545 s 降至 14.617 s。唯一逐板指标变化是
-`0010_cat-trainer_teensy_base_pcb` 的线长从 771.119 mm 变为 771.286 mm,
-来自 issue #6 的保护铜/网类过孔修复,其 potential 保持不变。
+完整的 237 板 v0.2.2 代码库重跑已经完成:分别有 128/128、99/99 与 10/10
+Clean Pass,error 级 DRC 违规为 0。默认构建会尝试 GPU 栅格化,但重跑容器
+无法创建 GPU 设备(`Not enough memory left`),所以所有板都回退到 CPU 障碍图。
+每个 split 的平均 potential gain、routability、未连接数与 DRC 数都与之前
+v0.2.0 的结果一致,平均墙钟时间为 1.34 s(D2)、1.09 s(D3-A)与 3.05 s
+(D3-B);这些时间来自 CPU 回退容器,不能与之前的 GPU 运行直接比较。相对
+v0.2.0 有 4 个板的几何变化:`0010_cat-trainer_teensy_base_pcb` 线长
+771.119 -> 771.286 mm(issue #6 保护铜/网类过孔修复)、`0006_NiMH-Charger_NiMH
+Charger` 785.202 -> 783.398 mm、D3-A `0052_breakout-boards_50-to-100`
+116.238 -> 136.002 mm 与 `0083_DustSensorShield_DustSensorShield` 580.969 ->
+613.921 mm。这 4 个板的 Clean Pass、routability 与 potential 均保持不变。
 
 在本地对 167 个 DSN 夹具做单线程对照(每个 15 s 超时):55 个基线退出码为 0
 的夹具在退出状态、布通数和 DRC 数上完全一致。基线的 18 个存在未布通连接的
@@ -147,7 +156,10 @@ A* 计算主导,可达性剪枝与协商改动无法消除这部分工作。在�
    `kicad-cli pcb drc --format json --severity-all`,使用匹配的工程规则。
 2. 把 KiCad 的 `unconnected_items` 视为 error 级 “Missing connection between
    items”,并提升 `track_dangling`、`via_dangling`、`net_conflict` 警告,
-   对应 `drc_severity_mode: errors_and_promoted`。
+   对应 `drc_severity_mode: errors_and_promoted`。unconnected 列表是 ratsnest
+   MST 边数,因此 `pad_groups(net) = 1 + open_edges(net)`;本地
+   `routability` 与 `success` 因而与官方 pad-group 定义一致,pad-group 总数
+   也包含单焊盘网络与可布线网络。
 3. 对每条 DRC 记录提及的每个网络各计一次(没有网络归入 `<orphan>`),与奖励
    log-per-net 项的 `DRCUtils` 行为一致。
 4. 从 KiCad 读取板级元数据:Edge.Cuts bbox、有焊盘的网络数、板级网络数、
@@ -170,14 +182,20 @@ A* 计算主导,可达性剪枝与协商改动无法消除这部分工作。在�
   使用 `--n 128 --seed 9999 --mode grid` 及官方 `generate_2layer_v2.sh` 的任务
   参数(`c+w` pitch、80-120 mm 板、0.3 mm 间距/线宽、2.4 mm 焊盘、
   1.2/0.6 mm 过孔、两层、4-6 个网络、每网 2-5 个焊盘、four-pitch 分隔、
-  legacy seed)。每个板用 KiCad 9 `pcbnew` 加载并保存一次,得到 v9
-  `.kicad_pcb` 与同目录 `.kicad_pro`;随后由
+  legacy seed);原始 test 文件与生成器输出逐位一致,128 个名字也与
+  `d2a.json` 的 test split 一致。每个板用 KiCad 9 `pcbnew` 加载并保存一次,
+  得到 v9 `.kicad_pcb` 与同目录 `.kicad_pro`;随后由
   `engine/pcbnew_prep/make_dsn_orp_synth.py` 生成 DSN/ORP。
 - **D3-A / D3-B**:对 `configs/datasets/d3.json` 指定的 PCBench `PCBs/` 目录运行
   官方 `tools/datagen/pcbench_prep/` 链路(`convert_v9.py`、
   `drc_fix_v9.py`、`make_guide.py --stem processed_v9 --suffix _guide_v3`、
-  `sort_prefix.py`、`make_dsn_orp.py`)。三个源板的 `Edge.Cuts` 有重复线段,
-  在 `drc_fix_v9.py` 前用 `dedupe_outline.py` 修复;修复后 D3-A 为全部 99 个板。
-  D3-B 在独立根目录处理,所以本地编号从 `0001` 开始。
+  `sort_prefix.py`、`make_dsn_orp.py`)。三个源板(`kitspace_sop8breakout` 与
+  两个 `rufs*` 板)的 `Edge.Cuts` 有重复线段,在 `drc_fix_v9.py` 前用
+  `dedupe_outline.py` 修复;修复后 D3-A 为全部 99 个板。本地 D3-A 目录在排除
+  不属于 split 的语料板 `0096` 后由 `sort_prefix.py` 重新编号为 `0001`-`0099`,
+  因而数字前缀与官方 `d3.json` easy 列表不同,但名称后缀一一对应。D3-B 在独立
+  根目录用官方 medium 列表处理,所以本地编号为 `0001`-`0010`。上游数据集
+  README 指出 PCBench 重建结果可能在部分板的每网线宽与网类默认值上不同于
+  论文快照;本地数字使用的是重建后的语料。
 
 这些数据根目录很大且由外部仓库生成,因此不纳入 Git。

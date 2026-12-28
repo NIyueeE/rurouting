@@ -68,6 +68,11 @@ struct Cli {
     gpu_max_elements: Option<u32>,
     gpu_max_tiles: Option<usize>,
     octilinear_style: Option<bool>,
+    checkpoint_on_best: Option<bool>,
+    checkpoint_interval_ms: Option<u64>,
+    checkpoint_drc: Option<bool>,
+    checkpoint_output: Option<PathBuf>,
+    checkpoint_drc_output: Option<PathBuf>,
     help: bool,
     version: bool,
 }
@@ -185,6 +190,17 @@ pub fn run(args: &[String]) -> ExitCode {
             .gpu_max_tiles
             .unwrap_or(crate::grid::DEFAULT_GPU_MAX_TILES),
         octilinear_style: cli.octilinear_style.unwrap_or(false),
+        checkpoint_on_best: cli.checkpoint_on_best.unwrap_or(false),
+        checkpoint_interval_ms: cli.checkpoint_interval_ms.unwrap_or(0),
+        checkpoint_drc: cli.checkpoint_drc.unwrap_or(false),
+        checkpoint_output: cli
+            .checkpoint_output
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        checkpoint_drc_output: cli
+            .checkpoint_drc_output
+            .as_ref()
+            .map(|path| path.display().to_string()),
     };
     if let Err(error) = config.validate() {
         eprintln!("rurouting: {error}");
@@ -192,11 +208,79 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     let router_options = config.to_router_options(&board);
     let copper_to_edge = router_options.map.copper_to_edge;
-    let routing = if cli.routing_enabled.unwrap_or(true) && cli.output.is_some() {
-        Some(router::route_board(&board, &router_options))
+    let checkpoint_enabled = config.checkpoint_on_best || config.checkpoint_interval_ms > 0;
+    let checkpoint_output = config
+        .checkpoint_output
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(|| cli.output.clone());
+    let checkpoint_drc_output = config
+        .checkpoint_drc_output
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(|| cli.drc.clone());
+    if checkpoint_enabled && checkpoint_output.is_none() {
+        eprintln!("rurouting: checkpointing requires -do or --checkpoint_output");
+        return ExitCode::from(2);
+    }
+    if checkpoint_enabled && config.checkpoint_drc && checkpoint_drc_output.is_none() {
+        eprintln!("rurouting: checkpoint_drc requires -drc or --checkpoint_drc_output");
+        return ExitCode::from(2);
+    }
+    let checkpoint_writer = checkpoint_output
+        .clone()
+        .filter(|_| checkpoint_enabled)
+        .map(|output_path| {
+            std::sync::Arc::new(crate::checkpoint::CheckpointWriter::new(
+                &board,
+                session_name.clone(),
+                copper_to_edge,
+                crate::checkpoint::CheckpointConfig {
+                    on_best: config.checkpoint_on_best,
+                    interval_ms: config.checkpoint_interval_ms,
+                    drc: config.checkpoint_drc,
+                    output: output_path,
+                    drc_output: checkpoint_drc_output.clone(),
+                    job_id: None,
+                },
+            ))
+        });
+    let checkpoint_sink = checkpoint_writer.as_ref().map(|writer| {
+        let writer = std::sync::Arc::clone(writer);
+        std::sync::Arc::new(move |snapshot: &router::RouteSnapshot| {
+            if let Some(status) = writer.write_best(snapshot) {
+                eprintln!(
+                    "checkpoint: status={} routed={}/{} round={} pass={} session={} drc_output={}",
+                    status.status,
+                    status.routed,
+                    status.connections,
+                    status
+                        .round
+                        .map_or_else(String::new, |value| value.to_string()),
+                    status
+                        .pass
+                        .map_or_else(String::new, |value| value.to_string()),
+                    status.session_path,
+                    status.drc_path.as_deref().unwrap_or("none")
+                );
+            }
+        }) as router::RouteSnapshotSink
+    });
+    let routing_started = std::time::Instant::now();
+    let routing = if cli.routing_enabled.unwrap_or(true)
+        && (cli.output.is_some() || checkpoint_writer.is_some())
+    {
+        let control = router::RouteControl::unlimited().with_snapshot_sink(checkpoint_sink);
+        Some(router::route_board_with_control(
+            &board,
+            &router_options,
+            &control,
+        ))
     } else {
         None
     };
+    let routing_elapsed_ms =
+        u64::try_from(routing_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let empty_traces = Vec::new();
     let empty_vias = Vec::new();
     let traces = routing
@@ -297,9 +381,10 @@ pub fn run(args: &[String]) -> ExitCode {
             exit_code = ExitCode::from(1);
         }
     }
+    let mut final_report = None;
     if let Some(output) = cli.output.as_deref() {
         let ses_text = ses::write_ses(&board, traces, vias, &session_name);
-        if let Err(error) = std::fs::write(output, ses_text) {
+        if let Err(error) = crate::checkpoint::write_bytes_atomic(output, ses_text.as_bytes()) {
             eprintln!("rurouting: cannot write {}: {error}", output.display());
             return ExitCode::from(1);
         }
@@ -308,7 +393,7 @@ pub fn run(args: &[String]) -> ExitCode {
     if let Some(report_path) = cli.drc.as_deref() {
         let report = drc::check_board(&board, traces, vias, copper_to_edge);
         let json = report.to_json();
-        if let Err(error) = std::fs::write(report_path, json) {
+        if let Err(error) = crate::checkpoint::write_bytes_atomic(report_path, json.as_bytes()) {
             eprintln!("rurouting: cannot write {}: {error}", report_path.display());
             return ExitCode::from(1);
         }
@@ -321,8 +406,44 @@ pub fn run(args: &[String]) -> ExitCode {
         if !report.is_clean() {
             exit_code = ExitCode::from(1);
         }
+        final_report = Some(report);
     }
-    if cli.output.is_none() && cli.drc.is_none() {
+    if let (Some(writer), Some(result)) = (&checkpoint_writer, &routing) {
+        let status = match result.status {
+            router::RouteStatus::Completed => "completed",
+            router::RouteStatus::TimeBudgetExceeded | router::RouteStatus::Stopped => "partial",
+            router::RouteStatus::Cancelled => "cancelled",
+        };
+        let stop_reason = match result.status {
+            router::RouteStatus::TimeBudgetExceeded => Some("time_budget"),
+            router::RouteStatus::Stopped => Some("user_stop"),
+            router::RouteStatus::Cancelled => Some("cancelled"),
+            router::RouteStatus::Completed => None,
+        };
+        if let Some(written) = writer.finalize(
+            &result.traces,
+            &result.vias,
+            result.stats.routed,
+            result.stats.connections,
+            status,
+            stop_reason,
+            routing_elapsed_ms,
+            final_report.as_ref(),
+        ) {
+            eprintln!(
+                "checkpoint: final status={} routed={}/{} session={} drc_output={}",
+                written.status,
+                written.routed,
+                written.connections,
+                written.session_path,
+                written.drc_path.as_deref().unwrap_or("none")
+            );
+        }
+        if let Some(error) = writer.last_error() {
+            eprintln!("checkpoint: {error}");
+        }
+    }
+    if cli.output.is_none() && cli.drc.is_none() && checkpoint_writer.is_none() {
         println!("no output requested; parsed the design only");
     }
     exit_code
@@ -571,6 +692,26 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.octilinear_style =
                         Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "checkpoint_on_best" => {
+                    cli.checkpoint_on_best =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "checkpoint_interval_ms" => {
+                    cli.checkpoint_interval_ms =
+                        Some(parse_u64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "checkpoint_drc" => {
+                    cli.checkpoint_drc =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "checkpoint_output" => {
+                    cli.checkpoint_output =
+                        Some(PathBuf::from(take_value(args, &mut index, inline, name)?));
+                }
+                "checkpoint_drc_output" => {
+                    cli.checkpoint_drc_output =
+                        Some(PathBuf::from(take_value(args, &mut index, inline, name)?));
+                }
                 "gui.enabled" => {
                     if parse_bool(&take_value(args, &mut index, inline, name)?)? {
                         return Err(
@@ -790,6 +931,11 @@ OPTIONS:
   --router.teardrops.max_width_um <um>      maximum teardrop width; 0 = no bound
   --router.octilinear_style.max_iterations <n>
                                             octilinear simplification iterations (default 3)
+  --checkpoint_on_best <true|false>         checkpoint on every global-best gain (default false)
+  --checkpoint_interval_ms <n>              checkpoint throttle interval in ms; 0 = off (default 0)
+  --checkpoint_drc <true|false>             run checkpoint DRC (default false)
+  --checkpoint_output <file>                checkpoint SES path (default -do output)
+  --checkpoint_drc_output <file>            checkpoint DRC path (default -drc output)
   --router.autorouter.priority_net_classes <a,b>
                                             net classes routed first
   --router.gpu.enabled <true|false>         GPU obstacle-map rasterization when built with the gpu feature (default true with the feature; CPU fallback)
