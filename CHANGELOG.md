@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-28
+
 ### Added
 
 - Graceful early stop for async HTTP jobs: `POST /jobs/<id>/stop` requests a
@@ -27,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Refreshed the PCBWorld-Bench record with a full 237-board rerun on the
-  v0.2.2 codebase: Clean Pass, DRC, routability and potential are unchanged,
+  v0.2.3 codebase: Clean Pass, DRC, routability and potential are unchanged,
   four boards updated geometry after post-v0.2.0 routing fixes, and mean times
   are recorded from the rerun container's CPU obstacle-map fallback.
 
