@@ -1,5 +1,6 @@
 //! Headless command-line interface modelled on the Freerouting CLI.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -61,6 +62,13 @@ struct Cli {
     teardrop_min_width_um: Option<f64>,
     teardrop_max_width_um: Option<f64>,
     octilinear_max_iterations: Option<u32>,
+    angle_restriction: Option<String>,
+    via_in_pad: Option<bool>,
+    via_touching_pad: Option<bool>,
+    hole_to_hole_clearance_um: Option<f64>,
+    hole_clearance_um: Option<f64>,
+    via_drills_um: Option<BTreeMap<String, f64>>,
+    default_via_drill_um: Option<f64>,
     priority_net_classes: Vec<String>,
     gpu: Option<bool>,
     gpu_adapter: Option<String>,
@@ -156,6 +164,19 @@ pub fn run(args: &[String]) -> ExitCode {
         negotiation_rounds: cli.negotiation_rounds.unwrap_or(4),
         stagnation_round_limit: cli.stagnation_round_limit.unwrap_or(2),
         max_steps: cli.max_steps.unwrap_or(10_000_000),
+        angle_restriction: cli
+            .angle_restriction
+            .unwrap_or_else(|| "45_degree".to_string()),
+        via_in_pad: cli.via_in_pad.unwrap_or(false),
+        via_touching_pad: cli.via_touching_pad.unwrap_or(false),
+        hole_to_hole_clearance_um: cli
+            .hole_to_hole_clearance_um
+            .unwrap_or(crate::dfm::DEFAULT_HOLE_TO_HOLE_CLEARANCE_UM),
+        hole_clearance_um: cli
+            .hole_clearance_um
+            .unwrap_or(crate::dfm::DEFAULT_HOLE_CLEARANCE_UM),
+        via_drills_um: cli.via_drills_um.unwrap_or_default(),
+        default_via_drill_um: cli.default_via_drill_um,
         via_cost: cli.via_cost.unwrap_or(80),
         foreign_net_penalty: cli.foreign_net_penalty.unwrap_or(200),
         history_step: cli.history_step.unwrap_or(10),
@@ -208,6 +229,26 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     let router_options = config.to_router_options(&board);
     let copper_to_edge = router_options.map.copper_to_edge;
+    let fixed_non_compliant =
+        router::non_compliant_fixed_trace_count(&board, router_options.angle_restriction);
+    if fixed_non_compliant > 0
+        && router_options.angle_restriction != router::AngleRestriction::AnyAngle
+    {
+        eprintln!(
+            "fixed copper: {} trace(s) outside angle_restriction={} preserved unchanged",
+            fixed_non_compliant,
+            router_options.angle_restriction.as_str()
+        );
+    }
+    let (resolved_drills, total_drills) = router_options.dfm.drill_coverage(&board);
+    if resolved_drills < total_drills {
+        eprintln!(
+            "warning: via drill data is missing for {}/{} via padstack(s) ({}); hole DFM spacing is not checked for those vias",
+            total_drills.saturating_sub(resolved_drills),
+            total_drills,
+            router_options.dfm.missing_drills(&board).join(", ")
+        );
+    }
     let checkpoint_enabled = config.checkpoint_on_best || config.checkpoint_interval_ms > 0;
     let checkpoint_output = config
         .checkpoint_output
@@ -242,6 +283,7 @@ pub fn run(args: &[String]) -> ExitCode {
                     output: output_path,
                     drc_output: checkpoint_drc_output.clone(),
                     job_id: None,
+                    dfm: router_options.dfm.clone(),
                 },
             ))
         });
@@ -377,6 +419,15 @@ pub fn run(args: &[String]) -> ExitCode {
                 unrouted.net, unrouted.from.component, unrouted.from.pin, unrouted.to
             );
         }
+        if stats.unrouted > 0
+            && router_options.angle_restriction != router::AngleRestriction::AnyAngle
+        {
+            eprintln!(
+                "note: {} connection(s) remained unrouted under angle_restriction={}",
+                stats.unrouted,
+                router_options.angle_restriction.as_str()
+            );
+        }
         if stats.unrouted > 0 {
             exit_code = ExitCode::from(1);
         }
@@ -391,7 +442,13 @@ pub fn run(args: &[String]) -> ExitCode {
         println!("wrote {}", output.display());
     }
     if let Some(report_path) = cli.drc.as_deref() {
-        let report = drc::check_board(&board, traces, vias, copper_to_edge);
+        let report = drc::check_board_with_options(
+            &board,
+            traces,
+            vias,
+            copper_to_edge,
+            &router_options.dfm,
+        );
         let json = report.to_json();
         if let Err(error) = crate::checkpoint::write_bytes_atomic(report_path, json.as_bytes()) {
             eprintln!("rurouting: cannot write {}: {error}", report_path.display());
@@ -420,6 +477,8 @@ pub fn run(args: &[String]) -> ExitCode {
             router::RouteStatus::Cancelled => Some("cancelled"),
             router::RouteStatus::Completed => None,
         };
+        let final_round = result.stats.rounds.last().map(|round| round.round);
+        let final_pass = result.stats.rounds.last().map(|round| round.passes);
         if let Some(written) = writer.finalize(
             &result.traces,
             &result.vias,
@@ -427,6 +486,8 @@ pub fn run(args: &[String]) -> ExitCode {
             result.stats.connections,
             status,
             stop_reason,
+            final_round,
+            final_pass,
             routing_elapsed_ms,
             final_report.as_ref(),
         ) {
@@ -692,6 +753,33 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.octilinear_style =
                         Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "angle_restriction" | "router.autorouter.angle_restriction" => {
+                    cli.angle_restriction = Some(take_value(args, &mut index, inline, name)?);
+                }
+                "via_in_pad" => {
+                    cli.via_in_pad =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "via_touching_pad" => {
+                    cli.via_touching_pad =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "hole_to_hole_clearance_um" => {
+                    cli.hole_to_hole_clearance_um =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "hole_clearance_um" => {
+                    cli.hole_clearance_um =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "via_drills_um" => {
+                    let value = take_value(args, &mut index, inline, name)?;
+                    cli.via_drills_um = Some(parse_drill_map(&value)?);
+                }
+                "default_via_drill_um" => {
+                    cli.default_via_drill_um =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
                 "checkpoint_on_best" => {
                     cli.checkpoint_on_best =
                         Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
@@ -852,6 +940,11 @@ fn parse_f64(value: &str) -> Result<f64, String> {
         .map_err(|_| format!("invalid number '{value}'"))
 }
 
+fn parse_drill_map(value: &str) -> Result<BTreeMap<String, f64>, String> {
+    serde_json::from_str::<BTreeMap<String, f64>>(value)
+        .map_err(|error| format!("invalid via_drills_um JSON object: {error}"))
+}
+
 const USAGE: &str = "\
 rurouting — headless Specctra DSN autorouter
 
@@ -931,6 +1024,14 @@ OPTIONS:
   --router.teardrops.max_width_um <um>      maximum teardrop width; 0 = no bound
   --router.octilinear_style.max_iterations <n>
                                             octilinear simplification iterations (default 3)
+  --angle_restriction <45_degree|90_degree|any_angle>
+                                            board-level trace angle policy (default 45_degree)
+  --via_in_pad <true|false>                 allow via centers inside same-net SMD pads (default false)
+  --via_touching_pad <true|false>           allow via copper touching same-net SMD pads (default false)
+  --hole_to_hole_clearance_um <um>          via drill edge-to-edge spacing (default 250 um)
+  --hole_clearance_um <um>                  via drill to foreign copper spacing (default 250 um)
+  --via_drills_um <json>                    per-via-padstack drill diameters as a JSON object
+  --default_via_drill_um <um>               fallback via drill when input has no drill data
   --checkpoint_on_best <true|false>         checkpoint on every global-best gain (default false)
   --checkpoint_interval_ms <n>              checkpoint throttle interval in ms; 0 = off (default 0)
   --checkpoint_drc <true|false>             run checkpoint DRC (default false)

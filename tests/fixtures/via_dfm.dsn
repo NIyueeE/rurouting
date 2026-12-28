@@ -1,0 +1,62 @@
+(pcb via_dfm
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu
+      (type signal)
+      (property (index 0))
+    )
+    (layer B.Cu
+      (type signal)
+      (property (index 1))
+    )
+    (boundary
+      (path pcb 0  0 0  30000 0  30000 -30000  0 -30000  0 0)
+    )
+    (via via_pwr)
+    (rule
+      (width 250)
+      (clearance 200)
+    )
+  )
+  (placement
+    (component PadF
+      (place U1 4000 -5000 front 0)
+    )
+    (component PadB
+      (place U2 16000 -5000 front 0)
+    )
+  )
+  (library
+    (image PadF
+      (pin PadF 1 0 0)
+    )
+    (image PadB
+      (pin PadB 1 0 0)
+    )
+    (padstack PadF
+      (shape (circle F.Cu 1200))
+      (attach off)
+    )
+    (padstack PadB
+      (shape (circle B.Cu 1200))
+      (attach off)
+    )
+    (padstack via_pwr
+      (shape (circle F.Cu 1600))
+      (shape (circle B.Cu 1600))
+      (attach off)
+    )
+  )
+  (network
+    (net PWR (pins U1-1 U2-1))
+    (class PWR PWR
+      (rule (width 250) (clearance 200))
+      (circuit (use_via via_pwr))
+    )
+  )
+  (wiring
+    (via via_pwr 10000 -12000 (net PWR))
+    (via via_pwr 10200 -12000 (net PWR))
+  )
+)

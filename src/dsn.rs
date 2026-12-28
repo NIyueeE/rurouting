@@ -1269,6 +1269,7 @@ fn build_classes(raw: &RawDsn, nets: &mut [Net], via_defs: &[ViaDef]) -> Vec<Net
         nets: Vec::new(),
         explicit_clearance: false,
         use_via: default_via,
+        via_drill: None,
     }];
     let mut index_by_name: HashMap<String, usize> = HashMap::new();
     index_by_name.insert("default".to_string(), 0);
@@ -1290,6 +1291,7 @@ fn build_classes(raw: &RawDsn, nets: &mut [Net], via_defs: &[ViaDef]) -> Vec<Net
                 .use_via
                 .as_deref()
                 .and_then(|name| via_defs.iter().position(|via| via.name == name)),
+            via_drill: None,
         });
         index_by_name.insert(class.name.clone(), index);
     }
@@ -1516,6 +1518,7 @@ fn build_via_defs(raw: &RawDsn) -> Vec<ViaDef> {
             name: name.clone(),
             shapes,
             radius,
+            drill: None,
         });
     }
     result

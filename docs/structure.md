@@ -17,14 +17,15 @@ scaffold and kept its lint policy and release pipeline.
 | `src/connectivity.rs` | union-find over existing pads, traces, vias and planes |
 | `src/engine.rs` | shared route/DRC pipeline and route configuration |
 | `src/checkpoint.rs` | live-best snapshot checkpoints: atomic SES/DRC writes, JSON sidecar and interval throttling |
+| `src/dfm.rs` | shared via DFM policy: resolved drill data, same-net SMD pad rules and hole spacing |
 | `src/kicad.rs` | `KiCad` JSON board reader and `.kicad_dru`/`.kicad_pro`/`.kicad_pcb` supplements |
 | `src/specctra_rules.rs` | Specctra `.rules` file support |
 | `src/geom.rs` | integer point/segment/polygon geometry and shape distances |
 | `src/grid.rs` | adaptive routing grid, corridor rasterization and per-class obstacle maps |
 | `src/gpu.rs` | `wgpu` adapter selection, tile/job encoding, dispatch and CPU fallback for obstacle maps |
 | `src/gpu.wgsl` | exact 64-bit WGSL compute kernels for GPU obstacle rasterization |
-| `src/router.rs` | radix-heap A* router with reachability pruning, cycle/stagnation stops, graceful stop, global-best snapshot callbacks, adaptive grid refinement, via transitions, rip-up/reroute, optimizer, optional octilinear style cleanup on serialized snapshots and rayon worker pool |
-| `src/drc.rs` | clearance checking and JSON report |
+| `src/router.rs` | angle-restricted radix-heap A* router with reachability pruning, cycle/stagnation stops, graceful stop, pass-level global-best snapshot callbacks, adaptive grid refinement, via transitions and DFM, rip-up/reroute, optimizer, optional octilinear style cleanup on serialized snapshots and rayon worker pool |
+| `src/drc.rs` | clearance and configured via-DFM checking with JSON report |
 | `src/ses.rs` | Specctra SES writer with preserved placement locks |
 | `src/mcp.rs` | MCP 2025-06-18 server: stdio and stateless Streamable HTTP, JSON Schema tool contracts, `route`/`drc`/`inspect`, job admission/progress/cancellation/graceful stop, checkpoints and async `/jobs` |
 | `src/mcp_config.rs` | MCP server start-up configuration: strict `rurouting-server/1` parsing, CLI overrides, validation and limits |

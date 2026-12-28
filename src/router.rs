@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::connectivity::analyze_net;
+use crate::dfm::DfmOptions;
 use crate::drc;
 use crate::geom::{BBox, Point, Shape, point_segment_within};
 use crate::grid::{
@@ -53,6 +54,64 @@ impl RouteStatus {
             Self::Stopped => "stopped",
             Self::Cancelled => "cancelled",
         }
+    }
+}
+
+/// Board-level trace angle policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AngleRestriction {
+    /// Allow arbitrary trace angles.
+    AnyAngle,
+    /// Allow horizontal, vertical and 45-degree segments.
+    #[default]
+    FortyFiveDegree,
+    /// Allow only horizontal and vertical segments.
+    NinetyDegree,
+}
+
+impl AngleRestriction {
+    /// Parses an angle restriction name.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error for an unsupported value.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "45_degree" | "45" | "octilinear" => Ok(Self::FortyFiveDegree),
+            "90_degree" | "90" | "orthogonal" => Ok(Self::NinetyDegree),
+            "any_angle" | "any" | "none" => Ok(Self::AnyAngle),
+            other => Err(format!(
+                "angle_restriction must be 45_degree, 90_degree or any_angle (got '{other}')"
+            )),
+        }
+    }
+
+    /// Stable lower-case name used in options and diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AnyAngle => "any_angle",
+            Self::FortyFiveDegree => "45_degree",
+            Self::NinetyDegree => "90_degree",
+        }
+    }
+
+    /// Returns true when the segment direction satisfies this policy.
+    #[must_use]
+    pub fn allows(self, start: Point, end: Point) -> bool {
+        let dx = (end.x - start.x).abs();
+        let dy = (end.y - start.y).abs();
+        match self {
+            Self::AnyAngle => true,
+            Self::FortyFiveDegree => dx == 0 || dy == 0 || dx == dy,
+            Self::NinetyDegree => dx == 0 || dy == 0,
+        }
+    }
+
+    /// Returns true when diagonal grid steps are allowed.
+    #[must_use]
+    pub const fn allows_diagonal(self) -> bool {
+        !matches!(self, Self::NinetyDegree)
     }
 }
 
@@ -101,6 +160,8 @@ pub struct RouteProgress {
     pub refinement_level: Option<u32>,
     /// Connections with an accepted route when known.
     pub routed: Option<usize>,
+    /// Global-best accepted routes retained so far when known.
+    pub best_routed: Option<usize>,
     /// Total two-pin connections.
     pub connections: Option<usize>,
     /// Elapsed execution time in milliseconds.
@@ -281,6 +342,10 @@ impl RouteControl {
     }
 
     /// Emits one bounded progress event when a callback is installed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "progress events mirror the public progress fields in one call"
+    )]
     pub fn report(
         &self,
         phase: RoutePhase,
@@ -288,6 +353,7 @@ impl RouteControl {
         pass: Option<u32>,
         refinement_level: Option<u32>,
         routed: Option<usize>,
+        best_routed: Option<usize>,
         connections: Option<usize>,
     ) {
         let Some(progress) = &self.progress else {
@@ -299,6 +365,7 @@ impl RouteControl {
             pass,
             refinement_level,
             routed,
+            best_routed,
             connections,
             elapsed_ms: self.elapsed_ms(),
         });
@@ -426,6 +493,10 @@ pub struct RouterOptions {
     pub octilinear_max_iterations: u32,
     /// Rewrite final traces into clearance-checked octilinear segments.
     pub octilinear_style: bool,
+    /// Board-level trace angle policy.
+    pub angle_restriction: AngleRestriction,
+    /// Via manufacturing and drill constraints.
+    pub dfm: DfmOptions,
 }
 
 impl Default for RouterOptions {
@@ -486,6 +557,8 @@ impl Default for RouterOptions {
             max_steps: 10_000_000,
             priority_net_classes: Vec::new(),
             octilinear_style: false,
+            angle_restriction: AngleRestriction::FortyFiveDegree,
+            dfm: DfmOptions::default(),
         }
     }
 }
@@ -630,10 +703,15 @@ struct ParallelWorkers {
     buffers: Mutex<Vec<Searcher>>,
     threads: usize,
     control: Option<RouteControl>,
+    angle_restriction: AngleRestriction,
 }
 
 impl ParallelWorkers {
-    fn new(threads: usize, control: Option<RouteControl>) -> Option<Self> {
+    fn new(
+        threads: usize,
+        control: Option<RouteControl>,
+        angle_restriction: AngleRestriction,
+    ) -> Option<Self> {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
@@ -644,6 +722,7 @@ impl ParallelWorkers {
             buffers: Mutex::new(Vec::new()),
             threads,
             control,
+            angle_restriction,
         })
     }
 
@@ -658,6 +737,7 @@ impl ParallelWorkers {
         searcher.max_steps = max_steps;
         searcher.nodes = 0;
         searcher.control.clone_from(&self.control);
+        searcher.angle_restriction = self.angle_restriction;
         searcher
     }
 
@@ -670,12 +750,19 @@ impl ParallelWorkers {
     }
 }
 
-fn build_maps(board: &Board, options: &MapOptions, workers: Option<&ParallelWorkers>) -> MapSet {
-    if let Some(workers) = workers {
+fn build_maps(
+    board: &Board,
+    options: &MapOptions,
+    workers: Option<&ParallelWorkers>,
+    dfm: &DfmOptions,
+) -> MapSet {
+    let mut maps = if let Some(workers) = workers {
         build_mapset_parallel(board, options, &workers.pool)
     } else {
         build_mapset(board, options)
-    }
+    };
+    maps.apply_dfm(board, dfm);
+    maps
 }
 
 /// Result of one autorouter run.
@@ -820,6 +907,7 @@ pub fn route_board_with_control(
             None,
             None,
             Some(level),
+            Some(best.stats.routed),
             Some(best.stats.routed),
             Some(best.stats.connections),
         );
@@ -1028,10 +1116,11 @@ fn route_board_once(
     let planes_by_net = plane_indices_by_net(board);
     let threads = effective_threads(options).min(connections.len().max(1));
     let workers = (threads > 1)
-        .then(|| ParallelWorkers::new(threads, Some(control.clone())))
+        .then(|| ParallelWorkers::new(threads, Some(control.clone()), options.angle_restriction))
         .flatten();
     control.report(
         RoutePhase::Grid,
+        None,
         None,
         None,
         None,
@@ -1042,7 +1131,7 @@ fn route_board_once(
     let (initial_maps, fanout_traces, fanout_vias, fanout_candidates, fanout_skipped) = if options
         .fanout
     {
-        let mut maps = build_maps(board, &options.map, workers.as_ref());
+        let mut maps = build_maps(board, &options.map, workers.as_ref(), &options.dfm);
         let (traces, vias, candidates, skipped) = create_fanout(board, &mut maps, options, control);
         (Some(maps), traces, vias, candidates, skipped)
     } else {
@@ -1061,6 +1150,7 @@ fn route_board_once(
     searcher.via_cost = options.via_cost;
     searcher.foreign_penalty = options.foreign_net_penalty;
     searcher.reachability_budget = options.reachability_budget_cells;
+    searcher.angle_restriction = options.angle_restriction;
     searcher.control = Some(control.clone());
     let mut pin_states: HashMap<PinKey, Vec<usize>> = HashMap::new();
     for connection in &connections {
@@ -1249,6 +1339,7 @@ fn route_board_once(
             style_maps.as_mut(),
             control,
             options.octilinear_max_iterations,
+            options.angle_restriction,
         );
         if let Some(stop) = stop {
             status = stop;
@@ -1451,6 +1542,28 @@ struct RoundContext<'a> {
 }
 
 impl RoundContext<'_> {
+    /// Offers the current retained best-pass state to the checkpoint sink.
+    fn offer_snapshot(&self, round: u32, pass: u32, routes: &[Option<RouteCopper>]) {
+        if !self.control.has_snapshot_sink() {
+            return;
+        }
+        let (traces, vias, snapshot_routed) = collect_route_copper(
+            self.connections,
+            routes,
+            self.fanout_traces,
+            self.fanout_vias,
+        );
+        self.control.report_snapshot(&RouteSnapshot {
+            traces,
+            vias,
+            connections: self.connections.len(),
+            routed: snapshot_routed,
+            round: Some(round),
+            pass: Some(pass),
+            elapsed_ms: self.control.elapsed_ms(),
+        });
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one routing round keeps the rip-up state machine in one place"
@@ -1472,7 +1585,7 @@ impl RoundContext<'_> {
         let mut maps = if let Some(maps) = initial_maps {
             maps
         } else {
-            let mut maps = build_maps(board, &options.map, self.workers);
+            let mut maps = build_maps(board, &options.map, self.workers, &self.options.dfm);
             maps.add_copper(board, self.fanout_traces, self.fanout_vias);
             maps
         };
@@ -1544,6 +1657,7 @@ impl RoundContext<'_> {
                             via_cost: options.via_cost,
                             foreign_penalty: options.foreign_net_penalty,
                             reachability_budget: options.reachability_budget_cells,
+                            angle_restriction: options.angle_restriction,
                         };
                         let candidate = route_connection(
                             &env,
@@ -1581,6 +1695,7 @@ impl RoundContext<'_> {
                         via_cost: options.via_cost,
                         foreign_penalty: options.foreign_net_penalty,
                         reachability_budget: options.reachability_budget_cells,
+                        angle_restriction: options.angle_restriction,
                     };
                     let results =
                         parallel_candidates(&env, connections, &batch, options.optimizer, workers);
@@ -1643,6 +1758,7 @@ impl RoundContext<'_> {
                         via_cost: options.via_cost,
                         foreign_penalty: options.foreign_net_penalty,
                         reachability_budget: options.reachability_budget_cells,
+                        angle_restriction: options.angle_restriction,
                     };
                     let candidate = route_connection(
                         &env,
@@ -1704,6 +1820,7 @@ impl RoundContext<'_> {
                         via_cost: options.via_cost,
                         foreign_penalty: options.foreign_net_penalty,
                         reachability_budget: options.reachability_budget_cells,
+                        angle_restriction: options.angle_restriction,
                     };
                     if let Some(copper) = route_connection(
                         &env,
@@ -1743,6 +1860,11 @@ impl RoundContext<'_> {
                 if options.keep_best_pass {
                     best_pass_routes = Some(routes.clone());
                 }
+                self.offer_snapshot(
+                    round.saturating_add(1),
+                    passes,
+                    best_pass_routes.as_deref().unwrap_or(&routes),
+                );
             }
             self.control.report(
                 RoutePhase::Routing,
@@ -1750,6 +1872,7 @@ impl RoundContext<'_> {
                 Some(passes),
                 None,
                 Some(pass_routed),
+                Some(best_routed),
                 Some(connections.len()),
             );
             next_pending.sort_unstable();
@@ -1799,10 +1922,21 @@ impl RoundContext<'_> {
             stop.map_or(RoundStopReason::Completed, round_stop_reason_for_status)
         });
         let end_routed = routes.iter().filter(|route| route.is_some()).count();
+        if end_routed > best_routed {
+            best_routed = end_routed;
+            if options.keep_best_pass {
+                best_pass_routes = Some(routes.clone());
+            }
+            self.offer_snapshot(
+                round.saturating_add(1),
+                passes,
+                best_pass_routes.as_deref().unwrap_or(&routes),
+            );
+        }
         if options.keep_best_pass
             && adopt_best_pass(&mut routes, best_pass_routes, best_routed, end_routed)
         {
-            let mut rebuilt = build_maps(board, &options.map, self.workers);
+            let mut rebuilt = build_maps(board, &options.map, self.workers, &options.dfm);
             rebuilt.add_copper(board, self.fanout_traces, self.fanout_vias);
             for route in routes.iter().flatten() {
                 rebuilt.add_copper(board, &route.traces, &route.vias);
@@ -1899,6 +2033,7 @@ struct RouteEnv<'a> {
     via_cost: u32,
     foreign_penalty: u32,
     reachability_budget: usize,
+    angle_restriction: AngleRestriction,
 }
 
 struct RipupArgs<'a> {
@@ -1967,6 +2102,7 @@ fn parallel_candidates(
     let via_cost = env.via_cost;
     let foreign_penalty = env.foreign_penalty;
     let reachability_budget = env.reachability_budget;
+    let angle_restriction = env.angle_restriction;
     let grid = maps.grid;
     let layers = board.layers.len().max(1);
     workers.pool.install(|| {
@@ -1986,6 +2122,7 @@ fn parallel_candidates(
                     via_cost,
                     foreign_penalty,
                     reachability_budget,
+                    angle_restriction,
                 };
                 let copper =
                     route_connection(&thread_env, &mut searcher, &connections[index], optimizer);
@@ -2031,6 +2168,13 @@ fn route_conflicts(board: &Board, maps: &MapSet, net: usize, route: &RouteCopper
             }
         }
     }
+    for (index, first) in route.vias.iter().enumerate() {
+        for second in route.vias.iter().skip(index + 1) {
+            if maps.dfm().vias_conflict_hole_spacing(board, first, second) {
+                return true;
+            }
+        }
+    }
     false
 }
 
@@ -2060,6 +2204,7 @@ fn soft_retry(
             via_cost: args.options.via_cost,
             foreign_penalty: args.options.foreign_net_penalty,
             reachability_budget: args.options.reachability_budget_cells,
+            angle_restriction: args.options.angle_restriction,
         };
         soft_foreign_nets(&env, searcher, &args.connections[connection_index])
     };
@@ -2084,6 +2229,7 @@ fn soft_retry(
         args.extra_traces,
         args.extra_vias,
         args.workers,
+        &args.options.dfm,
     );
     for (index, connection) in args.connections.iter().enumerate() {
         if foreign.contains(&connection.net) && routes[index].is_none() {
@@ -2102,6 +2248,7 @@ fn soft_retry(
             via_cost: args.options.via_cost,
             foreign_penalty: args.options.foreign_net_penalty,
             reachability_budget: args.options.reachability_budget_cells,
+            angle_restriction: args.options.angle_restriction,
         };
         route_connection(
             &env,
@@ -2190,7 +2337,12 @@ impl OptimizerContext<'_> {
             let mut maps = if let Some(maps) = initial_maps.take() {
                 maps
             } else {
-                let mut maps = build_maps(self.board, &self.options.map, self.workers);
+                let mut maps = build_maps(
+                    self.board,
+                    &self.options.map,
+                    self.workers,
+                    &self.options.dfm,
+                );
                 summary.gpu_maps = summary.gpu_maps.saturating_add(maps.gpu_maps);
                 maps.add_copper(self.board, self.extra_traces, self.extra_vias);
                 for route in routes.iter().flatten() {
@@ -2241,6 +2393,7 @@ impl OptimizerContext<'_> {
                     via_cost: self.options.via_cost,
                     foreign_penalty: self.options.foreign_net_penalty,
                     reachability_budget: self.options.reachability_budget_cells,
+                    angle_restriction: self.options.angle_restriction,
                 };
                 let mut best = route_connection(&normal_env, searcher, connection, true);
                 if has_vias && self.options.optimizer_no_via_retry {
@@ -2256,6 +2409,7 @@ impl OptimizerContext<'_> {
                         via_cost: self.options.via_cost,
                         foreign_penalty: self.options.foreign_net_penalty,
                         reachability_budget: self.options.reachability_budget_cells,
+                        angle_restriction: self.options.angle_restriction,
                     };
                     if let Some(candidate) =
                         route_connection(&no_via_env, searcher, connection, true)
@@ -2269,6 +2423,7 @@ impl OptimizerContext<'_> {
                 }
                 if let Some(candidate) = best
                     && route_cost(&candidate, via_penalty) < route_cost(&current, via_penalty)
+                    && !route_conflicts(self.board, &maps, connection.net, &candidate)
                 {
                     summary.vias_saved = summary
                         .vias_saved
@@ -2295,6 +2450,7 @@ impl OptimizerContext<'_> {
                 Some(pass.saturating_add(1)),
                 None,
                 Some(routes.iter().filter(|route| route.is_some()).count()),
+                Some(routes.iter().filter(|route| route.is_some()).count()),
                 Some(self.connections.len()),
             );
             if pass_improved == 0 {
@@ -2317,6 +2473,7 @@ fn octilinear_style_cleanup(
     maps: Option<&mut MapSet>,
     control: &RouteControl,
     max_iterations: u32,
+    angle_restriction: AngleRestriction,
 ) -> (usize, Option<RouteStatus>) {
     let Some(maps) = maps else {
         return (0, None);
@@ -2335,13 +2492,24 @@ fn octilinear_style_cleanup(
             let map = maps.for_class(net.class);
             let mut points = trace.points.clone();
             for _ in 0..max_iterations {
-                let simplified = simplify_path_octilinear(
-                    points.clone(),
-                    &maps.grid,
-                    map,
-                    trace.layer,
-                    trace.net,
-                );
+                let simplified = match angle_restriction {
+                    AngleRestriction::NinetyDegree => simplify_path_axis_aligned(
+                        points.clone(),
+                        &maps.grid,
+                        map,
+                        trace.layer,
+                        trace.net,
+                    ),
+                    AngleRestriction::AnyAngle | AngleRestriction::FortyFiveDegree => {
+                        simplify_path_octilinear(
+                            points.clone(),
+                            &maps.grid,
+                            map,
+                            trace.layer,
+                            trace.net,
+                        )
+                    }
+                };
                 if simplified == points {
                     break;
                 }
@@ -2866,6 +3034,9 @@ fn create_fanout(
                     {
                         continue;
                     }
+                    if !options.angle_restriction.allows(pad_center, center) {
+                        continue;
+                    }
                     if !line_clear(&grid, map, pad.layer, net, pad_center, center) {
                         continue;
                     }
@@ -3058,7 +3229,27 @@ fn route_connection(
         false,
         via_links,
     )?;
-    path_to_copper(board, &env.maps.grid, &path, connection.net, map, optimizer)
+    let copper = path_to_copper(
+        board,
+        &env.maps.grid,
+        &path,
+        connection.net,
+        map,
+        optimizer,
+        env.angle_restriction,
+    )?;
+    for (index, first) in copper.vias.iter().enumerate() {
+        for second in copper.vias.iter().skip(index + 1) {
+            if env
+                .maps
+                .dfm()
+                .vias_conflict_hole_spacing(board, first, second)
+            {
+                return None;
+            }
+        }
+    }
+    Some(copper)
 }
 
 fn soft_foreign_nets(
@@ -3116,8 +3307,9 @@ fn rebuild_maps(
     extra_traces: &[Trace],
     extra_vias: &[Via],
     workers: Option<&ParallelWorkers>,
+    dfm: &DfmOptions,
 ) -> MapSet {
-    let mut maps = build_maps(board, options, workers);
+    let mut maps = build_maps(board, options, workers, dfm);
     maps.add_copper(board, extra_traces, extra_vias);
     for route in routes.iter().flatten() {
         maps.add_copper(board, &route.traces, &route.vias);
@@ -3132,6 +3324,7 @@ fn path_to_copper(
     net: usize,
     map: &ObstacleMap,
     optimizer: bool,
+    angle_restriction: AngleRestriction,
 ) -> Option<RouteCopper> {
     let cells = grid.cells();
     let mut runs: Vec<(usize, Vec<Point>)> = Vec::new();
@@ -3172,7 +3365,15 @@ fn path_to_copper(
     let mut traces = Vec::new();
     for (layer, points) in runs {
         let points = if optimizer {
-            simplify_path(points, grid, map, layer, net)
+            match angle_restriction {
+                AngleRestriction::AnyAngle => simplify_path(points, grid, map, layer, net),
+                AngleRestriction::FortyFiveDegree => {
+                    simplify_path_octilinear(points, grid, map, layer, net)
+                }
+                AngleRestriction::NinetyDegree => {
+                    simplify_path_axis_aligned(points, grid, map, layer, net)
+                }
+            }
         } else {
             deduplicate_points(points)
         };
@@ -3257,10 +3458,104 @@ fn simplify_path_octilinear(
     remove_collinear(result)
 }
 
+fn simplify_path_axis_aligned(
+    points: Vec<Point>,
+    grid: &crate::grid::Grid,
+    map: &ObstacleMap,
+    layer: usize,
+    net: usize,
+) -> Vec<Point> {
+    let points = deduplicate_points(points);
+    if points.len() <= 1 {
+        return points;
+    }
+    let mut result = vec![points[0]];
+    let mut index = 0;
+    while index + 1 < points.len() {
+        let mut candidate = points.len() - 1;
+        let shortcut = loop {
+            let shortcut =
+                axis_aligned_shortcut(grid, map, layer, net, points[index], points[candidate]);
+            if shortcut.is_some() || candidate == index + 1 {
+                break shortcut;
+            }
+            candidate -= 1;
+        };
+        if let Some(AxisAlignedShortcut::Corner(corner)) = shortcut {
+            result.push(corner);
+        }
+        result.push(points[candidate]);
+        index = candidate;
+    }
+    remove_collinear(result)
+}
+
 fn octilinear(start: Point, end: Point) -> bool {
     let dx = (end.x - start.x).abs();
     let dy = (end.y - start.y).abs();
     dx == 0 || dy == 0 || dx == dy
+}
+
+/// Counts existing input traces that do not satisfy an angle policy. Fixed
+/// copper is never rewritten by the router, so callers report it separately.
+#[must_use]
+pub fn non_compliant_fixed_trace_count(board: &Board, angle: AngleRestriction) -> usize {
+    board
+        .traces
+        .iter()
+        .filter(|trace| {
+            trace.points.windows(2).any(|pair| {
+                pair.first()
+                    .zip(pair.get(1))
+                    .is_some_and(|(start, end)| !angle.allows(*start, *end))
+            })
+        })
+        .count()
+}
+
+enum AxisAlignedShortcut {
+    Direct,
+    Corner(Point),
+}
+
+/// Returns the shape of a clear one- or two-segment axis-aligned connection,
+/// or `None` when no such connection exists.
+fn axis_aligned_shortcut(
+    grid: &crate::grid::Grid,
+    map: &ObstacleMap,
+    layer: usize,
+    net: usize,
+    start: Point,
+    end: Point,
+) -> Option<AxisAlignedShortcut> {
+    if (start.x == end.x || start.y == end.y) && line_clear(grid, map, layer, net, start, end) {
+        return Some(AxisAlignedShortcut::Direct);
+    }
+    let corners = [Point::new(end.x, start.y), Point::new(start.x, end.y)];
+    let mut best = None;
+    let mut best_cost = i64::MAX;
+    for corner in corners {
+        if corner == start || corner == end {
+            continue;
+        }
+        if !line_clear(grid, map, layer, net, start, corner)
+            || !line_clear(grid, map, layer, net, corner, end)
+        {
+            continue;
+        }
+        let cost = axis_aligned_cost(start, corner).saturating_add(axis_aligned_cost(corner, end));
+        if cost < best_cost {
+            best_cost = cost;
+            best = Some(corner);
+        }
+    }
+    best.map(AxisAlignedShortcut::Corner)
+}
+
+fn axis_aligned_cost(start: Point, end: Point) -> i64 {
+    (end.x - start.x)
+        .abs()
+        .saturating_add((end.y - start.y).abs())
 }
 
 enum OctilinearShortcut {
@@ -3429,6 +3724,7 @@ struct Searcher {
     via_cost: u32,
     foreign_penalty: u32,
     reachability_budget: usize,
+    angle_restriction: AngleRestriction,
     control: Option<RouteControl>,
 }
 
@@ -3449,6 +3745,7 @@ impl Searcher {
             via_cost: 80,
             foreign_penalty: 200,
             reachability_budget: 2048,
+            angle_restriction: AngleRestriction::FortyFiveDegree,
             control: None,
         }
     }
@@ -3587,6 +3884,9 @@ impl Searcher {
             let routable_layer = board.layers.get(layer).is_none_or(|entry| entry.signal);
             if routable_layer {
                 for &(step_x, step_y, step_cost) in &DIRECTIONS {
+                    if step_x != 0 && step_y != 0 && !self.angle_restriction.allows_diagonal() {
+                        continue;
+                    }
                     let next_x = match step_x {
                         -1 => {
                             if cell_x == 0 {
@@ -3731,6 +4031,9 @@ impl Searcher {
             let (x, y) = self.grid.cell_xy(cell);
             if passable(map.blocked[layer_base + cell], own, soft) {
                 for &(dx, dy, _) in &DIRECTIONS {
+                    if dx != 0 && dy != 0 && !self.angle_restriction.allows_diagonal() {
+                        continue;
+                    }
                     let prev_x = match dx {
                         -1 => x.checked_add(1),
                         1 => x.checked_sub(1),
@@ -3940,6 +4243,7 @@ fn i64_from_f64(value: f64) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use crate::dfm::DfmOptions;
     use crate::geom::{Point, Shape};
     use crate::model::{
         Board, Keepout, Layer, Net, NetClass, Pad, PinKey, Plane, Resolution, Trace, Unit, ViaDef,
@@ -3950,11 +4254,12 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Connection, ConnectionTarget, RoundGuardCounters, RoundStopReason, RouteControl,
-        RouteCopper, RoutePhase, RouteProgress, RouteSnapshot, RouteStatus, RouterOptions,
-        adopt_best_pass, connection_priority, create_teardrops, fanout_offsets, octilinear,
-        round_guard_reason, round_state_seen, route_board, route_board_with_control,
-        route_exceeds_detour_threshold, route_state_hash,
+        AngleRestriction, Connection, ConnectionTarget, RoundGuardCounters, RoundStats,
+        RoundStopReason, RouteControl, RouteCopper, RoutePhase, RouteProgress, RouteSnapshot,
+        RouteStatus, RouterOptions, adopt_best_pass, connection_priority, create_teardrops,
+        fanout_offsets, non_compliant_fixed_trace_count, octilinear, round_guard_reason,
+        round_state_seen, route_board, route_board_with_control, route_exceeds_detour_threshold,
+        route_state_hash,
     };
 
     fn two_pin_board() -> Board {
@@ -4017,6 +4322,7 @@ mod tests {
                 nets: vec![0],
                 explicit_clearance: false,
                 use_via: None,
+                via_drill: None,
             }],
             clearance_matrix: crate::model::ClearanceMatrix::default(),
             vias: Vec::new(),
@@ -4028,6 +4334,70 @@ mod tests {
             default_width: 250,
             default_clearance: 200,
         }
+    }
+
+    fn many_net_board(count: usize) -> Board {
+        let mut board = two_pin_board();
+        let height = i64::try_from(count)
+            .unwrap_or(0)
+            .saturating_mul(500)
+            .saturating_add(1_000);
+        board.outlines = vec![vec![
+            Point::new(0, 0),
+            Point::new(20_000, 0),
+            Point::new(20_000, height),
+            Point::new(0, height),
+        ]];
+        board.pads.clear();
+        board.nets.clear();
+        board.classes[0].nets.clear();
+        board.classes[0].width = 80;
+        board.classes[0].clearance = 80;
+        board.default_width = 80;
+        board.default_clearance = 80;
+        for index in 0..count {
+            let component = format!("U{index}");
+            let y = i64::try_from(index)
+                .unwrap_or(0)
+                .saturating_mul(500)
+                .saturating_add(500);
+            let from = PinKey {
+                component: component.clone(),
+                pin: "1".to_string(),
+            };
+            let to = PinKey {
+                component: component.clone(),
+                pin: "2".to_string(),
+            };
+            board.pads.push(Pad {
+                net: Some(index),
+                pin: from.clone(),
+                layer: 0,
+                is_smd: true,
+                shape: Shape::Circle {
+                    center: Point::new(3_000, y),
+                    radius: 80,
+                },
+            });
+            board.pads.push(Pad {
+                net: Some(index),
+                pin: to.clone(),
+                layer: 0,
+                is_smd: true,
+                shape: Shape::Circle {
+                    center: Point::new(17_000, y),
+                    radius: 80,
+                },
+            });
+            board.nets.push(Net {
+                name: format!("N{index}"),
+                class: 0,
+                pins: vec![from, to],
+                fromto: Vec::new(),
+            });
+            board.classes[0].nets.push(index);
+        }
+        board
     }
 
     fn blocked_round_board() -> Board {
@@ -4286,6 +4656,7 @@ mod tests {
                 ),
             ],
             radius: 4_000,
+            drill: None,
         });
         board.pads.clear();
         board.nets.clear();
@@ -4405,7 +4776,13 @@ mod tests {
         );
         assert_eq!(result.stats.routed, 1);
         assert_ne!(result.stats.teardrops, 0);
-        let report = crate::drc::check_board(&board, &result.traces, &result.vias, 0);
+        let report = crate::drc::check_board_with_options(
+            &board,
+            &result.traces,
+            &result.vias,
+            0,
+            &crate::dfm::DfmOptions::default(),
+        );
         assert!(report.is_clean(), "violations: {:?}", report.violations);
     }
 
@@ -4930,6 +5307,111 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_are_offered_inside_the_round_before_round_completion() {
+        let board = blocked_round_board();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let snapshot_events = Arc::clone(&events);
+        let sink: super::RouteSnapshotSink = Arc::new(move |snapshot: &RouteSnapshot| {
+            if let Ok(mut entries) = snapshot_events.lock() {
+                entries.push(format!(
+                    "snapshot:{}:{}:{}",
+                    snapshot.round.unwrap_or(0),
+                    snapshot.pass.unwrap_or(0),
+                    snapshot.routed
+                ));
+            }
+        });
+        let round_events = Arc::clone(&events);
+        let control = RouteControl::unlimited()
+            .with_snapshot_sink(Some(sink))
+            .with_round_progress(Arc::new(move |round: RoundStats| {
+                if let Ok(mut entries) = round_events.lock() {
+                    entries.push(format!(
+                        "round:{}:{}:{}",
+                        round.round, round.best_routed, round.end_routed
+                    ));
+                }
+            }));
+        let mut options = RouterOptions::default();
+        options.map.gpu = false;
+        options.map.pitch = Some(100);
+        options.optimizer = false;
+        options.max_threads = 1;
+        options.negotiation_rounds = 1;
+        let result = route_board_with_control(&board, &options, &control);
+        assert_eq!(result.stats.routed, 1);
+        assert!(
+            result
+                .stats
+                .rounds
+                .iter()
+                .all(|round| { round.best_routed >= round.end_routed })
+        );
+        let entries = events.lock().map_or_default(|guard| guard.clone());
+        let snapshot_index = entries
+            .iter()
+            .position(|entry| entry.starts_with("snapshot:1:1:1"))
+            .unwrap_or_else(|| panic!("expected a pass-level snapshot: {entries:?}"));
+        let round_index = entries
+            .iter()
+            .position(|entry| entry.starts_with("round:"))
+            .unwrap_or_else(|| panic!("expected a round summary: {entries:?}"));
+        assert!(
+            snapshot_index < round_index,
+            "pass snapshot must be offered before the round summary: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn time_budget_inside_pass_keeps_best_routed_at_least_end_routed() {
+        let board = many_net_board(500);
+        let mut options = RouterOptions::default();
+        options.map.gpu = false;
+        options.map.pitch = Some(100);
+        options.optimizer = false;
+        options.max_threads = 1;
+        options.negotiation_rounds = 1;
+        let pin_pads = board.pin_pads();
+        let connections = super::build_connections(&board, &pin_pads, &[]);
+        assert_eq!(connections.len(), 500);
+        let via_links = super::build_via_links(&board);
+        let planes_by_net = super::plane_indices_by_net(&board);
+        let maps = super::build_maps(&board, &options.map, None, &options.dfm);
+        let control = RouteControl::new(Some(Duration::from_millis(5)), None, None);
+        let context = super::RoundContext {
+            board: &board,
+            options: &options,
+            connections: &connections,
+            via_links: &via_links,
+            pin_states: &pin_pads,
+            planes_by_net: &planes_by_net,
+            fanout_traces: &[],
+            fanout_vias: &[],
+            workers: None,
+            control: &control,
+        };
+        let mut searcher = super::Searcher::new(maps.grid, board.layers.len());
+        searcher.max_steps = options.max_steps;
+        searcher.via_cost = options.via_cost;
+        searcher.foreign_penalty = options.foreign_net_penalty;
+        searcher.reachability_budget = options.reachability_budget_cells;
+        searcher.angle_restriction = options.angle_restriction;
+        let order: Vec<usize> = (0..connections.len()).collect();
+        let outcome = context.route_round(0, &order, &[], &mut searcher, Some(maps));
+        assert_eq!(outcome.stop, Some(RouteStatus::TimeBudgetExceeded));
+        assert!(
+            outcome.end_routed > 0,
+            "expected time budget to expire after some routing work"
+        );
+        assert!(
+            outcome.best_routed >= outcome.end_routed,
+            "best {} < end {}",
+            outcome.best_routed,
+            outcome.end_routed
+        );
+    }
+
+    #[test]
     fn partial_snapshot_honors_octilinear_style() {
         let mut board = blocked_round_board();
         board.pads[1].shape = Shape::Circle {
@@ -4957,6 +5439,7 @@ mod tests {
             pass_no_ripup_limit: 0,
             pass_no_improvement_limit: 0,
             cycle_detection: false,
+            angle_restriction: super::AngleRestriction::AnyAngle,
             ..RouterOptions::default()
         };
         let run_partial = |octilinear_style: bool| {
@@ -5050,6 +5533,236 @@ mod tests {
                         "trace segment {start:?} -> {end:?} is not octilinear"
                     );
                 }
+            }
+        }
+    }
+
+    fn offset_pad_options(angle_restriction: AngleRestriction) -> RouterOptions {
+        let mut options = RouterOptions::default();
+        options.map.gpu = false;
+        options.map.pitch = Some(100);
+        options.max_threads = 1;
+        options.angle_restriction = angle_restriction;
+        options
+    }
+
+    #[test]
+    fn default_angle_restriction_emits_only_octilinear_router_copper() {
+        let mut board = two_pin_board();
+        board.pads[1].shape = Shape::Circle {
+            center: Point::new(17_000, 11_000),
+            radius: 500,
+        };
+        let result = route_board(
+            &board,
+            &offset_pad_options(AngleRestriction::FortyFiveDegree),
+        );
+        assert_eq!(result.stats.routed, 1, "unrouted: {:?}", result.unrouted);
+        assert_ne!(result.traces.len(), 0);
+        for trace in &result.traces {
+            for pair in trace.points.windows(2) {
+                if let [start, end] = pair {
+                    assert!(
+                        octilinear(*start, *end),
+                        "default router segment {start:?} -> {end:?} is not octilinear"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ninety_degree_restriction_emits_only_axis_aligned_copper() {
+        let mut board = two_pin_board();
+        board.pads[1].shape = Shape::Circle {
+            center: Point::new(17_000, 11_000),
+            radius: 500,
+        };
+        let result = route_board(&board, &offset_pad_options(AngleRestriction::NinetyDegree));
+        assert_eq!(result.stats.routed, 1, "unrouted: {:?}", result.unrouted);
+        assert_ne!(result.traces.len(), 0);
+        for trace in &result.traces {
+            for pair in trace.points.windows(2) {
+                if let [start, end] = pair {
+                    assert!(
+                        start.x == end.x || start.y == end.y,
+                        "90-degree segment {start:?} -> {end:?} is diagonal"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn any_angle_restriction_keeps_arbitrary_angle_shortcuts() {
+        let mut board = two_pin_board();
+        board.pads[1].shape = Shape::Circle {
+            center: Point::new(17_000, 11_000),
+            radius: 500,
+        };
+        let result = route_board(&board, &offset_pad_options(AngleRestriction::AnyAngle));
+        assert_eq!(result.stats.routed, 1, "unrouted: {:?}", result.unrouted);
+        assert!(
+            result
+                .traces
+                .iter()
+                .flat_map(|trace| trace.points.windows(2))
+                .any(|pair| pair
+                    .first()
+                    .zip(pair.get(1))
+                    .is_some_and(|(start, end)| !octilinear(*start, *end))),
+            "any_angle should retain arbitrary-angle shortcuts: {:?}",
+            result.traces
+        );
+    }
+
+    #[test]
+    fn fixed_non_octilinear_copper_is_counted_but_not_rewritten() {
+        let mut board = two_pin_board();
+        board.traces.push(Trace {
+            net: 0,
+            layer: 0,
+            width: 250,
+            points: vec![Point::new(1_000, 1_000), Point::new(1_200, 1_050)],
+            protected: true,
+        });
+        assert_eq!(
+            non_compliant_fixed_trace_count(&board, AngleRestriction::FortyFiveDegree),
+            1
+        );
+        assert_eq!(
+            non_compliant_fixed_trace_count(&board, AngleRestriction::AnyAngle),
+            0
+        );
+    }
+
+    fn via_dfm_board() -> Board {
+        let mut board = two_pin_board();
+        board.resolution = Resolution {
+            unit: Unit::Um,
+            value: 1,
+        };
+        board.outlines = vec![vec![
+            Point::new(0, 0),
+            Point::new(2_000, 0),
+            Point::new(2_000, 2_000),
+            Point::new(0, 2_000),
+        ]];
+        board.layers.push(Layer {
+            name: "B.Cu".to_string(),
+            signal: true,
+        });
+        board.pads[0].shape = Shape::Circle {
+            center: Point::new(300, 500),
+            radius: 50,
+        };
+        board.pads[1].layer = 1;
+        board.pads[1].is_smd = true;
+        board.pads[1].shape = Shape::Circle {
+            center: Point::new(1_500, 500),
+            radius: 50,
+        };
+        board.classes[0].width = 20;
+        board.classes[0].clearance = 20;
+        board.classes[0].use_via = Some(0);
+        board.default_width = 20;
+        board.default_clearance = 20;
+        board.vias.push(ViaDef {
+            name: "via_pwr".to_string(),
+            shapes: vec![
+                (
+                    0,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 80,
+                    },
+                ),
+                (
+                    1,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 80,
+                    },
+                ),
+            ],
+            radius: 80,
+            drill: Some(40),
+        });
+        board.placed_vias.push(crate::model::Via {
+            net: 0,
+            def: 0,
+            center: Point::new(700, 500),
+            protected: false,
+        });
+        board
+    }
+
+    #[test]
+    fn via_in_pad_and_touching_pad_rules_are_enforced_during_routing() {
+        let board = via_dfm_board();
+        let mut options = RouterOptions::default();
+        options.map.gpu = false;
+        options.map.pitch = Some(20);
+        options.max_threads = 1;
+        options.negotiation_rounds = 1;
+        options.optimizer = false;
+        options.dfm = DfmOptions {
+            via_in_pad: false,
+            via_touching_pad: false,
+            hole_to_hole_clearance: 100,
+            hole_clearance: 0,
+            via_drills: vec![Some(40)],
+        };
+        let result = route_board(&board, &options);
+        assert_eq!(result.stats.routed, 1, "unrouted: {:?}", result.unrouted);
+        assert!(!result.vias.is_empty(), "expected a layer-change via");
+        for via in &result.vias {
+            let definition = &board.vias[via.def];
+            let via_shape = Shape::Circle {
+                center: via.center,
+                radius: definition.radius,
+            };
+            for pad in &board.pads {
+                if !pad.is_smd || pad.net != Some(via.net) {
+                    continue;
+                }
+                if !definition
+                    .shapes
+                    .iter()
+                    .any(|(layer, _)| *layer == pad.layer)
+                {
+                    continue;
+                }
+                assert!(
+                    !pad.shape.contains_point(via.center),
+                    "routed via center {via:?} is inside SMD pad {:?}",
+                    pad.pin
+                );
+                assert!(
+                    !via_shape.violates(&pad.shape, 0),
+                    "routed via {via:?} touches SMD pad {:?}",
+                    pad.pin
+                );
+            }
+        }
+        for (index, first) in board
+            .placed_vias
+            .iter()
+            .chain(result.vias.iter())
+            .enumerate()
+        {
+            for second in board
+                .placed_vias
+                .iter()
+                .chain(result.vias.iter())
+                .skip(index + 1)
+            {
+                assert!(
+                    !options
+                        .dfm
+                        .vias_conflict_hole_spacing(&board, first, second),
+                    "routed vias violate hole spacing: {first:?} {second:?}"
+                );
             }
         }
     }
@@ -5352,6 +6065,7 @@ mod tests {
             nets: vec![0],
             explicit_clearance: false,
             use_via: None,
+            via_drill: None,
         });
         board.nets[0].class = 1;
         let from = PinKey {
@@ -5410,6 +6124,7 @@ mod tests {
                 ),
             ],
             radius: 200,
+            drill: None,
         };
         board.vias = vec![via("via_first"), via("via_sig")];
         board.classes[0].nets.clear();
@@ -5420,6 +6135,7 @@ mod tests {
             nets: vec![0],
             explicit_clearance: false,
             use_via: Some(1),
+            via_drill: None,
         });
         board.nets[0].class = 1;
         let result = route_board(
@@ -5478,6 +6194,7 @@ mod tests {
                 ),
             ],
             radius: 200,
+            drill: None,
         });
         board.keepouts.push(Keepout {
             layers: vec![0],

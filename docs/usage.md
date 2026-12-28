@@ -48,7 +48,7 @@ clearance report.
 | `.json` | primary `KiCad` JSON board (the schema used by Freerouting) |
 | `.rules` | supplemental Specctra width, clearance, class and padstack rules |
 | `.kicad_dru` | supplemental `KiCad` clearance and creepage rules |
-| `.kicad_pro` | minimum track/connection width and copper-to-edge clearance, including an explicit zero |
+| `.kicad_pro` | minimum track/connection width, copper-to-edge clearance (including an explicit zero) and net-class `via_drill` |
 | `.kicad_pcb` | setup trace minima, zone clearance floors and copper `gr_text` keepouts |
 
 Join supplemental files with `+` after the primary input:
@@ -90,7 +90,8 @@ mounting holes and connector shields are instantiated per placement.
 
 A supplemental `.kicad_pcb` maps canonical `F.Cu`, `B.Cu` and `InN.Cu` layer
 names onto DSN aliases. It also turns top-level copper `gr_text` into
-conservative rectangular keepouts. A `.kicad_pro` value of
+conservative rectangular keepouts; multiline text is bounded by its longest
+line rather than by the concatenated character count. A `.kicad_pro` value of
 `min_copper_edge_clearance: 0` overrides the default 250 um edge rule.
 
 EasyEDA Pro exports can contain two `boundary` entries for the same board
@@ -113,7 +114,8 @@ than silently changing connectivity.
 ### Supplemental files
 
 Specctra `.rules` updates widths, typed clearances, classes and via padstacks.
-`.kicad_pro` supplies minimum width and copper-to-edge overrides. `.kicad_pcb`
+`.kicad_pro` supplies minimum width, copper-to-edge overrides and per-net-class
+`via_drill` values for via DFM checks. `.kicad_pcb`
 reads setup minima, zone clearance floors and top-level copper text. A
 supplemental `.kicad_dru` translates `NetName` and `NetClass` clearance rules;
 other condition terms are applied conservatively.
@@ -215,16 +217,37 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   `--router.teardrops.length_ratio <n>`: teardrop width and length as multiples
   of the trace width (defaults 2 and 2). `min_length_um`, `max_length_um`,
   `min_width_um` and `max_width_um` clamp the geometry; 0 removes that bound.
-- `--router.octilinear_style.enabled <true|false>`: rewrite final traces into
-  clearance-checked octilinear segments where a clear join exists (default
-  false; may lengthen traces or add bends).
+- `--router.octilinear_style.enabled <true|false>`: optional extra cleanup
+  that rewrites final traces into clearance-checked octilinear segments where
+  a clear join exists (default false; may lengthen traces or add bends). The
+  default 45-degree routing rule does not depend on this flag.
 - `--router.octilinear_style.max_iterations <n>`: simplification iterations per
   trace (default 3).
-- `--checkpoint_on_best <true|false>`: write a live-best checkpoint on every
-  global-best routed-count gain (default false).
-- `--checkpoint_interval_ms <n>`: minimum interval between interval-throttled
-  checkpoint writes in milliseconds; 0 disables the interval trigger
-  (default 0).
+- `--angle_restriction <45_degree|90_degree|any_angle>`: board-level angle
+  policy for newly routed copper (default `45_degree`). `45_degree` allows
+  horizontal, vertical and 45-degree segments; `90_degree` only horizontal and
+  vertical; `any_angle` keeps arbitrary-angle shortcuts. Fixed input copper is
+  reported but never rewritten.
+- `--via_in_pad <true|false>`: allow a via center inside a same-net SMD pad
+  (default false).
+- `--via_touching_pad <true|false>`: allow via copper to touch same-net SMD pad
+  copper (default false).
+- `--hole_to_hole_clearance_um <um>`: minimum edge-to-edge drill spacing
+  between every pair of vias, including same-net pairs (default 250 um).
+- `--hole_clearance_um <um>`: minimum edge-to-edge spacing between a via drill
+  and foreign copper (default 250 um; DRC-checked).
+- `--via_drills_um <json>`: per-via-padstack drill diameters in micrometres as
+  a JSON object, for example `'{"via_pwr":400}'`. DSN padstacks do not carry
+  drill data.
+- `--default_via_drill_um <um>`: fallback via drill diameter when the input and
+  mapping carry no drill value. Missing drill data still reports
+  `via_drill_unknown`.
+- `--checkpoint_on_best <true|false>`: write a live-best checkpoint when a pass
+  or round improves the retained global-best routed count (default false).
+- `--checkpoint_interval_ms <n>`: minimum interval between live checkpoint
+  writes in milliseconds across passes; when nonzero it also throttles
+  `checkpoint_on_best` writes. 0 disables interval throttling and the
+  interval-only trigger (default 0).
 - `--checkpoint_drc <true|false>`: run and write a DRC report with each
   checkpoint (default false).
 - `--checkpoint_output <file>`: live-best SES path; defaults to the `-do`
@@ -251,9 +274,11 @@ upward to the finest whole-micrometre pitch under
 `max_grid_cells_per_layer`, so a capped nominal target can still yield a
 feasible intermediate level. An explicit `--router.grid_pitch_um` disables
 those finer-grid retries but keeps the same-grid sequential retry. With
-octilinear cleanup
+the optional octilinear cleanup
 enabled, a changed result prints
 `style: N trace(s) rewritten with octilinear segments`.
+Fixed input traces outside the active angle rule print a `fixed copper:`
+warning; missing DSN drill data prints a `via drill data is missing` warning.
 
 Checkpoint files are written to a sibling temporary file, synced and renamed
 atomically; a `<output>.status.json` sidecar records status, round, pass,
@@ -380,6 +405,11 @@ schema versions are rejected, and credentials do not belong in the file.
   "fanout_max_distance_cells": 16,
   "teardrop_width_ratio": 2,
   "octilinear_max_iterations": 3,
+  "angle_restriction": "45_degree",
+  "via_in_pad": false,
+  "via_touching_pad": false,
+  "hole_to_hole_clearance_um": 250,
+  "hole_clearance_um": 250,
   "gpu_backend": "auto",
   "gpu_max_elements": 40000000,
   "optimizer_enabled": true,
@@ -399,8 +429,8 @@ schema versions are rejected, and credentials do not belong in the file.
 
 All route options listed in the CLI section—including the cost model,
 optimizer, adaptive grid/refinement, fanout, teardrop, octilinear, checkpoint
-and GPU policy fields—are accepted with the same names in job files; the
-example shows a representative subset.
+and GPU policy fields plus angle and via DFM fields—are accepted with the same
+names in job files; the example shows a representative subset.
 
 ### Execution lifecycle
 
@@ -431,26 +461,58 @@ the time-budget deadline. The CLI has no stop endpoint, and stdio
 reports `stop_reason: "time_budget"`, a hard-cancelled result reports
 `"cancelled"`, and a completed route reports null.
 
-`octilinear_style_enabled` rewrites the retained snapshot on every outcome
-that serializes copper: completed, time-budget partial and graceful stop. Hard
-cancellation skips cleanup and writes no output. The optimizer remains
+`angle_restriction` defaults to `45_degree` for every newly routed segment.
+A* path construction, optimizer candidates, fanout stubs and every serialized
+snapshot (completed, time-budget partial, graceful stop and checkpoints) obey
+the rule; `90_degree` restricts search to orthogonal moves and
+axis-aligned simplification, while `any_angle` keeps arbitrary-angle
+shortcuts. Fixed input traces outside the selected rule are counted in
+`effective_options.fixed_non_octilinear_copper` and reported with the
+`fixed_non_octilinear_copper` diagnostic; they are never rewritten. If
+connections remain unrouted under a non-`any_angle` rule, the result includes
+`angle_restriction_unrouted`. `octilinear_style_enabled` is an additional
+best-effort cleanup pass, not a prerequisite for 45-degree output; hard
+cancellation still skips cleanup and writes no output. The optimizer remains
 completed-only; a partial or stopped route reports `optimizer_skipped_partial`
 and `effective_options.optimizer_applied: false`, while
 `effective_options.octilinear_applied` reflects whether cleanup ran.
 
+Via DFM defaults are `via_in_pad: false`, `via_touching_pad: false`,
+`hole_to_hole_clearance_um: 250` and `hole_clearance_um: 250`. With the first
+two disabled, via placement rejects centers inside same-net SMD pads and via
+copper touching same-net SMD pad copper; `hole_to_hole_clearance_um` keeps
+drill holes separated for every via pair, including same-net pairs. DSN
+padstacks normally carry copper shape but no drill, so DSN inputs can supply
+`via_drills_um` per padstack or `default_via_drill_um`; KiCad projects read
+`via_drill` from net classes and KiCad JSON via definitions carry `drill` when
+present. Route DRC includes `via_in_pad`, `via_touching_pad`, `hole_to_hole`
+and `hole_clearance` violations, so a configured violation makes `success`
+false. When drill data is missing, diagnostics report `via_drill_unknown` and
+`effective_options.via_dfm_checked` is false instead of silently claiming the
+hole checks passed; `effective_options` also reports resolved/total drill
+coverage.
+
 `checkpoint_on_best` / `checkpoint_interval_ms` persist the live global-best
-snapshot while routing. Only strict global-best routed-count gains are
-checkpointed (never a regressed pass). Each write uses an atomic replace for
-the SES file, the optional checkpoint DRC (`checkpoint_drc`), and a
-`<output>.status.json` sidecar containing `job_id`, `status`, `round`, `pass`,
-`routed`, `connections`, `elapsed_ms`, `updated_at`, `stop_reason` and
-`drc_violations`; `checkpoint_output`/`checkpoint_drc_output` default to
-`output`/`drc_output`. Final or graceful-stop output atomically replaces the
-last checkpoint and updates the sidecar. `GET /jobs/<id>` reports
+snapshot while routing. Snapshots are offered from inside a negotiation round
+as soon as a pass improves the retained global-best routed count; only strict
+global-best gains are checkpointed (never a regressed pass). A nonzero
+`checkpoint_interval_ms` is a minimum interval across passes, including for
+`checkpoint_on_best`; zero lets every best gain write. Each write uses an
+atomic replace for the SES file, the optional checkpoint DRC
+(`checkpoint_drc`), and a `<output>.status.json` sidecar containing `job_id`,
+`status`, `round`, `pass`, `routed`, `connections`, `elapsed_ms`,
+`updated_at`, `stop_reason` and `drc_violations`; `checkpoint_output`/
+`checkpoint_drc_output` default to `output`/`drc_output`. Final or
+graceful-stop output atomically replaces the last checkpoint and records the
+final result round/pass in the sidecar. `GET /jobs/<id>` reports
 `stop_requested`, `stop_reason`, `checkpoint` and `last_checkpoint_ms`.
 
 `routing.rounds` reports one object per negotiation round with `round`,
 `passes`, `end_routed`, `best_routed`, `stopped_by` and `elapsed_ms`.
+The retained `best_routed` count is updated before a pass-interrupting time
+budget or stop returns, so it is never below `end_routed`. If `keep_best_pass`
+retains an earlier pass, the round's `end_routed` still describes the final
+pass and `best_routed` describes the retained best.
 `stopped_by` is one of `completed`, `max_passes`, `max_ripups`,
 `no_progress`, `no_ripup`, `no_improvement`, `cycle`, `time_budget`,
 `cancelled` or `stopped`. A pass ceiling of 0 removes the ceiling; the run is
@@ -466,6 +528,10 @@ on that retained state.
 `coarsened`, `fallback` or `refinement`), the selected GPU
 `gpu_selected_adapter`, `gpu_selected_backend`, `gpu_device_type` and
 `gpu_driver`, plus `gpu_fallback_reason` whenever the CPU path was used.
+It also echoes the resolved `angle_restriction`, `via_in_pad`,
+`via_touching_pad`, hole clearances and drill mapping, and adds
+`fixed_non_octilinear_copper`, `via_drills_resolved`, `via_drills_total` and
+`via_dfm_checked`.
 `memory_estimate_bytes` gives the preflight estimate breakdown. Diagnostics
 include bounded `optimizer_summary`, `fanout_summary` and `teardrop_summary`
 entries with candidate, improved and skipped counts, plus
@@ -474,7 +540,9 @@ those automatic paths run. Partial snapshots also report
 `optimizer_skipped_partial`, `octilinear_cleanup` (or
 `octilinear_skipped_cancelled` / `octilinear_skipped_disabled`) and checkpoint
 diagnostics
-(`checkpoint_summary` or `checkpoint_failed`). `GET /health` reports
+(`checkpoint_summary` or `checkpoint_failed`). Angle and DFM diagnostics add
+`fixed_non_octilinear_copper`, `angle_restriction_unrouted`,
+`via_drill_unknown` and `via_drill_mapping_unused`. `GET /health` reports
 `gpu_compiled`, the last GPU adapter/backend/device/driver and failure,
 `retained_jobs`/`max_retained_jobs`, logging settings, the config-size limits
 and the `graceful_stop`/`checkpoints` capabilities.
@@ -482,7 +550,7 @@ and the `graceful_stop`/`checkpoints` capabilities.
 Over stdio, `tools/call` accepts `_meta.progressToken` and emits standard
 `notifications/progress` for grid, routing passes, refinement, optimizer, DRC
 and output. Events are bounded to major phases and include phase/round/pass/
-routed/elapsed data. A client can send `notifications/cancelled` with the
+routed/best_routed/elapsed data. A client can send `notifications/cancelled` with the
 matching `requestId`; the worker stops at the next safe boundary. Route calls
 run in a worker thread so progress and cancellation are processed while
 routing.
@@ -496,8 +564,10 @@ over HTTP use the async job API:
   `cancel_url`.
 - `GET /jobs/<id>` returns `status` (`queued`, `running`, `completed`,
   `partial`, `cancelled` or `failed`), `stop_requested`, `stop_reason`, the
-  latest `progress`, elapsed time, the latest `checkpoint` metadata and
-  `last_checkpoint_ms`, the route result (`result`) or `error`.
+  latest `progress` (preserving last known round/pass/routed/best_routed/
+  connections across phase-only DRC/output events and populated from the
+  final result at completion), elapsed time, the latest `checkpoint` metadata
+  and `last_checkpoint_ms`, the route result (`result`) or `error`.
 - `POST /jobs/<id>/stop` requests a graceful stop: queued jobs leave the queue
   without running, running jobs stop at the next safe boundary, retain the
   best snapshot, run DRC, write configured outputs and finish with `status:
@@ -576,8 +646,8 @@ official Rust SDK (`rmcp`) and MCP security guidance.
 
 The router reads the input formats above, builds a clearance-aware grid and
 routes with deterministic A*, negotiated rip-up, configurable finer-grid
-refinement (two levels by default), an optional optimizer and optional
-octilinear cleanup. It writes
+refinement (two levels by default), an optional optimizer, a default
+45-degree angle rule, via DFM constraints and optional octilinear cleanup. It writes
 SES and DRC JSON, and exposes the same engine through the CLI and MCP server.
 GPU rasterization is enabled by default in the default build and covers
 obstacle maps only; CPU is the fallback.

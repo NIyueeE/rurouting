@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `angle_restriction` is now a board-level routing rule exposed in the CLI,
+  MCP `route`, `rurouting-job/1`, requested/effective options and results.
+  New router copper defaults to `45_degree`; `90_degree` and `any_angle` are
+  explicit alternatives. The restriction is enforced while routing and
+  optimizing instead of only by a best-effort post-pass. Fixed input copper
+  outside the selected rule is reported as `fixed_non_octilinear_copper` and
+  is never rewritten; connections left unrouted under the rule report
+  `angle_restriction_unrouted`.
+- Via DFM policy is now exposed and enforced: `via_in_pad` and
+  `via_touching_pad` default to false, `hole_to_hole_clearance_um` and
+  `hole_clearance_um` default to 250 um, and DSN inputs can supply
+  `via_drills_um` or `default_via_drill_um`. KiCad project net classes supply
+  `via_drill` without an extra mapping; KiCad JSON via definitions carry
+  `drill` when present. Via placement blocks same-net SMD pad entry/touching
+  and overlapping drill holes, and DRC reports `via_in_pad`,
+  `via_touching_pad`, `hole_to_hole` and `hole_clearance` violations. Missing
+  drill data emits `via_drill_unknown` and `via_dfm_checked: false` instead
+  of silently reporting a clean hole check.
+- A regression fixture (`tests/fixtures/via_dfm.dsn`) covers a same-net SMD
+  pad with two nearby same-net power vias, drill-mapping diagnostics and
+  hole-to-hole DRC.
+
+### Changed
+
+- Async-job `progress` now carries both current-pass `routed` and retained
+  `best_routed` counts, preserves the last counters across phase-only
+  DRC/output events, and fills terminal progress from the final result.
+- Live-best checkpoints are offered inside a negotiation round as soon as a
+  pass improves the retained best routed count. A nonzero
+  `checkpoint_interval_ms` is a real minimum interval across passes, and the
+  terminal sidecar always records the final round/pass instead of reusing
+  stale checkpoint metadata.
+- Refreshed the PCBWorld-Bench record with a full 237-board rerun on the
+  v0.2.4 codebase using the official KiCad 9.0.8 AppImage: D2 128/128 and
+  D3-B 10/10 remain Clean Pass, D3-A is 98/99 because board 0024 requires
+  via-in-pad under the new strict DFM defaults, and the new default 45-degree
+  rule raises mean wirelength. Enabling `via_in_pad` and `via_touching_pad`
+  explicitly restores that board to 10/10.
+
+### Fixed
+
+- Multiline copper `gr_text` keepouts now bound the longest line instead of
+  counting line breaks as extra characters, and quoted S-expression strings
+  decode `\n`, `\r` and `\t`. This stops a large multiline label from mashing
+  unrelated pads into a false obstacle.
+- A time-budget or cooperative stop inside a pass now records the retained
+  best-pass state before returning, so `routing.rounds[-1].best_routed` no
+  longer trails `end_routed` or the reported routed count.
+- Terminal checkpoint sidecars written without a mid-run checkpoint now
+  include the final round and pass; interval-throttled and on-best writes
+  share the same minimum-interval enforcement.
+
 ## [0.2.3] - 2026-12-28
 
 ### Added

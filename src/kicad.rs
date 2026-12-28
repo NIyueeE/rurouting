@@ -100,6 +100,7 @@ pub fn parse_kicad_json(text: &str, fallback_name: &str) -> Result<Board, String
         nets: Vec::new(),
         explicit_clearance: false,
         use_via: None,
+        via_drill: None,
     }];
     let mut class_by_name: HashMap<String, usize> = HashMap::new();
     class_by_name.insert("default".to_string(), 0);
@@ -124,6 +125,7 @@ pub fn parse_kicad_json(text: &str, fallback_name: &str) -> Result<Board, String
             nets: Vec::new(),
             explicit_clearance: clearance > 0,
             use_via: None,
+            via_drill: None,
         });
         class_by_name.insert(class_name.to_string(), index);
     }
@@ -319,7 +321,7 @@ pub fn parse_kicad_json(text: &str, fallback_name: &str) -> Result<Board, String
         }
     }
     let mut via_defs: Vec<ViaDef> = Vec::new();
-    let mut via_def_by_key: HashMap<(usize, usize, i64), usize> = HashMap::new();
+    let mut via_def_by_key: HashMap<(usize, usize, i64, Option<i64>), usize> = HashMap::new();
     let mut placed_vias = Vec::new();
     for entry in array_field(&value, "vias") {
         let Some(net_name) = str_field(entry, "netName") else {
@@ -334,6 +336,9 @@ pub fn parse_kicad_json(text: &str, fallback_name: &str) -> Result<Board, String
             .map_or_else(|| Point::new(0, 0), |point| to_board_point(point, scale));
         let diameter = f64_field(entry, "diameter").map_or(0, |value| scaled(value, scale));
         let radius = (diameter / 2).max(1);
+        let drill = f64_field(entry, "drill")
+            .map(|value| scaled(value, scale))
+            .filter(|value| *value > 0);
         let start = entry
             .get("startLayerIndex")
             .and_then(Value::as_u64)
@@ -347,7 +352,7 @@ pub fn parse_kicad_json(text: &str, fallback_name: &str) -> Result<Board, String
             .unwrap_or_else(|| layers.len().saturating_sub(1))
             .min(layers.len().saturating_sub(1))
             .max(start);
-        let key = (start, end, radius);
+        let key = (start, end, radius, drill);
         let def_index = if let Some(&index) = via_def_by_key.get(&key) {
             index
         } else {
@@ -368,6 +373,7 @@ pub fn parse_kicad_json(text: &str, fallback_name: &str) -> Result<Board, String
                 name,
                 shapes,
                 radius,
+                drill,
             });
             via_def_by_key.insert(key, index);
             index
@@ -665,19 +671,42 @@ fn round_u32(value: f64) -> u32 {
 /// Returns an error when the JSON document is malformed.
 pub fn apply_kicad_pro(board: &mut Board, text: &str) -> Result<ProjectOverrides, String> {
     let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
-    let Some(rules) = value.pointer("/board/design_settings/rules") else {
-        return Ok(ProjectOverrides::default());
-    };
     let units_per_micrometer = board.resolution.units_per_micrometer();
-    let min_track = f64_field(rules, "min_track_width").unwrap_or(0.0);
-    let min_connection = f64_field(rules, "min_connection").unwrap_or(0.0);
-    let min_width_mm = min_track.max(min_connection);
-    if min_width_mm > 0.0 {
-        let min_width = round_i64(min_width_mm * 1000.0 * units_per_micrometer).max(1);
-        apply_width_floor(board, min_width);
+    let mut copper_to_edge_um = None;
+    if let Some(rules) = value.pointer("/board/design_settings/rules") {
+        let min_track = f64_field(rules, "min_track_width").unwrap_or(0.0);
+        let min_connection = f64_field(rules, "min_connection").unwrap_or(0.0);
+        let min_width_mm = min_track.max(min_connection);
+        if min_width_mm > 0.0 {
+            let min_width = round_i64(min_width_mm * 1000.0 * units_per_micrometer).max(1);
+            apply_width_floor(board, min_width);
+        }
+        copper_to_edge_um =
+            f64_field(rules, "min_copper_edge_clearance").map(|value| value.max(0.0) * 1000.0);
     }
-    let copper_to_edge_um =
-        f64_field(rules, "min_copper_edge_clearance").map(|value| value.max(0.0) * 1000.0);
+    if let Some(classes) = value
+        .pointer("/net_settings/classes")
+        .and_then(Value::as_array)
+    {
+        for entry in classes {
+            let Some(name) = str_field(entry, "name") else {
+                continue;
+            };
+            let Some(drill) = f64_field(entry, "via_drill")
+                .filter(|value| *value > 0.0)
+                .map(|value| round_i64(value * 1000.0 * units_per_micrometer).max(1))
+            else {
+                continue;
+            };
+            if let Some(class) = board.classes.iter_mut().find(|class| {
+                class.name.eq_ignore_ascii_case(name)
+                    || (name.eq_ignore_ascii_case("default")
+                        && class.name.eq_ignore_ascii_case("kicad_default"))
+            }) {
+                class.via_drill = Some(drill);
+            }
+        }
+    }
     Ok(ProjectOverrides { copper_to_edge_um })
 }
 
@@ -986,7 +1015,19 @@ fn copper_text_keepout(
         .and_then(|thickness| thickness.atom_at(1))
         .and_then(|value| value.parse::<f64>().ok())
         .unwrap_or(0.15);
-    let characters = f64::from(u32::try_from(text.chars().count()).unwrap_or(1).max(1));
+    let mut max_characters = 0_usize;
+    let mut line_count = 0_usize;
+    for line in text.split('\n') {
+        line_count += 1;
+        max_characters = max_characters.max(line.trim_end_matches('\r').chars().count());
+    }
+    let mut characters = text.chars().count().max(1);
+    if line_count > 1 {
+        // A line break is not one more character on the same line: bound the
+        // widest rendered line instead of the concatenation of all lines.
+        characters = max_characters.max(1);
+    }
+    let characters = f64::from(u32::try_from(characters.max(1)).unwrap_or(1));
     let half_width_mm = (characters * size_x + thickness).max(0.0) / 2.0;
     let half_height_mm = (size_y + thickness).max(0.0) / 2.0;
     let half_width = round_i64(half_width_mm * 1000.0 * units_per_micrometer);
@@ -1099,6 +1140,7 @@ mod tests {
                 nets: vec![0],
                 explicit_clearance: false,
                 use_via: None,
+                via_drill: None,
             }],
             clearance_matrix: crate::model::ClearanceMatrix::default(),
             vias: Vec::new(),
@@ -1163,6 +1205,9 @@ mod tests {
             r#"{"board":{"design_settings":{"rules":{"min_copper_edge_clearance":0.0}}}}"#;
         let overrides = apply_kicad_pro(&mut board, zero_edge)?;
         assert_eq!(overrides.copper_to_edge_um, Some(0.0));
+        let net_settings = r#"{"net_settings":{"classes":[{"name":"Default","via_drill":0.254}]}}"#;
+        apply_kicad_pro(&mut board, net_settings)?;
+        assert_eq!(board.classes[0].via_drill, Some(2_540));
         apply_kicad_pcb(
             &mut board,
             "(kicad_pcb (setup (trace_min 0.4) (trace_clearance 0.35)) (zone (net_name \"HV_A\") (clearance 0.5)) (gr_text \"D5\" (at 5 6 0) (layer \"F.Cu\") (effects (font (size 1.5 1.5) (thickness 0.3)))))",
@@ -1172,6 +1217,58 @@ mod tests {
         assert_eq!(board.keepouts.len(), 1);
         assert_eq!(board.keepouts[0].layers, vec![0]);
         let _ = ClearanceItem::Trace(0);
+        Ok(())
+    }
+
+    #[test]
+    fn copper_text_keepout_uses_longest_line_and_line_count() -> Result<(), String> {
+        let mut board = board_with_net("SIG");
+        apply_kicad_pcb(
+            &mut board,
+            "(kicad_pcb (gr_text \"High voltage LED\\npower supply v1.0\" (at 199 112 0) (layer \"F.Cu\") (effects (font (size 1.5 1.5) (thickness 0.3)))))",
+        )?;
+        let keepout = board
+            .keepouts
+            .first()
+            .ok_or_else(|| "missing copper text keepout".to_string())?;
+        let bbox = keepout.shape.bbox();
+        let width = bbox.max.x.saturating_sub(bbox.min.x);
+        let height = bbox.max.y.saturating_sub(bbox.min.y);
+        // Longest line is 17 characters, not 34 (the count including the
+        // newline), so the approximation must stop short of pads at x = 218.18
+        // mm.
+        assert_eq!(width, 258_000);
+        assert_eq!(height, 18_000);
+        assert!(bbox.max.x < 2_181_800);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_kicad_json_via_drill() -> Result<(), String> {
+        let text = r#"{
+          "designName": "json_via",
+          "unit": "MM",
+          "resolution": 10000,
+          "layers": [
+            {"index": 0, "name": "F.Cu", "type": "signal"},
+            {"index": 1, "name": "B.Cu", "type": "signal"}
+          ],
+          "netClasses": [{"name": "default", "clearance": 0.2, "traceWidth": 0.25}],
+          "nets": [{"id": 1, "name": "SIG", "className": "default"}],
+          "components": [],
+          "vias": [{
+            "netName": "SIG",
+            "position": {"x": 1.0, "y": 2.0},
+            "diameter": 0.8,
+            "drill": 0.4,
+            "startLayerIndex": 0,
+            "endLayerIndex": 1
+          }],
+          "outline": {"corners": [{"x": 0, "y": 20}, {"x": 20, "y": 20}, {"x": 20, "y": 0}, {"x": 0, "y": 0}], "clearance": 0.25}
+        }"#;
+        let board = parse_kicad_json(text, "fallback")?;
+        assert_eq!(board.vias.len(), 1);
+        assert_eq!(board.vias[0].drill, Some(4_000));
         Ok(())
     }
 }

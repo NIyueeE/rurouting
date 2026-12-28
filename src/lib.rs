@@ -5,11 +5,12 @@
 //! geometry, `router` turns the model into routed copper and `ses` writes the
 //! result. The command-line entry point is [`run`].
 
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 mod checkpoint;
 mod cli;
 mod connectivity;
+mod dfm;
 mod drc;
 mod dsn;
 mod engine;

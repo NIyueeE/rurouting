@@ -160,7 +160,12 @@ impl<'a> Reader<'a> {
                         return Err(ParseError::new("unfinished escape", self.position));
                     };
                     self.position += 1;
-                    result.push(char::from(escaped));
+                    match escaped {
+                        b'n' => result.push('\n'),
+                        b'r' => result.push('\r'),
+                        b't' => result.push('\t'),
+                        other => result.push(char::from(other)),
+                    }
                 }
                 _ => result.push(char::from(byte)),
             }
@@ -207,6 +212,14 @@ mod tests {
     fn parses_quoted_strings() -> Result<(), String> {
         let parsed = parse(r#"(place "U 1" 0 0 front 90)"#).map_err(|e| e.to_string())?;
         assert_eq!(parsed.atom_at(1), Some("U 1"));
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_common_quoted_string_escapes() -> Result<(), String> {
+        let parsed =
+            parse(r#"(text "first\nsecond\t\"quoted\" \\")"#).map_err(|e| e.to_string())?;
+        assert_eq!(parsed.atom_at(1), Some("first\nsecond\t\"quoted\" \\"));
         Ok(())
     }
 

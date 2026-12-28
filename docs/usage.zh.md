@@ -44,7 +44,7 @@ rurouting -de tests/fixtures/two_pin.dsn \
 | `.json` | 主输入:`KiCad` JSON 板(Freerouting 使用的模式) |
 | `.rules` | 补充:Specctra 宽度、间距、网类与焊盘栈规则 |
 | `.kicad_dru` | 补充:`KiCad` 间距与爬电规则 |
-| `.kicad_pro` | 最小走线/连接宽度与铜到板边间距,包括显式零值 |
+| `.kicad_pro` | 最小走线/连接宽度、铜到板边间距(包括显式零值)与网类 `via_drill` |
 | `.kicad_pcb` | setup 走线下限、铜皮间距下限与铜层 `gr_text` keepout |
 
 补充文件用 `+` 接在主输入之后:
@@ -82,7 +82,8 @@ KiCad 导出的 DSN 常把 pin 局部的 `(rotate ...)` 作用域放在引脚名
 形式都能解析。安装孔与连接器屏蔽区的 image keepout 会按 placement 实例化。
 
 补充 `.kicad_pcb` 会把规范的 `F.Cu`、`B.Cu` 和 `InN.Cu` 层映射到 DSN 层
-别名,并把顶层铜层 `gr_text` 转换为保守的矩形 keepout。`.kicad_pro` 中的
+别名,并把顶层铜层 `gr_text` 转换为保守的矩形 keepout;多行文字按最长行
+计算宽度,而不是把换行符也计入字符总数。`.kicad_pro` 中的
 `min_copper_edge_clearance: 0` 会覆盖默认的 250 um 板边规则。
 
 EasyEDA Pro 导出可能为同一板框同时写入两个 `boundary`;相同闭环会先归一化,
@@ -100,7 +101,8 @@ EasyEDA Pro 导出可能为同一板框同时写入两个 `boundary`;相同闭�
 ### 补充文件
 
 Specctra `.rules` 更新宽度、带类型的间距、网类和过孔焊盘栈。`.kicad_pro`
-提供最小宽度与铜到板边间距覆盖。`.kicad_pcb` 读取 setup 下限、铜皮间距下限与
+提供最小宽度、铜到板边间距覆盖以及用于过孔 DFM 检查的网类 `via_drill`。
+`.kicad_pcb` 读取 setup 下限、铜皮间距下限与
 顶层铜文字。补充 `.kicad_dru` 翻译 `NetName` 与 `NetClass` 间距规则;其他
 条件项按保守方式处理。
 
@@ -193,14 +195,30 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   `--router.teardrops.length_ratio <n>`:泪滴宽度与长度相对线宽的倍数
   (默认均为 2)。`min_length_um`、`max_length_um`、`min_width_um` 与
   `max_width_um` 用于夹紧几何;0 表示不设该边界。
-- `--router.octilinear_style.enabled <true|false>`:在存在清晰连接时把最终
-  走线重写为经间距检查的正交/45 度线段(默认 false;可能略增线长或弯折)。
+- `--router.octilinear_style.enabled <true|false>`:可选的额外清理,在存在
+  清晰连接时把最终走线重写为经间距检查的正交/45 度线段(默认 false;可能
+  略增线长或弯折)。默认的 45 度布线规则不依赖该开关。
 - `--router.octilinear_style.max_iterations <n>`:每条走线的简化迭代数
   (默认 3)。
-- `--checkpoint_on_best <true|false>`:每次全局最佳布通数提升时写一份
-  实时最佳快照(默认 false)。
-- `--checkpoint_interval_ms <n>`:按间隔节流的检查点写入最小间隔(毫秒);
-  0 表示关闭间隔触发(默认 0)。
+- `--angle_restriction <45_degree|90_degree|any_angle>`:新布走线的板级角度
+  规则(默认 `45_degree`)。`45_degree` 允许水平、垂直与 45 度段;
+  `90_degree` 只允许水平/垂直;`any_angle` 保留任意角度捷径。固定输入铜
+  只报告、不重写。
+- `--via_in_pad <true|false>`:允许过孔中心落在同网 SMD 焊盘内(默认 false)。
+- `--via_touching_pad <true|false>`:允许过孔铜接触同网 SMD 焊盘铜(默认 false)。
+- `--hole_to_hole_clearance_um <um>`:所有过孔对(包括同网对)的钻孔边缘
+  最小间距(默认 250 um)。
+- `--hole_clearance_um <um>`:过孔钻孔边缘到异网铜的最小间距(默认 250 um;
+  由 DRC 检查)。
+- `--via_drills_um <json>`:按过孔 padstack 名映射钻孔直径(微米),JSON
+  对象格式,例如 `'{"via_pwr":400}'`。DSN padstack 本身不携带钻孔数据。
+- `--default_via_drill_um <um>`:输入与映射都没有钻孔值时的回退钻孔直径。
+  仍缺少钻孔数据时会报告 `via_drill_unknown`。
+- `--checkpoint_on_best <true|false>`:pass 或协商轮提升保留的全局最佳布通数
+  时写实时最佳检查点(默认 false)。
+- `--checkpoint_interval_ms <n>`:跨 pass 的实时检查点写入最小间隔(毫秒);
+  非零时也会限制 `checkpoint_on_best` 写入。0 表示关闭间隔节流与仅按间隔
+  触发(默认 0)。
 - `--checkpoint_drc <true|false>`:每次写检查点时同时运行并写出 DRC 报告
   (默认 false)。
 - `--checkpoint_output <file>`:实时最佳 SES 路径;默认使用 `-do` 输出。
@@ -220,8 +238,10 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 `refinement: A attempted, B accepted, C skipped`。每个目标间距都会向上搜索
 不超过 `max_grid_cells_per_layer` 的最细整数微米间距,因此名义目标超限时仍可
 找到可行的中间层。显式 `--router.grid_pitch_um` 会禁用自动细网格重试,但仍
-保留同网格顺序重试。启用 octilinear 清理且结果有改写
+保留同网格顺序重试。启用可选 octilinear 清理且结果有改写
 时会打印 `style: N trace(s) rewritten with octilinear segments`。
+不符合当前角度规则的固定输入走线会打印 `fixed copper:` 警告;DSN 缺少钻孔
+数据时会打印 `via drill data is missing` 警告。
 
 检查点文件先写入同目录临时文件、同步后再原子重命名;`<output>.status.json`
 sidecar 记录状态、轮次、pass、已布通/连接数、已用时间、`updated_at` 与 DRC
@@ -336,6 +356,11 @@ schema 版本会被拒绝,凭据不应写入该文件。
   "fanout_max_distance_cells": 16,
   "teardrop_width_ratio": 2,
   "octilinear_max_iterations": 3,
+  "angle_restriction": "45_degree",
+  "via_in_pad": false,
+  "via_touching_pad": false,
+  "hole_to_hole_clearance_um": 250,
+  "hole_clearance_um": 250,
   "gpu_backend": "auto",
   "gpu_max_elements": 40000000,
   "optimizer_enabled": true,
@@ -354,7 +379,8 @@ schema 版本会被拒绝,凭据不应写入该文件。
 ```
 
 CLI 一节列出的所有路由选项(包括成本模型、优化器、自适应网格/细化、fanout、
-泪滴、octilinear、检查点与 GPU 策略字段)都以相同名称在作业文件中接受;
+泪滴、octilinear、检查点与 GPU 策略字段,以及角度与过孔 DFM 字段)都以相同
+名称在作业文件中接受;
 示例只展示代表性的一部分。
 
 ### 执行生命周期
@@ -380,24 +406,49 @@ stop 都是无操作。硬取消保持不写输出的语义,并优先于 stop;st
 时间预算耗尽的快照报告 `stop_reason: "time_budget"`,硬取消结果报告
 `"cancelled"`,完成的布线报告 null。
 
-`octilinear_style_enabled` 会在每个会序列化铜线的结果上重写保留的快照:
-completed、时间预算 partial 与优雅停止。硬取消跳过清理且不写输出。优化器
-仍只在 completed 上运行;partial 或 stopped 结果报告
-`optimizer_skipped_partial` 且 `effective_options.optimizer_applied: false`,
+`angle_restriction` 默认对所有新布走线使用 `45_degree`。A* 路径构造、
+优化器候选、fanout 短引线以及每个会序列化的快照(completed、时间预算
+partial、优雅停止与检查点)都遵守该规则;`90_degree` 把搜索限制为正交移动
+并使用轴对齐简化,`any_angle` 保留任意角度捷径。不符合所选规则的固定输入
+走线会计入 `effective_options.fixed_non_octilinear_copper` 并发出
+`fixed_non_octilinear_copper` 诊断,且绝不会被重写。非 `any_angle` 规则下
+仍有未布通连接时会报告 `angle_restriction_unrouted`。
+`octilinear_style_enabled` 只是额外的尽力清理,不是 45 度输出的前提;硬取消
+仍跳过清理且不写输出。优化器仍只在 completed 上运行;partial 或 stopped
+结果报告 `optimizer_skipped_partial` 且
+`effective_options.optimizer_applied: false`,
 `effective_options.octilinear_applied` 反映清理是否执行。
 
+过孔 DFM 默认值为 `via_in_pad: false`、`via_touching_pad: false`、
+`hole_to_hole_clearance_um: 250` 与 `hole_clearance_um: 250`。前两项关闭时,
+过孔放置会拒绝中心落在同网 SMD 焊盘内以及过孔铜接触同网 SMD 焊盘铜;
+`hole_to_hole_clearance_um` 保证所有过孔对的钻孔间距,包括同网对。DSN
+padstack 通常只有铜形状而没有钻孔数据,因此 DSN 输入可按 padstack 提供
+`via_drills_um` 或提供 `default_via_drill_um`;KiCad 工程会从网类读取
+`via_drill`,KiCad JSON 过孔定义在存在 `drill` 时也会读取。route DRC 包含
+`via_in_pad`、`via_touching_pad`、`hole_to_hole` 与 `hole_clearance` 违规,
+因此配置了规则且被违反时 `success` 为 false。缺少钻孔数据时诊断会报告
+`via_drill_unknown`,且 `effective_options.via_dfm_checked` 为 false,不会
+静默声称钻孔检查通过;`effective_options` 还报告已解析/总钻孔覆盖数。
+
 `checkpoint_on_best` / `checkpoint_interval_ms` 在布线期间持久化实时全局最佳
-快照。只有严格的全局最佳布通数提升才会写检查点(绝不写入回退的 pass)。每次
-写入都会原子替换 SES 文件、可选的检查点 DRC(`checkpoint_drc`)以及
+快照。只要 pass 提升保留的全局最佳布通数,就会从协商轮内部提供快照;只有
+严格的全局最佳提升才会写检查点(绝不写入回退的 pass)。非零
+`checkpoint_interval_ms` 是跨 pass 的最小间隔,对 `checkpoint_on_best`
+同样生效;为 0 时每次最佳提升都可写入。每次写入都会原子替换 SES 文件、
+可选的检查点 DRC(`checkpoint_drc`)以及
 `<output>.status.json` sidecar;sidecar 包含 `job_id`、`status`、`round`、
 `pass`、`routed`、`connections`、`elapsed_ms`、`updated_at`、`stop_reason`
 与 `drc_violations`。`checkpoint_output`/`checkpoint_drc_output` 默认使用
 `output`/`drc_output`。最终输出或优雅停止输出会原子替换最后的检查点并更新
-sidecar。`GET /jobs/<id>` 报告 `stop_requested`、`stop_reason`、
-`checkpoint` 与 `last_checkpoint_ms`。
+sidecar,其中记录最终结果的 round/pass。`GET /jobs/<id>` 报告
+`stop_requested`、`stop_reason`、`checkpoint` 与 `last_checkpoint_ms`。
 
 `routing.rounds` 为每个协商轮报告一个对象,包含 `round`、`passes`、
-`end_routed`、`best_routed`、`stopped_by` 与 `elapsed_ms`。`stopped_by`
+`end_routed`、`best_routed`、`stopped_by` 与 `elapsed_ms`。在时间预算或
+停止中断 pass 并返回之前,会先更新保留的 `best_routed`,因此它不会低于
+`end_routed`。若 `keep_best_pass` 保留较早的 pass,该轮的 `end_routed`
+仍描述最后一个 pass,`best_routed` 描述保留的最佳状态。`stopped_by`
 取值为 `completed`、`max_passes`、`max_ripups`、`no_progress`、`no_ripup`、
 `no_improvement`、`cycle`、`time_budget`、`cancelled` 或 `stopped`。
 `max_passes` 为 0 表示不限轮数,此时由其他保护条件、`time_budget_ms`、
@@ -412,20 +463,25 @@ pass 状态,优化器会在这个保留状态上运行。
 `coarsened`、`fallback` 或 `refinement`)、选中的
 `gpu_selected_adapter`/`gpu_selected_backend`/`gpu_device_type`/`gpu_driver`,
 以及使用 CPU 路径时的 `gpu_fallback_reason`。`memory_estimate_bytes` 给出
-预检内存估算的分项。诊断包含有界的 `optimizer_summary`、`fanout_summary`
+预检内存估算的分项。它还会回显解析后的 `angle_restriction`、
+`via_in_pad`、`via_touching_pad`、钻孔间距与钻孔映射,并增加
+`fixed_non_octilinear_copper`、`via_drills_resolved`、`via_drills_total` 与
+`via_dfm_checked`。诊断包含有界的 `optimizer_summary`、`fanout_summary`
 与 `teardrop_summary`,分别报告候选、改进和跳过数量;自动离开默认路径时还会
 报告 `grid_refinement_summary`、`grid_pitch_selected` 与 `sequential_retry`。
 partial 快照还会报告 `optimizer_skipped_partial`、`octilinear_cleanup`(或
 `octilinear_skipped_cancelled` / `octilinear_skipped_disabled`)以及检查点
 诊断(`checkpoint_summary` 或
-`checkpoint_failed`)。`GET /health` 报告
+`checkpoint_failed`)。角度与 DFM 诊断还会报告
+`fixed_non_octilinear_copper`、`angle_restriction_unrouted`、
+`via_drill_unknown` 与 `via_drill_mapping_unused`。`GET /health` 报告
 `gpu_compiled`、最近一次 GPU 适配器/后端/设备/驱动与失败原因、
 `retained_jobs`/`max_retained_jobs`、日志设置、配置大小限制以及
 `graceful_stop`/`checkpoints` 能力。
 
 stdio 下,`tools/call` 接受 `_meta.progressToken`,并为网格、布线 pass、
 细网格重试、优化器、DRC 与输出阶段发出标准 `notifications/progress`。事件
-只覆盖主要阶段,包含 phase/round/pass/routed/elapsed 数据。客户端可以发送
+只覆盖主要阶段,包含 phase/round/pass/routed/best_routed/elapsed 数据。客户端可以发送
 带匹配 `requestId` 的 `notifications/cancelled`;工作线程会在下一个安全
 边界停止。route 调用在工作线程执行,因此布线期间可以处理进度与取消。
 
@@ -436,8 +492,10 @@ HTTP 下的进度、状态与取消使用异步作业 API:
   `job_id`、`status`、`status_url`、`stop_url`、`cancel_url`。
 - `GET /jobs/<id>` 返回 `status`(`queued`、`running`、`completed`、
   `partial`、`cancelled` 或 `failed`)、`stop_requested`、`stop_reason`、
-  最新 `progress`、已用时间、最新的 `checkpoint` 元数据与
-  `last_checkpoint_ms`、route 结果(`result`)或 `error`。
+  最新 `progress`(在仅阶段 DRC/output 事件间保留最近的
+  round/pass/routed/best_routed/connections,完成时用最终结果回填)、
+  已用时间、最新的 `checkpoint` 元数据与 `last_checkpoint_ms`、route 结果
+  (`result`)或 `error`。
 - `POST /jobs/<id>/stop` 请求优雅停止:排队作业不运行即离开队列;运行中的
   作业在下一个安全边界停止,保留最佳快照,运行 DRC,写出配置的输出,并以
   `status: "partial"` 与 `stop_reason: "user_stop"` 结束。对已终止作业重复
@@ -501,7 +559,8 @@ MCP 层遵循 MCP 2025-06-18 的
 ## 当前范围
 
 布线器读取上表中的输入格式,构建带间距的网格,并用确定性 A*、协商拆线、
-可配置的细网格细化(默认两层)、可选优化器和可选 octilinear 清理进行布线。它写出 SES 与
+可配置的细网格细化(默认两层)、可选优化器、默认 45 度角度规则、过孔 DFM
+约束与可选 octilinear 清理进行布线。它写出 SES 与
 DRC JSON,并通过 CLI 与 MCP 服务暴露同一引擎。默认构建启用 GPU 栅格化且只
 覆盖障碍图;CPU 是回退路径。
 
