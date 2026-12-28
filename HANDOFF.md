@@ -19,8 +19,9 @@ what is still open.
 - Local loop: `just setup` once, then `just check` before a commit or push.
   `just verify`, `just build-release` and `just deps` are the CI and release
   gates.
-- Current release: `v0.2.4`. `main` is the released state; releases are
-  tag-driven.
+- Current release: `v0.2.4`. `main` contains the unreleased #40-#43 changes;
+  releases are tag-driven and no new tag has been created. Wait for human
+  evaluation before preparing a release.
 - Remote: `https://github.com/NIyueeE/rurouting`; releases are tag-driven.
 
 ## Current state (2026-12-28)
@@ -35,7 +36,7 @@ what is still open.
   including `v0.1.1` remain under MIT OR Apache-2.0. Release archives and the
   GHCR image now include `LICENSE`.
 - PCBWorld-Bench local results (current rerun, unreleased main after
-  #40-#42): D2 128/128, D3-A 99/99, D3-B 10/10 and D3-C 7/10 Clean Pass. The
+  #40-#43): D2 128/128, D3-A 99/99, D3-B 10/10 and D3-C 7/10 Clean Pass. The
   237 D2/D3-A/D3-B boards have zero error-level KiCad DRC records; D3-C has
   three non-clean boards: `0473` (2 unrouted under the 45-degree rule + 1
   clearance; pad-escape neckdown left 65 reduced-width traces), `0496` (11
@@ -117,7 +118,8 @@ what is still open.
   (`truncated: false` for all trials). The local D3-C run (7/10 Clean Pass,
   `0599` passing after neckdown), its per-board failure breakdown, the
   `--dataset d3c` harness membership check and the consolidated
-  PCBWorld-protocol comparison are in the issue #43 change. PCBWorld v5
+  PCBWorld-protocol comparison are included in the unreleased main (PR #45).
+  PCBWorld v5
   actually publishes full 292-board D3-C results (Tables 4/30); the 10-board
   `hard.test` subset is a separate, non-comparable evaluation set. The
   10-board reference layouts score CP 0.900, not 1.00.
@@ -190,6 +192,11 @@ home there:
 - GPU work beyond base map rasterization, and wider validation on Windows DX12.
 - More ways to spend a large search budget only on the last few open
   connections.
+- D3-C 10-board subset is 7/10: `0473` and `0496` still leave connections open
+  under the default 45-degree rule, and `0571` fails two pad-local 0.5 mm
+  clearances because the `.kicad_pcb` reader does not import per-pad local
+  clearances. The 10-board failures are an open improvement target, not a
+  default-policy relaxation.
 
 ## Session commands
 
