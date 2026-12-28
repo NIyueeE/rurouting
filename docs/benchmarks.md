@@ -171,8 +171,8 @@ Budget and referee summary: the PCBWorld paper rows (Table 3 `@5`, Table 24
 referee is PCBWorld's official KiCad 9 Engine. PCBRouteAgent reports no fixed
 wall-clock budget (it uses 12 replans per board, at most four per connection
 and five batch rounds, plus 32k/64k output-token limits) and states that it
-scores boards with PCBWorld's KiCad-based board evaluator. Koppar states no
-cap, one attempt per board and a KiCad 10.0.4 referee. DeepPCB uses 3 minutes
+scores boards with PCBWorld's KiCad-based board evaluator. Koppar does not state a
+wall-clock cap, uses one attempt per board and a KiCad 10.0.4 referee. DeepPCB uses 3 minutes
 per attempt and its own KiCad DRC scorer; ProtoFlow uses a 30-minute cap per
 attempt and KiCad DRC; TraceMaker uses 120 s per board and KiCad 10.0.6;
 fluxpcb uses 900 s per cell (plus 120 s finishing) and KiCad DRC (version not
@@ -285,7 +285,9 @@ time).
 | PCBRouteAgent (Opus 5.5) | 0.400 | 141.80 | 0.949 | 6.30 | 1410.5 | 21.30 |
 | **rurouting (local)** | **0.700** | **156.16** | **0.985** | **0.30** | **1188.5** | **91.6** |
 
-Notice that the **Reference** CP on this 10-board subset is **0.900**
+The rurouting DRV mean is the mean non-unconnected error-level DRC count
+(3 records over 10 boards); open connections are counted separately as
+`Unconn.` in the per-board table. Notice that the **Reference** CP on this 10-board subset is **0.900**
 (DRV 8.80; Rout. 0.938), not 1.00: the reference layouts themselves do not
 pass the strict zero-error Clean Pass criterion on all ten boards. The
 PCBRouteAgent paper's D3-B result uses retries/angle repair; its D3-C rows are
