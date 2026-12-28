@@ -1053,6 +1053,7 @@ fn copper_text_keepout(
         })
         .collect();
     Some(Keepout {
+        name: String::new(),
         layers: vec![layer],
         shape: Shape::Polygon { points },
     })

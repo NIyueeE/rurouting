@@ -79,6 +79,18 @@ the fallback when no class selection exists. Existing DSN copper marked
 `(type protect)` retains that marker through routing and SES output; newly
 routed copper is unprotected.
 
+An optional fixed-copper net map (`fixed_copper_nets` / `fixed_copper_map`)
+resolves net-less fixed copper before the obstacle maps are built. A mapped
+width-bearing `keepout` path is removed from keepout handling and becomes
+protected net-owned wiring on each of its layers; mapped named net-less
+`wire`/`via` entries receive the target net and the protect marker. Mapping is
+keyed by structure name and leaves unmapped keepouts alone. Unknown keys,
+missing target nets, non-width keepouts, conflicting named wiring and keys
+that match more than one item produce explicit diagnostics and conversion
+counts per net, so a path is never silently reassigned. EasyEDA-style
+`(grid ...)` structure scopes have no geometry and are ignored without
+warnings.
+
 Via DFM is applied to the same obstacle maps. With `via_in_pad: false` (the
 default), cells whose centers fall inside a same-net SMD pad are blocked for
 vias; with `via_touching_pad: false`, via copper is also kept from touching
@@ -90,7 +102,12 @@ pairwise for within-route hole spacing. Drill data comes from an explicit
 `via_drills_um` padstack mapping, `default_via_drill_um`, KiCad JSON via
 `drill`, or KiCad project net-class `via_drill` values; DSN padstacks
 otherwise lack drill information and report `via_drill_unknown` with
-`via_dfm_checked: false`.
+`via_dfm_checked: false`. DRC applies the same rules to fixed input vias.
+Findings contained entirely in fixed input copper are separated from
+new-copper findings by `via_dfm_fixed_copper` (default `warn`): they land in
+`fixed_input_violations` and never block route success, while `error` keeps
+them in `violations` and `ignore` omits them. Any pair involving newly routed
+copper stays a blocking `violations` entry.
 
 Before a search (except plane-target searches), a bounded reverse reachability
 BFS starts from the target states and mirrors the forward orthogonal,
@@ -355,8 +372,12 @@ exact shape distances. A sweep line keeps the candidate set small. It also
 checks copper against the board outline using the configured copper-to-edge
 clearance, and checks the configured via DFM rules: same-net SMD via-in-pad
 and touching-pad violations, every via pair's hole-to-hole spacing (including
-same-net pairs) and via-hole to foreign-copper clearance. The result is a JSON
-document with the layer, nets, item types, position and required clearance.
+same-net pairs) and via-hole to foreign-copper clearance. Fixed-input via DFM
+findings are reported separately according to `via_dfm_fixed_copper`; both
+blocking `violations` and `fixed_input_violations` use the same JSON entry
+shape. The result is a JSON document with the layer, nets, item types,
+position and required clearance, plus diagnostics, fixed-copper counts and
+the DRC effective options when returned by the CLI or MCP tool.
 
 Pads that intentionally sit on or near the board outline are reported as edge
 clearance violations, as they are in a full DRC. Pass

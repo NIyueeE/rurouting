@@ -1,0 +1,29 @@
+(pcb fixed-via-dfm
+  (resolution mil 1000)
+  (unit mil)
+  (structure
+    (layer TopLayer (type signal))
+    (layer BottomLayer (type signal))
+    (boundary (rect pcb 0 0 200 200))
+    (via pvia)
+    (rule (width 5) (clearance 5)))
+  (placement
+    (component U1
+      (place U1 0 0 front 0)))
+  (library
+    (image U1
+      (pin ps 1 50 50))
+    (padstack ps
+      (shape (polygon TopLayer 0.1 -25 -25 25 -25 25 25 -25 25)))
+    (padstack pvia
+      (shape (circle TopLayer 30))
+      (shape (circle BottomLayer 30))))
+  (network
+    (net GND (pins U1-1))
+    (class SIG GND
+      (circuit (use_via pvia))
+      (rule (width 5) (clearance 5))))
+  (wiring
+    (via pvia 85 50
+      (net GND)
+      (type protect))))

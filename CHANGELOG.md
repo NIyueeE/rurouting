@@ -11,6 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The benchmark harness accepts `--dataset d3c` and validates the fixed
   10-board `hard.test` membership (`bench/pcbworld/d3c_boards.txt`).
+- Fixed-copper net mapping for net-less EasyEDA/DSN copper: `fixed_copper_nets`
+  or `fixed_copper_map` on the CLI, MCP `inspect`/`drc`/`route` and
+  `rurouting-job/1` maps named width-bearing keepout paths to protected
+  net-owned traces and named net-less wires/vias to net-owned protected
+  copper. `inspect`, `drc` and `route` report per-net conversion counts and
+  unknown or unconvertible keys, and leave unmapped keepouts in place.
+  Handled `(grid ...)` structure scopes no longer emit
+  `ignored_structure_construct` warnings.
+- `via_dfm_fixed_copper` (`error`, `warn` or `ignore`; default `warn`)
+  separates via DFM findings that exist entirely in fixed input copper from
+  new-copper findings. Under the default, fixed-input findings are reported in
+  `fixed_input_violations` and do not block route success; new or mixed copper
+  stays in `violations`. The policy, counts and kinds are echoed in
+  requested/effective options and the `fixed_input_via_dfm` diagnostic.
+- MCP `drc` now returns input `diagnostics` in the same shape as `inspect` and
+  `route`, `fixed_copper` conversion counts and a compact `effective_options`
+  object with DRC scope, drill coverage and `via_dfm_checked`; `output` writes
+  exactly the returned JSON. `inspect` also returns `fixed_copper`.
 
 ### Changed
 
@@ -20,6 +38,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   DeepPCB, ProtoFlow, TraceMaker and fluxpcb, plus a separate list of
   non-PCBWorld benchmarks. D2/D3-A/D3-B results and geometry are unchanged
   from v0.2.4.
+- DRC JSON reports now contain `violations` and `fixed_input_violations`;
+  CLI and MCP `drc` results add diagnostics, fixed-copper counts and DRC
+  effective options. Only blocking `violations` make route success or CLI
+  DRC exit nonzero.
+
+### Fixed
+
+- Fixed or protected input vias that touch same-net pads or conflict only with
+  other fixed input vias no longer block an otherwise clean route under the
+  default policy; marking them `(type protect)` is no longer required.
+- MCP `drc` no longer drops `fixed_copper_exported_as_keepout`,
+  `ignored_structure_construct` or `via_drill_unknown` input diagnostics.
 
 ## [0.2.4] - 2026-12-28
 

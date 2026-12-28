@@ -69,6 +69,9 @@ struct Cli {
     hole_clearance_um: Option<f64>,
     via_drills_um: Option<BTreeMap<String, f64>>,
     default_via_drill_um: Option<f64>,
+    via_dfm_fixed_copper: Option<String>,
+    fixed_copper_nets: Option<BTreeMap<String, String>>,
+    fixed_copper_map: Option<PathBuf>,
     priority_net_classes: Vec<String>,
     gpu: Option<bool>,
     gpu_adapter: Option<String>,
@@ -120,13 +123,45 @@ pub fn run(args: &[String]) -> ExitCode {
         eprintln!("rurouting: no input design file specified (use -de <design.dsn>)");
         return ExitCode::from(2);
     }
-    let loaded = match engine::load_design(&cli.design_files) {
+    let fixed_copper_file = match cli
+        .fixed_copper_map
+        .as_deref()
+        .map(engine::load_fixed_copper_map_file)
+        .transpose()
+    {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("rurouting: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let fixed_copper_nets = match engine::merge_fixed_copper_maps(
+        cli.fixed_copper_nets.clone().unwrap_or_default(),
+        fixed_copper_file,
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("rurouting: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let loaded = match engine::load_design_with_fixed_copper(&cli.design_files, &fixed_copper_nets)
+    {
         Ok(loaded) => loaded,
         Err(error) => {
             eprintln!("rurouting: {error}");
             return ExitCode::from(1);
         }
     };
+    for diagnostic in &loaded.diagnostics {
+        if diagnostic.code.starts_with("fixed_copper") {
+            if diagnostic.severity == "info" {
+                println!("fixed copper: {}", diagnostic.message);
+            } else {
+                eprintln!("warning: {}", diagnostic.message);
+            }
+        }
+    }
     let board = loaded.board;
     let session_name = loaded.session_name;
     println!(
@@ -177,6 +212,10 @@ pub fn run(args: &[String]) -> ExitCode {
             .unwrap_or(crate::dfm::DEFAULT_HOLE_CLEARANCE_UM),
         via_drills_um: cli.via_drills_um.unwrap_or_default(),
         default_via_drill_um: cli.default_via_drill_um,
+        via_dfm_fixed_copper: cli
+            .via_dfm_fixed_copper
+            .unwrap_or_else(|| "warn".to_string()),
+        fixed_copper_nets,
         via_cost: cli.via_cost.unwrap_or(80),
         foreign_net_penalty: cli.foreign_net_penalty.unwrap_or(200),
         history_step: cli.history_step.unwrap_or(10),
@@ -453,14 +492,42 @@ pub fn run(args: &[String]) -> ExitCode {
             copper_to_edge,
             &router_options.dfm,
         );
-        let json = report.to_json();
+        let mut report_diagnostics = loaded.diagnostics.clone();
+        engine::append_drc_diagnostics(&board, &config, &report, &mut report_diagnostics);
+        for diagnostic in &report_diagnostics {
+            if diagnostic.code == "fixed_input_via_dfm" {
+                if diagnostic.severity == "warning" {
+                    eprintln!("warning: {}", diagnostic.message);
+                } else {
+                    println!("fixed input via dfm: {}", diagnostic.message);
+                }
+            }
+        }
+        let mut value = match serde_json::from_str::<serde_json::Value>(&report.to_json()) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("rurouting: serialize DRC report: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        value["diagnostics"] = serde_json::json!(engine::diagnostics_json(&report_diagnostics));
+        value["fixed_copper"] = engine::fixed_copper_json(&loaded.fixed_copper);
+        value["effective_options"] = engine::drc_effective_options_json(&board, &config);
+        let json = match serde_json::to_string_pretty(&value) {
+            Ok(text) => format!("{text}\n"),
+            Err(error) => {
+                eprintln!("rurouting: serialize DRC report: {error}");
+                return ExitCode::from(1);
+            }
+        };
         if let Err(error) = crate::checkpoint::write_bytes_atomic(report_path, json.as_bytes()) {
             eprintln!("rurouting: cannot write {}: {error}", report_path.display());
             return ExitCode::from(1);
         }
         println!(
-            "drc: {} violation(s) across {} items (report: {})",
+            "drc: {} violation(s), {} fixed-input violation(s) across {} items (report: {})",
             report.violations.len(),
+            report.fixed_input_violations.len(),
             report.items_checked,
             report_path.display()
         );
@@ -784,6 +851,17 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.default_via_drill_um =
                         Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "via_dfm_fixed_copper" => {
+                    cli.via_dfm_fixed_copper = Some(take_value(args, &mut index, inline, name)?);
+                }
+                "fixed_copper_nets" | "fixed-copper-nets" => {
+                    let value = take_value(args, &mut index, inline, name)?;
+                    cli.fixed_copper_nets = Some(parse_fixed_copper_map(&value)?);
+                }
+                "fixed_copper_map" | "fixed-copper-map" => {
+                    cli.fixed_copper_map =
+                        Some(PathBuf::from(take_value(args, &mut index, inline, name)?));
+                }
                 "checkpoint_on_best" => {
                     cli.checkpoint_on_best =
                         Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
@@ -949,6 +1027,10 @@ fn parse_drill_map(value: &str) -> Result<BTreeMap<String, f64>, String> {
         .map_err(|error| format!("invalid via_drills_um JSON object: {error}"))
 }
 
+fn parse_fixed_copper_map(value: &str) -> Result<BTreeMap<String, String>, String> {
+    engine::parse_fixed_copper_map_text(value, "fixed_copper_nets")
+}
+
 const USAGE: &str = "\
 rurouting — headless Specctra DSN autorouter
 
@@ -1036,6 +1118,10 @@ OPTIONS:
   --hole_clearance_um <um>                  via drill to foreign copper spacing (default 250 um)
   --via_drills_um <json>                    per-via-padstack drill diameters as a JSON object
   --default_via_drill_um <um>               fallback via drill when input has no drill data
+  --via_dfm_fixed_copper <error|warn|ignore>
+                                            fixed-input via DFM finding policy (default warn)
+  --fixed_copper_nets <json>                map keepout/wire/via names to nets as JSON
+  --fixed_copper_map <file>                 JSON file with the fixed-copper net map
   --checkpoint_on_best <true|false>         checkpoint on every global-best gain (default false)
   --checkpoint_interval_ms <n>              checkpoint throttle interval in ms; 0 = off (default 0)
   --checkpoint_drc <true|false>             run checkpoint DRC (default false)

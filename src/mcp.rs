@@ -20,12 +20,9 @@ use serde_json::{Map, Value, json};
 
 use crate::checkpoint::{self, CheckpointConfig, CheckpointStatus, CheckpointWriter};
 use crate::drc;
-use crate::engine::{
-    self, DEFAULT_COPPER_TO_EDGE_UM, RouteConfig, RoutingMemoryEstimate,
-    estimate_routing_memory_breakdown, parse_board_text_with_diagnostics,
-};
+use crate::engine::{self, RouteConfig, RoutingMemoryEstimate, estimate_routing_memory_breakdown};
 use crate::mcp_config::{LogLevel, ServerConfig, parse_mcp_arguments};
-use crate::model::{Board, Diagnostic};
+use crate::model::{Board, Diagnostic, FixedCopperSummary};
 use crate::router::{
     RoundStats, RouteControl, RoutePhase, RouteProgress, RouteSnapshot, RouteSnapshotSink,
     RouteStatus, route_board_with_control,
@@ -39,14 +36,14 @@ Headless Specctra DSN/KiCad autorouter. Use the MCP tools for routing work.
 Workflow:
 1. Call inspect first to confirm layers, net classes, keepouts, existing copper and the exact class names to skip or prioritize.
 2. Call drc when input validation is needed; drc does not route.
-3. Call route only after the input is understood. A route is successful only when status is completed, routing.unrouted is empty and drc.violations is empty; report partial, cancelled, unrouted or DRC results explicitly.
+3. Call route only after the input is understood. A route is successful only when status is completed, routing.unrouted is empty and drc.violations is empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. Report partial, cancelled, unrouted or DRC results explicitly.
 4. Use inspect or drc again after routing when a separate confirmation is needed.
 
 Input and paths:
 - design paths are interpreted by the server OS; use paths valid on that host and join supplemental .rules/.kicad_dru/.kicad_pro/.kicad_pcb files with '+'.
 - job_config paths are relative to the job file. Do not put credentials in job files; use RURUTING_MCP_TOKEN for server authentication.
 - DSN/.rules define design geometry and electrical rules. Route and job options control execution policy such as workers, passes, optimization, fanout and output paths.
-- Raw EasyEDA Pro DSN exports can emit fixed footprint copper as net-less keepout paths. Inspect diagnostics report this as fixed_copper_exported_as_keepout; normalize that copper to protected, net-owned wiring before routing.
+- Raw EasyEDA Pro DSN exports can emit fixed footprint copper as net-less keepout paths or named net-less wires/vias. Inspect diagnostics report this as fixed_copper_exported_as_keepout. Supply fixed_copper_nets (name -> net) or fixed_copper_map (JSON file) to route, drc or inspect to convert mapped width-bearing keepout paths and named net-less wire/via entries into protected, net-owned copper; unknown or unconvertible keys are reported explicitly.
 - Unknown or unsupported fields are rejected; do not pass CLI-only or unsupported FreeRouting fields.
 
 Route behavior:
@@ -59,7 +56,7 @@ Route behavior:
 - GPU policy is explicit through gpu_adapter, gpu_backend, gpu_max_elements and gpu_max_tiles; effective_options.gpu_fallback_reason and diagnostics explain CPU fallback, and /health reports the last selected adapter/backend plus retained_jobs, max_retained_jobs and config-size limits.
 - The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. The optimizer runs only on completed routes; a partial or stopped snapshot reports optimizer_skipped_partial instead of implying optimization. GPU obstacle-map rasterization is enabled by default when built with the gpu feature and falls back to CPU; it accelerates obstacle maps only.
 - angle_restriction defaults to 45_degree for newly routed copper; 90_degree and any_angle are explicit overrides. The rule is enforced while constructing and optimizing routes, not only in a post-pass. Fixed input traces outside the selected angle appear in fixed_non_octilinear_copper and are never rewritten; connections left unrouted under a non-any-angle rule report angle_restriction_unrouted.
-- Via DFM defaults are via_in_pad=false, via_touching_pad=false, hole_to_hole_clearance_um=250 and hole_clearance_um=250. DSN inputs can map drills with via_drills_um or default_via_drill_um; KiCad project net classes supply via_drill without extra mapping. Missing drill data reports via_drill_unknown and effective_options.via_dfm_checked=false instead of silently treating uncheckable holes as clean.
+- Via DFM defaults are via_in_pad=false, via_touching_pad=false, hole_to_hole_clearance_um=250 and hole_clearance_um=250. DSN inputs can map drills with via_drills_um or default_via_drill_um; KiCad project net classes supply via_drill without extra mapping. Missing drill data reports via_drill_unknown and effective_options.via_dfm_checked=false instead of silently treating uncheckable holes as clean. via_dfm_fixed_copper defaults to warn: via DFM findings that exist entirely in fixed input copper are reported in drc.fixed_input_violations and do not block success, while new-copper findings stay in drc.violations; error and ignore are explicit alternatives. The drc tool returns input diagnostics, fixed_copper conversion counts and DRC effective_options (including via_dfm_checked).
 - time_budget_ms is a cooperative wall-clock budget; when it expires route returns status partial with the best complete snapshot. graceful stop returns status partial with stop_reason=user_stop and writes the configured outputs; hard cancel remains no-output. memory_budget_mb is a soft admission/preflight budget.
 - checkpoint_on_best and checkpoint_interval_ms persist the live global-best snapshot atomically while routing; snapshots are offered as soon as a pass improves the retained best, and a nonzero checkpoint_interval_ms is a real minimum interval across passes. checkpoint_output/checkpoint_drc_output can differ from final output/drc_output, and a .status.json sidecar records status, final round/pass, routed/connections and DRC count. Checkpoints never regress to a lower-routed pass.
 - octilinear_style_enabled rewrites final traces on every serialized snapshot, including time-budget partial and graceful-stop snapshots; hard cancellation skips it and writes no output.
@@ -2341,7 +2338,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "route",
             "title": "Route PCB",
-            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Success requires status=completed, routing.unrouted empty and drc.violations empty; partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Routing, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, checkpoint and GPU policy options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names.",
+            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Routing, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint and GPU policy options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names.",
             "inputSchema": route_input_schema(),
             "outputSchema": route_output_schema(),
             "annotations": {
@@ -2354,9 +2351,9 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "drc",
             "title": "Run DRC",
-            "description": "Run design-rule checking on an existing Specctra DSN or KiCad JSON design without routing; writes files only when output is supplied. Checks clearances, board edges and configured via DFM rules (via-in-pad, pad touching, hole-to-hole and hole-to-copper). Routing policy options belong to the route tool; DSN drill data can be mapped with via_drills_um or default_via_drill_um, and KiCad project net classes supply via_drill.",
+            "description": "Run design-rule checking on an existing Specctra DSN or KiCad JSON design without routing; writes files only when output is supplied. Checks clearances, board edges and configured via DFM rules (via-in-pad, pad touching, hole-to-hole and hole-to-copper). Returns violations (blocking new-copper findings), fixed_input_violations (fixed-input via DFM findings under via_dfm_fixed_copper), input diagnostics in the inspect/route shape, fixed_copper conversion counts and DRC effective_options including via_dfm_checked; output writes the same JSON result. DSN drill data can be mapped with via_drills_um or default_via_drill_um, and KiCad project net classes supply via_drill. fixed_copper_nets or fixed_copper_map is accepted for named fixed copper.",
             "inputSchema": drc_input_schema(),
-            "outputSchema": drc_report_schema(),
+            "outputSchema": drc_tool_output_schema(),
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": true,
@@ -2367,7 +2364,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "inspect",
             "title": "Inspect PCB",
-            "description": "Read-only preflight: parse a design and return layers, classes, keepouts, existing copper and unambiguous counts (placements, footprint_images, physical_pads, pad_layer_shapes, via_definitions, placed_vias), plus diagnostics such as fixed copper exported as keepouts. Use the route schema for cost/optimizer/grid/fanout/teardrop/GPU policy knobs.",
+            "description": "Read-only preflight: parse a design and return layers, classes, keepouts, existing copper and unambiguous counts (placements, footprint_images, physical_pads, pad_layer_shapes, via_definitions, placed_vias), plus fixed_copper conversion counts and diagnostics such as fixed copper exported as keepouts. Accepts fixed_copper_nets or fixed_copper_map to normalize named fixed copper before inspecting. Use the route schema for cost/optimizer/grid/fanout/teardrop/GPU policy knobs.",
             "inputSchema": inspect_input_schema(),
             "outputSchema": inspect_output_schema(),
             "annotations": {
@@ -2405,6 +2402,21 @@ fn design_input_schema() -> Value {
             "type": "string",
             "minLength": 1,
             "description": "Design name used for inline design_text input."
+        },
+    })
+}
+
+fn fixed_copper_input_schema() -> Value {
+    json!({
+        "fixed_copper_nets": {
+            "type": "object",
+            "additionalProperties": {"type": "string", "minLength": 1},
+            "description": "Map DSN keepout, wire or via names to net names; mapped width-bearing keepout paths and named net-less wires/vias become protected net-owned copper."
+        },
+        "fixed_copper_map": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Path to a JSON file containing either a bare {\"name\": \"net\"} map or a single fixed_copper_nets object."
         },
     })
 }
@@ -2727,6 +2739,11 @@ fn routing_options_schema() -> Value {
             "exclusiveMinimum": 0,
             "description": "Fallback via drill diameter in micrometres when the input carries no drill data."
         },
+        "via_dfm_fixed_copper": {
+            "type": "string",
+            "enum": ["error", "warn", "ignore"],
+            "description": "Policy for via DFM findings that exist entirely in fixed input copper (default warn: reported separately in fixed_input_violations without blocking success)."
+        },
         "checkpoint_on_best": {
             "type": "boolean",
             "description": "Write a live-best checkpoint on every global-best routed-count gain (default false)."
@@ -2781,6 +2798,7 @@ fn class_options_schema() -> Value {
 fn route_input_schema() -> Value {
     let mut properties = merge_properties(&[
         design_input_schema(),
+        fixed_copper_input_schema(),
         output_options_schema(),
         routing_options_schema(),
         class_options_schema(),
@@ -2810,6 +2828,7 @@ fn route_input_schema() -> Value {
 fn drc_input_schema() -> Value {
     let properties = merge_properties(&[
         design_input_schema(),
+        fixed_copper_input_schema(),
         json!({
             "output": {
                 "type": "string",
@@ -2852,6 +2871,11 @@ fn drc_input_schema() -> Value {
                 "exclusiveMinimum": 0,
                 "description": "Fallback via drill diameter in micrometres when the input carries no drill data."
             },
+            "via_dfm_fixed_copper": {
+                "type": "string",
+                "enum": ["error", "warn", "ignore"],
+                "description": "Policy for via DFM findings that exist entirely in fixed input copper (default warn: reported separately in fixed_input_violations without blocking success)."
+            },
         }),
     ]);
     json!({
@@ -2873,7 +2897,26 @@ fn inspect_input_schema() -> Value {
             {"required": ["design"]},
             {"required": ["design_text"]},
         ],
-        "properties": design_input_schema(),
+        "properties": merge_properties(&[design_input_schema(), fixed_copper_input_schema()]),
+    })
+}
+
+fn violation_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "layer", "net", "net2", "item", "item2", "x", "y", "required"],
+        "properties": {
+            "type": {"type": "string", "enum": ["clearance", "edge_clearance", "via_in_pad", "via_touching_pad", "hole_to_hole", "hole_clearance"]},
+            "layer": {"type": "string"},
+            "net": {"type": ["string", "null"]},
+            "net2": {"type": ["string", "null"]},
+            "item": {"type": "string"},
+            "item2": {"type": "string"},
+            "x": {"type": "integer"},
+            "y": {"type": "integer"},
+            "required": {"type": "integer"},
+        },
     })
 }
 
@@ -2881,27 +2924,66 @@ fn drc_report_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["violations"],
+        "required": ["violations", "fixed_input_violations"],
         "properties": {
             "violations": {
                 "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["type", "layer", "net", "net2", "item", "item2", "x", "y", "required"],
-                    "properties": {
-                        "type": {"type": "string", "enum": ["clearance", "edge_clearance", "via_in_pad", "via_touching_pad", "hole_to_hole", "hole_clearance"]},
-                        "layer": {"type": "string"},
-                        "net": {"type": ["string", "null"]},
-                        "net2": {"type": ["string", "null"]},
-                        "item": {"type": "string"},
-                        "item2": {"type": "string"},
-                        "x": {"type": "integer"},
-                        "y": {"type": "integer"},
-                        "required": {"type": "integer"},
-                    },
-                },
+                "items": violation_schema(),
             },
+            "fixed_input_violations": {
+                "type": "array",
+                "items": violation_schema(),
+            },
+        },
+    })
+}
+
+fn fixed_copper_summary_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "mapping_entries", "converted_keepout_paths", "converted_wires",
+            "converted_vias", "converted_by_net", "unknown_keys",
+            "unconverted_keys", "multiple_matches", "remaining_width_keepout_paths"
+        ],
+        "properties": {
+            "mapping_entries": {"type": "integer"},
+            "converted_keepout_paths": {"type": "integer"},
+            "converted_wires": {"type": "integer"},
+            "converted_vias": {"type": "integer"},
+            "converted_by_net": {
+                "type": "object",
+                "additionalProperties": {"type": "integer"},
+            },
+            "unknown_keys": {"type": "array", "items": {"type": "string"}},
+            "unconverted_keys": {"type": "array", "items": {"type": "string"}},
+            "multiple_matches": {"type": "array", "items": {"type": "string"}},
+            "remaining_width_keepout_paths": {"type": "integer"},
+        },
+    })
+}
+
+fn drc_tool_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "violations", "fixed_input_violations", "diagnostics",
+            "fixed_copper", "effective_options"
+        ],
+        "properties": {
+            "violations": {
+                "type": "array",
+                "items": violation_schema(),
+            },
+            "fixed_input_violations": {
+                "type": "array",
+                "items": violation_schema(),
+            },
+            "diagnostics": diagnostics_schema(),
+            "fixed_copper": fixed_copper_summary_schema(),
+            "effective_options": {"type": "object"},
         },
     })
 }
@@ -2961,7 +3043,7 @@ fn route_output_schema() -> Value {
         "additionalProperties": false,
         "required": [
             "status", "success", "board", "routing", "unrouted", "drc", "wrote",
-            "requested_options", "effective_options", "diagnostics"
+            "requested_options", "effective_options", "diagnostics", "fixed_copper"
         ],
         "properties": {
             "status": {
@@ -3043,6 +3125,7 @@ fn route_output_schema() -> Value {
                 },
             },
             "drc": drc_report_schema(),
+            "fixed_copper": fixed_copper_summary_schema(),
             "wrote": {
                 "type": "object",
                 "additionalProperties": false,
@@ -3068,7 +3151,7 @@ fn inspect_output_schema() -> Value {
             "name", "resolution", "layers", "nets", "classes", "pads", "vias",
             "planes", "keepouts", "existing_traces", "existing_vias", "components",
             "placements", "footprint_images", "physical_pads", "pad_layer_shapes",
-            "via_definitions", "placed_vias", "diagnostics"
+            "via_definitions", "placed_vias", "diagnostics", "fixed_copper"
         ],
         "properties": {
             "name": {"type": "string"},
@@ -3147,6 +3230,7 @@ fn inspect_output_schema() -> Value {
             "via_definitions": {"type": "integer"},
             "placed_vias": {"type": "integer"},
             "diagnostics": diagnostics_schema(),
+            "fixed_copper": fixed_copper_summary_schema(),
         },
     })
 }
@@ -3547,6 +3631,7 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
         config.angle_restriction = value.to_string();
     }
     apply_dfm_args(args, &mut config)?;
+    config.fixed_copper_nets = fixed_copper_map_from_args(args)?;
     if let Some(value) = arg_bool(args, "checkpoint_on_best")? {
         config.checkpoint_on_best = value;
     }
@@ -3622,7 +3707,11 @@ fn load_job_config(path: &str) -> Result<Value, String> {
             arguments.insert(key.clone(), json!(resolved));
         } else if matches!(
             key.as_str(),
-            "output" | "drc_output" | "checkpoint_output" | "checkpoint_drc_output"
+            "output"
+                | "drc_output"
+                | "checkpoint_output"
+                | "checkpoint_drc_output"
+                | "fixed_copper_map"
         ) {
             let path_value = value
                 .as_str()
@@ -3687,8 +3776,12 @@ fn job_file_schema() -> Value {
             "description": "Include generated SES text in the result."
         },
     });
-    let properties =
-        merge_properties(&[job_fields, routing_options_schema(), class_options_schema()]);
+    let properties = merge_properties(&[
+        job_fields,
+        fixed_copper_input_schema(),
+        routing_options_schema(),
+        class_options_schema(),
+    ]);
     json!({
         "type": "object",
         "additionalProperties": false,
@@ -3763,6 +3856,8 @@ fn requested_options_json(
         "hole_clearance_um": config.hole_clearance_um,
         "via_drills_um": config.via_drills_um,
         "default_via_drill_um": config.default_via_drill_um,
+        "via_dfm_fixed_copper": config.via_dfm_fixed_copper,
+        "fixed_copper_nets": config.fixed_copper_nets,
         "checkpoint_on_best": config.checkpoint_on_best,
         "checkpoint_interval_ms": config.checkpoint_interval_ms,
         "checkpoint_drc": config.checkpoint_drc,
@@ -3789,6 +3884,10 @@ fn grid_pitch_micrometres(grid_pitch: i64, board: &Board) -> f64 {
 #[expect(
     clippy::too_many_arguments,
     reason = "effective options report resolved route, memory, thread and GPU state"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "flat effective option echo mirrors the public route policy surface"
 )]
 fn effective_options_json(
     config: &RouteConfig,
@@ -3874,6 +3973,8 @@ fn effective_options_json(
         "hole_clearance_um": config.hole_clearance_um,
         "via_drills_um": config.via_drills_um,
         "default_via_drill_um": config.default_via_drill_um,
+        "via_dfm_fixed_copper": config.via_dfm_fixed_copper,
+        "fixed_copper_nets": config.fixed_copper_nets,
         "fixed_non_octilinear_copper": crate::router::non_compliant_fixed_trace_count(board, angle),
         "via_drills_resolved": dfm_coverage.0,
         "via_drills_total": dfm_coverage.1,
@@ -3950,7 +4051,13 @@ fn run_route_with_prepared_inner(
             usize::try_from(value).map_err(|_| "memory_budget_mb is too large".to_string())
         })
         .transpose()?;
-    let (board, session_name, copper_override, mut diagnostics) = load_design(args)?;
+    let LoadedToolDesign {
+        board,
+        session_name,
+        copper_to_edge_um: copper_override,
+        mut diagnostics,
+        fixed_copper,
+    } = load_design(args, &config.fixed_copper_nets)?;
     let include_session = arg_bool(args, "include_session")?.unwrap_or(false);
     let output = arg_str(args, "output");
     let drc_output = arg_str(args, "drc_output");
@@ -4437,12 +4544,17 @@ fn run_route_with_prepared_inner(
         });
         crate::drc::DrcReport {
             violations: Vec::new(),
+            fixed_input_violations: Vec::new(),
+            fixed_input_dfm_findings: 0,
             items_checked: 0,
         }
     } else {
         control.report(RoutePhase::Drc, None, None, None, None, None, None);
         check_routed_board(&board, &routing, &options)
     };
+    if let Some(diagnostic) = engine::fixed_input_dfm_diagnostic(&report, &effective_config) {
+        diagnostics.push(diagnostic);
+    }
     let write_outputs = routing.status != RouteStatus::Cancelled;
     let ses_text = if include_session || (final_output.is_some() && write_outputs) {
         Some(ses::write_ses(
@@ -4585,6 +4697,7 @@ fn run_route_with_prepared_inner(
         },
         "unrouted": unrouted,
         "drc": drc_json,
+        "fixed_copper": engine::fixed_copper_json(&fixed_copper),
         "wrote": {
             "session": if write_outputs { final_output } else { None },
             "drc": if write_outputs { final_drc_output } else { None },
@@ -4698,7 +4811,8 @@ fn interrupted_summary(
             "rounds": [],
         },
         "unrouted": [],
-        "drc": {"violations": []},
+        "drc": {"violations": [], "fixed_input_violations": []},
+        "fixed_copper": engine::fixed_copper_json(&FixedCopperSummary::default()),
         "wrote": {"session": null, "drc": null},
         "requested_options": requested_options_json(config, None, None),
         "effective_options": requested_options_json(config, None, None),
@@ -4711,28 +4825,46 @@ fn interrupted_summary(
 }
 
 fn run_drc_tool(args: &Value) -> Result<Value, String> {
-    let (board, _, copper_override, _) = load_design(args)?;
-    let copper_to_edge_um = arg_f64(args, "copper_to_edge_um")?
-        .or(copper_override)
-        .unwrap_or(DEFAULT_COPPER_TO_EDGE_UM);
-    let mut config = RouteConfig {
-        copper_to_edge_um,
-        ..RouteConfig::default()
-    };
-    apply_dfm_args(args, &mut config)?;
+    let mut config = config_from_args(args)?;
+    let LoadedToolDesign {
+        board,
+        copper_to_edge_um: copper_override,
+        mut diagnostics,
+        fixed_copper,
+        ..
+    } = load_design(args, &config.fixed_copper_nets)?;
+    if arg_f64(args, "copper_to_edge_um")?.is_none()
+        && let Some(value) = copper_override
+    {
+        config.copper_to_edge_um = value;
+    }
     config.validate()?;
     let options = config.to_router_options(&board);
     let report =
         drc::check_board_with_options(&board, &[], &[], options.map.copper_to_edge, &options.dfm);
-    let json = report.to_json();
+    engine::append_drc_diagnostics(&board, &config, &report, &mut diagnostics);
+    let mut result = serde_json::from_str::<Value>(&report.to_json())
+        .map_err(|error| format!("serialize DRC report: {error}"))?;
+    result["diagnostics"] = json!(diagnostics_json(&diagnostics));
+    result["fixed_copper"] = engine::fixed_copper_json(&fixed_copper);
+    result["effective_options"] = engine::drc_effective_options_json(&board, &config);
     if let Some(path) = arg_str(args, "output") {
-        fs::write(path, &json).map_err(|error| format!("cannot write {path}: {error}"))?;
+        let text = serde_json::to_string_pretty(&result)
+            .map_err(|error| format!("serialize DRC report: {error}"))?;
+        fs::write(path, format!("{text}\n"))
+            .map_err(|error| format!("cannot write {path}: {error}"))?;
     }
-    serde_json::from_str::<Value>(&json).map_err(|error| format!("serialize DRC report: {error}"))
+    Ok(result)
 }
 
 fn run_inspect_tool(args: &Value) -> Result<Value, String> {
-    let (board, _, _, diagnostics) = load_design(args)?;
+    let fixed_copper_nets = fixed_copper_map_from_args(args)?;
+    let LoadedToolDesign {
+        board,
+        diagnostics,
+        fixed_copper,
+        ..
+    } = load_design(args, &fixed_copper_nets)?;
     let layers: Vec<Value> = board
         .layers
         .iter()
@@ -4808,11 +4940,23 @@ fn run_inspect_tool(args: &Value) -> Result<Value, String> {
         "pad_layer_shapes": board.pads.len(),
         "via_definitions": board.vias.len(),
         "placed_vias": board.placed_vias.len(),
+        "fixed_copper": engine::fixed_copper_json(&fixed_copper),
         "diagnostics": diagnostics_json(&diagnostics),
     }))
 }
 
-fn load_design(args: &Value) -> Result<(Board, String, Option<f64>, Vec<Diagnostic>), String> {
+struct LoadedToolDesign {
+    board: Board,
+    session_name: String,
+    copper_to_edge_um: Option<f64>,
+    diagnostics: Vec<Diagnostic>,
+    fixed_copper: FixedCopperSummary,
+}
+
+fn load_design(
+    args: &Value,
+    fixed_copper_nets: &BTreeMap<String, String>,
+) -> Result<LoadedToolDesign, String> {
     if let Some(path) = arg_str(args, "design") {
         let paths: Vec<PathBuf> = path
             .split('+')
@@ -4823,18 +4967,26 @@ fn load_design(args: &Value) -> Result<(Board, String, Option<f64>, Vec<Diagnost
         if paths.is_empty() {
             return Err("'design' must contain at least one path".to_string());
         }
-        let loaded = engine::load_design(&paths)?;
-        return Ok((
-            loaded.board,
-            loaded.session_name,
-            loaded.copper_to_edge_um,
-            loaded.diagnostics,
-        ));
+        let loaded = engine::load_design_with_fixed_copper(&paths, fixed_copper_nets)?;
+        return Ok(LoadedToolDesign {
+            board: loaded.board,
+            session_name: loaded.session_name,
+            copper_to_edge_um: loaded.copper_to_edge_um,
+            diagnostics: loaded.diagnostics,
+            fixed_copper: loaded.fixed_copper,
+        });
     }
     if let Some(text) = arg_str(args, "design_text") {
         let name = arg_str(args, "name").unwrap_or("design");
-        let (board, diagnostics) = parse_board_text_with_diagnostics(text, name)?;
-        return Ok((board, name.to_string(), None, diagnostics));
+        let (board, diagnostics, fixed_copper) =
+            engine::parse_board_text_with_fixed_copper(text, name, fixed_copper_nets)?;
+        return Ok(LoadedToolDesign {
+            board,
+            session_name: name.to_string(),
+            copper_to_edge_um: None,
+            diagnostics,
+            fixed_copper,
+        });
     }
     Err("tool requires 'design' (file path) or 'design_text'".to_string())
 }
@@ -4862,7 +5014,45 @@ fn apply_dfm_args(args: &Value, config: &mut RouteConfig) -> Result<(), String> 
     if let Some(value) = arg_f64(args, "default_via_drill_um")? {
         config.default_via_drill_um = Some(value);
     }
+    if let Some(value) = arg_str(args, "via_dfm_fixed_copper") {
+        config.via_dfm_fixed_copper = value.to_string();
+    }
     Ok(())
+}
+
+fn fixed_copper_map_from_args(args: &Value) -> Result<BTreeMap<String, String>, String> {
+    let inline = match args.get("fixed_copper_nets") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(Value::Object(entries)) => {
+            let mut map = BTreeMap::new();
+            for (key, value) in entries {
+                let Some(net) = value.as_str() else {
+                    return Err("'fixed_copper_nets' values must be net name strings".to_string());
+                };
+                if key.trim().is_empty() {
+                    return Err("'fixed_copper_nets' keys must be non-empty names".to_string());
+                }
+                if net.trim().is_empty() {
+                    return Err(format!(
+                        "'fixed_copper_nets' value for '{key}' must be a non-empty net name"
+                    ));
+                }
+                map.insert(key.clone(), net.to_string());
+            }
+            map
+        }
+        Some(_) => {
+            return Err("'fixed_copper_nets' must be an object mapping names to nets".to_string());
+        }
+    };
+    let from_file = match arg_str(args, "fixed_copper_map") {
+        Some(path) if !path.is_empty() => {
+            Some(engine::load_fixed_copper_map_file(Path::new(path))?)
+        }
+        Some(_) => return Err("'fixed_copper_map' must be a non-empty path".to_string()),
+        None => None,
+    };
+    engine::merge_fixed_copper_maps(inline, from_file)
 }
 
 fn arg_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
@@ -5876,11 +6066,14 @@ mod tests {
         let drc_schema = drc_tool
             .get("outputSchema")
             .ok_or("drc missing outputSchema")?;
-        validate_schema(
-            drc_schema,
-            &json!({"violations": [violation.clone()]}),
-            "drc",
-        )?;
+        let drc_result = call_tool_result("drc", &json!({"design": fixture("two_pin.dsn")}))?;
+        let mut drc_structured = drc_result
+            .get("structuredContent")
+            .cloned()
+            .ok_or("drc missing structuredContent")?;
+        drc_structured["violations"] = json!([violation.clone()]);
+        drc_structured["fixed_input_violations"] = json!([violation.clone()]);
+        validate_schema(drc_schema, &drc_structured, "drc")?;
         let route_result = call_tool_result(
             "route",
             &json!({"design": fixture("two_pin.dsn"), "max_threads": 1}),
@@ -5889,7 +6082,10 @@ mod tests {
             .get("structuredContent")
             .cloned()
             .ok_or("route missing structuredContent")?;
-        structured["drc"] = json!({"violations": [violation]});
+        structured["drc"] = json!({
+            "violations": [violation.clone()],
+            "fixed_input_violations": [],
+        });
         structured["unrouted"] = json!([
             {"net": "SIG", "from": "U1-1", "to": "U1-2"}
         ]);
@@ -7578,6 +7774,500 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture covers inspect, drc, route and file-map fixed-copper behavior"
+    )]
+    fn fixed_copper_map_converts_keepouts_wires_and_vias() -> Result<(), String> {
+        let map = json!({
+            "kodb_pwr": "PWR",
+            "kodb_gnd": "GND",
+            "w_fixed": "GND",
+            "v_fixed": "PWR",
+            "k_poly": "GND",
+            "missing_key": "PWR",
+        });
+        let inspect = call_tool_result(
+            "inspect",
+            &json!({"design": fixture("fixed_copper_map.dsn"), "fixed_copper_nets": map.clone()}),
+        )?;
+        let structured = inspect
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(
+            &tool_definition("inspect")?
+                .get("outputSchema")
+                .cloned()
+                .ok_or_else(|| "inspect missing outputSchema".to_string())?,
+            &structured,
+            "inspect",
+        )?;
+        assert_eq!(structured.get("keepouts").and_then(Value::as_u64), Some(2));
+        assert_eq!(
+            structured.get("existing_traces").and_then(Value::as_u64),
+            Some(3)
+        );
+        assert_eq!(
+            structured.get("placed_vias").and_then(Value::as_u64),
+            Some(1)
+        );
+        let summary = structured
+            .get("fixed_copper")
+            .ok_or_else(|| "missing fixed_copper".to_string())?;
+        assert_eq!(
+            summary
+                .get("converted_keepout_paths")
+                .and_then(Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            summary.get("converted_wires").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            summary.get("converted_vias").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            summary
+                .pointer("/converted_by_net/PWR")
+                .and_then(Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            summary
+                .pointer("/converted_by_net/GND")
+                .and_then(Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(summary.get("unknown_keys"), Some(&json!(["missing_key"])));
+        assert_eq!(summary.get("unconverted_keys"), Some(&json!(["k_poly"])));
+        let codes: Vec<&str> = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?
+            .iter()
+            .filter_map(|entry| entry.get("code").and_then(Value::as_str))
+            .collect();
+        assert!(codes.contains(&"fixed_copper_map_applied"), "{codes:?}");
+        assert!(codes.contains(&"fixed_copper_map_unknown_key"), "{codes:?}");
+        assert!(codes.contains(&"fixed_copper_map_unconverted"), "{codes:?}");
+        assert!(!codes.contains(&"ignored_structure_construct"), "{codes:?}");
+
+        let drc = call_tool_result(
+            "drc",
+            &json!({"design": fixture("fixed_copper_map.dsn"), "fixed_copper_nets": map.clone()}),
+        )?;
+        let structured = drc
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(
+            &tool_definition("drc")?
+                .get("outputSchema")
+                .cloned()
+                .ok_or_else(|| "drc missing outputSchema".to_string())?,
+            &structured,
+            "drc",
+        )?;
+        let codes: Vec<&str> = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?
+            .iter()
+            .filter_map(|entry| entry.get("code").and_then(Value::as_str))
+            .collect();
+        assert!(codes.contains(&"fixed_copper_map_applied"), "{codes:?}");
+        assert_eq!(
+            structured
+                .pointer("/fixed_copper/converted_keepout_paths")
+                .and_then(Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/via_dfm_fixed_copper")
+                .and_then(Value::as_str),
+            Some("warn")
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/via_dfm_checked")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+
+        let route = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("fixed_copper_map.dsn"),
+                "fixed_copper_nets": map.clone(),
+                "max_threads": 1,
+                "gpu_enabled": false,
+            }),
+        )?;
+        let structured = route
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), &structured, "route")?;
+        assert_eq!(
+            structured.get("status").and_then(Value::as_str),
+            Some("completed")
+        );
+        assert_eq!(
+            structured.get("success").and_then(Value::as_bool),
+            Some(true),
+            "{structured}"
+        );
+        assert_eq!(
+            structured
+                .pointer("/fixed_copper/converted_keepout_paths")
+                .and_then(Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            structured
+                .pointer("/requested_options/fixed_copper_nets/kodb_pwr")
+                .and_then(Value::as_str),
+            Some("PWR")
+        );
+
+        let directory = temp_dir("fixed-copper-map")?;
+        let map_path = directory.join("map.json");
+        fs::write(
+            &map_path,
+            serde_json::to_string(&map).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        let inspect_file = call_tool_result(
+            "inspect",
+            &json!({
+                "design": fixture("fixed_copper_map.dsn"),
+                "fixed_copper_map": map_path.to_string_lossy().into_owned(),
+            }),
+        )?;
+        let structured = inspect_file
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        assert_eq!(
+            structured
+                .pointer("/fixed_copper/converted_keepout_paths")
+                .and_then(Value::as_u64),
+            Some(2)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture covers input diagnostics, drill coverage and DRC output parity"
+    )]
+    fn drc_returns_input_diagnostics_and_effective_options() -> Result<(), String> {
+        let inspect = call_tool_result(
+            "inspect",
+            &json!({"design": fixture("keepout_diagnostics.dsn")}),
+        )?;
+        let inspected = inspect
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        let inspect_codes: Vec<&str> = inspected
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?
+            .iter()
+            .filter_map(|entry| entry.get("code").and_then(Value::as_str))
+            .collect();
+        assert!(
+            inspect_codes.contains(&"fixed_copper_exported_as_keepout"),
+            "{inspect_codes:?}"
+        );
+
+        let drc = call_tool_result(
+            "drc",
+            &json!({"design": fixture("keepout_diagnostics.dsn")}),
+        )?;
+        let structured = drc
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(
+            &tool_definition("drc")?
+                .get("outputSchema")
+                .cloned()
+                .ok_or_else(|| "drc missing outputSchema".to_string())?,
+            &structured,
+            "drc",
+        )?;
+        let codes: Vec<&str> = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?
+            .iter()
+            .filter_map(|entry| entry.get("code").and_then(Value::as_str))
+            .collect();
+        assert!(
+            codes.contains(&"fixed_copper_exported_as_keepout"),
+            "drc dropped input diagnostics: {codes:?}"
+        );
+        assert!(codes.contains(&"via_drill_unknown"), "{codes:?}");
+        assert_eq!(
+            structured
+                .pointer("/effective_options/via_in_pad")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/via_touching_pad")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/hole_to_hole_clearance_um")
+                .and_then(Value::as_f64),
+            Some(250.0)
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/copper_to_edge_um")
+                .and_then(Value::as_f64),
+            Some(250.0)
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/via_dfm_checked")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+
+        let mapped = call_tool_result(
+            "drc",
+            &json!({
+                "design": fixture("keepout_diagnostics.dsn"),
+                "via_drills_um": {"pvia": 304.8},
+            }),
+        )?;
+        let mapped = mapped
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        let mapped_codes: Vec<&str> = mapped
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?
+            .iter()
+            .filter_map(|entry| entry.get("code").and_then(Value::as_str))
+            .collect();
+        assert!(
+            !mapped_codes.contains(&"via_drill_unknown"),
+            "{mapped_codes:?}"
+        );
+        assert_eq!(
+            mapped
+                .pointer("/effective_options/via_dfm_checked")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            mapped
+                .pointer("/effective_options/via_drills_resolved")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+
+        let directory = temp_dir("drc-output")?;
+        let output_path = directory.join("drc.json");
+        let with_output = call_tool_result(
+            "drc",
+            &json!({
+                "design": fixture("keepout_diagnostics.dsn"),
+                "via_drills_um": {"pvia": 304.8},
+                "output": output_path.to_string_lossy().into_owned(),
+            }),
+        )?;
+        let returned = with_output
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        let written: Value = serde_json::from_str(
+            &fs::read_to_string(&output_path).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(written, returned);
+        Ok(())
+    }
+
+    #[test]
+    fn job_config_accepts_fixed_copper_map() -> Result<(), String> {
+        let directory = temp_dir("fixed-copper-job")?;
+        fs::copy(
+            fixture("fixed_copper_map.dsn"),
+            directory.join("design.dsn"),
+        )
+        .map_err(|error| error.to_string())?;
+        fs::write(
+            directory.join("map.json"),
+            r#"{"kodb_pwr":"PWR","kodb_gnd":"GND"}"#,
+        )
+        .map_err(|error| error.to_string())?;
+        let job_path = directory.join("job.json");
+        fs::write(
+            &job_path,
+            serde_json::to_string_pretty(&json!({
+                "schema": "rurouting-job/1",
+                "design": "design.dsn",
+                "fixed_copper_map": "map.json",
+                "max_threads": 1,
+                "gpu_enabled": false,
+            }))
+            .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        let result = call_tool_result(
+            "route",
+            &json!({"job_config": job_path.to_string_lossy().into_owned()}),
+        )?;
+        let structured = result
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), &structured, "route")?;
+        assert_eq!(
+            structured.get("status").and_then(Value::as_str),
+            Some("completed")
+        );
+        assert_eq!(
+            structured
+                .pointer("/fixed_copper/converted_keepout_paths")
+                .and_then(Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            structured
+                .pointer("/requested_options/fixed_copper_nets/kodb_gnd")
+                .and_then(Value::as_str),
+            Some("GND")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn protected_fixed_via_does_not_block_route_by_default() -> Result<(), String> {
+        let drc = call_tool_result(
+            "drc",
+            &json!({
+                "design": fixture("fixed_via_dfm.dsn"),
+                "via_drills_um": {"pvia": 304.8},
+            }),
+        )?;
+        let structured = drc
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(
+            &tool_definition("drc")?
+                .get("outputSchema")
+                .cloned()
+                .ok_or_else(|| "drc missing outputSchema".to_string())?,
+            &structured,
+            "drc",
+        )?;
+        let violations = structured
+            .get("violations")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing violations".to_string())?;
+        assert!(
+            violations.is_empty(),
+            "fixed-input via should not be a blocking violation: {violations:?}"
+        );
+        let fixed_input = structured
+            .get("fixed_input_violations")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing fixed_input_violations".to_string())?;
+        assert!(
+            fixed_input.iter().any(|violation| {
+                violation.get("type").and_then(Value::as_str) == Some("via_touching_pad")
+            }),
+            "expected fixed-input via_touching_pad: {fixed_input:?}"
+        );
+        let codes: Vec<&str> = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?
+            .iter()
+            .filter_map(|entry| entry.get("code").and_then(Value::as_str))
+            .collect();
+        assert!(codes.contains(&"fixed_input_via_dfm"), "{codes:?}");
+        assert_eq!(
+            structured
+                .pointer("/effective_options/via_dfm_fixed_copper")
+                .and_then(Value::as_str),
+            Some("warn")
+        );
+
+        let strict = call_tool_result(
+            "drc",
+            &json!({
+                "design": fixture("fixed_via_dfm.dsn"),
+                "via_drills_um": {"pvia": 304.8},
+                "via_dfm_fixed_copper": "error",
+            }),
+        )?;
+        let strict = strict
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        let violations = strict
+            .get("violations")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing violations".to_string())?;
+        assert!(
+            violations.iter().any(|violation| {
+                violation.get("type").and_then(Value::as_str) == Some("via_touching_pad")
+            }),
+            "error policy should expose the fixed-input violation: {violations:?}"
+        );
+
+        let route = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("fixed_via_dfm.dsn"),
+                "via_drills_um": {"pvia": 304.8},
+                "max_threads": 1,
+                "gpu_enabled": false,
+            }),
+        )?;
+        let structured = route
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), &structured, "route")?;
+        assert_eq!(
+            structured.get("success").and_then(Value::as_bool),
+            Some(true),
+            "{structured}"
+        );
+        assert_eq!(
+            structured
+                .pointer("/drc/fixed_input_violations")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture covers configured and missing-drill via DFM behavior"
+    )]
     fn via_dfm_fixture_reports_hole_violations_and_missing_drill_diagnostics() -> Result<(), String>
     {
         let configured = call_tool_result(
@@ -7602,17 +8292,25 @@ mod tests {
         );
         assert_eq!(
             structured.get("success").and_then(Value::as_bool),
-            Some(false)
+            Some(true)
         );
         let violations = structured
             .pointer("/drc/violations")
             .and_then(Value::as_array)
             .ok_or_else(|| "missing drc violations".to_string())?;
         assert!(
-            violations.iter().any(|violation| {
+            violations.is_empty(),
+            "fixed-input findings should not block: {violations:?}"
+        );
+        let fixed_input = structured
+            .pointer("/drc/fixed_input_violations")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing fixed_input_violations".to_string())?;
+        assert!(
+            fixed_input.iter().any(|violation| {
                 violation.get("type").and_then(Value::as_str) == Some("hole_to_hole")
             }),
-            "expected hole_to_hole violation: {violations:?}"
+            "expected fixed-input hole_to_hole violation: {fixed_input:?}"
         );
         let codes: Vec<&str> = structured
             .get("diagnostics")
@@ -7622,6 +8320,13 @@ mod tests {
             .filter_map(|entry| entry.get("code").and_then(Value::as_str))
             .collect();
         assert!(!codes.contains(&"via_drill_unknown"), "{codes:?}");
+        assert!(codes.contains(&"fixed_input_via_dfm"), "{codes:?}");
+        assert_eq!(
+            structured
+                .pointer("/effective_options/via_dfm_fixed_copper")
+                .and_then(Value::as_str),
+            Some("warn")
+        );
         assert_eq!(
             structured
                 .pointer("/effective_options/via_drills_resolved")
@@ -7639,6 +8344,44 @@ mod tests {
                 .pointer("/requested_options/via_drills_um/via_pwr")
                 .and_then(Value::as_f64),
             Some(400.0)
+        );
+
+        let strict = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("via_dfm.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "via_drills_um": {"via_pwr": 400},
+                "hole_to_hole_clearance_um": 254,
+                "hole_clearance_um": 0,
+                "via_dfm_fixed_copper": "error",
+            }),
+        )?;
+        let structured = strict
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), &structured, "route")?;
+        assert_eq!(
+            structured.get("success").and_then(Value::as_bool),
+            Some(false)
+        );
+        let violations = structured
+            .pointer("/drc/violations")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing drc violations".to_string())?;
+        assert!(
+            violations.iter().any(|violation| {
+                violation.get("type").and_then(Value::as_str) == Some("hole_to_hole")
+            }),
+            "expected blocking hole_to_hole violation under error policy: {violations:?}"
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/via_dfm_fixed_copper")
+                .and_then(Value::as_str),
+            Some("error")
         );
 
         let missing = call_tool_result(

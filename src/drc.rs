@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use crate::dfm::DfmOptions;
+use crate::dfm::{DfmOptions, FixedInputDfmPolicy};
 use crate::geom::{BBox, Shape};
 use crate::model::{Board, ClearanceItem, Trace, Via, ViaDef};
 
@@ -32,8 +32,12 @@ pub struct Violation {
 /// Result of a DRC run.
 #[derive(Debug, Clone, Default)]
 pub struct DrcReport {
-    /// Detected violations.
+    /// Blocking violations introduced or left by routing.
     pub violations: Vec<Violation>,
+    /// Fixed-input via DFM findings reported separately under the active policy.
+    pub fixed_input_violations: Vec<Violation>,
+    /// Total fixed-input via DFM findings before policy filtering.
+    pub fixed_input_dfm_findings: usize,
     /// Number of copper items checked.
     pub items_checked: usize,
 }
@@ -49,28 +53,34 @@ impl DrcReport {
     #[must_use]
     pub fn to_json(&self) -> String {
         let mut output = String::from("{\n  \"violations\": [\n");
-        for (index, violation) in self.violations.iter().enumerate() {
-            let comma = if index + 1 == self.violations.len() {
-                ""
-            } else {
-                ","
-            };
-            let _ = writeln!(
-                output,
-                "    {{\"type\": \"{}\", \"layer\": \"{}\", \"net\": {}, \"net2\": {}, \"item\": \"{}\", \"item2\": \"{}\", \"x\": {}, \"y\": {}, \"required\": {}}}{comma}",
-                violation.kind,
-                escape(&violation.layer),
-                json_string(violation.net.as_deref()),
-                json_string(violation.net2.as_deref()),
-                violation.item,
-                violation.item2,
-                violation.x,
-                violation.y,
-                violation.required
-            );
-        }
-        let _ = write!(output, "  ]\n}}\n");
+        write_violation_array(&mut output, &self.violations);
+        output.push_str("  ],\n  \"fixed_input_violations\": [\n");
+        write_violation_array(&mut output, &self.fixed_input_violations);
+        output.push_str("  ]\n}\n");
         output
+    }
+}
+
+fn write_violation_array(output: &mut String, violations: &[Violation]) {
+    for (index, violation) in violations.iter().enumerate() {
+        let comma = if index + 1 == violations.len() {
+            ""
+        } else {
+            ","
+        };
+        let _ = writeln!(
+            output,
+            "    {{\"type\": \"{}\", \"layer\": \"{}\", \"net\": {}, \"net2\": {}, \"item\": \"{}\", \"item2\": \"{}\", \"x\": {}, \"y\": {}, \"required\": {}}}{comma}",
+            violation.kind,
+            escape(&violation.layer),
+            json_string(violation.net.as_deref()),
+            json_string(violation.net2.as_deref()),
+            violation.item,
+            violation.item2,
+            violation.x,
+            violation.y,
+            violation.required
+        );
     }
 }
 
@@ -139,6 +149,8 @@ pub fn check_board_with_options(
     }
     let mut report = DrcReport {
         violations: Vec::new(),
+        fixed_input_violations: Vec::new(),
+        fixed_input_dfm_findings: 0,
         items_checked: items.len(),
     };
     let max_clearance = board.classes.iter().map(|class| class.clearance).fold(
@@ -162,14 +174,19 @@ fn check_via_dfm(
     dfm: &DfmOptions,
     report: &mut DrcReport,
 ) {
-    let all_vias: Vec<&Via> = board.placed_vias.iter().chain(routed_vias.iter()).collect();
-    check_via_pad_rules(board, &all_vias, dfm, report);
-    let holes: Vec<(&Via, &ViaDef, i64)> = all_vias
+    let all_vias: Vec<(&Via, bool)> = board
+        .placed_vias
         .iter()
-        .filter_map(|via| {
+        .map(|via| (via, true))
+        .chain(routed_vias.iter().map(|via| (via, false)))
+        .collect();
+    check_via_pad_rules(board, &all_vias, dfm, report);
+    let holes: Vec<((&Via, bool), &ViaDef, i64)> = all_vias
+        .iter()
+        .filter_map(|&(via, fixed)| {
             let definition = board.vias.get(via.def)?;
             let radius = dfm.hole_radius_for(board, via.def)?;
-            Some((*via, definition, radius))
+            Some(((via, fixed), definition, radius))
         })
         .collect();
     check_via_hole_spacing(board, &holes, dfm, report);
@@ -178,11 +195,16 @@ fn check_via_dfm(
     }
 }
 
-fn check_via_pad_rules(board: &Board, all_vias: &[&Via], dfm: &DfmOptions, report: &mut DrcReport) {
+fn check_via_pad_rules(
+    board: &Board,
+    all_vias: &[(&Via, bool)],
+    dfm: &DfmOptions,
+    report: &mut DrcReport,
+) {
     if dfm.via_in_pad && dfm.via_touching_pad {
         return;
     }
-    for via in all_vias {
+    for &(via, fixed_input) in all_vias {
         let Some(definition) = board.vias.get(via.def) else {
             continue;
         };
@@ -206,30 +228,40 @@ fn check_via_pad_rules(board: &Board, all_vias: &[&Via], dfm: &DfmOptions, repor
                 .get(pad.layer)
                 .map_or_else(String::new, |entry| entry.name.clone());
             if !dfm.via_in_pad && pad.shape.contains_point(via.center) {
-                report.violations.push(Violation {
-                    kind: "via_in_pad",
-                    layer: layer.clone(),
-                    net: net_name(board, via.net),
-                    net2: net_name(board, via.net),
-                    item: "via",
-                    item2: "pad",
-                    x: via.center.x,
-                    y: via.center.y,
-                    required: 0,
-                });
+                push_dfm_violation(
+                    report,
+                    dfm,
+                    fixed_input,
+                    Violation {
+                        kind: "via_in_pad",
+                        layer: layer.clone(),
+                        net: net_name(board, via.net),
+                        net2: net_name(board, via.net),
+                        item: "via",
+                        item2: "pad",
+                        x: via.center.x,
+                        y: via.center.y,
+                        required: 0,
+                    },
+                );
             }
             if !dfm.via_touching_pad && via_shape.violates(&pad.shape, 0) {
-                report.violations.push(Violation {
-                    kind: "via_touching_pad",
-                    layer,
-                    net: net_name(board, via.net),
-                    net2: net_name(board, via.net),
-                    item: "via",
-                    item2: "pad",
-                    x: via.center.x,
-                    y: via.center.y,
-                    required: 0,
-                });
+                push_dfm_violation(
+                    report,
+                    dfm,
+                    fixed_input,
+                    Violation {
+                        kind: "via_touching_pad",
+                        layer,
+                        net: net_name(board, via.net),
+                        net2: net_name(board, via.net),
+                        item: "via",
+                        item2: "pad",
+                        x: via.center.x,
+                        y: via.center.y,
+                        required: 0,
+                    },
+                );
             }
         }
     }
@@ -237,28 +269,33 @@ fn check_via_pad_rules(board: &Board, all_vias: &[&Via], dfm: &DfmOptions, repor
 
 fn check_via_hole_spacing(
     board: &Board,
-    holes: &[(&Via, &ViaDef, i64)],
+    holes: &[((&Via, bool), &ViaDef, i64)],
     dfm: &DfmOptions,
     report: &mut DrcReport,
 ) {
-    for (index, &(first, _, first_radius)) in holes.iter().enumerate() {
-        for &(second, _, second_radius) in holes.iter().skip(index + 1) {
+    for (index, &((first, first_fixed), _, first_radius)) in holes.iter().enumerate() {
+        for &((second, second_fixed), _, second_radius) in holes.iter().skip(index + 1) {
             if !dfm.vias_conflict_hole_spacing(board, first, second) {
                 continue;
             }
-            report.violations.push(Violation {
-                kind: "hole_to_hole",
-                layer: "all".to_string(),
-                net: net_name(board, first.net),
-                net2: net_name(board, second.net),
-                item: "via_hole",
-                item2: "via_hole",
-                x: first.center.x,
-                y: first.center.y,
-                required: first_radius
-                    .saturating_add(second_radius)
-                    .saturating_add(dfm.hole_to_hole_clearance.max(0)),
-            });
+            push_dfm_violation(
+                report,
+                dfm,
+                first_fixed && second_fixed,
+                Violation {
+                    kind: "hole_to_hole",
+                    layer: "all".to_string(),
+                    net: net_name(board, first.net),
+                    net2: net_name(board, second.net),
+                    item: "via_hole",
+                    item2: "via_hole",
+                    x: first.center.x,
+                    y: first.center.y,
+                    required: first_radius
+                        .saturating_add(second_radius)
+                        .saturating_add(dfm.hole_to_hole_clearance.max(0)),
+                },
+            );
         }
     }
 }
@@ -266,27 +303,54 @@ fn check_via_hole_spacing(
 fn check_via_hole_clearance(
     board: &Board,
     traces: &[Trace],
-    all_vias: &[&Via],
-    holes: &[(&Via, &ViaDef, i64)],
+    all_vias: &[(&Via, bool)],
+    holes: &[((&Via, bool), &ViaDef, i64)],
     dfm: &DfmOptions,
     report: &mut DrcReport,
 ) {
-    for &(via, definition, hole_radius) in holes {
+    for &((via, via_fixed), definition, hole_radius) in holes {
         let hole = Shape::Circle {
             center: via.center,
             radius: hole_radius,
         };
-        for pad in &board.pads {
-            if pad.net == Some(via.net)
-                || !definition
-                    .shapes
-                    .iter()
-                    .any(|(layer, _)| *layer == pad.layer)
-                || !hole.violates(&pad.shape, dfm.hole_clearance)
-            {
-                continue;
-            }
-            report.violations.push(Violation {
+        check_hole_against_pads(board, via, via_fixed, definition, &hole, dfm, report);
+        check_hole_against_traces(
+            board,
+            traces,
+            (via, via_fixed),
+            definition,
+            &hole,
+            dfm,
+            report,
+        );
+        check_hole_against_vias(board, all_vias, via, via_fixed, &hole, dfm, report);
+    }
+}
+
+fn check_hole_against_pads(
+    board: &Board,
+    via: &Via,
+    via_fixed: bool,
+    definition: &ViaDef,
+    hole: &Shape,
+    dfm: &DfmOptions,
+    report: &mut DrcReport,
+) {
+    for pad in &board.pads {
+        if pad.net == Some(via.net)
+            || !definition
+                .shapes
+                .iter()
+                .any(|(layer, _)| *layer == pad.layer)
+            || !hole.violates(&pad.shape, dfm.hole_clearance)
+        {
+            continue;
+        }
+        push_dfm_violation(
+            report,
+            dfm,
+            via_fixed,
+            Violation {
                 kind: "hole_clearance",
                 layer: board
                     .layers
@@ -299,25 +363,47 @@ fn check_via_hole_clearance(
                 x: via.center.x,
                 y: via.center.y,
                 required: dfm.hole_clearance,
-            });
+            },
+        );
+    }
+}
+
+fn check_hole_against_traces(
+    board: &Board,
+    traces: &[Trace],
+    via_probe: (&Via, bool),
+    definition: &ViaDef,
+    hole: &Shape,
+    dfm: &DfmOptions,
+    report: &mut DrcReport,
+) {
+    let (via, via_fixed) = via_probe;
+    for (trace, trace_fixed) in board
+        .traces
+        .iter()
+        .map(|trace| (trace, true))
+        .chain(traces.iter().map(|trace| (trace, false)))
+    {
+        if trace.net == via.net
+            || !definition
+                .shapes
+                .iter()
+                .any(|(layer, _)| *layer == trace.layer)
+        {
+            continue;
         }
-        for trace in board.traces.iter().chain(traces.iter()) {
-            if trace.net == via.net
-                || !definition
-                    .shapes
-                    .iter()
-                    .any(|(layer, _)| *layer == trace.layer)
-            {
-                continue;
-            }
-            let trace_shape = Shape::Path {
-                points: trace.points.clone(),
-                radius: trace.width / 2,
-            };
-            if !hole.violates(&trace_shape, dfm.hole_clearance) {
-                continue;
-            }
-            report.violations.push(Violation {
+        let trace_shape = Shape::Path {
+            points: trace.points.clone(),
+            radius: trace.width / 2,
+        };
+        if !hole.violates(&trace_shape, dfm.hole_clearance) {
+            continue;
+        }
+        push_dfm_violation(
+            report,
+            dfm,
+            via_fixed && trace_fixed,
+            Violation {
                 kind: "hole_clearance",
                 layer: board
                     .layers
@@ -330,23 +416,39 @@ fn check_via_hole_clearance(
                 x: via.center.x,
                 y: via.center.y,
                 required: dfm.hole_clearance,
-            });
+            },
+        );
+    }
+}
+
+fn check_hole_against_vias(
+    board: &Board,
+    all_vias: &[(&Via, bool)],
+    via: &Via,
+    via_fixed: bool,
+    hole: &Shape,
+    dfm: &DfmOptions,
+    report: &mut DrcReport,
+) {
+    for &(other, other_fixed) in all_vias {
+        if other.net == via.net {
+            continue;
         }
-        for other in all_vias {
-            if other.net == via.net {
-                continue;
-            }
-            let Some(other_definition) = board.vias.get(other.def) else {
-                continue;
-            };
-            let other_shape = Shape::Circle {
-                center: other.center,
-                radius: other_definition.radius,
-            };
-            if !hole.violates(&other_shape, dfm.hole_clearance) {
-                continue;
-            }
-            report.violations.push(Violation {
+        let Some(other_definition) = board.vias.get(other.def) else {
+            continue;
+        };
+        let other_shape = Shape::Circle {
+            center: other.center,
+            radius: other_definition.radius,
+        };
+        if !hole.violates(&other_shape, dfm.hole_clearance) {
+            continue;
+        }
+        push_dfm_violation(
+            report,
+            dfm,
+            via_fixed && other_fixed,
+            Violation {
                 kind: "hole_clearance",
                 layer: "all".to_string(),
                 net: net_name(board, via.net),
@@ -356,8 +458,26 @@ fn check_via_hole_clearance(
                 x: via.center.x,
                 y: via.center.y,
                 required: dfm.hole_clearance,
-            });
-        }
+            },
+        );
+    }
+}
+
+fn push_dfm_violation(
+    report: &mut DrcReport,
+    dfm: &DfmOptions,
+    fixed_input: bool,
+    violation: Violation,
+) {
+    if !fixed_input {
+        report.violations.push(violation);
+        return;
+    }
+    report.fixed_input_dfm_findings += 1;
+    match dfm.fixed_copper_policy {
+        FixedInputDfmPolicy::Error => report.violations.push(violation),
+        FixedInputDfmPolicy::Warn => report.fixed_input_violations.push(violation),
+        FixedInputDfmPolicy::Ignore => {}
     }
 }
 
@@ -711,6 +831,7 @@ mod tests {
             hole_to_hole_clearance: 2_540,
             hole_clearance: 0,
             via_drills: vec![Some(400)],
+            fixed_copper_policy: crate::dfm::FixedInputDfmPolicy::Error,
         };
         let report = check_board_with_options(&board, &[], &[], 0, &dfm);
         let kinds: Vec<&str> = report
@@ -728,11 +849,119 @@ mod tests {
             hole_to_hole_clearance: 0,
             hole_clearance: 0,
             via_drills: vec![Some(400)],
+            fixed_copper_policy: crate::dfm::FixedInputDfmPolicy::Error,
         };
         let report = check_board_with_options(&board, &[], &[], 0, &relaxed);
         assert!(!report.violations.iter().any(|violation| matches!(
             violation.kind,
             "via_in_pad" | "via_touching_pad" | "hole_to_hole" | "hole_clearance"
         )));
+    }
+
+    #[test]
+    fn separates_fixed_input_via_findings_from_new_copper() {
+        use crate::dfm::{DfmOptions, FixedInputDfmPolicy};
+        use crate::model::ViaDef;
+
+        let mut board = board_with_two_pads();
+        board.layers.push(Layer {
+            name: "B.Cu".to_string(),
+            signal: true,
+        });
+        board.vias.push(ViaDef {
+            name: "via_sig".to_string(),
+            shapes: vec![
+                (
+                    0,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 300,
+                    },
+                ),
+                (
+                    1,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 300,
+                    },
+                ),
+            ],
+            radius: 300,
+            drill: Some(200),
+        });
+        board.placed_vias = vec![crate::model::Via {
+            net: 0,
+            def: 0,
+            center: Point::new(0, 0),
+            protected: true,
+        }];
+        let warn = DfmOptions {
+            via_in_pad: false,
+            via_touching_pad: false,
+            hole_to_hole_clearance: 0,
+            hole_clearance: 0,
+            via_drills: vec![Some(200)],
+            fixed_copper_policy: FixedInputDfmPolicy::Warn,
+        };
+        let report = check_board_with_options(&board, &[], &[], 0, &warn);
+        assert!(
+            !report
+                .violations
+                .iter()
+                .any(|violation| matches!(violation.kind, "via_in_pad" | "via_touching_pad")),
+            "{:?}",
+            report.violations
+        );
+        assert!(report.fixed_input_dfm_findings >= 1);
+        assert!(
+            report
+                .fixed_input_violations
+                .iter()
+                .any(|violation| violation.kind == "via_touching_pad")
+        );
+
+        let error = DfmOptions {
+            fixed_copper_policy: FixedInputDfmPolicy::Error,
+            ..warn.clone()
+        };
+        let report = check_board_with_options(&board, &[], &[], 0, &error);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|violation| violation.kind == "via_touching_pad")
+        );
+        assert!(report.fixed_input_violations.is_empty());
+
+        let ignore = DfmOptions {
+            fixed_copper_policy: FixedInputDfmPolicy::Ignore,
+            ..warn.clone()
+        };
+        let report = check_board_with_options(&board, &[], &[], 0, &ignore);
+        assert!(
+            !report
+                .violations
+                .iter()
+                .any(|violation| matches!(violation.kind, "via_in_pad" | "via_touching_pad"))
+        );
+        assert!(report.fixed_input_violations.is_empty());
+        assert!(report.fixed_input_dfm_findings >= 1);
+
+        let routed = crate::model::Via {
+            net: 1,
+            def: 0,
+            center: Point::new(700, 0),
+            protected: false,
+        };
+        let report = check_board_with_options(&board, &[], std::slice::from_ref(&routed), 0, &warn);
+        assert!(report.violations.iter().any(
+            |violation| violation.kind == "via_in_pad" && violation.net.as_deref() == Some("B")
+        ));
+        assert!(
+            report
+                .fixed_input_violations
+                .iter()
+                .any(|violation| violation.kind == "via_touching_pad")
+        );
     }
 }

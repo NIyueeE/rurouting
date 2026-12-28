@@ -59,6 +59,14 @@ generation 与 g 打包进一个 `u64`,另加父指针数组,这些缓冲区在�
 就使用它;没有网类选择时回退到第一个跨越层对的过孔定义。DSN 中带
 `(type protect)` 的已有铜在布线和 SES 输出中保留该标记;新布出的铜不带。
 
+可选的固定铜网表(`fixed_copper_nets` / `fixed_copper_map`)在构建障碍图
+之前解析无 net 的固定铜。匹配的带宽 `keepout` 路径会从禁布处理中移除,
+并在其每一层变成受保护的带 net 走线;匹配的具名无 net `wire`/`via`
+条目会获得目标 net 与 protect 标记。映射按结构名匹配,未映射的 keepout
+保持不变。未知键、目标 net 缺失、非带宽 keepout、与已有命名布线冲突以及
+一个键匹配多个条目都会产生显式诊断与逐 net 转换计数,不会静默改写归属。
+EasyEDA 风格的 `(grid ...)` 结构作用域没有几何信息,会被忽略且不产生警告。
+
 过孔 DFM 应用到同一批障碍图。`via_in_pad: false`(默认)时,中心落在同网
 SMD 焊盘内的单元对过孔封闭;`via_touching_pad: false` 时,过孔铜也不得接触
 同网 SMD 焊盘铜。钻孔直径已知时,每个已有或新布过孔都会标记一个钻孔禁入区,
@@ -66,7 +74,12 @@ SMD 焊盘内的单元对过孔封闭;`via_touching_pad: false` 时,过孔铜也
 因此同网过孔也不能堆叠或重叠。候选路径还会两两检查路径内钻孔间距。钻孔数据
 来自显式 `via_drills_um` padstack 映射、`default_via_drill_um`、KiCad JSON
 过孔的 `drill` 或 KiCad 工程网类的 `via_drill`;DSN padstack 通常没有钻孔
-数据,此时报告 `via_drill_unknown` 且 `via_dfm_checked: false`。
+数据,此时报告 `via_drill_unknown` 且 `via_dfm_checked: false`。DRC 对固定
+输入过孔也应用相同的 DFM 规则。完全位于固定输入铜中的发现由
+`via_dfm_fixed_copper`(默认 `warn`)与新布铜发现分离:它们进入
+`fixed_input_violations` 且不阻挡布线成功;`error` 仍将其放入
+`violations`,`ignore` 则省略。任何涉及新布铜的组合都保持为阻塞的
+`violations`。
 
 每次搜索前(平面目标搜索除外),会从目标状态出发运行一次有界反向可达性 BFS,
 并镜像正向搜索的正交、对角侧边和过孔可通行规则。如果目标连通分量耗尽仍未
@@ -265,8 +278,11 @@ GPU 障碍图。CLI 输出新增
 `src/drc.rs` 对每一层上不同网络的焊盘、走线和过孔做精确形状距离检查。
 扫描线用于缩小候选集合。它还会按配置的铜到板边间距检查铜与板框的距离。
 还会检查配置的过孔 DFM 规则:同网 SMD 过孔入盘与接触焊盘、所有过孔对
-(包括同网对)的钻孔间距,以及过孔钻孔到异网铜的间距。结果是 JSON 文档,
-包含层、网络、项类型、位置和所需间距。
+(包括同网对)的钻孔间距,以及过孔钻孔到异网铜的间距。固定输入过孔的 DFM
+发现按 `via_dfm_fixed_copper` 单独报告;阻塞的 `violations` 与
+`fixed_input_violations` 使用相同的 JSON 条目形状。结果是 JSON 文档,
+包含层、网络、项类型、位置和所需间距;通过 CLI 或 MCP 工具返回时还包含
+诊断、固定铜计数与 DRC 有效选项。
 
 故意放在板框上或贴近板框的焊盘会被报告为板边间距违规,完整的 DRC 也会
 这样报告。传入 `--router.copper_to_edge_clearance_um=0` 可以关闭板边检查。

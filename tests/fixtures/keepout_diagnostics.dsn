@@ -1,0 +1,34 @@
+(pcb "keepout-diagnostics"
+  (resolution mil 1000)
+  (unit mil)
+  (structure
+    (layer TopLayer (type signal))
+    (layer BottomLayer (type signal))
+    (boundary (rect pcb 0 0 200 200))
+    (keepout k1 (path TopLayer 4 20 20 30 20))
+    (keepout k2 (path TopLayer 4 20 21 30 21))
+    (keepout k3 (path TopLayer 4 20 22 30 22))
+    (keepout k4 (path TopLayer 4 20 23 30 23))
+    (keepout k5 (path TopLayer 4 20 24 30 24))
+    (keepout k6 (path TopLayer 4 20 25 30 25))
+    (keepout k7 (path TopLayer 4 20 26 30 26))
+    (keepout k8 (path TopLayer 4 20 27 30 27))
+    (via pvia)
+    (rule (width 5) (clearance 5)))
+  (placement
+    (component U1
+      (place U1 0 0 front 0)))
+  (library
+    (image U1
+      (pin ps 1 120 120))
+    (padstack ps
+      (shape (polygon TopLayer 0.1 -10 -10 10 -10 10 10 -10 10)))
+    (padstack pvia
+      (shape (circle TopLayer 12))
+      (shape (circle BottomLayer 12))))
+  (network
+    (net GND (pins U1-1))
+    (class SIG GND
+      (circuit (use_via pvia))
+      (rule (width 5) (clearance 5))))
+  (wiring))

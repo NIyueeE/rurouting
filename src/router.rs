@@ -4808,6 +4808,7 @@ mod tests {
         });
         board.classes[0].nets = vec![0, 1];
         board.keepouts.push(Keepout {
+            name: String::new(),
             layers: vec![0],
             shape: Shape::Polygon {
                 points: vec![
@@ -5200,6 +5201,7 @@ mod tests {
     fn reachability_budget_zero_disables_pruning() {
         let mut board = two_pin_board();
         board.keepouts.push(Keepout {
+            name: String::new(),
             layers: vec![0],
             shape: Shape::Polygon {
                 points: vec![
@@ -5275,6 +5277,7 @@ mod tests {
     fn unreachable_target_is_pruned_quickly() {
         let mut board = two_pin_board();
         board.keepouts.push(Keepout {
+            name: String::new(),
             layers: vec![0],
             shape: Shape::Polygon {
                 points: vec![
@@ -6084,6 +6087,7 @@ mod tests {
             hole_to_hole_clearance: 100,
             hole_clearance: 0,
             via_drills: vec![Some(40)],
+            fixed_copper_policy: crate::dfm::FixedInputDfmPolicy::Warn,
         };
         let result = route_board(&board, &options);
         assert_eq!(result.stats.routed, 1, "unrouted: {:?}", result.unrouted);
@@ -6408,6 +6412,7 @@ mod tests {
     fn explicit_pitch_still_retries_the_same_grid_sequentially() {
         let mut board = two_pin_board();
         board.keepouts.push(Keepout {
+            name: String::new(),
             layers: vec![0],
             shape: Shape::Polygon {
                 points: vec![
@@ -6609,6 +6614,7 @@ mod tests {
             drill: None,
         });
         board.keepouts.push(Keepout {
+            name: String::new(),
             layers: vec![0],
             shape: Shape::Polygon {
                 points: vec![

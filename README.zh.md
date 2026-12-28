@@ -25,7 +25,8 @@ D3-A 99/99、D3-B 10/10 Clean Pass,全部 237 个板的 error 级 KiCad DRC 记�
 - 单个无头 Rust 二进制。CLI 与 MCP 服务共用同一引擎,不需要 JVM 或 Python
   运行时。
 - 读取 Specctra DSN 与 KiCad/EasyEDA 导出,支持网类、过孔、禁布区、平面、
-  锁定布局和 KiCad 9 补充规则。
+  锁定布局、KiCad 9 补充规则,以及用于无 net EasyEDA 禁布区/布线的可选
+  固定铜网表。
 - 确定性网格迷宫布线器,包含迭代拆线、自动细网格细化(默认两层)、可选优化器
   与可选 octilinear 清理,并默认执行 45 度角度规则、过孔 DFM 检查(过孔入盘、
   接触焊盘与钻孔间距)以及 completed 布线仍有未布通连接时的自动焊盘逃逸降宽
@@ -33,7 +34,8 @@ D3-A 99/99、D3-B 10/10 Clean Pass,全部 237 个板的 error 级 KiCad DRC 记�
 - 写出 Specctra SES 与 JSON DRC 报告,并通过 stdio 或 HTTP 的 MCP 服务提供
   `route`、`drc`、`inspect` 三个工具,并支持有界作业配置、服务器共享资源
   限制、部分结果时间预算、带输出保存的优雅停止、原子实时最佳检查点以及
-  协作式进度/取消(HTTP 使用异步 `/jobs`)。
+  协作式进度/取消(HTTP 使用异步 `/jobs`);`drc` 返回输入诊断、固定铜计数
+  与 DRC 有效范围,并把固定输入的过孔 DFM 发现与阻塞的新布铜违规分开报告。
 - GPU 障碍图栅格化默认由 `gpu` Cargo feature 启用;没有受支持的适配器时
   自动回退 CPU。
 - 路由策略可通过 CLI、MCP 与 `rurouting-job/1` 配置:轮/pass 保护条件、
