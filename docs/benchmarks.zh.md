@@ -11,9 +11,13 @@
 这里保留了覆盖 PCBWorld-Bench 全部三个官方 split 的本地运行:D2(128 个合成
 2 层板,官方 `generate_2layer_v2` 任务参数,seed 9999)、D3-A(全部 99 个小型
 真实 `PCBench` 板)和 D3-B(全部 10 个中型真实 `PCBench` 板)。数据由官方链路
-生成或预处理。D3-A 中有 3 个板的 `Edge.Cuts` 含重复线段,使用
-`bench/pcbworld/` 的辅助脚本修复。stock KiCad 9.0.2 会以 `invalid_outline`
-拒绝这些板,官方 9.0.8 Engine 包含它们。
+生成或预处理。split 成员与官方测试列表一致(D2 为 `d2a.json` 的 128 板
+test split;D3-A 为 `d3.json` 的 99 板 easy 列表,D3-B 为 10 板 medium
+列表)。D3-A 中有 3 个板(`kitspace_sop8breakout` 与两个 `rufs*` 板)的
+`Edge.Cuts` 含重复线段,使用 `bench/pcbworld/` 的辅助脚本修复。stock KiCad
+9.0.2 会以 `invalid_outline` 拒绝这些板,官方 9.0.8 Engine 包含它们;另有
+`firefly-jar_solar_lamp` 也带一条重复图元,但 stock KiCad 接受它,因此保持
+不变。
 
 每个板都用匹配的无走线 `.kicad_pcb` 与 `.kicad_pro` 补充文件从 DSN 布线,
 采用默认配置:优化器、四轮协商、自动网格细化、20 个逻辑 CPU、正交/45 度
@@ -147,7 +151,10 @@ A* 计算主导,可达性剪枝与协商改动无法消除这部分工作。在�
    `kicad-cli pcb drc --format json --severity-all`,使用匹配的工程规则。
 2. 把 KiCad 的 `unconnected_items` 视为 error 级 “Missing connection between
    items”,并提升 `track_dangling`、`via_dangling`、`net_conflict` 警告,
-   对应 `drc_severity_mode: errors_and_promoted`。
+   对应 `drc_severity_mode: errors_and_promoted`。unconnected 列表是 ratsnest
+   MST 边数,因此 `pad_groups(net) = 1 + open_edges(net)`;本地
+   `routability` 与 `success` 因而与官方 pad-group 定义一致,pad-group 总数
+   也包含单焊盘网络与可布线网络。
 3. 对每条 DRC 记录提及的每个网络各计一次(没有网络归入 `<orphan>`),与奖励
    log-per-net 项的 `DRCUtils` 行为一致。
 4. 从 KiCad 读取板级元数据:Edge.Cuts bbox、有焊盘的网络数、板级网络数、
@@ -170,14 +177,20 @@ A* 计算主导,可达性剪枝与协商改动无法消除这部分工作。在�
   使用 `--n 128 --seed 9999 --mode grid` 及官方 `generate_2layer_v2.sh` 的任务
   参数(`c+w` pitch、80-120 mm 板、0.3 mm 间距/线宽、2.4 mm 焊盘、
   1.2/0.6 mm 过孔、两层、4-6 个网络、每网 2-5 个焊盘、four-pitch 分隔、
-  legacy seed)。每个板用 KiCad 9 `pcbnew` 加载并保存一次,得到 v9
-  `.kicad_pcb` 与同目录 `.kicad_pro`;随后由
+  legacy seed);原始 test 文件与生成器输出逐位一致,128 个名字也与
+  `d2a.json` 的 test split 一致。每个板用 KiCad 9 `pcbnew` 加载并保存一次,
+  得到 v9 `.kicad_pcb` 与同目录 `.kicad_pro`;随后由
   `engine/pcbnew_prep/make_dsn_orp_synth.py` 生成 DSN/ORP。
 - **D3-A / D3-B**:对 `configs/datasets/d3.json` 指定的 PCBench `PCBs/` 目录运行
   官方 `tools/datagen/pcbench_prep/` 链路(`convert_v9.py`、
   `drc_fix_v9.py`、`make_guide.py --stem processed_v9 --suffix _guide_v3`、
-  `sort_prefix.py`、`make_dsn_orp.py`)。三个源板的 `Edge.Cuts` 有重复线段,
-  在 `drc_fix_v9.py` 前用 `dedupe_outline.py` 修复;修复后 D3-A 为全部 99 个板。
-  D3-B 在独立根目录处理,所以本地编号从 `0001` 开始。
+  `sort_prefix.py`、`make_dsn_orp.py`)。三个源板(`kitspace_sop8breakout` 与
+  两个 `rufs*` 板)的 `Edge.Cuts` 有重复线段,在 `drc_fix_v9.py` 前用
+  `dedupe_outline.py` 修复;修复后 D3-A 为全部 99 个板。本地 D3-A 目录在排除
+  不属于 split 的语料板 `0096` 后由 `sort_prefix.py` 重新编号为 `0001`-`0099`,
+  因而数字前缀与官方 `d3.json` easy 列表不同,但名称后缀一一对应。D3-B 在独立
+  根目录用官方 medium 列表处理,所以本地编号为 `0001`-`0010`。上游数据集
+  README 指出 PCBench 重建结果可能在部分板的每网线宽与网类默认值上不同于
+  论文快照;本地数字使用的是重建后的语料。
 
 这些数据根目录很大且由外部仓库生成,因此不纳入 Git。

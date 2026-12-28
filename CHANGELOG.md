@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The completed-only optimizer now reports `optimizer_skipped_partial` and
   `effective_options.optimizer_applied: false` when a partial or stopped
   snapshot is returned, instead of silently showing zero optimizer work.
+- The local PCBWorld-Bench scorer now derives the pad-group total from all
+  pad nets (including single-pad nets), and the outline repair helper skips
+  non-shape `Edge.Cuts` markers such as `PCB_TARGET`.
+
 ## [0.2.2] - 2026-12-27
 
 ### Added

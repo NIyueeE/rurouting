@@ -10,8 +10,11 @@ PCBWorld 的 GPL Engine 的情况下评分：
   板级元数据,按论文时期的
   `experiments/kdd/configs/reward/drc_dense_promoted.yaml` 计算奖励项。
 - `dedupe_outline.py` 移除完全相同的 `Edge.Cuts` 图元。PCBench 的 D3-A 中有
-  3 个板带重复轮廓段,本机 KiCad 9.0.2 会以 `invalid_outline` 拒绝它们;去重后
-  官方预处理链可以保留全部 99 个 D3-A 板。
+  3 个板(`kitspace_sop8breakout` 与两个 `rufs*` 板)带重复轮廓段,本机
+  KiCad 9.0.2 会以 `invalid_outline` 拒绝它们;去重后官方预处理链可以保留
+  全部 99 个 D3-A 板。该脚本会跳过 `PCB_TARGET` 等非形状 `Edge.Cuts` 标记。
+  `--boards-root` 必须指向只包含目标 split 的已准备根目录:运行器会遍历该
+  根目录下的每个板文件夹。
 
 基准结果、评分方法、数据准备与边界说明记录在
 [基准与性能](../../docs/benchmarks.zh.md)。本页只说明如何运行工具。

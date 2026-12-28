@@ -12,9 +12,12 @@ the result without building PCBWorld's GPL Engine:
   reward terms are evaluated from the paper-era
   `experiments/kdd/configs/reward/drc_dense_promoted.yaml`.
 - `dedupe_outline.py` removes exact duplicate `Edge.Cuts` primitives. Three
-  PCBench D3-A boards carry duplicates that stock KiCad 9.0.2 rejects as
-  `invalid_outline`; removing them lets the official preprocessing chain keep
-  all 99 D3-A boards.
+  PCBench D3-A boards (`kitspace_sop8breakout` and the two `rufs*` boards)
+  carry duplicates that stock KiCad 9.0.2 rejects as `invalid_outline`;
+  removing them lets the official preprocessing chain keep all 99 D3-A
+  boards. The helper skips non-shape `Edge.Cuts` markers such as `PCB_TARGET`.
+  Point `--boards-root` at a root prepared for exactly the split you intend to
+  score: the runner walks every board folder under that root.
 
 The benchmark results, scoring method, dataset preparation and caveats are
 documented in [Benchmarks and performance](../../docs/benchmarks.md). This

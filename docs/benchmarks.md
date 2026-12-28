@@ -13,9 +13,14 @@ Local runs cover all three official PCBWorld-Bench splits: D2 (128 synthetic
 two-layer boards, official `generate_2layer_v2` task parameters, seed 9999),
 D3-A (all 99 small real `PCBench` boards) and D3-B (all 10 medium real
 `PCBench` boards). Boards were generated or preprocessed with the official
-chain. Three D3-A boards had duplicate `Edge.Cuts` segments and were repaired
-with the helper in `bench/pcbworld/`. Stock KiCad 9.0.2 rejects those boards
-as `invalid_outline`; the official 9.0.8 Engine includes them.
+chain. Split membership matches the official test lists (D2 is the 128-board
+`d2a.json` test split; D3-A is the 99-board easy list and D3-B the 10-board
+medium list in `d3.json`). Three D3-A boards (`kitspace_sop8breakout` and the
+two `rufs*` boards) had duplicate `Edge.Cuts` segments and were repaired with
+the helper in `bench/pcbworld/`. Stock KiCad 9.0.2 rejects those boards as
+`invalid_outline`; the official 9.0.8 Engine includes them. A fourth source
+board (`firefly-jar_solar_lamp`) also carries one duplicate primitive but stock
+KiCad accepts it, so it was left unchanged.
 
 Each board was routed from its DSN with the matching unrouted `.kicad_pcb` and
 `.kicad_pro` supplements under default router settings: optimizer, four
@@ -169,7 +174,10 @@ For each board `score.py` does the following:
 2. Treats KiCad's `unconnected_items` as error-severity "Missing connection
    between items" records and promotes `track_dangling`, `via_dangling` and
    `net_conflict` warnings. This matches `drc_severity_mode:
-   errors_and_promoted`.
+   errors_and_promoted`. The unconnected list is the ratsnest MST edge count,
+   so `pad_groups(net) = 1 + open_edges(net)`; `routability` and `success`
+   therefore match the official pad-group definition, and the pad-group total
+   includes single-pad nets as well as routable nets.
 3. Counts a DRC record against every net it mentions, or `<orphan>` when it
    names none, matching `DRCUtils` for the reward's log-per-net term.
 4. Reads board metadata from KiCad: Edge.Cuts bbox, pad-net count, board net
@@ -194,17 +202,26 @@ build the Engine. The local setup followed the official scripts:
   with `--n 128 --seed 9999 --mode grid` and the official `generate_2layer_v2.sh`
   task flags (`c+w` pitch, 80-120 mm boards, 0.3 mm clearance/trace, 2.4 mm
   pads, 1.2/0.6 mm vias, two layers, 4-6 nets, 2-5 pads/net, four-pitch
-  separation, legacy seed). Each board was loaded and saved once with KiCad 9
-  `pcbnew` to obtain the v9 `.kicad_pcb` and sibling `.kicad_pro`, then
-  `engine/pcbnew_prep/make_dsn_orp_synth.py` produced the DSN/ORP files.
+  separation, legacy seed); the raw test files match the generator output
+  bit-for-bit and the 128 names match `d2a.json`'s test split. Each board was
+  loaded and saved once with KiCad 9 `pcbnew` to obtain the v9 `.kicad_pcb`
+  and sibling `.kicad_pro`, then `engine/pcbnew_prep/make_dsn_orp_synth.py`
+  produced the DSN/ORP files.
 - **D3-A / D3-B**: the official `tools/datagen/pcbench_prep/` chain
   (`convert_v9.py`, `drc_fix_v9.py`, `make_guide.py --stem processed_v9
   --suffix _guide_v3`, `sort_prefix.py`, `make_dsn_orp.py`) over the PCBench
   `PCBs/` directories named by `configs/datasets/d3.json`. Three source boards
-  had duplicate `Edge.Cuts` segments and were repaired with
-  `dedupe_outline.py` before `drc_fix_v9.py`; the resulting D3-A set is all 99
-  boards. D3-B was processed in a separate root so its local numbering starts
-  at `0001`.
+  (`kitspace_sop8breakout` and the two `rufs*` boards) had duplicate
+  `Edge.Cuts` segments and were repaired with `dedupe_outline.py` before
+  `drc_fix_v9.py`; the resulting D3-A set is all 99 boards. Local D3-A folders
+  are renumbered `0001`-`0099` by `sort_prefix.py` after excluding the
+  out-of-split corpus board `0096`, so their numeric prefix differs from the
+  official `d3.json` easy list while the name suffix maps one-to-one. D3-B was
+  processed in a separate root with the official medium list, so its local
+  numbering is `0001`-`0010`. The upstream dataset README notes that a PCBench
+  rebuild can differ from the paper snapshot in per-net track widths and
+  netclass defaults on some boards; these local numbers use the rebuilt
+  corpus.
 
 Because the data roots are large and generated from external repositories,
 they are intentionally kept out of Git.

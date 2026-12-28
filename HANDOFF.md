@@ -71,7 +71,9 @@ what is still open.
   `stop_reason`, opt-in atomic live-best checkpoints with sidecars, and
   octilinear cleanup now covers serialized partial/stopped snapshots while
   the completed-only optimizer reports `optimizer_skipped_partial`.
-  `docs/usage` owns the lifecycle and checkpoint contract.
+  `docs/usage` owns the lifecycle and checkpoint contract; `bench/pcbworld`
+  documents the official split membership, the three repaired outline boards
+  and the scorer's pad-group alignment.
 - `v0.2.2` adds configuration and observability with unchanged routing
   defaults; the recorded benchmark results were not rerun.
 - The full 237-board PCBWorld-Bench run was completed with the default GPU
