@@ -143,6 +143,17 @@ Freerouting 0.48、PPO 0.02、PPO w/o finish 0.01。
 与 PCBRouteAgent 使用的是同一集合。不要把不同协议的行当作同一排行榜直接
 比较：协议列记录了 `@1` 与 `@5`、时间预算、重试/角度修复/降宽，以及 DRC 裁判。
 
+预算与裁判汇总:PCBWorld 论文行(Table 3 `@5`、Table 24 `@1`)报告每次
+rollout 的时间,但没有固定墙钟预算,裁判是 PCBWorld 官方 KiCad 9 Engine。
+PCBRouteAgent 没有报告固定墙钟预算(每板 12 次重规划、每连接最多 4 次、
+5 个批量轮,以及 32k/64k 输出 token 限制),并说明使用 PCBWorld 的
+KiCad-based board evaluator 评分。Koppar 未说明时间上限,每板一次尝试,
+裁判为 KiCad 10.0.4。DeepPCB 每次尝试 3 分钟,用本地 KiCad DRC 评分;
+ProtoFlow 每次尝试上限 30 分钟,用 KiCad DRC;TraceMaker 每板 120 秒,
+裁判为 KiCad 10.0.6;fluxpcb 每格 900 秒(另加 120 秒收尾),用 KiCad DRC
+(其 PCBWorld 记录未注明版本);rurouting 使用默认布线器(无时间预算)和
+stock KiCad 9.0.8 AppImage,不是 PCBWorld Engine。
+
 | 方法 | 来源 / 类型 | 协议 | D2 | D3-A (99) | D3-B (10) | D3-C (10) |
 |------|-------------|------|----|-----------|-----------|-----------|
 | Reference | PCBWorld 论文 Table 3 | 人工参考，@5，KiCad 9 引擎 | n/a | 1.00 | 1.00 | not reported |
@@ -177,6 +188,12 @@ Freerouting 0.48、PPO 0.02、PPO w/o finish 0.01。
 
 非论文行的协议说明：
 
+- **PCBRouteAgent**（arXiv:2611.08175v2，预印本）：每板评分一个结果；其
+  Tables 1-4 中 D2/D3-A/D3-B 的已发表基线数值使用 PCBWorld `@1` 均值，
+  而 PCBWorld-Haiku 行为本地复现，D3-C 全部为本地评测。D3-B 结果包含对未
+  评分模型响应失败的重试以及最多五次带保护的角度修复（仅在连通性、DRC 与
+  线长均不变差时接受），因此不是严格的首次尝试估计；其他 split 也使用带保护
+  的角度修复。未报告固定墙钟预算；重规划与 token 预算见上方汇总。
 - **Koppar**（2026-10-22，2026-12-04 更新）：用 PCBWorld 官方流水线准备两个
   集合，每板一次尝试，无重试、无单独设置；但裁判使用 **KiCad 10.0.4**，而非
   PCBWorld 的 KiCad 9.0.8。10 月记录每板中位时间 4.7 s（D3-A）与 6.5 s

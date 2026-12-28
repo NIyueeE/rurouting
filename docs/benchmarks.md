@@ -166,6 +166,19 @@ more than 100 pads), the same set PCBRouteAgent uses. Do not compare rows
 across protocols as if they were one leaderboard: the protocol column records
 `@1` vs `@5`, time budget, retries/angle repair/neckdown, and the DRC referee.
 
+Budget and referee summary: the PCBWorld paper rows (Table 3 `@5`, Table 24
+`@1`) report per-rollout time but no fixed wall-clock budget, and their
+referee is PCBWorld's official KiCad 9 Engine. PCBRouteAgent reports no fixed
+wall-clock budget (it uses 12 replans per board, at most four per connection
+and five batch rounds, plus 32k/64k output-token limits) and states that it
+scores boards with PCBWorld's KiCad-based board evaluator. Koppar states no
+cap, one attempt per board and a KiCad 10.0.4 referee. DeepPCB uses 3 minutes
+per attempt and its own KiCad DRC scorer; ProtoFlow uses a 30-minute cap per
+attempt and KiCad DRC; TraceMaker uses 120 s per board and KiCad 10.0.6;
+fluxpcb uses 900 s per cell (plus 120 s finishing) and KiCad DRC (version not
+stated in its PCBWorld note); rurouting uses the default router (no time
+budget) and the stock KiCad 9.0.8 AppImage, not PCBWorld Engine.
+
 | Method | Source / type | Protocol | D2 | D3-A (99) | D3-B (10) | D3-C (10) |
 |--------|---------------|----------|----|-----------|-----------|-----------|
 | Reference | PCBWorld paper Table 3 | human reference, @5, KiCad 9 engine | n/a | 1.00 | 1.00 | not reported |
@@ -201,6 +214,15 @@ explicitly flagged by the authors as beyond a clean `@1` protocol.
 
 Protocol notes for the non-paper rows:
 
+- **PCBRouteAgent** (arXiv:2611.08175v2, preprint): one scored board per
+  instance; published D2/D3-A/D3-B baseline values in its Tables 1-4 use
+  PCBWorld's `@1` means, while PCBWorld-Haiku rows are local reproductions and
+  D3-C is entirely local evaluation. The D3-B result includes retries of
+  unscored model-response failures and up to five guarded angle-repair passes
+  (accepted only when connectivity, DRC and wirelength do not worsen), so it is
+  not a strict first-attempt estimate; other splits also use guarded angle
+  repair. No fixed wall-clock budget is reported; replanning and token budgets
+  are as summarized above.
 - **Koppar** (2026-10-22, updated 2026-12-04): prepared both sets with
   PCBWorld's pipeline, one attempt per board, no retries or per-board
   settings, but scored with **KiCad 10.0.4** rather than PCBWorld's KiCad
