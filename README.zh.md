@@ -12,7 +12,7 @@
 板级与规则模型,用确定性的网格迷宫布线器连接网络,检查间距并写出 `.ses`
 会话文件。
 
-**PCBWorld-Bench(v0.2.0,默认 GPU,本地复现):** 三个 split 全部 100% Clean
+**PCBWorld-Bench(v0.2.2,本地复现):** 三个 split 全部 100% Clean
 Pass:D2 128/128、D3-A 99/99、D3-B 10/10。全部 237 个板的 error 级 KiCad
 DRC 违规为 0。peer 表、评测方法与边界说明见[基准与性能](docs/benchmarks.zh.md)。
 

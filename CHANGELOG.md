@@ -24,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sidecar, and update `GET /jobs/<id>` with checkpoint metadata.
   `POST /jobs/<id>/cancel` keeps its no-output hard-cancel semantics.
 
+### Changed
+
+- Refreshed the PCBWorld-Bench record with a full 237-board rerun on the
+  v0.2.2 codebase: Clean Pass, DRC, routability and potential are unchanged,
+  four boards updated geometry after post-v0.2.0 routing fixes, and mean times
+  are recorded from the rerun container's CPU obstacle-map fallback.
+
 ### Fixed
 
 - Octilinear style cleanup now runs on every serialized snapshot, including

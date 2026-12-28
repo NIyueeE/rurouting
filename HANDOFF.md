@@ -74,14 +74,15 @@ what is still open.
   `docs/usage` owns the lifecycle and checkpoint contract; `bench/pcbworld`
   documents the official split membership, the three repaired outline boards
   and the scorer's pad-group alignment.
-- `v0.2.2` adds configuration and observability with unchanged routing
-  defaults; the recorded benchmark results were not rerun.
-- The full 237-board PCBWorld-Bench run was completed with the default GPU
-  release build: 128/128 D2, 99/99 D3-A and 10/10 D3-B Clean Pass, zero DRC
-  errors, zero unconnected, and identical split potential/routability scores
-  to the previous CPU-default run. Mean times are 1.40/0.84/2.89 s; only
-  `0010_cat-trainer_teensy_base_pcb` changed wirelength (+0.167 mm) from the
-  issue #6 via fix, with potential unchanged. Fixed results are recorded in
+- `v0.2.2` adds configuration and observability; its 237-board benchmark was
+  rerun on the v0.2.2 codebase: 128/128 D2, 99/99 D3-A and 10/10 D3-B Clean
+  Pass, zero DRC errors, zero unconnected, and identical split
+  potential/routability scores to the v0.2.0 run. Mean WL/vias are
+  325.0/3.70 (D2), 117.0/3.11 (D3-A) and 418.0/17.7 (D3-B). The default
+  GPU-capable build fell back to CPU because the container could not create a
+  GPU device (`Not enough memory left`); mean times are 1.34/1.09/3.05 s.
+  Four boards changed geometry relative to v0.2.0 (`0010`, `0006`, `0052`,
+  `0083`) with potential unchanged. Fixed results are recorded in
   [benchmarks](docs/benchmarks.md) and the `reference/` result checkouts are
   git-ignored.
 - `just check` and `just verify` are green. The release review is separate:
