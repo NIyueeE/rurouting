@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-28
+
 ### Added
 
 - `angle_restriction` is now a board-level routing rule exposed in the CLI,

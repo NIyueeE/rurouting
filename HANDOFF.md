@@ -19,7 +19,7 @@ what is still open.
 - Local loop: `just setup` once, then `just check` before a commit or push.
   `just verify`, `just build-release` and `just deps` are the CI and release
   gates.
-- Current release: `v0.2.3`. `main` is the released state; releases are
+- Current release: `v0.2.4`. `main` is the released state; releases are
   tag-driven.
 - Remote: `https://github.com/NIyueeE/rurouting`; releases are tag-driven.
 
