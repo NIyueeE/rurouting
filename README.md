@@ -12,9 +12,11 @@ A headless autorouter for PCB designs that speak the Specctra DSN interface.
 It reads a `.dsn` design, builds the board and rule model, routes nets with a
 deterministic grid maze router, checks clearances and writes a `.ses` session.
 
-**PCBWorld-Bench (v0.2.3, local reproduction):** 100% Clean Pass
-on all three splits: D2 128/128, D3-A 99/99 and D3-B 10/10. All 237 boards
-finish with zero error-level KiCad DRC errors. See
+**PCBWorld-Bench (v0.2.4, local reproduction):** Clean Pass on 236 of 237
+boards: D2 128/128, D3-A 98/99 and D3-B 10/10. The remaining D3-A board
+(`0024_memsarray_mems_modules`) can only escape its pads through via-in-pad;
+with those strict defaults explicitly relaxed it routes 10/10. The 236 passing
+boards finish with zero error-level KiCad DRC records. See
 [Benchmarks and performance](docs/benchmarks.md) for the peer table, method
 and caveats.
 
@@ -25,8 +27,9 @@ and caveats.
 - Reads Specctra DSN and KiCad/EasyEDA exports with net classes, vias,
   keepouts, planes, locked placements and supplemental KiCad 9 rules.
 - Deterministic grid maze router with iterative rip-up, automatic fine-grid
-  refinement (two levels by default), an optional optimizer and optional
-  octilinear cleanup.
+  refinement (two levels by default), a default 45-degree angle rule, via
+  DFM checks (via-in-pad, pad touching and hole spacing), an optional
+  optimizer and optional octilinear cleanup.
 - Writes Specctra SES and JSON DRC reports, and serves `route`, `drc` and
   `inspect` through MCP over stdio or HTTP, with bounded job configuration,
   shared server resource limits, partial-result time budgets, graceful stop
@@ -36,8 +39,9 @@ and caveats.
   feature, with automatic CPU fallback when no supported adapter is available.
 - Route policy is configurable through the CLI, MCP and `rurouting-job/1`:
   round/pass guards, cost model, optimizer, adaptive grid/refinement, fanout
-  and teardrop geometry, octilinear cleanup, GPU adapter/backend/limits, and
-  server job-retention limits, with structured diagnostics.
+  and teardrop geometry, angle restriction, via DFM and drill mapping,
+  octilinear cleanup, GPU adapter/backend/limits, and server job-retention
+  limits, with structured diagnostics.
 
 ## Quick start
 

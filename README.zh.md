@@ -12,9 +12,11 @@
 板级与规则模型,用确定性的网格迷宫布线器连接网络,检查间距并写出 `.ses`
 会话文件。
 
-**PCBWorld-Bench(v0.2.3,本地复现):** 三个 split 全部 100% Clean
-Pass:D2 128/128、D3-A 99/99、D3-B 10/10。全部 237 个板的 error 级 KiCad
-DRC 违规为 0。peer 表、评测方法与边界说明见[基准与性能](docs/benchmarks.zh.md)。
+**PCBWorld-Bench(v0.2.4,本地复现):** 237 个板中 236 个 Clean Pass:D2
+128/128、D3-A 98/99、D3-B 10/10。唯一未通过的 D3-A 板
+(`0024_memsarray_mems_modules`)只能通过盘内过孔逃逸;显式放宽这两项严格默认值
+后它以 10/10 通过。通过的 236 个板的 error 级 KiCad DRC 记录为 0。peer 表、
+评测方法与边界说明见[基准与性能](docs/benchmarks.zh.md)。
 
 ## 特性
 
@@ -23,7 +25,8 @@ DRC 违规为 0。peer 表、评测方法与边界说明见[基准与性能](doc
 - 读取 Specctra DSN 与 KiCad/EasyEDA 导出,支持网类、过孔、禁布区、平面、
   锁定布局和 KiCad 9 补充规则。
 - 确定性网格迷宫布线器,包含迭代拆线、自动细网格细化(默认两层)、可选优化器
-  和可选 octilinear 清理。
+  与可选 octilinear 清理,并默认执行 45 度角度规则和过孔 DFM 检查(过孔入盘、
+  接触焊盘与钻孔间距)。
 - 写出 Specctra SES 与 JSON DRC 报告,并通过 stdio 或 HTTP 的 MCP 服务提供
   `route`、`drc`、`inspect` 三个工具,并支持有界作业配置、服务器共享资源
   限制、部分结果时间预算、带输出保存的优雅停止、原子实时最佳检查点以及
@@ -32,7 +35,8 @@ DRC 违规为 0。peer 表、评测方法与边界说明见[基准与性能](doc
   自动回退 CPU。
 - 路由策略可通过 CLI、MCP 与 `rurouting-job/1` 配置:轮/pass 保护条件、
   成本模型、优化器、自适应网格/细化、fanout 与泪滴几何、octilinear 清理、
-  GPU 适配器/后端/上限,以及服务器作业保留限制,并提供结构化诊断。
+  角度限制、过孔 DFM 与钻孔映射、GPU 适配器/后端/上限,以及服务器作业保留
+  限制,并提供结构化诊断。
 
 ## 快速开始
 

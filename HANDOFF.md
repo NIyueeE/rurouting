@@ -23,7 +23,7 @@ what is still open.
   tag-driven.
 - Remote: `https://github.com/NIyueeE/rurouting`; releases are tag-driven.
 
-## Current state (2026-12-27)
+## Current state (2026-12-28)
 
 - Documentation is split by task. The README is the entry point; `usage` owns
   install, inputs, CLI and MCP; `benchmarks` owns measured results and scoring;
@@ -34,10 +34,11 @@ what is still open.
 - The project is licensed under GPL-3.0-only. Published releases up to and
   including `v0.1.1` remain under MIT OR Apache-2.0. Release archives and the
   GHCR image now include `LICENSE`.
-- PCBWorld-Bench local results: D2 128/128, D3-A 99/99 and D3-B 10/10 Clean
-  Pass, with zero error-level KiCad DRC violations. The harness and scoring
-  caveats are in [benchmarks](docs/benchmarks.md) and
-  [bench/pcbworld](bench/pcbworld/README.md).
+- PCBWorld-Bench local results (v0.2.4): D2 128/128 and D3-B 10/10 Clean Pass,
+  D3-A 98/99. The only failure, `0024_memsarray_mems_modules`, needs via-in-pad;
+  with `via_in_pad` and `via_touching_pad` explicitly enabled it routes 10/10
+  with zero DRC records. The harness and scoring caveats are in
+  [benchmarks](docs/benchmarks.md) and [bench/pcbworld](bench/pcbworld/README.md).
 - The router has deterministic grid A*, negotiated rip-up with four rounds by
   default, configurable round/pass and rip-up guards, best-pass retention,
   up to two finer-grid levels by default (`max_grid_refinements`), sequential
@@ -74,6 +75,15 @@ what is still open.
   `docs/usage` owns the lifecycle and checkpoint contract; `bench/pcbworld`
   documents the official split membership, the three repaired outline boards
   and the scorer's pad-group alignment.
+- Issues #34-#37 are implemented and included in `v0.2.4`: the default
+  45-degree board rule is enforced during routing, optimization and every
+  serialization path; async `best_routed` and terminal progress are
+  consistent; live-best checkpoints run inside negotiation rounds and the
+  terminal sidecar uses the final round/pass; and via-in-pad, touching-pad,
+  hole-to-hole and hole-clearance DFM rules are enforced by routing and DRC
+  with drill data resolved from DSN/KiCad inputs. Multiline copper `gr_text`
+  keepouts now bound the longest line, and S-expression strings decode common
+  text escapes.
 - `v0.2.3` includes the lifecycle/checkpoint fixes and a 237-board benchmark
   rerun on the v0.2.3 codebase: 128/128 D2, 99/99 D3-A and 10/10 D3-B Clean
   Pass, zero DRC errors, zero unconnected, and identical split
@@ -85,6 +95,14 @@ what is still open.
   `0083`) with potential unchanged. Fixed results are recorded in
   [benchmarks](docs/benchmarks.md) and the `reference/` result checkouts are
   git-ignored.
+- The `v0.2.4` benchmark rerun used the official KiCad 9.0.8 AppImage and GPU
+  obstacle maps on the container's NVIDIA GeForce RTX 2060. Defaults produced
+  D2 128/128, D3-A 98/99 and D3-B 10/10; mean wirelength was 341.5/122.7/437.8
+  mm and mean vias 3.80/2.87/17.7. The only miss is D3-A board 0024, whose pad
+  escape needs via-in-pad; an isolated rerun with `via_in_pad` and
+  `via_touching_pad` enabled produced 10/10 and zero DRC records. Mean times
+  1.44/1.61/4.72 s are GPU-path numbers and not directly comparable to the
+  v0.2.3 CPU-fallback record.
 - `just check` and `just verify` are green. The release review is separate:
   run `just tag-check` on the release commit.
 - Local reference checkouts under `reference/` are git-ignored. They are used
