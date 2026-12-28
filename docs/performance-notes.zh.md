@@ -7,19 +7,33 @@
 
 ## 结果覆盖什么
 
-本地运行对全部 237 个板使用相同默认配置,三个 split 都达到 100% Clean Pass,
-error 级 KiCad DRC 记录为 0。主要对照如下:
+本地运行对全部 247 个板、四个 split 使用相同默认配置:D2、D3-A、D3-B 达到
+100% Clean Pass,error 级 KiCad DRC 记录为 0;固定的 10 板 D3-C `hard.test`
+子集为 7/10。主要对照如下:
 
 | Split | 已发表最佳 CP | 已发表最佳 Pot.(非 Reference) | 本地 CP | 本地 Pot. |
 |-------|---------------|--------------------------------|----------|-----------|
 | D2 | 1.00 | 16.24 | 1.00 | 17.25 |
 | D3-A | 0.94 | 22.71 | 1.00 | 23.73 |
 | D3-B | 0.78 | 61.06 | 1.00 | 66.05 |
+| D3-C(10 板子集) | 0.40 | 141.80 | 0.70 | 156.16 |
 
-本地行是 `v0.2.4` 代码库的重跑;它在容器的 NVIDIA GeForce RTX 2060 上使用
-GPU 障碍图。更早的 `v0.2.3` 记录回退到 CPU 障碍图,因此时间列不能直接比较。
-已发表行来自 PCBWorld v1.2.2 Table 3。本地 Potential 使用论文时期的
-`drc_dense_promoted` 奖励和 `bench/pcbworld/score.py` 中的独立评分器。
+本地行是当前重跑(issue #40-#42 之后的未发布 main,`Cargo.toml` 仍为 0.2.4);
+它在容器的 NVIDIA GeForce RTX 2060 上使用 GPU 障碍图。更早的 `v0.2.3` 记录
+回退到 CPU 障碍图,因此时间列不能直接比较。D2/D3-A/D3-B 的已发表行来自
+PCBWorld v5 Table 3(`@5`);D3-C 行使用 PCBRouteAgent 在该 10 板子集上的本地
+`@1` 评测(最佳论文时期 CP/Pot.;自报的 TraceMaker 与 fluxpcb 分别为 0.90
+与 0.80 CP,参考布局为 0.90 CP)。这里的 D3-C 不是 PCBWorld 完整 292 板
+D3-C split。本地 Potential 使用论文时期的 `drc_dense_promoted` 奖励和
+`bench/pcbworld/score.py` 中的独立评分器。
+
+D3-C 是剩余差距所在:`0496_kitspace_f-91w` 在 45 度规则下 83 条连接中有
+11 条未布通;`0473_data-manager_data-manager` 92 条中有 2 条未布通,另有 1 处
+0.199 mm 间距违反 0.200 mm 规则,焊盘逃逸重试后留下 65 条降宽走线;
+`0571_Brushless_ESC_Brushless_ESC` 全部 162 条连接布通,但 KiCad 报告 2 处
+0.500 mm 焊盘间距违规。`0599` 在焊盘逃逸降宽重试留下 5 条降宽走线后仍以
+349.7 s 通过。这些结果没有放宽任何默认策略;逐板拆分见
+[基准与性能](benchmarks.zh.md#d3-c10-板子集结果)。
 
 ## 为什么先追求布通
 

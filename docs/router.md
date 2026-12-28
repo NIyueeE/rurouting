@@ -439,6 +439,11 @@ vendored.
   pass: it rewrites a trace
   only where a one- or two-segment octilinear shortcut is clear, can increase
   length or bend count, and does not change routing decisions or via count.
+- The `.kicad_pcb` reader imports setup minima, zone clearance floors and copper
+  text keepouts/refill hints, but not per-pad or per-footprint local clearance
+  overrides; those remain visible only to downstream KiCad DRC (the D3-C 0571
+  board carries 0.5 mm pad-local clearances and fails two pad-clearance checks
+  against the 0.2 mm class clearance).
 - Via DFM hole checks only cover padstacks with resolved drill data; a DSN
   without `via_drills_um`, `default_via_drill_um` or connector-supplied drill
   data reports `via_drill_unknown` and cannot check hole spacing. Via-in-pad

@@ -9,15 +9,19 @@ behind the numbers, see [Performance notes](performance-notes.md).
 
 ## PCBWorld-Bench
 
-Local runs cover all three official PCBWorld-Bench splits: D2 (128 synthetic
-two-layer boards, official `generate_2layer_v2` task parameters, seed 9999),
-D3-A (all 99 small real `PCBench` boards) and D3-B (all 10 medium real
-`PCBench` boards). Boards were generated or preprocessed with the official
-chain. Split membership matches the official test lists (D2 is the 128-board
+Local runs cover all four PCBWorld-Bench splits used in this comparison: D2
+(128 synthetic two-layer boards, official `generate_2layer_v2` task
+parameters, seed 9999), D3-A (all 99 small real `PCBench` boards), D3-B (all
+10 medium real `PCBench` boards) and D3-C (the fixed 10-board `hard.test`
+subset of `d3.json`). Boards were generated or preprocessed with the official
+chain. Split membership matches the official lists (D2 is the 128-board
 `d2a.json` test split; D3-A is the 99-board easy list and D3-B the 10-board
-medium list in `d3.json`). Three D3-A boards (`kitspace_sop8breakout` and the
-two `rufs*` boards) had duplicate `Edge.Cuts` segments and were repaired with
-the helper in `bench/pcbworld/`. A fourth source board
+medium list in `d3.json`; D3-C is the 10-board `hard.test` list, the same set
+PCBRouteAgent evaluates). D3-C here means that 10-board subset, not PCBWorld's
+full 292-board D3-C split (2-8 layers), whose published numbers are reported
+separately below. Three D3-A boards (`kitspace_sop8breakout` and the two
+`rufs*` boards) had duplicate `Edge.Cuts` segments and were repaired with the
+helper in `bench/pcbworld/`. A fourth source board
 (`firefly-jar_solar_lamp`) also carries one duplicate primitive but was left
 unchanged. These edits only remove duplicate primitives, not geometry.
 
@@ -34,28 +38,88 @@ Routability is the routed share of required connections. Potential gain uses
 the paper-era `drc_dense_promoted` reward and the independent equivalent scorer
 in `bench/pcbworld/score.py`.
 
-| Split | Boards | Clean Pass | DRC errors | Routability | Pot. | Mean WL | Mean vias | Mean time |
-|-------|--------|------------|------------|-------------|------|---------|-----------|-----------|
-| D2, synthetic | 128 | 128/128 (100%) | 0 | 1.00 | 17.25 | 341.5 mm | 3.80 | 1.36 s |
-| D3-A, real | 99 | 99/99 (100%) | 0 | 1.00 | 23.73 | 122.8 mm | 2.89 | 1.50 s |
-| D3-B, real | 10 | 10/10 (100%) | 0 | 1.00 | 66.05 | 437.8 mm | 17.7 | 4.41 s |
+| Split | Boards | Clean Pass | Unconn. | DRV | Routability | Pot. | Mean WL | Mean vias | Mean time |
+|-------|--------|------------|---------|-----|-------------|------|---------|-----------|-----------|
+| D2, synthetic | 128 | 128/128 (100%) | 0 | 0 | 1.000 | 17.25 | 341.5 mm | 3.80 | 1.37 s |
+| D3-A, real | 99 | 99/99 (100%) | 0 | 0 | 1.000 | 23.73 | 122.8 mm | 2.89 | 1.55 s |
+| D3-B, real | 10 | 10/10 (100%) | 0 | 0 | 1.000 | 66.05 | 437.8 mm | 17.7 | 4.51 s |
+| D3-C, real (10-board subset) | 10 | 7/10 (70%) | 13 | 3 | 0.985 | 156.16 | 1188.5 mm | 91.6 | 115.3 s |
 
-All 237 boards route every connection with zero error-level KiCad DRC records.
-The formerly trapped-pad D3-A board `0024_memsarray_mems_modules` is resolved
-by the automatic pad-escape neckdown retry under the strict default via rules;
-no `via_in_pad` opt-in is needed. The harness and exact reproduction commands
-are in [`bench/pcbworld/README.md`](../bench/pcbworld/README.md).
+`Unconn.` is the number of required connections still open; `DRV` counts
+error-level KiCad DRC records excluding missing-connection records (the
+scorer's combined `drc_errors` field counts both, so `drc_errors` is 16 for
+D3-C). All 237 D2/D3-A/D3-B boards route every connection with zero
+error-level KiCad DRC records; D3-C has three non-clean boards with the
+breakdown below. This rerun used the current main after issues #40-#42 (the
+version in `Cargo.toml` is still 0.2.4; no release was cut for this record):
+D2/D3-A/D3-B kept the v0.2.4 results and geometry, with wall times differing by
+at most about 0.1 s, and D3-C is new. The formerly trapped-pad D3-A board
+`0024_memsarray_mems_modules` is resolved by the automatic pad-escape neckdown
+retry under the strict default via rules; no `via_in_pad` opt-in is needed.
+The harness and exact reproduction commands are in
+[`bench/pcbworld/README.md`](../bench/pcbworld/README.md).
 
-Published peer rows below are from PCBWorld v1.2.2 / arXiv:2607.05915 Table 3.
-They were not rerun locally. Each cell is `CP / Pot. / Rout. / Time (s)` for the
-D2, D3-A and D3-B columns. The local row is the v0.2.4 codebase rerun; the
-default GPU-capable build rasterized obstacle maps on the container's NVIDIA
-GeForce RTX 2060 through Vulkan. The earlier v0.2.3 record used CPU obstacle
-maps because the container could not create a GPU device, so the time columns
-are not directly comparable across those two records. It uses the paper's
-reward and is not an official leaderboard submission. Local times are process
-wall time on the 20-logical-CPU container and not directly comparable to the
-paper's engine and hardware.
+### D3-C (10-board subset) results
+
+| Board | CP | Pot. | Rout. | Unconn. | DRV | WL (mm) | Vias | Time (s) | Notes |
+|-------|----|-----:|------:|--------:|----:|--------:|-----:|---------:|-------|
+| 0400_laptimer58_Chickadee | yes | 109.38 | 1.000 | 0 | 0 | 643.4 | 75 | 33.7 | retry; refinement skipped; 4 rounds |
+| 0423_induction-hob_temperature-sender | yes | 118.29 | 1.000 | 0 | 0 | 489.7 | 54 | 1.9 | 1 round |
+| 0448_uedaino_uedaino | yes | 131.44 | 1.000 | 0 | 0 | 1386.2 | 118 | 77.3 | retry; refinement skipped; 4 rounds |
+| 0473_data-manager_data-manager | no | 119.14 | 0.978 | 2 | 1 | 1313.1 | 111 | 304.7 | retry, refinement accepted, 4 rounds; pad-escape neckdown left 65 reduced-width traces; 2 unrouted under the 45-degree rule + 1 clearance (0.199 vs 0.200 mm) |
+| 0496_kitspace_f-91w | no | 97.90 | 0.867 | 11 | 0 | 566.0 | 72 | 327.7 | retry, 2 refinements accepted, 4 rounds; 11 unrouted under the 45-degree rule |
+| 0520_RGBMatrixPanelCPLD-PhotonBackpack_RGBMatrixPanel_CPLD_negative | yes | 118.68 | 1.000 | 0 | 0 | 1011.7 | 71 | 26.9 | retry; refinement skipped; 4 rounds |
+| 0546_ozinverter_ozinverterkicad | yes | 190.04 | 1.000 | 0 | 0 | 1843.3 | 22 | 0.9 | 1 round |
+| 0571_Brushless_ESC_Brushless_ESC | no | 209.77 | 1.000 | 0 | 2 | 1123.4 | 136 | 20.3 | 3 rounds; all connections routed; 2 pad-clearance errors (0.405 and 0.251 mm vs 0.500 mm pad clearance) |
+| 0599_RGBMatrixPanelCPLD-PhotonBackpack_RGBMatrixPanel_CPLD | yes | 184.20 | 1.000 | 0 | 0 | 1617.1 | 129 | 349.7 | 3 rounds; pad-escape neckdown left 5 reduced-width traces |
+| 0626_TOBS_HybridChargeController | yes | 282.72 | 1.000 | 0 | 0 | 1890.7 | 128 | 10.3 | 2 rounds |
+
+Notes: `retry` = same-grid sequential retry was used; `refinement` = automatic
+finer-grid refinement attempt (accepted only where stated); `neckdown N` = the
+completed route still had unrouted connections, the automatic pad-escape retry
+re-routed affected classes at 90% width, and N traces kept a reduced width
+after legal widening; `rounds` = negotiation rounds used. Five boards (0400,
+0448, 0473, 0496, 0520) used the sequential retry; refinement was attempted on
+those five and accepted on 0473 (one level) and 0496 (two levels); five boards
+(0423, 0546, 0571, 0599, 0626) used neither. Only 0473 and 0599 report reduced
+traces after the pad-escape neckdown retry. Two D3-C boards used the pad-escape neckdown
+fallback: 0473 (65 reduced traces; still failed) and 0599 (5 reduced traces;
+passed). All boards used GPU obstacle maps (the `gpu:` log line reports 1-40
+maps per board); a CPU-fallback run would give different wall times.
+
+The three D3-C failures are:
+
+- **0496_kitspace_f-91w** left 11 of 83 connections unrouted (Rout. 0.867) after
+  four rounds, 116 passes, one sequential retry and two accepted grid
+  refinements, with no non-unconnected DRC error; the board has 61 nets and
+  163 pads and took 327.7 s.
+- **0473_data-manager_data-manager** left 2 of 92 connections unrouted
+  (Rout. 0.978) and one 0.1987 mm clearance against a 0.200 mm rule; the
+  pad-escape retry left 65 reduced-width traces. Both open connections and the
+  45-degree rule were reported by the router (`angle_restriction_unrouted`).
+- **0571_Brushless_ESC_Brushless_ESC** routed all 162 connections but KiCad
+  reported two pad-clearance violations (0.405 and 0.251 mm against a 0.500 mm
+  pad clearance). The affected footprint pads carry a pad-local
+  `(clearance 0.5)` in the guide `.kicad_pcb`; the `.kicad_pcb` reader does not
+  import per-pad local clearances, so the router used the 0.2 mm class
+  clearance. This is a real KiCad DRC finding, not a missing connection, so the
+  board is not a Clean Pass.
+
+For context, PCBRouteAgent (Opus 5.5) passes 4/10 of this subset, Freerouting
+3/10, the evaluated RL/PCBWorld-Haiku baselines 0/10, and the reference layouts
+9/10; self-reported post-PCBWorld runs appear in the cross-protocol table below. rurouting's
+7/10 local result is therefore above the paper-era methods on this subset, but
+below the 90% TraceMaker self-report and the 80% fluxpcb self-report. The
+10-board subset's mean wirelength (1188.5 mm) and via count (91.6) are not
+comparable with the 292-board full D3-C split.
+
+## Published PCBWorld-Bench results
+
+The table below is the PCBWorld paper's main **Table 3** (`@5` protocol:
+five rollouts per board, best rollout selected), from arXiv:2607.05915v5.
+It covers D2, D3-A (99 boards) and D3-B (10 boards); the paper does not publish
+D3-C scores in Table 3. Each cell is `CP / Pot. / Rout. / Time (s)`. These rows
+were not rerun locally except where noted.
 
 | Method | D2 (CP / Pot. / Rout. / Time) | D3-A (CP / Pot. / Rout. / Time) | D3-B (CP / Pot. / Rout. / Time) |
 |--------|-------------------------------|----------------------------------|----------------------------------|
@@ -71,12 +135,195 @@ paper's engine and hardware.
 | GRPO (RL) | 1.00 / 14.03 / 1.00 / 1.16 | 0.85 / 18.83 / 0.98 / 3.54 | 0.10 / 30.00 / 0.69 / 11.20 |
 | PPO terminal (RL) | 0.92 / 15.61 / 0.98 / 1.37 | 0.82 / 21.02 / 0.95 / 2.58 | 0.38 / 44.33 / 0.81 / 12.60 |
 | PPO w/o finish (RL) | 1.00 / 16.21 / 1.00 / 0.88 | 0.94 / 21.78 / 0.99 / 3.05 | 0.42 / 46.45 / 0.87 / 14.44 |
-| **rurouting (v0.2.4, local)** | **1.00 / 17.25 / 1.00 / 1.36** | **1.00 / 23.73 / 1.00 / 1.50** | **1.00 / 66.05 / 1.00 / 4.41** |
 
-In this local reproduction, the default build matches or beats the published
-best Clean Pass and Potential gain in every split. Its D2 runtime is still
-slower than the fastest published D2 baselines, and local times are not
-directly comparable across implementations.
+The paper also publishes a **single-rollout (`@1`)** rescore of D2/D3-A/D3-B
+(Table 24) and **full-split** results for D3-B (287 boards) and D3-C (292
+boards) in Table 4 (CP@5) and Table 30 (`CP@1`, `CP@5`, `Rout.@1`, `Rout.@5`).
+The full D3-C split is not the 10-board `hard.test` subset used below; its
+numbers are included separately for context:
+
+| Method | n | CP@1 | CP@5 | Rout.@1 | Rout.@5 |
+|--------|---:|---:|---:|---:|---:|
+| Freerouting | 263 | 0.285 | 0.484 | 0.806 | 0.823 |
+| OrthoRoute | 274 | 0.000 | 0.000 | 0.300 | 0.300 |
+| KiCadRoutingTools | 266 | 0.082 | 0.082 | 0.659 | 0.659 |
+| PPO | 292 | 0.009 | 0.020 | 0.274 | 0.391 |
+| PPO (w/o finish) | 292 | 0.005 | 0.010 | 0.268 | 0.365 |
+| Random | 292 | 0.000 | 0.000 | 0.151 | 0.242 |
+| Greedy | 292 | 0.003 | 0.003 | 0.240 | 0.246 |
+| PPO-guided Greedy | 292 | 0.004 | 0.007 | 0.162 | 0.240 |
+
+`n` is the number of D3-C boards with a result; missing results count as zero.
+Table 4 rounds CP@5 to Freerouting 0.48, PPO 0.02 and PPO w/o finish 0.01.
+
+## Cross-protocol PCBWorld results
+
+Published and self-reported results now span several PCBWorld protocols. The
+consolidated table below records the source, type and protocol for each row;
+`not reported` means the source did not evaluate that split (or did not report
+it), not zero. D3-C here is the fixed 10-board `hard.test` subset (two-layer,
+more than 100 pads), the same set PCBRouteAgent uses. Do not compare rows
+across protocols as if they were one leaderboard: the protocol column records
+`@1` vs `@5`, time budget, retries/angle repair/neckdown, and the DRC referee.
+
+Budget and referee summary: the PCBWorld paper rows (Table 3 `@5`, Table 24
+`@1`) report per-rollout time but no fixed wall-clock budget, and their
+referee is PCBWorld's official KiCad 9 Engine. PCBRouteAgent reports no fixed
+wall-clock budget (it uses 12 replans per board, at most four per connection
+and five batch rounds, plus 32k/64k output-token limits) and states that it
+scores boards with PCBWorld's KiCad-based board evaluator. Koppar does not state a
+wall-clock cap, uses one attempt per board and a KiCad 10.0.4 referee. DeepPCB uses 3 minutes
+per attempt and its own KiCad DRC scorer; ProtoFlow uses a 30-minute cap per
+attempt and KiCad DRC; TraceMaker uses 120 s per board and KiCad 10.0.6;
+fluxpcb uses 900 s per cell (plus 120 s finishing) and KiCad DRC (version not
+stated in its PCBWorld note); rurouting uses the default router (no time
+budget) and the stock KiCad 9.0.8 AppImage, not PCBWorld Engine.
+
+| Method | Source / type | Protocol | D2 | D3-A (99) | D3-B (10) | D3-C (10) |
+|--------|---------------|----------|----|-----------|-----------|-----------|
+| Reference | PCBWorld paper Table 3 | human reference, @5, KiCad 9 engine | n/a | 1.00 | 1.00 | not reported |
+| Freerouting | PCBWorld paper Table 3 | @5, KiCad 9 engine | 1.00 | 0.80 | 0.78 | not reported |
+| OrthoRoute | PCBWorld paper Table 3 | @5, KiCad 9 engine | 0.01 | 0.02 | 0.00 | not reported |
+| KiCadRoutingTools | PCBWorld paper Table 3 | @5, KiCad 9 engine | 1.00 | 0.74 | 0.20 | not reported |
+| GPT-5.4 | PCBWorld paper Table 3 | @5, LLM agent | 0.96 | 0.65 | 0.00 | not reported |
+| GPT-5.4-mini | PCBWorld paper Table 3 | @5, LLM agent | 0.58 | 0.28 | 0.00 | not reported |
+| GPT-5.4-nano | PCBWorld paper Table 3 | @5, LLM agent | 0.55 | 0.30 | 0.00 | not reported |
+| Qwen3.5-397B | PCBWorld paper Table 3 | @5, LLM agent | 0.33 | 0.34 | 0.00 | not reported |
+| PPO | PCBWorld paper Table 3 | @5, RL | 1.00 | 0.86 | 0.45 | not reported |
+| GRPO | PCBWorld paper Table 3 | @5, RL | 1.00 | 0.85 | 0.10 | not reported |
+| PPO (terminal) | PCBWorld paper Table 3 | @5, RL | 0.92 | 0.82 | 0.38 | not reported |
+| PPO (w/o finish) | PCBWorld paper Table 3 | @5, RL | 1.00 | 0.94 | 0.42 | not reported |
+| Freerouting | PCBRouteAgent paper Tables 1-4 | PCBWorld @1 means for D2/D3-A/D3-B; D3-C local @1 | 1.000 | 0.750 | 0.640 | 0.300 |
+| Reference | PCBRouteAgent paper Table 4 | PCBWorld @1 reference for D3-A/D3-B; D3-C local @1 | n/a | 1.000 | 1.000 | 0.900 |
+| PCBWorld agent (Claude Haiku 5.5) | PCBRouteAgent local reproduction | local evaluator, @1 | 0.633 | 0.343 | 0.000 | 0.000 |
+| PPO | PCBRouteAgent paper Tables 1-4 | PCBWorld @1 means for D2/D3-A/D3-B; D3-C local @1 | 0.980 | 0.680 | 0.210 | 0.000 |
+| PCBRouteAgent (Claude Haiku 5.5) | preprint arXiv:2611.08175v2 | local evaluator, @1; D3-B includes retries/angle repair | 1.000 | 0.929 | 0.800 | 0.100 |
+| PCBRouteAgent (Claude Opus 5.5) | preprint arXiv:2611.08175v2 | local evaluator, @1; D3-B includes retries/angle repair; D3-C local | 1.000 | 0.949 | 1.000* | 0.400 |
+| Koppar | self-reported blog | KiCad 10.0.4 referee, 1 attempt/board, no retries/settings | not reported | 1.000 | 1.000 | not reported |
+| DeepPCB | self-reported case study | 3 min/attempt; D3-A 1 attempt/board, D3-B 3 attempts/board all counted | not reported | 0.929 | 0.800 | not reported |
+| ProtoFlow Studio (Claude Opus 5.5) | self-reported vendor report/page | 30 min/attempt cap; D3-A 1 attempt/board, D3-B 3 attempts/board | not reported | 1.000 | 1.000 | not reported |
+| TraceMaker | self-reported GitHub bench record | 120 s/board, 1 attempt; KiCad 10.0.6 referee, CPU-only | not reported | 0.980 | 1.000 | 0.900 |
+| fluxpcb | self-reported GitHub research | 900 s/cell, 3 runs/board; Freerouting 2.5.0 + rule-based repair, KiCad DRC | not reported | 1.000 | 1.000 | 0.800 |
+| **rurouting** | this repo, local | defaults: 20 threads, GPU maps, 45-degree rule, strict via DFM, pad-escape neckdown; stock KiCad 9.0.8 referee | **1.000** | **1.000** | **1.000** | **0.700** |
+
+`*` The D3-B PCBRouteAgent result includes retries of unscored model-response
+failures and up to five guarded angle-repair passes; the paper states it is not
+a strict first-attempt `@1` estimate. The same guarded angle repair is applied
+to other splits (and one result per board is scored); only D3-B's retry part is
+explicitly flagged by the authors as beyond a clean `@1` protocol.
+
+Protocol notes for the non-paper rows:
+
+- **PCBRouteAgent** (arXiv:2611.08175v2, preprint): one scored board per
+  instance; published D2/D3-A/D3-B baseline values in its Tables 1-4 use
+  PCBWorld's `@1` means, while PCBWorld-Haiku rows are local reproductions and
+  D3-C is entirely local evaluation. The D3-B result includes retries of
+  unscored model-response failures and up to five guarded angle-repair passes
+  (accepted only when connectivity, DRC and wirelength do not worsen), so it is
+  not a strict first-attempt estimate; other splits also use guarded angle
+  repair. No fixed wall-clock budget is reported; replanning and token budgets
+  are as summarized above.
+- **Koppar** (2026-10-22, updated 2026-12-04): prepared both sets with
+  PCBWorld's pipeline, one attempt per board, no retries or per-board
+  settings, but scored with **KiCad 10.0.4** rather than PCBWorld's KiCad
+  9.0.8. Median 4.7 s (D3-A) and 6.5 s (D3-B) per board in October; 5.0/7.6 s
+  in the December rerun. Its page lists DeepPCB 0.929/0.800 and the PCBWorld
+  `@1` baselines alongside.
+- **DeepPCB** (2026-09-28): its standard routing model, not tuned; every
+  attempt scored after **3 minutes** of engine time (the benchmark sets no time
+  limit; DeepPCB chose 3 minutes after seeing the curve); D3-A uses one attempt
+  per board (92/99), D3-B averages three attempts per board (24/30, all
+  counted). First clean pass median 38 s / 46 s; 6-mil tracks rounded to
+  0.152 mm are restored by the KiCad write-back. D2/D3-C not reported.
+- **ProtoFlow** (vendor page published 2026-10-13, updated 2026-10-19; Zenodo
+  technical report 2026-10-31): ProtoFlow Studio with Claude Opus 5.5; each
+  attempt capped at **30 minutes**; D3-A one attempt per board (99/99), D3-B
+  three attempts per board (30/30); median 32 s / 46 s; at 3 minutes 0.929 /
+  0.933; one D3-A board re-run after a file-save fix (the comparison table
+  keeps the original one-attempt score). D2/D3-C not reported.
+- **TraceMaker** (2026-10-16, GitHub bench record `m17-pcbworld-d3`):
+  `bench/run.py --set pcbworld-d3-test --time 120 --jobs 3 --threads 8`,
+  one run per board, CPU-only binary; judged by `kicad-cli` **10.0.6**
+  (`kicad/kicad:10.0.6`), errors added against the input plus connectivity.
+  Its Freerouting 2.1.0 re-run (3 runs/board, same judge) scored 0.670/0.500/
+  0.200 mean `@1` (best-of-3 0.737/0.500/0.300) on D3-A/D3-B/D3-C, another
+  illustration of protocol sensitivity.
+- **fluxpcb** (2026-11-25, code `02a65b3`): 900 s per cell (+120 s finishing),
+  6 workers, **3 independent runs per board**; detailed router Freerouting
+  2.5.0 (2 threads, 15 passes, 240 s cap; timeout retry with 8 threads) plus
+  rule-based repair operators and a transaction gate, no LLM; judged by KiCad
+  DRC error-level violations plus zero unconnected. D3-C 24/30 (every-run
+  8/10); the two failing boards are `0496` (budget) and `0599` (27 errors +
+  28 opens). D2 not reported.
+- **rurouting** (this repo): local default release build on this 20-logical-CPU
+  container, NVIDIA GeForce RTX 2060 Vulkan obstacle maps, 45-degree rule,
+  strict via DFM defaults (via-in-pad/touching off), optimizer, four
+  negotiation rounds, automatic grid refinement, and the automatic pad-escape
+  neckdown retry; scored with the stock KiCad 9.0.8 AppImage and this repo's
+  `score.py` (not PCBWorld Engine). D3-C neckdown/retry disclosure is in the
+  D3-C section above. D2/D3-A/D3-B rows are from the same rerun.
+
+### D3-C (10-board subset) detailed comparison
+
+PCBRouteAgent's Table 4 provides the other published multi-metric D3-C
+(10-board) comparison; its protocol is local `@1` evaluation with the
+PCBWorld KiCad evaluator. The rurouting row is the mean of the local per-board
+results above (time is reported per board in that table; peers did not report
+time).
+
+| Method | CP | Pot. | Rout. | DRV | WL (mm) | Via |
+|--------|---:|---:|---:|---:|---:|---:|
+| Reference | 0.900 | 147.80 | 0.938 | 8.80 | 1391.0 | 44.00 |
+| Freerouting | 0.300 | 132.80 | 0.918 | 32.00 | 1304.0 | 21.40 |
+| OrthoRoute | 0.000 | 0.60 | 0.063 | 139.90 | 80.0 | 17.80 |
+| KiCadRoutingTools | 0.000 | 115.60 | 0.778 | 30.50 | 1086.0 | 57.40 |
+| PCBWorld (Haiku 5.5) | 0.000 | 31.00 | 0.199 | 94.60 | 330.9 | 4.30 |
+| PCBWorld (PPO) | 0.000 | 52.20 | 0.403 | 72.70 | 1075.0 | 5.00 |
+| PCBWorld (GRPO) | 0.000 | 44.80 | 0.353 | 79.00 | 886.0 | 8.30 |
+| PCBWorld (PPO terminal) | 0.000 | 56.20 | 0.412 | 69.50 | 1072.0 | 1.50 |
+| PCBRouteAgent (Haiku 5.5) | 0.100 | 135.99 | 0.915 | 9.80 | 1352.4 | 17.30 |
+| PCBRouteAgent (Opus 5.5) | 0.400 | 141.80 | 0.949 | 6.30 | 1410.5 | 21.30 |
+| **rurouting (local)** | **0.700** | **156.16** | **0.985** | **0.30** | **1188.5** | **91.6** |
+
+The rurouting DRV mean is the mean non-unconnected error-level DRC count
+(3 records over 10 boards); open connections are counted separately as
+`Unconn.` in the per-board table. Notice that the **Reference** CP on this 10-board subset is **0.900**
+(DRV 8.80; Rout. 0.938), not 1.00: the reference layouts themselves do not
+pass the strict zero-error Clean Pass criterion on all ten boards. The
+PCBRouteAgent paper's D3-B result uses retries/angle repair; its D3-C rows are
+all local evaluations.
+
+Protocol sensitivity is large enough that headline Freerouting numbers differ
+by harness: 1.00/0.80/0.78 on D2/D3-A/D3-B under PCBWorld Table 3 (`@5`);
+0.98/0.75/0.64 under PCBWorld `@1`; 1.000/0.750/0.640 under PCBRouteAgent's
+local `@1`; 0.670/0.500/0.200 (D3-A/D3-B/D3-C mean `@1`, 120 s/board, KiCad
+10.0.6) in TraceMaker's re-run; and D3-C 0.300 in PCBRouteAgent's local
+evaluation. Compare rows within a protocol column, not across it.
+
+## Different benchmarks (not PCBWorld protocol)
+
+These use different datasets, acceptance criteria or task definitions and are
+not included in the PCBWorld tables above:
+
+- **Koppar's 8-board and 25-board open-hardware benchmarks**
+  (Koppar-AI/autorouter-bench; 1200 s cap, KiCad 10.0.4 referee): PCB routing
+  on 8 and 25 public boards, not PCBWorld splits.
+- **PrimePCB** (arXiv:2612.31262; `evolvent-ai/PrimePCB`): end-to-end
+  placement and routing on 50 tasks with manufacturing, SPICE, mechanical and
+  craft criteria.
+- **Arcanum Labs' DeepPCB** (arXiv:2612.22897; `arx-lab/deeppcb`): 14 layout
+  tasks from 11 open-source designs, placement and routing with 107
+  engineering criteria. This is distinct from the vendor DeepPCB PCBWorld
+  case study above.
+- **PCBInnoBench** (NeurIPS 2026 Evaluations & Datasets): LLM agents on
+  real-world PCB design and upgrade workflows.
+- **CADET** (arXiv:2611.16913): uses PCBWorld's 99 D3-A boards but a custom
+  D3-B split of 283 two-layer boards into 142 reference / 141 test boards, not
+  the official 10-board D3-B subset. Its D3-B test CP is 67.2% (BC+RL, `@1`)
+  versus 38.0% for RL-only, and D3-A CP is 89.5%; D3-C is not reported.
+- **gpuroute** (PyPI self-reported): its `109/109` clean claim uses its own
+  benchmark wrapper and "KiCad-7" strict checks rather than the PCBWorld
+  KiCad 9 protocol; D3-C is not reported.
 
 ## Local fixture performance
 
@@ -121,6 +368,13 @@ benchmark board `0004_MOD-MPU9150_mod-mpu9150`, two default-thread runs took
 the one-time GPU device and pipeline initialization (about 0.23-0.30 s per
 process) can exceed the map work; in a 12-board sample the GPU was faster only
 on that large board. A* and DRC still run on the CPU.
+
+The current rerun (unreleased main after issues #40-#42) finished D2
+128/128, D3-A 99/99, D3-B 10/10 and D3-C 7/10 Clean Pass. D2/D3-A/D3-B kept
+v0.2.4 geometry and means; mean wall time was 1.37 s (D2), 1.55 s (D3-A),
+4.51 s (D3-B) and 115.3 s (D3-C), with GPU obstacle maps on every board.
+D3-C is the fixed 10-board subset, not the full 292-board split; its per-board
+results and three failures are in the D3-C section above.
 
 The full 237-board rerun on the v0.2.4 codebase finished with D2 128/128,
 D3-A 99/99 and D3-B 10/10 Clean Pass and zero error-level DRC records. The run
@@ -211,12 +465,22 @@ For each board `score.py` does the following:
    completion log/pad-group bonus, unconnected penalty, DRC penalty, optional
    net completion/clean terms, clean-completion bonus, wirelength and via.
 
+`Unconn.` in the tables is the number of open required connections; KiCad
+also reports each missing connection as an error-level record, so the scorer's
+combined `drc_errors` count includes them while the `DRV` column in the D3-C
+tables excludes missing-connection records. Pre-existing bare-board DRC
+records contribute to the initial potential; they are not subtracted from the
+routed clean-pass count, which requires zero error-level records on the routed
+board itself.
+
 The local DRC kernel is the stock KiCad 9.0.8 AppImage. It is not PCBWorld
 Engine's patched fork of that version. The official Engine lifts KiCad's
 per-type DRC report caps and patches PNS determinism. No board in this run hit
-the cap, and all final boards have zero error-level DRC records. Treat the
-numbers as a reproducible local comparison, not as an official leaderboard
-submission made by the PCBWorld authors.
+the cap (the D3-C preparation's `make_guide` log reports `truncated: false` on
+every trial). All 237 D2/D3-A/D3-B final boards have zero error-level DRC
+records; three D3-C boards do not, as detailed above. Treat the numbers as a
+reproducible local comparison, not as an official leaderboard submission made
+by the PCBWorld authors.
 
 ## Dataset preparation
 
@@ -247,6 +511,18 @@ build the Engine. The local setup followed the official scripts:
   rebuild can differ from the paper snapshot in per-net track widths and
   netclass defaults on some boards; these local numbers use the rebuilt
   corpus.
+
+- **D3-C**: the fixed 10-board `hard.test` list from `d3.json` (two-layer
+  boards with more than 100 pads; the same set as PCBRouteAgent's
+  `configs/board_lists/d3c_test.txt`), prepared with the same official
+  `pcbench_prep` chain for those ten PCBench folders. `sort_prefix.py` numbers
+  the whole 1182-board corpus, so for this subset the folders were mapped to
+  their official `<NNNN>_<name>` ids from `d3.json` before `make_dsn_orp.py`.
+  The local preparation used the prebuilt stock KiCad 9.0.8 AppImage for
+  `kicad-cli` and `pcbnew`: `make_guide` reported `truncated: false` on every
+  DRC trial for all ten boards, so the stock per-type DRC caps did not affect
+  the guide widths. This 10-board subset is distinct from PCBWorld's full
+  292-board D3-C split (2-8 layers).
 
 Because the data roots are large and generated from external repositories,
 they are intentionally kept out of Git.
