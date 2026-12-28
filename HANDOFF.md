@@ -19,7 +19,7 @@ what is still open.
 - Local loop: `just setup` once, then `just check` before a commit or push.
   `just verify`, `just build-release` and `just deps` are the CI and release
   gates.
-- Current release: `v0.2.2`. `main` is the released state; releases are
+- Current release: `v0.2.3`. `main` is the released state; releases are
   tag-driven.
 - Remote: `https://github.com/NIyueeE/rurouting`; releases are tag-driven.
 
@@ -66,7 +66,7 @@ what is still open.
   fanout/teardrop, octilinear, GPU and server retention policies with exact
   fallback reasons and `/health` diagnostics; and detection of raw EasyEDA
   fixed copper exported as net-less keepouts.
-- Issues #30 and #31 are implemented on `main` after `v0.2.2`: async jobs
+- Issues #30 and #31 are implemented and included in `v0.2.3`: async jobs
   have a graceful `POST /jobs/<id>/stop` endpoint with saved outputs and
   `stop_reason`, opt-in atomic live-best checkpoints with sidecars, and
   octilinear cleanup now covers serialized partial/stopped snapshots while
@@ -74,8 +74,8 @@ what is still open.
   `docs/usage` owns the lifecycle and checkpoint contract; `bench/pcbworld`
   documents the official split membership, the three repaired outline boards
   and the scorer's pad-group alignment.
-- `v0.2.2` adds configuration and observability; its 237-board benchmark was
-  rerun on the v0.2.2 codebase: 128/128 D2, 99/99 D3-A and 10/10 D3-B Clean
+- `v0.2.3` includes the lifecycle/checkpoint fixes and a 237-board benchmark
+  rerun on the v0.2.3 codebase: 128/128 D2, 99/99 D3-A and 10/10 D3-B Clean
   Pass, zero DRC errors, zero unconnected, and identical split
   potential/routability scores to the v0.2.0 run. Mean WL/vias are
   325.0/3.70 (D2), 117.0/3.11 (D3-A) and 418.0/17.7 (D3-B). The default

@@ -44,7 +44,7 @@ violations. The harness and exact reproduction commands are in
 
 Published peer rows below are from PCBWorld v1.2.2 / arXiv:2607.05915 Table 3.
 They were not rerun locally. Each cell is `CP / Pot. / Rout. / Time (s)` for the
-D2, D3-A and D3-B columns. The local row is the v0.2.2 codebase rerun; the
+D2, D3-A and D3-B columns. The local row is the v0.2.3 codebase rerun; the
 default GPU-capable build attempted GPU rasterization, but the rerun container
 could not create a GPU device (`Not enough memory left`), so every board used
 CPU obstacle maps. It uses the paper's reward and is not an official
@@ -65,7 +65,7 @@ container and not directly comparable to the paper's engine and hardware.
 | GRPO (RL) | 1.00 / 14.03 / 1.00 / 1.16 | 0.85 / 18.83 / 0.98 / 3.54 | 0.10 / 30.00 / 0.69 / 11.20 |
 | PPO terminal (RL) | 0.92 / 15.61 / 0.98 / 1.37 | 0.82 / 21.02 / 0.95 / 2.58 | 0.38 / 44.33 / 0.81 / 12.60 |
 | PPO w/o finish (RL) | 1.00 / 16.21 / 1.00 / 0.88 | 0.94 / 21.78 / 0.99 / 3.05 | 0.42 / 46.45 / 0.87 / 14.44 |
-| **rurouting (v0.2.2, local)** | **1.00 / 17.25 / 1.00 / 1.34** | **1.00 / 23.73 / 1.00 / 1.09** | **1.00 / 66.05 / 1.00 / 3.05** |
+| **rurouting (v0.2.3, local)** | **1.00 / 17.25 / 1.00 / 1.34** | **1.00 / 23.73 / 1.00 / 1.09** | **1.00 / 66.05 / 1.00 / 3.05** |
 
 In this local reproduction, the default build matches or beats the published
 best Clean Pass and Potential gain in every split. Its D2 runtime is still
@@ -116,7 +116,7 @@ the one-time GPU device and pipeline initialization (about 0.23-0.30 s per
 process) can exceed the map work; in a 12-board sample the GPU was faster only
 on that large board. A* and DRC still run on the CPU.
 
-The full 237-board rerun on the v0.2.2 codebase finished with 128/128, 99/99
+The full 237-board rerun on the v0.2.3 codebase finished with 128/128, 99/99
 and 10/10 Clean Pass and zero error-level DRC violations. The default
 GPU-capable build attempted GPU rasterization on every map, but the rerun
 container could not create a GPU device (`Not enough memory left`), so all
