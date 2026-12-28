@@ -12,10 +12,13 @@
 板级与规则模型,用确定性的网格迷宫布线器连接网络,检查间距并写出 `.ses`
 会话文件。
 
-**PCBWorld-Bench(v0.2.4,本地复现):** 三个 split 全部 100% Clean Pass:
-D2 128/128、D3-A 99/99、D3-B 10/10。全部 237 个板的 error 级 KiCad DRC 记录
-为 0。被困焊盘的 D3-A 板通过自动焊盘逃逸降宽回退布通,未启用盘内过孔。peer 表、
-评测方法与边界说明见[基准与性能](docs/benchmarks.zh.md)。
+**PCBWorld-Bench(本地,issue #40-#42 之后的未发布 main):** D2 128/128、
+D3-A 99/99、D3-B 10/10 Clean Pass,全部 237 个板的 error 级 KiCad DRC 记录
+为 0;固定 10 板 `hard.test` 子集 D3-C 为 7/10(高于论文时期的 PCBRouteAgent
+4/10 与 Freerouting 3/10;低于自报的 TraceMaker 90% 与 fluxpcb 80%)。
+被困焊盘的 D3-A 板通过自动焊盘逃逸降宽回退布通,未启用盘内过孔。四个 split
+结果、D3-C 逐板拆分、带协议标注的汇总对照与边界说明见
+[基准与性能](docs/benchmarks.zh.md)。
 
 ## 特性
 

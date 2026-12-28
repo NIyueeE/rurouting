@@ -319,6 +319,10 @@ history-congestion/last-mile 说明,以及
   `via_drills_um`、`default_via_drill_um` 或补充文件钻孔数据时会报告
   `via_drill_unknown`,无法检查钻孔间距。入盘与接触焊盘检查针对 SMD 焊盘,
   不覆盖通孔焊盘钻孔。
+- `.kicad_pcb` 读取器会导入 setup 下限、铜皮间距下限以及铜层文字 keepout/
+  重灌提示,但不导入逐焊盘或逐封装的局部间距覆盖;这些规则只对下游 KiCad
+  DRC 可见(D3-C 的 0571 板带有 0.5 mm pad 局部间距,在 0.2 mm 网类间距下
+  触发两处焊盘间距违规)。
 - 禁布区间距被简化为禁布形状加半个走线宽度。
 - 协商拥塞是基于网格单元历史代价的粗粒度启发式,不是完整的 PathFinder
   按资源占用协商,因此高密度板仍可能留下未布通连接。单次搜索的

@@ -8,22 +8,39 @@ second results table.
 
 ## What the result covers
 
-The local run uses the same defaults for all 237 boards. It reaches 100%
-Clean Pass on D2, D3-A and D3-B with zero error-level KiCad DRC records. The
-main comparison is:
+The local run uses the same defaults for all 247 boards across four splits. It
+reaches 100% Clean Pass on D2, D3-A and D3-B with zero error-level KiCad DRC
+records, and 7/10 on the fixed 10-board D3-C `hard.test` subset. The main
+comparison is:
 
 | Split | Best published CP | Best published Pot. (non-reference) | Local CP | Local Pot. |
 |-------|-------------------|-------------------------------------|----------|------------|
 | D2 | 1.00 | 16.24 | 1.00 | 17.25 |
 | D3-A | 0.94 | 22.71 | 1.00 | 23.73 |
 | D3-B | 0.78 | 61.06 | 1.00 | 66.05 |
+| D3-C (10-board subset) | 0.40 | 141.80 | 0.70 | 156.16 |
 
-The local row is the v0.2.4 codebase rerun; it used GPU obstacle maps on the
-container's NVIDIA GeForce RTX 2060. The earlier v0.2.3 record fell back to CPU
-obstacle maps, so the time columns are not directly comparable. The published
-rows come from PCBWorld v1.2.2, Table 3. The local potential uses the paper-era
+The local row is the current rerun (unreleased main after issues #40-#42;
+`Cargo.toml` is still 0.2.4); it used GPU obstacle maps on the container's
+NVIDIA GeForce RTX 2060. The earlier v0.2.3 record fell back to CPU obstacle
+maps, so the time columns are not directly comparable. The D2/D3-A/D3-B
+published rows come from PCBWorld v5 Table 3 (`@5`); the D3-C row uses
+PCBRouteAgent's local `@1` evaluation on the 10-board subset (best paper-era
+CP/Pot.; self-reported TraceMaker and fluxpcb reach 0.90 and 0.80 CP
+respectively, and the reference layouts score 0.90 CP). D3-C here is not
+PCBWorld's full 292-board D3-C split. The local potential uses the paper-era
 `drc_dense_promoted` reward and the independent scorer in
 `bench/pcbworld/score.py`.
+
+D3-C is the remaining gap: `0496_kitspace_f-91w` left 11 of 83 connections
+unrouted under the 45-degree rule, `0473_data-manager_data-manager` left 2 of
+92 unrouted plus one 0.199 mm clearance against a 0.200 mm rule (and the
+pad-escape retry left 65 reduced-width traces), and
+`0571_Brushless_ESC_Brushless_ESC` routed all 162 connections but KiCad
+reported two 0.500 mm pad-clearance violations. `0599` passed in 349.7 s after
+the pad-escape neckdown retry left five reduced-width traces. No default was
+relaxed for these results; the per-board breakdown is in
+[Benchmarks and performance](benchmarks.md#d3-c-10-board-subset-results).
 
 ## Why completion comes first
 

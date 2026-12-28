@@ -34,12 +34,23 @@ what is still open.
 - The project is licensed under GPL-3.0-only. Published releases up to and
   including `v0.1.1` remain under MIT OR Apache-2.0. Release archives and the
   GHCR image now include `LICENSE`.
-- PCBWorld-Bench local results (v0.2.4): D2 128/128, D3-A 99/99 and D3-B 10/10
-  Clean Pass, with zero error-level KiCad DRC records. The formerly trapped-pad
-  D3-A board `0024_memsarray_mems_modules` is routed by the automatic
-  pad-escape neckdown fallback; no `via_in_pad` opt-in is needed. The harness
+- PCBWorld-Bench local results (current rerun, unreleased main after
+  #40-#42): D2 128/128, D3-A 99/99, D3-B 10/10 and D3-C 7/10 Clean Pass. The
+  237 D2/D3-A/D3-B boards have zero error-level KiCad DRC records; D3-C has
+  three non-clean boards: `0473` (2 unrouted under the 45-degree rule + 1
+  clearance; pad-escape neckdown left 65 reduced-width traces), `0496` (11
+  unrouted under the 45-degree rule), and `0571` (all connections routed but
+  two 0.5 mm pad-local clearance errors; the `.kicad_pcb` reader does not
+  import per-pad clearances). `0599` passes after the pad-escape neckdown
+  retry left 5 reduced-width traces. Five D3-C boards used the same-grid
+  sequential retry; refinement was accepted on `0473` and `0496`. Mean D3-C
+  potential gain is 156.16, mean wirelength 1188.5 mm, mean vias 91.6 and mean
+  time 115.3 s. D2/D3-A/D3-B results and geometry match v0.2.4. The harness
   and scoring caveats are in [benchmarks](docs/benchmarks.md) and
   [bench/pcbworld](bench/pcbworld/README.md).
+- The formerly trapped-pad D3-A board `0024_memsarray_mems_modules` is routed
+  by the automatic pad-escape neckdown fallback; no `via_in_pad` opt-in is
+  needed.
 - The router has deterministic grid A*, negotiated rip-up with four rounds by
   default, configurable round/pass and rip-up guards, best-pass retention,
   up to two finer-grid levels by default (`max_grid_refinements`), sequential

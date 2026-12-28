@@ -8,13 +8,16 @@
 
 ## PCBWorld-Bench
 
-这里保留了覆盖 PCBWorld-Bench 全部三个官方 split 的本地运行:D2(128 个合成
-2 层板,官方 `generate_2layer_v2` 任务参数,seed 9999)、D3-A(全部 99 个小型
-真实 `PCBench` 板)和 D3-B(全部 10 个中型真实 `PCBench` 板)。数据由官方链路
-生成或预处理。split 成员与官方测试列表一致(D2 为 `d2a.json` 的 128 板
-test split;D3-A 为 `d3.json` 的 99 板 easy 列表,D3-B 为 10 板 medium
-列表)。D3-A 中有 3 个板(`kitspace_sop8breakout` 与两个 `rufs*` 板)的
-`Edge.Cuts` 含重复线段,使用 `bench/pcbworld/` 的辅助脚本修复;另有
+这里保留了本对比使用的全部四个 PCBWorld-Bench split 的本地运行:D2
+(128 个合成 2 层板,官方 `generate_2layer_v2` 任务参数,seed 9999)、D3-A
+(全部 99 个小型真实 `PCBench` 板)、D3-B(全部 10 个中型真实 `PCBench` 板)
+以及 D3-C(`d3.json` 中固定的 10 板 `hard.test` 子集)。数据由官方链路生成或
+预处理。split 成员与官方列表一致(D2 为 `d2a.json` 的 128 板 test split;
+D3-A 为 `d3.json` 的 99 板 easy 列表,D3-B 为 10 板 medium 列表;D3-C 为
+10 板 `hard.test` 列表,与 PCBRouteAgent 评测的是同一集合)。这里 D3-C 指该
+10 板子集,而不是 PCBWorld 完整 292 板 D3-C split(2-8 层);后者的已发表数字
+单独列在下方。D3-A 中有 3 个板(`kitspace_sop8breakout` 与两个 `rufs*` 板)
+的 `Edge.Cuts` 含重复线段,使用 `bench/pcbworld/` 的辅助脚本修复;另有
 `firefly-jar_solar_lamp` 也带一条重复图元,但保持不变。这些修复只移除重复
 图元,不改变几何。
 
@@ -28,24 +31,75 @@ Clean Pass 表示所有连接布通且无 error 级 DRC 违规。Routability 为
 连接比例。Potential gain 使用论文时期的 `drc_dense_promoted` 奖励和
 `bench/pcbworld/score.py` 的独立等效评分器。
 
-| Split | 板数 | Clean Pass | DRC 错误 | Routability | Pot. | 平均线长 | 平均过孔 | 平均时间 |
-|-------|------|------------|----------|-------------|------|----------|----------|----------|
-| D2,合成 | 128 | 128/128 (100%) | 0 | 1.00 | 17.25 | 341.5 mm | 3.80 | 1.36 s |
-| D3-A,真实 | 99 | 99/99 (100%) | 0 | 1.00 | 23.73 | 122.8 mm | 2.89 | 1.50 s |
-| D3-B,真实 | 10 | 10/10 (100%) | 0 | 1.00 | 66.05 | 437.8 mm | 17.7 | 4.41 s |
+| Split | 板数 | Clean Pass | Unconn. | DRV | Routability | Pot. | 平均线长 | 平均过孔 | 平均时间 |
+|-------|------|------------|---------|-----|-------------|------|----------|----------|----------|
+| D2,合成 | 128 | 128/128 (100%) | 0 | 0 | 1.000 | 17.25 | 341.5 mm | 3.80 | 1.37 s |
+| D3-A,真实 | 99 | 99/99 (100%) | 0 | 0 | 1.000 | 23.73 | 122.8 mm | 2.89 | 1.55 s |
+| D3-B,真实 | 10 | 10/10 (100%) | 0 | 0 | 1.000 | 66.05 | 437.8 mm | 17.7 | 4.51 s |
+| D3-C,真实(10 板子集) | 10 | 7/10 (70%) | 13 | 3 | 0.985 | 156.16 | 1188.5 mm | 91.6 | 115.3 s |
 
-全部 237 个板都布通了所有连接,且 error 级 KiCad DRC 记录为 0。原先被困焊盘的
-D3-A 板 `0024_memsarray_mems_modules` 由自动焊盘逃逸降宽回退解决,默认严格
-过孔规则不变,不需要显式启用 `via_in_pad`。复现工具与精确命令见
+`Unconn.` 是仍未布通的必需连接数;`DRV` 统计不含缺失连接记录的 error 级
+KiCad DRC 记录(评分器的合并字段 `drc_errors` 同时计入缺失连接,因此 D3-C
+的 `drc_errors` 为 16)。全部 237 个 D2/D3-A/D3-B 板都布通所有连接且 error
+级 KiCad DRC 记录为 0;D3-C 有 3 个非 Clean 的板,逐板拆分见下。本次重跑使用
+issue #40-#42 之后的当前 main(`Cargo.toml` 版本仍为 0.2.4,本次记录没有
+发版):D2/D3-A/D3-B 保持 v0.2.4 的结果与几何,墙钟时间差异至多约 0.1 s,
+D3-C 是新增数据。原先被困焊盘的 D3-A 板 `0024_memsarray_mems_modules` 由
+自动焊盘逃逸降宽回退解决,默认严格过孔规则不变,不需要显式启用
+`via_in_pad`。复现工具与精确命令见
 [`bench/pcbworld/README.zh.md`](../bench/pcbworld/README.zh.md)。
 
-下面的已发表 peer 行取自 PCBWorld v1.2.2 / arXiv:2607.05915 Table 3,未在
-本地重跑。每个单元格为 D2、D3-A、D3-B 三列对应的
-`CP / Pot. / Rout. / Time (s)`。本地行是 `v0.2.4` 代码库的重跑;默认构建
-在该容器的 NVIDIA GeForce RTX 2060 上通过 Vulkan 栅格化了障碍图。更早的
-`v0.2.3` 记录因容器无法创建 GPU 设备而使用 CPU 障碍图,因此两轮记录的时间列
-不能直接比较。它使用论文奖励,不是官方排行榜提交。本地时间是 20 逻辑 CPU
-容器上的进程墙钟时间,不能与论文的引擎和硬件环境直接比较。
+### D3-C(10 板子集)结果
+
+| 板 | CP | Pot. | Rout. | Unconn. | DRV | 线长 (mm) | 过孔 | 时间 (s) | 备注 |
+|----|----|-----:|------:|--------:|----:|----------:|-----:|---------:|------|
+| 0400_laptimer58_Chickadee | yes | 109.38 | 1.000 | 0 | 0 | 643.4 | 75 | 33.7 | retry;refinement 未接受;4 rounds |
+| 0423_induction-hob_temperature-sender | yes | 118.29 | 1.000 | 0 | 0 | 489.7 | 54 | 1.9 | 1 round |
+| 0448_uedaino_uedaino | yes | 131.44 | 1.000 | 0 | 0 | 1386.2 | 118 | 77.3 | retry;refinement 未接受;4 rounds |
+| 0473_data-manager_data-manager | no | 119.14 | 0.978 | 2 | 1 | 1313.1 | 111 | 304.7 | retry, refinement 接受, 4 rounds;焊盘逃逸降宽留下 65 条降宽走线;45 度规则下 2 条未布通 + 1 处间距(0.199 vs 0.200 mm) |
+| 0496_kitspace_f-91w | no | 97.90 | 0.867 | 11 | 0 | 566.0 | 72 | 327.7 | retry, 2 次 refinement 接受, 4 rounds;45 度规则下 11 条未布通 |
+| 0520_RGBMatrixPanelCPLD-PhotonBackpack_RGBMatrixPanel_CPLD_negative | yes | 118.68 | 1.000 | 0 | 0 | 1011.7 | 71 | 26.9 | retry;refinement 未接受;4 rounds |
+| 0546_ozinverter_ozinverterkicad | yes | 190.04 | 1.000 | 0 | 0 | 1843.3 | 22 | 0.9 | 1 round |
+| 0571_Brushless_ESC_Brushless_ESC | no | 209.77 | 1.000 | 0 | 2 | 1123.4 | 136 | 20.3 | 3 rounds;全部连接布通;2 处焊盘间距违规(实际 0.405、0.251 mm,要求 0.500 mm) |
+| 0599_RGBMatrixPanelCPLD-PhotonBackpack_RGBMatrixPanel_CPLD | yes | 184.20 | 1.000 | 0 | 0 | 1617.1 | 129 | 349.7 | 3 rounds;焊盘逃逸降宽留下 5 条降宽走线 |
+| 0626_TOBS_HybridChargeController | yes | 282.72 | 1.000 | 0 | 0 | 1890.7 | 128 | 10.3 | 2 rounds |
+
+备注:`retry` = 使用了同网格顺序重试;`refinement` = 自动细网格细化尝试
+(仅标注处被接受);`neckdown N` = completed 布线后仍有未布通连接,自动焊盘
+逃逸重试把受影响网类按 90% 宽度重布后仍有 N 条走线保持降宽;`rounds` = 使用
+的协商轮数。5 个板(0400、0448、0473、0496、0520)使用了顺序重试;细化在这
+5 个板上都被尝试,仅在 0473(1 层)与 0496(2 层)被接受;另外 5 个板(0423、
+0546、0571、0599、0626)两者都未使用。只有 0473 与 0599 在焊盘逃逸降宽重试
+后仍报告降宽走线。所有板都使用了 GPU
+障碍图(`gpu:` 行报告每板 1-40 张图);CPU 回退运行的墙钟时间会不同。
+
+D3-C 的 3 个失败板:
+
+- **0496_kitspace_f-91w**:83 条连接中有 11 条未布通(Rout. 0.867);经过
+  4 轮、116 个 pass、1 次顺序重试与 2 次接受的网格细化后仍失败;没有非
+  unconnected 的 DRC 错误;该板 61 nets、163 pads,耗时 327.7 s。
+- **0473_data-manager_data-manager**:92 条连接中有 2 条未布通
+  (Rout. 0.978),另有 1 处 0.1987 mm 间距违反 0.200 mm 规则;焊盘逃逸
+  重试留下 65 条降宽走线。路由器报告了 45 度规则下仍有未布通连接
+  (`angle_restriction_unrouted`)。
+- **0571_Brushless_ESC_Brushless_ESC**:全部 162 条连接布通,但 KiCad 报告
+  2 处焊盘间距违规(实际 0.405 与 0.251 mm,要求 0.500 mm)。相关封装焊盘在
+  guide `.kicad_pcb` 中带有 pad 局部的 `(clearance 0.5)`;`.kicad_pcb` 读取器
+  不导入逐焊盘局部间距,因此路由器使用了 0.2 mm 网类间距。这是 KiCad DRC 的
+  真实发现而非缺失连接,因此不是 Clean Pass。
+
+作为背景,PCBRouteAgent(Opus 5.5)在该子集通过 4/10,Freerouting 3/10,
+被评测的 RL/PCBWorld-Haiku 基线 0/10,参考布局 9/10;自报的 PCBWorld 后续
+工作见下一张表。因此 rurouting 的 7/10 本地结果高于论文时期方法,但低于
+TraceMaker 的 90% 与 fluxpcb 的 80% 自报结果。该 10 板子集的平均线长
+(1188.5 mm)与过孔数(91.6)不能与完整 292 板 D3-C split 比较。
+
+## 已发表的 PCBWorld-Bench 结果
+
+下表是 PCBWorld 论文主表 **Table 3**（`@5` 协议：每板 5 次 rollout，按论文
+评分器选最佳一次），来自 arXiv:2607.05915v5。它覆盖 D2、D3-A（99 板）和
+D3-B（10 板）；论文 Table 3 不含 D3-C。每个单元格为
+`CP / Pot. / Rout. / Time (s)`。除特别说明外，这些行未在本地重跑。
 
 | 方法 | D2 (CP / Pot. / Rout. / Time) | D3-A (CP / Pot. / Rout. / Time) | D3-B (CP / Pot. / Rout. / Time) |
 |------|-------------------------------|----------------------------------|----------------------------------|
@@ -61,11 +115,153 @@ D3-A 板 `0024_memsarray_mems_modules` 由自动焊盘逃逸降宽回退解决,�
 | GRPO(RL) | 1.00 / 14.03 / 1.00 / 1.16 | 0.85 / 18.83 / 0.98 / 3.54 | 0.10 / 30.00 / 0.69 / 11.20 |
 | PPO terminal(RL) | 0.92 / 15.61 / 0.98 / 1.37 | 0.82 / 21.02 / 0.95 / 2.58 | 0.38 / 44.33 / 0.81 / 12.60 |
 | PPO w/o finish(RL) | 1.00 / 16.21 / 1.00 / 0.88 | 0.94 / 21.78 / 0.99 / 3.05 | 0.42 / 46.45 / 0.87 / 14.44 |
-| **rurouting(v0.2.4,本地)** | **1.00 / 17.25 / 1.00 / 1.36** | **1.00 / 23.73 / 1.00 / 1.50** | **1.00 / 66.05 / 1.00 / 4.41** |
 
-在这次本地复现中,默认构建的 Clean Pass 与 Potential gain 在每个 split
-上都达到或超过已发表最佳值。D2 耗时仍慢于最快的已发表 D2 基线,不同实现的
-本地耗时不能直接横向比较。
+论文还在 Table 24 给出 D2/D3-A/D3-B 的**单次 rollout（`@1`）**重评分，并在
+Table 4（CP@5）与 Table 30（`CP@1`、`CP@5`、`Rout.@1`、`Rout.@5`）给出
+**完整 split** 的 D3-B（287 板）与 D3-C（292 板）结果。完整 D3-C split 不是
+下文使用的 10 板 `hard.test` 子集；其数字单独列出仅作背景：
+
+| 方法 | n | CP@1 | CP@5 | Rout.@1 | Rout.@5 |
+|------|---:|---:|---:|---:|---:|
+| Freerouting | 263 | 0.285 | 0.484 | 0.806 | 0.823 |
+| OrthoRoute | 274 | 0.000 | 0.000 | 0.300 | 0.300 |
+| KiCadRoutingTools | 266 | 0.082 | 0.082 | 0.659 | 0.659 |
+| PPO | 292 | 0.009 | 0.020 | 0.274 | 0.391 |
+| PPO (w/o finish) | 292 | 0.005 | 0.010 | 0.268 | 0.365 |
+| Random | 292 | 0.000 | 0.000 | 0.151 | 0.242 |
+| Greedy | 292 | 0.003 | 0.003 | 0.240 | 0.246 |
+| PPO-guided Greedy | 292 | 0.004 | 0.007 | 0.162 | 0.240 |
+
+`n` 为有结果的 D3-C 板数；缺失的结果按 0 计。Table 4 将 CP@5 四舍五入为
+Freerouting 0.48、PPO 0.02、PPO w/o finish 0.01。
+
+## 跨协议的 PCBWorld 结果
+
+已发表与自报结果现在覆盖多种 PCBWorld 协议。下面这张汇总表为每一行记录
+来源、类型与协议；`not reported` 表示该来源没有评测（或没有报告）该 split，
+而不是 0。这里的 D3-C 是固定的 10 板 `hard.test` 子集（两层、超过 100 焊盘），
+与 PCBRouteAgent 使用的是同一集合。不要把不同协议的行当作同一排行榜直接
+比较：协议列记录了 `@1` 与 `@5`、时间预算、重试/角度修复/降宽，以及 DRC 裁判。
+
+| 方法 | 来源 / 类型 | 协议 | D2 | D3-A (99) | D3-B (10) | D3-C (10) |
+|------|-------------|------|----|-----------|-----------|-----------|
+| Reference | PCBWorld 论文 Table 3 | 人工参考，@5，KiCad 9 引擎 | n/a | 1.00 | 1.00 | not reported |
+| Freerouting | PCBWorld 论文 Table 3 | @5，KiCad 9 引擎 | 1.00 | 0.80 | 0.78 | not reported |
+| OrthoRoute | PCBWorld 论文 Table 3 | @5，KiCad 9 引擎 | 0.01 | 0.02 | 0.00 | not reported |
+| KiCadRoutingTools | PCBWorld 论文 Table 3 | @5，KiCad 9 引擎 | 1.00 | 0.74 | 0.20 | not reported |
+| GPT-5.4 | PCBWorld 论文 Table 3 | @5，LLM 智能体 | 0.96 | 0.65 | 0.00 | not reported |
+| GPT-5.4-mini | PCBWorld 论文 Table 3 | @5，LLM 智能体 | 0.58 | 0.28 | 0.00 | not reported |
+| GPT-5.4-nano | PCBWorld 论文 Table 3 | @5，LLM 智能体 | 0.55 | 0.30 | 0.00 | not reported |
+| Qwen3.5-397B | PCBWorld 论文 Table 3 | @5，LLM 智能体 | 0.33 | 0.34 | 0.00 | not reported |
+| PPO | PCBWorld 论文 Table 3 | @5，RL | 1.00 | 0.86 | 0.45 | not reported |
+| GRPO | PCBWorld 论文 Table 3 | @5，RL | 1.00 | 0.85 | 0.10 | not reported |
+| PPO (terminal) | PCBWorld 论文 Table 3 | @5，RL | 0.92 | 0.82 | 0.38 | not reported |
+| PPO (w/o finish) | PCBWorld 论文 Table 3 | @5，RL | 1.00 | 0.94 | 0.42 | not reported |
+| Freerouting | PCBRouteAgent 论文 Tables 1-4 | D2/D3-A/D3-B 为 PCBWorld @1 均值；D3-C 为本地 @1 | 1.000 | 0.750 | 0.640 | 0.300 |
+| Reference | PCBRouteAgent 论文 Table 4 | D3-A/D3-B 为 PCBWorld @1 参考；D3-C 为本地 @1 | n/a | 1.000 | 1.000 | 0.900 |
+| PCBWorld 智能体（Claude Haiku 5.5） | PCBRouteAgent 本地复现 | 本地评测器，@1 | 0.633 | 0.343 | 0.000 | 0.000 |
+| PPO | PCBRouteAgent 论文 Tables 1-4 | D2/D3-A/D3-B 为 PCBWorld @1 均值；D3-C 为本地 @1 | 0.980 | 0.680 | 0.210 | 0.000 |
+| PCBRouteAgent（Claude Haiku 5.5） | 预印本 arXiv:2611.08175v2 | 本地评测器，@1；D3-B 含重试/角度修复 | 1.000 | 0.929 | 0.800 | 0.100 |
+| PCBRouteAgent（Claude Opus 5.5） | 预印本 arXiv:2611.08175v2 | 本地评测器，@1；D3-B 含重试/角度修复；D3-C 为本地评测 | 1.000 | 0.949 | 1.000* | 0.400 |
+| Koppar | 自报博客 | KiCad 10.0.4 裁判，每板 1 次，无重试/单独设置 | not reported | 1.000 | 1.000 | not reported |
+| DeepPCB | 自报案例 | 每次 3 分钟；D3-A 每板 1 次，D3-B 每板 3 次全部计入 | not reported | 0.929 | 0.800 | not reported |
+| ProtoFlow Studio（Claude Opus 5.5） | 自报厂商报告/页面 | 每次上限 30 分钟；D3-A 每板 1 次，D3-B 每板 3 次 | not reported | 1.000 | 1.000 | not reported |
+| TraceMaker | 自报 GitHub 基准记录 | 每板 120 秒、1 次；KiCad 10.0.6 裁判，CPU-only | not reported | 0.980 | 1.000 | 0.900 |
+| fluxpcb | 自报 GitHub 研究 | 每格 900 秒、每板 3 次；Freerouting 2.5.0 + 规则修复，KiCad DRC | not reported | 1.000 | 1.000 | 0.800 |
+| **rurouting** | 本仓库，本地 | 默认配置：20 线程、GPU 障碍图、45 度规则、严格过孔 DFM、焊盘逃逸降宽；stock KiCad 9.0.8 裁判 | **1.000** | **1.000** | **1.000** | **0.700** |
+
+`*` PCBRouteAgent 的 D3-B 结果包含对未评分模型响应失败的重试以及最多五次
+带保护的角度修复（angle repair）；论文明确指出它不是严格的首次尝试 `@1`
+估计。其他 split 也应用带保护的角度修复（每板评分一个结果）；只有 D3-B 的
+**重试**部分被作者明确标为超出干净 `@1` 协议。
+
+非论文行的协议说明：
+
+- **Koppar**（2026-10-22，2026-12-04 更新）：用 PCBWorld 官方流水线准备两个
+  集合，每板一次尝试，无重试、无单独设置；但裁判使用 **KiCad 10.0.4**，而非
+  PCBWorld 的 KiCad 9.0.8。10 月记录每板中位时间 4.7 s（D3-A）与 6.5 s
+  （D3-B）；12 月重跑为 5.0/7.6 s。其页面同时列出 DeepPCB 0.929/0.800 与
+  PCBWorld `@1` 基线。
+- **DeepPCB**（2026-09-28）：使用其标准布线模型，未针对基准调参；每次尝试
+  在 **3 分钟**引擎时间后评分（基准本身不设时限，DeepPCB 看完曲线后选择
+  3 分钟）；D3-A 每板 1 次（92/99），D3-B 每板平均 3 次（24/30，全部计入）。
+  首次 Clean Pass 中位时间 38 s / 46 s；6 mil 走线先舍入为 0.152 mm，再由
+  KiCad 写回时恢复规则宽度。D2/D3-C 未报告。
+- **ProtoFlow**（厂商页面 2026-10-13 发布、10-19 更新；Zenodo 技术报告
+  2026-10-31）：ProtoFlow Studio 搭配 Claude Opus 5.5；每次尝试上限
+  **30 分钟**；D3-A 每板 1 次（99/99），D3-B 每板 3 次（30/30）；中位时间
+  32 s / 46 s；3 分钟窗口为 0.929 / 0.933；一块 D3-A 板在文件保存修复后
+  重跑（对比表保留原始单次分数）。D2/D3-C 未报告。
+- **TraceMaker**（2026-10-16，GitHub 基准记录 `m17-pcbworld-d3`）：
+  `bench/run.py --set pcbworld-d3-test --time 120 --jobs 3 --threads 8`，
+  每板运行一次，CPU-only 二进制；裁判为 `kicad-cli` **10.0.6**
+  （`kicad/kicad:10.0.6`），按相对输入新增的 error 加连通性判定。同一记录中
+  Freerouting 2.1.0 重跑（每板 3 次、同一裁判）在 D3-A/D3-B/D3-C 的 `@1`
+  均值为 0.670/0.500/0.200（best-of-3 为 0.737/0.500/0.300），再次说明协议
+  敏感性。
+- **fluxpcb**（2026-11-25，代码 `02a65b3`）：每格 900 秒（另加 120 秒收尾）、
+  6 个工人、每板 **3 次独立运行**；详细布线器为 Freerouting 2.5.0（2 线程、
+  15 遍、240 秒上限，超时后 8 线程重跑），加规则修复算子与事务门，不使用
+  LLM；按 KiCad DRC error 级违规与零未连接判定。D3-C 24/30（每次运行口径
+  8/10）；失败的两块为 `0496`（预算）与 `0599`（27 错 + 28 开路）。D2 未报告。
+- **rurouting**（本仓库）：本容器 20 逻辑 CPU 上的本地默认 release 构建，
+  NVIDIA GeForce RTX 2060 Vulkan 障碍图，45 度规则，严格过孔 DFM 默认值
+  （盘内与接触焊盘关闭），优化器、四轮协商、自动网格细化，以及自动焊盘
+  逃逸降宽重试；用 stock KiCad 9.0.8 AppImage 与本仓库 `score.py` 评分
+  （不是 PCBWorld Engine）。D3-C 的降宽/重试披露见上方 D3-C 一节；
+  D2/D3-A/D3-B 行来自同一轮重跑。
+
+### D3-C（10 板子集）详细对比
+
+PCBRouteAgent 的 Table 4 是另一个公开的 D3-C（10 板）逐指标对比；其协议为
+本地 `@1` 评测与 PCBWorld KiCad 评测器。rurouting 行是上方本地逐板结果的平均
+（时间在逐板表中给出；同行未报告时间）。
+
+| 方法 | CP | Pot. | Rout. | DRV | WL (mm) | Via |
+|------|---:|---:|---:|---:|---:|---:|
+| Reference | 0.900 | 147.80 | 0.938 | 8.80 | 1391.0 | 44.00 |
+| Freerouting | 0.300 | 132.80 | 0.918 | 32.00 | 1304.0 | 21.40 |
+| OrthoRoute | 0.000 | 0.60 | 0.063 | 139.90 | 80.0 | 17.80 |
+| KiCadRoutingTools | 0.000 | 115.60 | 0.778 | 30.50 | 1086.0 | 57.40 |
+| PCBWorld (Haiku 5.5) | 0.000 | 31.00 | 0.199 | 94.60 | 330.9 | 4.30 |
+| PCBWorld (PPO) | 0.000 | 52.20 | 0.403 | 72.70 | 1075.0 | 5.00 |
+| PCBWorld (GRPO) | 0.000 | 44.80 | 0.353 | 79.00 | 886.0 | 8.30 |
+| PCBWorld (PPO terminal) | 0.000 | 56.20 | 0.412 | 69.50 | 1072.0 | 1.50 |
+| PCBRouteAgent (Haiku 5.5) | 0.100 | 135.99 | 0.915 | 9.80 | 1352.4 | 17.30 |
+| PCBRouteAgent (Opus 5.5) | 0.400 | 141.80 | 0.949 | 6.30 | 1410.5 | 21.30 |
+| **rurouting（本地）** | **0.700** | **156.16** | **0.985** | **0.30** | **1188.5** | **91.6** |
+
+注意该 10 板子集上 **Reference** 的 CP 为 **0.900**（DRV 8.80、Rout. 0.938），
+不是 1.00:参考布局本身也不能在全部 10 块板上通过零错误 Clean Pass 判定。
+PCBRouteAgent 论文的 D3-B 结果使用重试/角度修复；其 D3-C 行全部为本地评测。
+
+协议敏感性足以让 Freerouting 的头条数字随 harness 明显变化：PCBWorld
+Table 3（`@5`）的 D2/D3-A/D3-B 为 1.00/0.80/0.78；PCBWorld `@1` 为
+0.98/0.75/0.64；PCBRouteAgent 本地 `@1` 为 1.000/0.750/0.640；
+TraceMaker 重跑（每板 120 秒、KiCad 10.0.6）在 D3-A/D3-B/D3-C 的 `@1` 均值为
+0.670/0.500/0.200；D3-C 在 PCBRouteAgent 本地评测为 0.300。请在相同协议内
+比较，不要跨协议混比。
+
+## 其他基准（非 PCBWorld 协议）
+
+这些工作使用不同的数据集、验收标准或任务定义，不进入上面的 PCBWorld 表：
+
+- **Koppar 的 8 板与 25 板开源硬件基准**（Koppar-AI/autorouter-bench；
+  1200 秒上限、KiCad 10.0.4 裁判）：针对 8 与 25 个公开板，不是 PCBWorld
+  split。
+- **PrimePCB**（arXiv:2612.31262；`evolvent-ai/PrimePCB`）：50 个任务的
+  布局+布线端到端基准，包含制造、SPICE、机械与 craft 等联合判定。
+- **Arcanum Labs 的 DeepPCB**（arXiv:2612.22897；`arx-lab/deeppcb`）：
+  来自 11 个开源设计的 14 个布局任务，包含布局/布线与 107 条工程判据；
+  与上方厂商 DeepPCB 的 PCBWorld 案例不同。
+- **PCBInnoBench**（NeurIPS 2026 Evaluations & Datasets）：LLM 智能体在
+  真实 PCB 设计与升级工作流上的基准。
+- **CADET**（arXiv:2611.16913）：使用 PCBWorld 的 99 个 D3-A 板,但把 283 个
+  两层 D3-B 板自定义划分为 142 个 reference / 141 个 test,不是官方 10 板
+  D3-B 子集。其 D3-B test CP 为 67.2%（BC+RL，`@1`），RL-only 为 38.0%；
+  D3-A CP 为 89.5%；D3-C 未报告。
+- **gpuroute**（PyPI 自报）：其 `109/109` Clean 声明使用自己的基准封装与
+  “KiCad-7”严格检查，而不是 PCBWorld 的 KiCad 9 协议；D3-C 未报告。
 
 ## 本地夹具性能
 
@@ -103,6 +299,12 @@ D3-A 板 `0024_memsarray_mems_modules` 由自动焊盘逃逸降宽回退解决,�
 GPU 栅格化),SES 输出逐字节一致。小板的一次性 GPU 设备与 pipeline 初始化
 (每进程约 0.23-0.30 s)可能超过建图本身;在 12 块板的抽样中,GPU 只在这块
 大板上更快。A* 与 DRC 仍在 CPU 上执行。
+
+当前重跑(issue #40-#42 之后的未发布 main)结果为 D2 128/128、D3-A 99/99、
+D3-B 10/10 与 D3-C 7/10 Clean Pass。D2/D3-A/D3-B 保持 v0.2.4 的几何与均值;
+平均墙钟时间为 1.37 s(D2)、1.55 s(D3-A)、4.51 s(D3-B)与 115.3 s(D3-C),
+所有板都使用 GPU 障碍图。D3-C 是固定的 10 板子集,不是完整 292 板 split;
+逐板结果与三个失败见上方 D3-C 一节。
 
 `v0.2.4` 代码库的完整 237 板重跑结果为 D2 128/128、D3-A 99/99、D3-B 10/10
 Clean Pass、0 条 error 级 DRC 记录。该轮在 NVIDIA GeForce RTX 2060(Vulkan)上
@@ -181,10 +383,18 @@ A* 计算主导,可达性剪枝与协商改动无法消除这部分工作。在�
    unconnected 惩罚、DRC 惩罚、可选 net completion/clean 项、
    clean-completion 奖励、线长与过孔。
 
+表格中的 `Unconn.` 是仍未布通的必需连接数;KiCad 也会把每条缺失连接报告为
+error 级记录,因此评分器的合并字段 `drc_errors` 会计入它们,而 D3-C 表中的
+`DRV` 列不包含缺失连接记录。未布线输入板上已有的 DRC 记录会进入初始
+potential;它们不会从已布线板的 clean-pass 判定中扣除,Clean Pass 要求已布线
+板自身 error 级记录为 0。
+
 本地 DRC 内核是 stock KiCad 9.0.8 AppImage,不是 PCBWorld Engine 的 patched
 9.0.8 分支。官方 Engine 解除了 KiCad 按类型限制的 DRC 报告上限并修补了 PNS
-确定性;本报告中的板没有触发上限问题,最终所有板的 error 级 DRC 记录为 0。
-这些数字应视为可复现的本地对照,不是 PCBWorld 作者官方排行榜提交。
+确定性;本轮没有板触发上限问题(D3-C 准备阶段的 `make_guide` 日志在每次试验
+都报告 `truncated: false`)。237 个 D2/D3-A/D3-B 最终板的 error 级 DRC 记录
+均为 0;D3-C 有 3 个板不是,详见上方。这些数字应视为可复现的本地对照,不是
+PCBWorld 作者官方排行榜提交。
 
 ## 数据准备
 
@@ -210,5 +420,13 @@ A* 计算主导,可达性剪枝与协商改动无法消除这部分工作。在�
   根目录用官方 medium 列表处理,所以本地编号为 `0001`-`0010`。上游数据集
   README 指出 PCBench 重建结果可能在部分板的每网线宽与网类默认值上不同于
   论文快照;本地数字使用的是重建后的语料。
+- **D3-C**:`d3.json` 中固定的 10 板 `hard.test` 列表(超过 100 焊盘的两层板;
+  与 PCBRouteAgent 的 `configs/board_lists/d3c_test.txt` 相同),对相应 10 个
+  PCBench 目录运行同一官方 `pcbench_prep` 链路。`sort_prefix.py` 按整个
+  1182 板语料编号,因此该子集在 `make_dsn_orp.py` 之前按 `d3.json` 的官方
+  `<NNNN>_<name>` id 映射文件夹。本地准备使用预编译的 stock KiCad 9.0.8
+  AppImage 提供 `kicad-cli` 与 `pcbnew`:`make_guide` 在全部 10 个板的每次
+  DRC 试验都报告 `truncated: false`,因此 stock 的按类型 DRC 上限没有影响
+  guide 宽度。该 10 板子集不同于 PCBWorld 完整 292 板 D3-C split(2-8 层)。
 
 这些数据根目录很大且由外部仓库生成,因此不纳入 Git。

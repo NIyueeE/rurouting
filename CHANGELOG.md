@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The benchmark harness accepts `--dataset d3c` and validates the fixed
+  10-board `hard.test` membership (`bench/pcbworld/d3c_boards.txt`).
+
+### Changed
+
+- Recorded D3-C results for the fixed 10-board `hard.test` subset (7/10 Clean
+  Pass) and added a protocol-aware consolidated PCBWorld comparison covering
+  PCBWorld `@5`/`@1` and full 292-board D3-C results, PCBRouteAgent, Koppar,
+  DeepPCB, ProtoFlow, TraceMaker and fluxpcb, plus a separate list of
+  non-PCBWorld benchmarks. D2/D3-A/D3-B results and geometry are unchanged
+  from v0.2.4.
+
 ## [0.2.4] - 2026-12-28
 
 ### Added

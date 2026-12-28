@@ -5,6 +5,9 @@ The harness is deliberately generic over the prepared dataset roots:
 
 * D2: `--dataset d2 --boards-root .../synth_2L_v2/test --dsn-root .../synth_2L_v2_dsn/test`
 * D3 : `--dataset pcbench --boards-root .../pcbench/exacad_sorted --dsn-root .../pcbench/exacad_sorted_dsn`
+* D3-C: `--dataset d3c` uses the same PCBench layout with the fixed 10-board
+  `hard.test` subset listed in `d3c_boards.txt`; a separate boards/dsn root is
+  required so the runner discovers exactly those ten boards
 
 Each board is routed with the released rurouting defaults, the SES is converted
 with PCBWorld's own `ses_to_kicadpcb.py`, and the result is scored by the
@@ -34,6 +37,8 @@ from pathlib import Path
 from typing import Any
 
 from score import load_reward_config, score_board
+
+D3C_BOARDS = Path(__file__).with_name("d3c_boards.txt")
 
 
 @dataclass(frozen=True)
@@ -104,7 +109,12 @@ def parse_route(stdout: str) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", choices=("d2", "pcbench"), required=True)
+    parser.add_argument(
+        "--dataset",
+        choices=("d2", "pcbench", "d3c"),
+        required=True,
+        help="d2 (synthetic), pcbench (all D3 folders under the roots) or d3c (same layout, 10-board hard.test subset)",
+    )
     parser.add_argument("--pcbworld-root", type=Path, required=True)
     parser.add_argument("--boards-root", type=Path, required=True)
     parser.add_argument("--dsn-root", type=Path, required=True)
@@ -140,6 +150,20 @@ def main() -> int:
     from methods.baselines.rule_based._converters.ses_to_kicadpcb import convert
 
     boards = discover(args)
+    if args.dataset == "d3c":
+        expected = {
+            line.strip()
+            for line in D3C_BOARDS.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        }
+        found = {board.board_id for board in boards}
+        if found != expected:
+            print(
+                "d3c boards root mismatch: "
+                f"missing={sorted(expected - found)} extra={sorted(found - expected)}",
+                file=sys.stderr,
+            )
+            return 2
     if args.limit:
         boards = boards[: args.limit]
     if not boards:
