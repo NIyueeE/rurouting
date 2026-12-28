@@ -197,6 +197,14 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   走线重写为经间距检查的正交/45 度线段(默认 false;可能略增线长或弯折)。
 - `--router.octilinear_style.max_iterations <n>`:每条走线的简化迭代数
   (默认 3)。
+- `--checkpoint_on_best <true|false>`:每次全局最佳布通数提升时写一份
+  实时最佳快照(默认 false)。
+- `--checkpoint_interval_ms <n>`:按间隔节流的检查点写入最小间隔(毫秒);
+  0 表示关闭间隔触发(默认 0)。
+- `--checkpoint_drc <true|false>`:每次写检查点时同时运行并写出 DRC 报告
+  (默认 false)。
+- `--checkpoint_output <file>`:实时最佳 SES 路径;默认使用 `-do` 输出。
+- `--checkpoint_drc_output <file>`:实时最佳 DRC 路径;默认使用 `-drc` 输出。
 - `--router.gpu.enabled <true|false>`:在带 `gpu` feature 的构建中尝试 GPU
   障碍图栅格化(默认构建默认 true;不可用时回退 CPU)。
 - `--router.gpu.adapter <name>`:选择名称包含该文本的适配器,或 `auto`
@@ -214,6 +222,12 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 找到可行的中间层。显式 `--router.grid_pitch_um` 会禁用自动细网格重试,但仍
 保留同网格顺序重试。启用 octilinear 清理且结果有改写
 时会打印 `style: N trace(s) rewritten with octilinear segments`。
+
+检查点文件先写入同目录临时文件、同步后再原子重命名;`<output>.status.json`
+sidecar 记录状态、轮次、pass、已布通/连接数、已用时间、`updated_at` 与 DRC
+违规数。CLI 每次写入打印一行有界的 `checkpoint:` 日志。CLI 没有优雅停止
+信号:`SIGINT` 仍按原方式终止进程,但最后一份有效检查点保持可用。优雅停止
+属于异步 HTTP 作业操作。
 
 ## MCP 服务
 
@@ -269,8 +283,10 @@ CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误�
 一行,以及带 `stopped_by`、`passes`、`end_routed` 与 `best_routed` 的
 轮次结束行;`trace` 只记录每个进度事件一次。阶段切换行不会在更高详细度
 下重复。同步 `/mcp` route 调用使用 `[route]` 标签,
-异步 `/jobs` 作业使用 `[job <id>]`;两者遵循相同的级别阈值。`error` 与
-`warn` 对正常生命周期消息保持安静。日志绝不包含认证令牌或内联设计文本。
+异步 `/jobs` 作业使用 `[job <id>]`;两者遵循相同的级别阈值。`info` 还会
+为每次检查点写入记录一行有界日志,包含状态、已布通/连接数、轮次/pass 与
+检查点路径元数据。`error` 与 `warn` 对正常生命周期消息保持安静。日志绝不
+包含认证令牌或内联设计文本。
 
 ### 资源限制与作业
 
@@ -289,8 +305,9 @@ CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误�
 `route` 接受现有内联参数,或指向有大小上限的 `rurouting-job/1` JSON 文件
 (最大 1 MiB)的 `job_config`。两种形式互斥。作业文件复用 route 参数名,
 并增加 `design`、`output`、`drc_output`、`include_session`、
-`time_budget_ms` 与 `memory_budget_mb`;相对路径从作业文件所在目录解析,
-未知字段和不支持的 schema 版本会被拒绝,凭据不应写入该文件。
+`checkpoint_output`、`checkpoint_drc_output`、`time_budget_ms` 与
+`memory_budget_mb`;相对路径从作业文件所在目录解析,未知字段和不支持的
+schema 版本会被拒绝,凭据不应写入该文件。
 
 ```json
 {
@@ -327,13 +344,18 @@ CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误�
   "plane_as_obstacle": false,
   "gpu_enabled": true,
   "octilinear_style_enabled": false,
+  "checkpoint_on_best": false,
+  "checkpoint_interval_ms": 0,
+  "checkpoint_drc": false,
+  "checkpoint_output": "board.live.ses",
+  "checkpoint_drc_output": "board.live.drc.json",
   "ignore_net_classes": ["SKIP"]
 }
 ```
 
 CLI 一节列出的所有路由选项(包括成本模型、优化器、自适应网格/细化、fanout、
-泪滴、octilinear 与 GPU 策略字段)都以相同名称在作业文件中接受;示例只展示
-代表性的一部分。
+泪滴、octilinear、检查点与 GPU 策略字段)都以相同名称在作业文件中接受;
+示例只展示代表性的一部分。
 
 ### 执行生命周期
 
@@ -349,12 +371,38 @@ DRC 信息(未取消时)以及 `requested_options`/`effective_options`;请求的
 `routing.negotiation_stopped: "stagnation"` 与带已用轮数和最佳布通数的
 `negotiation_stagnated` 诊断报告。
 
+优雅停止与取消不同。`POST /jobs/<id>/stop` 设置 `stop_requested`:排队作业
+直接离开队列而不运行;运行中的作业在下一个安全边界停止,保留全局最佳快照,
+运行 DRC,写出配置的 `output`/`drc_output`,并以 `status: "partial"`、
+`stop_reason: "user_stop"` 与完整的 `wrote` 结束。重复 stop 或对已终止作业
+stop 都是无操作。硬取消保持不写输出的语义,并优先于 stop;stop 优先于时间
+预算截止。CLI 没有 stop 端点,stdio 的 `notifications/cancelled` 仍是硬取消。
+时间预算耗尽的快照报告 `stop_reason: "time_budget"`,硬取消结果报告
+`"cancelled"`,完成的布线报告 null。
+
+`octilinear_style_enabled` 会在每个会序列化铜线的结果上重写保留的快照:
+completed、时间预算 partial 与优雅停止。硬取消跳过清理且不写输出。优化器
+仍只在 completed 上运行;partial 或 stopped 结果报告
+`optimizer_skipped_partial` 且 `effective_options.optimizer_applied: false`,
+`effective_options.octilinear_applied` 反映清理是否执行。
+
+`checkpoint_on_best` / `checkpoint_interval_ms` 在布线期间持久化实时全局最佳
+快照。只有严格的全局最佳布通数提升才会写检查点(绝不写入回退的 pass)。每次
+写入都会原子替换 SES 文件、可选的检查点 DRC(`checkpoint_drc`)以及
+`<output>.status.json` sidecar;sidecar 包含 `job_id`、`status`、`round`、
+`pass`、`routed`、`connections`、`elapsed_ms`、`updated_at`、`stop_reason`
+与 `drc_violations`。`checkpoint_output`/`checkpoint_drc_output` 默认使用
+`output`/`drc_output`。最终输出或优雅停止输出会原子替换最后的检查点并更新
+sidecar。`GET /jobs/<id>` 报告 `stop_requested`、`stop_reason`、
+`checkpoint` 与 `last_checkpoint_ms`。
+
 `routing.rounds` 为每个协商轮报告一个对象,包含 `round`、`passes`、
 `end_routed`、`best_routed`、`stopped_by` 与 `elapsed_ms`。`stopped_by`
 取值为 `completed`、`max_passes`、`max_ripups`、`no_progress`、`no_ripup`、
-`no_improvement`、`cycle`、`time_budget` 或 `cancelled`。`max_passes` 为 0
-表示不限轮数,此时由其他保护条件、`time_budget_ms` 与取消进行约束。把进度
-启发式都设为 0 后,只会在完成、真正的循环、时间预算耗尽或取消时停止。
+`no_improvement`、`cycle`、`time_budget`、`cancelled` 或 `stopped`。
+`max_passes` 为 0 表示不限轮数,此时由其他保护条件、`time_budget_ms`、
+优雅停止与取消进行约束。把进度启发式都设为 0 后,只会在完成、真正的循环、
+时间预算耗尽、优雅停止或取消时停止。
 不设时间预算的不限轮数运行可能在真正的循环出现前探索非常大的状态空间;
 应设置 `time_budget_ms` 作为外层边界。
 `keep_best_pass` 默认关闭;启用后,即使后续拆线让结果回退,该轮也返回最佳
@@ -367,9 +415,13 @@ pass 状态,优化器会在这个保留状态上运行。
 预检内存估算的分项。诊断包含有界的 `optimizer_summary`、`fanout_summary`
 与 `teardrop_summary`,分别报告候选、改进和跳过数量;自动离开默认路径时还会
 报告 `grid_refinement_summary`、`grid_pitch_selected` 与 `sequential_retry`。
-`GET /health` 报告
+partial 快照还会报告 `optimizer_skipped_partial`、`octilinear_cleanup`(或
+`octilinear_skipped_cancelled` / `octilinear_skipped_disabled`)以及检查点
+诊断(`checkpoint_summary` 或
+`checkpoint_failed`)。`GET /health` 报告
 `gpu_compiled`、最近一次 GPU 适配器/后端/设备/驱动与失败原因、
-`retained_jobs`/`max_retained_jobs`、日志设置以及配置大小限制。
+`retained_jobs`/`max_retained_jobs`、日志设置、配置大小限制以及
+`graceful_stop`/`checkpoints` 能力。
 
 stdio 下,`tools/call` 接受 `_meta.progressToken`,并为网格、布线 pass、
 细网格重试、优化器、DRC 与输出阶段发出标准 `notifications/progress`。事件
@@ -381,12 +433,17 @@ HTTP `/mcp` 端点保持无状态同步 JSON-RPC,没有服务器到客户端的�
 HTTP 下的进度、状态与取消使用异步作业 API:
 
 - `POST /jobs` 接受与 `route` 工具相同的参数对象,返回 `202 Accepted` 与
-  `job_id`、`status`、`status_url`、`cancel_url`。
+  `job_id`、`status`、`status_url`、`stop_url`、`cancel_url`。
 - `GET /jobs/<id>` 返回 `status`(`queued`、`running`、`completed`、
-  `partial`、`cancelled` 或 `failed`)、最新 `progress`、已用时间、route
-  结果(`result`)或 `error`。
-- `POST /jobs/<id>/cancel` 请求协作式取消;排队作业在准入时离开队列,运行
-  中的作业在下一个安全边界停止。
+  `partial`、`cancelled` 或 `failed`)、`stop_requested`、`stop_reason`、
+  最新 `progress`、已用时间、最新的 `checkpoint` 元数据与
+  `last_checkpoint_ms`、route 结果(`result`)或 `error`。
+- `POST /jobs/<id>/stop` 请求优雅停止:排队作业不运行即离开队列;运行中的
+  作业在下一个安全边界停止,保留最佳快照,运行 DRC,写出配置的输出,并以
+  `status: "partial"` 与 `stop_reason: "user_stop"` 结束。对已终止作业重复
+  调用是无操作。
+- `POST /jobs/<id>/cancel` 请求协作式硬取消;排队作业在准入时离开队列,运行
+  中的作业在下一个安全边界停止,不写 DRC 或输出文件。cancel 优先于 stop。
 
 异步作业与 MCP 共用同一套服务器限制和认证规则。`GET /health` 返回包含
 版本、`gpu_compiled`、能力、配置限制以及活动/排队/预留言状态 JSON。agent
@@ -423,10 +480,11 @@ HTTP 传输是无状态的:不发放 `Mcp-Session-Id`,不提供 SSE 流,对 MCP 
   `success`、板级/布线统计(含 `gpu_maps`、`grid_refinements`、
   `grid_refinement_attempts`、`grid_refinement_skipped`、
   `sequential_retry_attempts`、`grid_pitch_reason`、优化器代价/候选与
-  fanout/泪滴计数、`negotiation_stopped` 与 `style_traces`)、未布通连接、
-  DRC 报告、已写路径、
+  fanout/泪滴计数、`negotiation_stopped` 与 `style_traces`)、
+  `stop_reason`、未布通连接、DRC 报告、已写路径、
   `requested_options`、
-  `effective_options`(最终自适应网格间距、工作线程数与回退信息)以及
+  `effective_options`(最终自适应网格间距、工作线程数、应用标记、检查点
+  路径与回退信息)以及
   `diagnostics`。
 - `drc`:对已有设计运行间距检查,可按需把报告写到 `output`,并返回 JSON 报告。
 - `inspect`:解析设计并返回层、网络、网类、平面与计数。新增显式计数字段

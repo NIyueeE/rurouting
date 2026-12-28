@@ -66,6 +66,12 @@ what is still open.
   fanout/teardrop, octilinear, GPU and server retention policies with exact
   fallback reasons and `/health` diagnostics; and detection of raw EasyEDA
   fixed copper exported as net-less keepouts.
+- Issues #30 and #31 are implemented on `main` after `v0.2.2`: async jobs
+  have a graceful `POST /jobs/<id>/stop` endpoint with saved outputs and
+  `stop_reason`, opt-in atomic live-best checkpoints with sidecars, and
+  octilinear cleanup now covers serialized partial/stopped snapshots while
+  the completed-only optimizer reports `optimizer_skipped_partial`.
+  `docs/usage` owns the lifecycle and checkpoint contract.
 - `v0.2.2` adds configuration and observability with unchanged routing
   defaults; the recorded benchmark results were not rerun.
 - The full 237-board PCBWorld-Bench run was completed with the default GPU
@@ -98,7 +104,11 @@ what is still open.
   limit is available. There is no size/timing threshold.
 - MCP server limits are process-wide: active route jobs, queue length, shared
   worker threads and a soft memory admission budget. `memory_budget_mb` is a
-  deterministic preflight/admission budget, not an OS hard limit. `job_config`
+  deterministic preflight/admission budget, not an OS hard limit. Stop/cancel
+  priority is deterministic: hard cancel wins over graceful stop, which wins
+  over the time-budget deadline; hard cancel keeps its no-output semantics.
+  The optimizer stays completed-only and partial snapshots surface the skip.
+  `job_config`
   is mutually exclusive with inline route arguments; relative paths resolve
   from the job file directory. stdio route calls run in a worker so progress
   and cancellation notifications work; HTTP `/mcp` stays synchronous JSON and

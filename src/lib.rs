@@ -7,6 +7,7 @@
 
 #![recursion_limit = "256"]
 
+mod checkpoint;
 mod cli;
 mod connectivity;
 mod drc;

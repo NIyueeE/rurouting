@@ -37,8 +37,23 @@ pub enum RouteStatus {
     Completed,
     /// The wall-clock budget expired before the normal stages finished.
     TimeBudgetExceeded,
+    /// A cooperative graceful-stop request ended the run before completion.
+    Stopped,
     /// A cooperative cancellation request stopped the run.
     Cancelled,
+}
+
+impl RouteStatus {
+    /// Stable lower-case label used in diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::TimeBudgetExceeded => "time_budget",
+            Self::Stopped => "stopped",
+            Self::Cancelled => "cancelled",
+        }
+    }
 }
 
 /// Major routing phase reported through [`RouteControl`].
@@ -92,18 +107,50 @@ pub struct RouteProgress {
     pub elapsed_ms: u64,
 }
 
+/// One global-best routing snapshot offered to a checkpoint sink.
+#[derive(Debug, Clone)]
+pub struct RouteSnapshot {
+    /// Newly routed traces in the snapshot.
+    pub traces: Vec<Trace>,
+    /// Newly routed vias in the snapshot.
+    pub vias: Vec<Via>,
+    /// Total two-pin connections.
+    pub connections: usize,
+    /// Connections with an accepted route in the snapshot.
+    pub routed: usize,
+    /// One-based negotiation round that produced the snapshot when known.
+    pub round: Option<u32>,
+    /// Passes performed by that round when known.
+    pub pass: Option<u32>,
+    /// Elapsed wall-clock time in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+/// Callback invoked only when the run's global-best routed count improves.
+pub type RouteSnapshotSink = Arc<dyn Fn(&RouteSnapshot) + Send + Sync>;
+
+struct SnapshotState {
+    sink: RouteSnapshotSink,
+    best_routed: Mutex<usize>,
+}
+
 /// Cooperative execution control for one routing run.
 ///
 /// The deadline is checked at safe boundaries between batches, passes,
 /// rounds, optimizer passes and refinement attempts. The cancellation flag
-/// is shared with MCP clients and stops work at the next such boundary.
+/// is shared with MCP clients and stops work at the next such boundary. A
+/// graceful stop uses a separate flag and keeps the best snapshot for final
+/// output; hard cancellation takes priority over stop and deadline, and stop
+/// takes priority over the deadline.
 #[derive(Clone)]
 pub struct RouteControl {
     start: Instant,
     deadline: Option<Instant>,
     cancel: Option<Arc<AtomicBool>>,
+    stop: Option<Arc<AtomicBool>>,
     progress: Option<Arc<dyn Fn(RouteProgress) + Send + Sync>>,
     round_progress: Option<Arc<dyn Fn(RoundStats) + Send + Sync>>,
+    snapshots: Option<Arc<SnapshotState>>,
 }
 
 impl RouteControl {
@@ -114,8 +161,10 @@ impl RouteControl {
             start: Instant::now(),
             deadline: None,
             cancel: None,
+            stop: None,
             progress: None,
             round_progress: None,
+            snapshots: None,
         }
     }
 
@@ -132,9 +181,67 @@ impl RouteControl {
             start,
             deadline: time_budget.and_then(|budget| start.checked_add(budget)),
             cancel,
+            stop: None,
             progress,
             round_progress: None,
+            snapshots: None,
         }
+    }
+
+    /// Installs the cooperative graceful-stop flag.
+    #[must_use]
+    pub fn with_stop(mut self, stop: Option<Arc<AtomicBool>>) -> Self {
+        self.stop = stop;
+        self
+    }
+
+    /// Installs a callback notified on every global-best routed-count gain.
+    #[must_use]
+    pub fn with_snapshot_sink(mut self, sink: Option<RouteSnapshotSink>) -> Self {
+        self.snapshots = sink.map(|sink| {
+            Arc::new(SnapshotState {
+                sink,
+                best_routed: Mutex::new(0),
+            })
+        });
+        self
+    }
+
+    /// Offers one candidate snapshot; only a strict global-best routed-count
+    /// gain invokes the sink.
+    pub fn report_snapshot(&self, snapshot: &RouteSnapshot) {
+        let Some(state) = &self.snapshots else {
+            return;
+        };
+        let improved = {
+            let mut best = match state.best_routed.lock() {
+                Ok(best) => best,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if snapshot.routed > *best {
+                *best = snapshot.routed;
+                true
+            } else {
+                false
+            }
+        };
+        if improved {
+            (state.sink)(snapshot);
+        }
+    }
+
+    /// True when a snapshot sink is installed.
+    #[must_use]
+    pub fn has_snapshot_sink(&self) -> bool {
+        self.snapshots.is_some()
+    }
+
+    /// True when hard cancellation was requested.
+    #[must_use]
+    pub fn hard_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
     /// Installs a callback for completed negotiation rounds.
@@ -148,12 +255,15 @@ impl RouteControl {
     /// boundary.
     #[must_use]
     pub fn check_stop(&self) -> Option<RouteStatus> {
+        if self.hard_cancelled() {
+            return Some(RouteStatus::Cancelled);
+        }
         if self
-            .cancel
+            .stop
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
         {
-            return Some(RouteStatus::Cancelled);
+            return Some(RouteStatus::Stopped);
         }
         if self
             .deadline
@@ -464,6 +574,8 @@ pub enum RoundStopReason {
     TimeBudget,
     /// A cooperative cancellation stopped the round.
     Cancelled,
+    /// A cooperative graceful-stop request ended the round.
+    Stopped,
 }
 
 impl RoundStopReason {
@@ -480,6 +592,7 @@ impl RoundStopReason {
             Self::Cycle => "cycle",
             Self::TimeBudget => "time_budget",
             Self::Cancelled => "cancelled",
+            Self::Stopped => "stopped",
         }
     }
 }
@@ -583,6 +696,7 @@ pub struct RoutingResult {
 /// Routes a board with the grid maze router, retrying on a finer grid once when
 /// the adaptive default grid leaves connections unrouted and the coarse search
 /// was cheap enough that the finer attempt is expected to be affordable.
+#[cfg(test)]
 #[must_use]
 pub fn route_board(board: &Board, options: &RouterOptions) -> RoutingResult {
     route_board_with_control(board, options, &RouteControl::unlimited())
@@ -873,6 +987,28 @@ fn stopped_before_maps(
     }
 }
 
+fn collect_route_copper(
+    connections: &[Connection],
+    routes: &[Option<RouteCopper>],
+    fanout_traces: &[Trace],
+    fanout_vias: &[Via],
+) -> (Vec<Trace>, Vec<Via>, usize) {
+    let mut traces = fanout_traces.to_vec();
+    let mut vias = fanout_vias.to_vec();
+    let mut routed_count = 0_usize;
+    for (index, route) in routes.iter().enumerate() {
+        if index >= connections.len() {
+            break;
+        }
+        if let Some(route) = route {
+            routed_count += 1;
+            traces.extend(route.traces.iter().cloned());
+            vias.extend(route.vias.iter().cloned());
+        }
+    }
+    (traces, vias, routed_count)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the negotiation loop keeps the state machine in one place"
@@ -1017,6 +1153,21 @@ fn route_board_once(
                 best_routes = Some(outcome.routes);
                 best_maps = Some(outcome.maps);
                 stagnant_rounds = 0;
+                if control.has_snapshot_sink()
+                    && let Some(best) = best_routes.as_deref()
+                {
+                    let (traces, vias, snapshot_routed) =
+                        collect_route_copper(&connections, best, &fanout_traces, &fanout_vias);
+                    control.report_snapshot(&RouteSnapshot {
+                        traces,
+                        vias,
+                        connections: connections.len(),
+                        routed: snapshot_routed,
+                        round: Some(round.saturating_add(1)),
+                        pass: Some(outcome.passes),
+                        elapsed_ms: control.elapsed_ms(),
+                    });
+                }
             } else {
                 stagnant_rounds = stagnant_rounds.saturating_add(1);
             }
@@ -1091,7 +1242,7 @@ fn route_board_once(
         } else {
             OptimizerSummary::default()
         };
-    let style_traces = if status == RouteStatus::Completed && options.octilinear_style {
+    let style_traces = if status != RouteStatus::Cancelled && options.octilinear_style {
         let (count, stop) = octilinear_style_cleanup(
             board,
             &mut routes,
@@ -1235,6 +1386,7 @@ fn round_stop_reason_for_status(status: RouteStatus) -> RoundStopReason {
     match status {
         RouteStatus::TimeBudgetExceeded => RoundStopReason::TimeBudget,
         RouteStatus::Cancelled => RoundStopReason::Cancelled,
+        RouteStatus::Stopped => RoundStopReason::Stopped,
         RouteStatus::Completed => RoundStopReason::Completed,
     }
 }
@@ -2172,8 +2324,8 @@ fn octilinear_style_cleanup(
     let mut changed = 0_usize;
     let mut stop = None;
     for route in routes.iter_mut().flatten() {
-        if let Some(reason) = control.check_stop() {
-            stop = Some(reason);
+        if control.hard_cancelled() {
+            stop = Some(RouteStatus::Cancelled);
             break;
         }
         for trace in &mut route.traces {
@@ -3793,10 +3945,15 @@ mod tests {
         Board, Keepout, Layer, Net, NetClass, Pad, PinKey, Plane, Resolution, Trace, Unit, ViaDef,
     };
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
     use super::{
-        Connection, ConnectionTarget, RoundGuardCounters, RoundStopReason, RouteCopper,
-        RouterOptions, adopt_best_pass, connection_priority, create_teardrops, fanout_offsets,
-        octilinear, round_guard_reason, round_state_seen, route_board,
+        Connection, ConnectionTarget, RoundGuardCounters, RoundStopReason, RouteControl,
+        RouteCopper, RoutePhase, RouteProgress, RouteSnapshot, RouteStatus, RouterOptions,
+        adopt_best_pass, connection_priority, create_teardrops, fanout_offsets, octilinear,
+        round_guard_reason, round_state_seen, route_board, route_board_with_control,
         route_exceeds_detour_threshold, route_state_hash,
     };
 
@@ -4726,6 +4883,132 @@ mod tests {
             route_state_hash(&routed, &[1]),
             route_state_hash(&other, &[1])
         );
+    }
+
+    #[test]
+    fn stop_priority_is_deterministic() {
+        let stop = Arc::new(AtomicBool::new(true));
+        let control = RouteControl::unlimited().with_stop(Some(Arc::clone(&stop)));
+        assert_eq!(control.check_stop(), Some(RouteStatus::Stopped));
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        let control =
+            RouteControl::new(None, Some(cancel), None).with_stop(Some(Arc::clone(&stop)));
+        assert_eq!(control.check_stop(), Some(RouteStatus::Cancelled));
+
+        let control = RouteControl::new(Some(Duration::ZERO), None, None)
+            .with_stop(Some(Arc::new(AtomicBool::new(true))));
+        assert_eq!(control.check_stop(), Some(RouteStatus::Stopped));
+    }
+
+    #[test]
+    fn snapshot_sink_only_reports_strict_global_best_gains() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&seen);
+        let sink: super::RouteSnapshotSink = Arc::new(move |snapshot: &RouteSnapshot| {
+            if let Ok(mut entries) = captured.lock() {
+                entries.push(snapshot.routed);
+            }
+        });
+        let control = RouteControl::unlimited().with_snapshot_sink(Some(sink));
+        for routed in [3_usize, 2, 3, 4] {
+            control.report_snapshot(&RouteSnapshot {
+                traces: Vec::new(),
+                vias: Vec::new(),
+                connections: 5,
+                routed,
+                round: Some(1),
+                pass: Some(1),
+                elapsed_ms: 0,
+            });
+        }
+        let entries = seen
+            .lock()
+            .map_err(|_| "lock poisoned".to_string())
+            .map(|guard| guard.clone());
+        assert_eq!(entries.unwrap_or_default(), vec![3, 4]);
+    }
+
+    #[test]
+    fn partial_snapshot_honors_octilinear_style() {
+        let mut board = blocked_round_board();
+        board.pads[1].shape = Shape::Circle {
+            center: Point::new(17_000, 11_000),
+            radius: 500,
+        };
+        let base = RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: false,
+                pitch: Some(100),
+                copper_to_edge: 0,
+                plane_as_obstacle: false,
+                max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                gpu_adapter: None,
+                gpu_backend: crate::grid::GpuBackend::Auto,
+                gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+            },
+            max_threads: 1,
+            negotiation_rounds: 1,
+            pass_no_progress_limit: 0,
+            pass_no_ripup_limit: 0,
+            pass_no_improvement_limit: 0,
+            cycle_detection: false,
+            ..RouterOptions::default()
+        };
+        let run_partial = |octilinear_style: bool| {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_callback = Arc::clone(&stop);
+            let progress: Arc<dyn Fn(RouteProgress) + Send + Sync> =
+                Arc::new(move |progress: RouteProgress| {
+                    if progress.phase == RoutePhase::Routing && progress.routed.unwrap_or(0) > 0 {
+                        stop_callback.store(true, Ordering::Relaxed);
+                    }
+                });
+            let control = RouteControl::new(None, None, Some(progress)).with_stop(Some(stop));
+            route_board_with_control(
+                &board,
+                &RouterOptions {
+                    octilinear_style,
+                    ..base.clone()
+                },
+                &control,
+            )
+        };
+        let raw = run_partial(false);
+        assert_eq!(raw.status, RouteStatus::Stopped);
+        assert_eq!(raw.stats.routed, 1);
+        assert!(
+            raw.traces
+                .iter()
+                .flat_map(|trace| trace.points.windows(2))
+                .any(|pair| pair
+                    .first()
+                    .zip(pair.get(1))
+                    .is_some_and(|(start, end)| !octilinear(*start, *end))),
+            "expected a non-octilinear raw segment: {:?}",
+            raw.traces
+        );
+        let styled = run_partial(true);
+        assert_eq!(styled.status, RouteStatus::Stopped);
+        assert_eq!(styled.stats.routed, raw.stats.routed);
+        assert!(
+            styled.stats.style_traces > 0,
+            "expected the partial snapshot to be rewritten"
+        );
+        for trace in &styled.traces {
+            for pair in trace.points.windows(2) {
+                if let [start, end] = pair {
+                    assert!(
+                        octilinear(*start, *end),
+                        "partial trace segment {start:?} -> {end:?} is not octilinear"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

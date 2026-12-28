@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
+use crate::checkpoint::{self, CheckpointConfig, CheckpointStatus, CheckpointWriter};
 use crate::drc;
 use crate::engine::{
     self, DEFAULT_COPPER_TO_EDGE_UM, RouteConfig, RoutingMemoryEstimate,
@@ -26,7 +27,8 @@ use crate::engine::{
 use crate::mcp_config::{LogLevel, ServerConfig, parse_mcp_arguments};
 use crate::model::{Board, Diagnostic};
 use crate::router::{
-    RoundStats, RouteControl, RoutePhase, RouteProgress, RouteStatus, route_board_with_control,
+    RoundStats, RouteControl, RoutePhase, RouteProgress, RouteSnapshot, RouteSnapshotSink,
+    RouteStatus, route_board_with_control,
 };
 use crate::ses;
 
@@ -48,15 +50,17 @@ Input and paths:
 - Unknown or unsupported fields are rejected; do not pass CLI-only or unsupported FreeRouting fields.
 
 Route behavior:
-- route is synchronous and long-running; avoid starting overlapping routes for the same board. stdio clients can send notifications/cancelled; HTTP clients can use the async /jobs contract with status and cancel endpoints. HTTP /mcp itself is stateless synchronous JSON only.
+- route is synchronous and long-running; avoid starting overlapping routes for the same board. stdio clients can send notifications/cancelled (hard cancel, no output); HTTP clients can use the async /jobs contract with status, POST /jobs/<id>/stop (graceful stop, finalizes DRC/output and retains the best snapshot) and /cancel endpoints. HTTP /mcp itself is stateless synchronous JSON only.
 - Omit grid_pitch_um to keep adaptive grid refinement. max_threads=0 requests all available logical processors, bounded by server limits.
 - max_grid_refinements bounds automatic finer-grid levels (0 disables them); max_grid_cells_per_layer caps the grid and selects the finest feasible pitch under that cap.
 - stagnation_round_limit defaults to 2 consecutive non-improving negotiation rounds; 0 disables that early stop so negotiation_rounds and time_budget_ms bound the run.
 - max_passes=0 removes the pass ceiling; max_ripups and the pass_no_*_limit guards bound each round, and routing.rounds reports end_routed, best_routed and stopped_by. keep_best_pass retains the best pass state for the optimizer.
 - Cost-model, optimizer, adaptive-grid, refinement, fanout/teardrop and octilinear policies are options (for example via_cost, foreign_net_penalty, history_step, history_band_pitches, reachability_budget_cells, optimizer_via_penalty_pitches, optimizer_detour_threshold_percent, adaptive_grid_pitch_divisor, grid_refinement_factor, fanout_max_distance_cells, teardrop_width_ratio and octilinear_max_iterations); requested_options and effective_options echo them.
 - GPU policy is explicit through gpu_adapter, gpu_backend, gpu_max_elements and gpu_max_tiles; effective_options.gpu_fallback_reason and diagnostics explain CPU fallback, and /health reports the last selected adapter/backend plus retained_jobs, max_retained_jobs and config-size limits.
-- The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. GPU obstacle-map rasterization is enabled by default when built with the gpu feature and falls back to CPU; it accelerates obstacle maps only.
-- time_budget_ms is a cooperative wall-clock budget; when it expires route returns status partial with the best complete snapshot. memory_budget_mb is a soft admission/preflight budget.
+- The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. The optimizer runs only on completed routes; a partial or stopped snapshot reports optimizer_skipped_partial instead of implying optimization. GPU obstacle-map rasterization is enabled by default when built with the gpu feature and falls back to CPU; it accelerates obstacle maps only.
+- time_budget_ms is a cooperative wall-clock budget; when it expires route returns status partial with the best complete snapshot. graceful stop returns status partial with stop_reason=user_stop and writes the configured outputs; hard cancel remains no-output. memory_budget_mb is a soft admission/preflight budget.
+- checkpoint_on_best and checkpoint_interval_ms persist the live global-best snapshot atomically while routing; checkpoint_output/checkpoint_drc_output can differ from final output/drc_output, and a .status.json sidecar records status, round, pass, routed/connections and DRC count. Checkpoints never regress to a lower-routed pass.
+- octilinear_style_enabled rewrites final traces on every serialized snapshot, including time-budget partial and graceful-stop snapshots; hard cancellation skips it and writes no output.
 - Routing is deterministic; prefer changing placement or options over repeating identical runs.
 - Router DRC is not manufacturing sign-off; verify generated output with the downstream PCB workflow.
 ";
@@ -148,6 +152,7 @@ enum JobTicket {
 enum JobAcquireError {
     QueueFull(String),
     Cancelled,
+    Stopped,
 }
 
 #[derive(Debug, Default)]
@@ -205,7 +210,11 @@ impl JobLimiter {
         })
     }
 
-    fn wait(ticket: JobTicket, cancel: Option<&AtomicBool>) -> Result<JobPermit, JobAcquireError> {
+    fn wait(
+        ticket: JobTicket,
+        cancel: Option<&AtomicBool>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<JobPermit, JobAcquireError> {
         match ticket {
             JobTicket::Admitted(permit) => Ok(permit),
             JobTicket::Queued { limiter, resources } => {
@@ -218,6 +227,11 @@ impl JobLimiter {
                         state.queued_jobs = state.queued_jobs.saturating_sub(1);
                         limiter.condvar.notify_all();
                         return Err(JobAcquireError::Cancelled);
+                    }
+                    if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        state.queued_jobs = state.queued_jobs.saturating_sub(1);
+                        limiter.condvar.notify_all();
+                        return Err(JobAcquireError::Stopped);
                     }
                     if let Some(admission) = Self::try_admit(&limiter, &mut state, &resources) {
                         state.queued_jobs = state.queued_jobs.saturating_sub(1);
@@ -313,6 +327,7 @@ impl JobLimiter {
 struct AsyncJob {
     id: String,
     cancel: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
     state: Mutex<AsyncJobState>,
 }
 
@@ -324,6 +339,9 @@ struct AsyncJobState {
     finished: Option<Instant>,
     result: Option<Value>,
     error: Option<String>,
+    stop_reason: Option<String>,
+    checkpoint: Option<Value>,
+    last_checkpoint_ms: Option<u64>,
 }
 
 impl AsyncJob {
@@ -331,6 +349,7 @@ impl AsyncJob {
         Self {
             id,
             cancel: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
             state: Mutex::new(AsyncJobState {
                 status: "queued".to_string(),
                 progress: None,
@@ -338,6 +357,9 @@ impl AsyncJob {
                 finished: None,
                 result: None,
                 error: None,
+                stop_reason: None,
+                checkpoint: None,
+                last_checkpoint_ms: None,
             }),
         }
     }
@@ -360,13 +382,44 @@ impl AsyncJob {
             "job_id": self.id,
             "status": state.status,
             "cancel_requested": self.cancel.load(Ordering::Relaxed),
+            "stop_requested": self.stop.load(Ordering::Relaxed),
+            "stop_reason": state.stop_reason,
             "progress": state.progress,
             "elapsed_ms": elapsed_ms,
+            "checkpoint": state.checkpoint,
+            "last_checkpoint_ms": state.last_checkpoint_ms,
             "result": state.result,
             "error": state.error,
             "status_url": format!("/jobs/{}", self.id),
             "cancel_url": format!("/jobs/{}/cancel", self.id),
+            "stop_url": format!("/jobs/{}/stop", self.id),
         })
+    }
+
+    fn request_stop(&self) {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if matches!(
+            state.status.as_str(),
+            "completed" | "partial" | "cancelled" | "failed"
+        ) {
+            return;
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        if state.stop_reason.is_none() {
+            state.stop_reason = Some("user_stop".to_string());
+        }
+    }
+
+    fn note_checkpoint(&self, checkpoint: &CheckpointStatus) {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.checkpoint = Some(checkpoint.to_json());
+        state.last_checkpoint_ms = Some(checkpoint.updated_at_ms);
     }
 
     fn is_terminal(&self) -> bool {
@@ -423,6 +476,10 @@ impl AsyncJob {
                     .and_then(Value::as_str)
                     .unwrap_or("failed")
                     .to_string();
+                state.stop_reason = value
+                    .get("stop_reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 state.status = status;
                 state.result = Some(value);
             }
@@ -458,9 +515,11 @@ impl RequestContext {
 struct ToolContext {
     server: Arc<ServerState>,
     cancel: Arc<AtomicBool>,
+    stop: Option<Arc<AtomicBool>>,
     progress: Option<RouteProgressSink>,
     started: Option<Arc<dyn Fn() + Send + Sync>>,
     job_id: Option<String>,
+    job: Option<Arc<AsyncJob>>,
 }
 
 fn route_progress_json(progress: &RouteProgress) -> Value {
@@ -624,6 +683,28 @@ impl RouteLogger {
         } else if self.config.log_enabled(LogLevel::Debug) {
             self.log(LogLevel::Debug, &message);
         }
+    }
+
+    fn checkpoint(&self, status: &CheckpointStatus) {
+        self.info(&format!(
+            "checkpoint status={} routed={}/{} round={} pass={} drc={} violations={} session={} drc_output={} updated_at={}",
+            status.status,
+            status.routed,
+            status.connections,
+            status
+                .round
+                .map_or_else(String::new, |value| value.to_string()),
+            status
+                .pass
+                .map_or_else(String::new, |value| value.to_string()),
+            if status.drc_path.is_some() { "on" } else { "off" },
+            status
+                .drc_violations
+                .map_or_else(|| "none".to_string(), |value| value.to_string()),
+            status.session_path,
+            status.drc_path.as_deref().unwrap_or("none"),
+            status.updated_at_ms
+        ));
     }
 
     fn terminal_value(&self, value: &Value) {
@@ -1392,6 +1473,11 @@ fn dispatch_http(
     {
         return handle_job_cancel(stream, allow_origin, state, job_id);
     }
+    if method.eq_ignore_ascii_case("POST")
+        && let Some(job_id) = stop_job_id_from_path(path)
+    {
+        return handle_job_stop(stream, allow_origin, state, job_id);
+    }
     if MCP_PATHS.contains(&path) {
         let mut headers = cors_headers(allow_origin);
         headers.push(("Allow", "POST, OPTIONS"));
@@ -1563,6 +1649,8 @@ fn health_value(state: &ServerState) -> Value {
             "http_progress": false,
             "async_jobs": true,
             "cancellation": true,
+            "graceful_stop": true,
+            "checkpoints": true,
             "job_config": true,
         },
         "limits": {
@@ -1623,6 +1711,11 @@ fn job_id_from_path(path: &str) -> Option<&str> {
 
 fn cancel_job_id_from_path(path: &str) -> Option<&str> {
     let id = path.strip_prefix("/jobs/")?.strip_suffix("/cancel")?;
+    (!id.is_empty() && !id.contains('/')).then_some(id)
+}
+
+fn stop_job_id_from_path(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/jobs/")?.strip_suffix("/stop")?;
     (!id.is_empty() && !id.contains('/')).then_some(id)
 }
 
@@ -1750,9 +1843,11 @@ fn run_async_job(state: &Arc<ServerState>, job: &Arc<AsyncJob>, arguments: &Valu
     let context = ToolContext {
         server: Arc::clone(state),
         cancel: Arc::clone(&job.cancel),
+        stop: Some(Arc::clone(&job.stop)),
         progress: Some(progress),
         started: Some(started),
         job_id: Some(job.id.clone()),
+        job: Some(Arc::clone(job)),
     };
     let result = run_route_with_prepared(arguments, &context);
     job.finish(result);
@@ -1809,6 +1904,36 @@ fn handle_job_cancel(
         );
     };
     job.cancel.store(true, Ordering::Relaxed);
+    send_json_response(
+        stream,
+        "200 OK",
+        &job.snapshot(),
+        &cors_headers(allow_origin),
+    )
+}
+
+fn handle_job_stop(
+    stream: &mut TcpStream,
+    allow_origin: Option<&str>,
+    state: &Arc<ServerState>,
+    job_id: &str,
+) -> Result<(), String> {
+    let job = {
+        let jobs = match state.jobs.lock() {
+            Ok(jobs) => jobs,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        jobs.get(job_id).cloned()
+    };
+    let Some(job) = job else {
+        return send_http_error(
+            stream,
+            "404 Not Found",
+            "unknown job id",
+            &cors_headers(allow_origin),
+        );
+    };
+    job.request_stop();
     send_json_response(
         stream,
         "200 OK",
@@ -1905,6 +2030,8 @@ fn agent_card(state: &ServerState) -> Value {
             "httpProgress": false,
             "asyncJobs": true,
             "cancellation": true,
+            "gracefulStop": true,
+            "checkpoints": true,
             "jobConfig": true,
         },
         "gpuCompiled": cfg!(feature = "gpu"),
@@ -1923,7 +2050,13 @@ fn agent_card(state: &ServerState) -> Value {
             "sse": false,
             "sessions": false,
         },
-        "endpoints": {"mcp": "/mcp", "mcpV1": "/v1/mcp", "jobs": "/jobs", "health": "/health"},
+        "endpoints": {
+            "mcp": "/mcp",
+            "mcpV1": "/v1/mcp",
+            "jobs": "/jobs",
+            "health": "/health",
+            "stop": "/jobs/<id>/stop",
+        },
     })
 }
 
@@ -2133,7 +2266,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "route",
             "title": "Route PCB",
-            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied. Success requires status=completed, routing.unrouted empty and drc.violations empty; partial/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear and GPU policy options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names.",
+            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot. Success requires status=completed, routing.unrouted empty and drc.violations empty; partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Routing, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, checkpoint and GPU policy options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names.",
             "inputSchema": route_input_schema(),
             "outputSchema": route_output_schema(),
             "annotations": {
@@ -2483,6 +2616,29 @@ fn routing_options_schema() -> Value {
             "minimum": 0,
             "description": "Maximum octilinear simplification iterations per trace (default 3)."
         },
+        "checkpoint_on_best": {
+            "type": "boolean",
+            "description": "Write a live-best checkpoint on every global-best routed-count gain (default false)."
+        },
+        "checkpoint_interval_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Throttle interval for global-best checkpoint writes in milliseconds; 0 disables the interval trigger (default 0)."
+        },
+        "checkpoint_drc": {
+            "type": "boolean",
+            "description": "Run and write a DRC report with each checkpoint (default false)."
+        },
+        "checkpoint_output": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional separate live-best SES path; defaults to output."
+        },
+        "checkpoint_drc_output": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional separate live-best DRC path; defaults to drc_output."
+        },
         "time_budget_ms": {
             "type": "integer",
             "minimum": 1,
@@ -2644,7 +2800,7 @@ fn round_stats_schema() -> Value {
                     "enum": [
                         "completed", "max_passes", "max_ripups",
                         "no_progress", "no_ripup", "no_improvement",
-                        "cycle", "time_budget", "cancelled"
+                        "cycle", "time_budget", "cancelled", "stopped"
                     ]
                 },
                 "elapsed_ms": {"type": "integer"},
@@ -2670,6 +2826,7 @@ fn route_output_schema() -> Value {
                 "type": "string",
                 "enum": ["completed", "partial", "cancelled", "failed"],
             },
+            "stop_reason": {"type": ["string", "null"]},
             "success": {"type": "boolean"},
             "board": {
                 "type": "object",
@@ -2916,9 +3073,11 @@ fn call_tool(params: &Value, context: &RequestContext) -> Result<Value, RpcError
     let tool_context = ToolContext {
         server: Arc::clone(&context.server),
         cancel: Arc::clone(&context.cancel),
+        stop: None,
         progress,
         started: None,
         job_id: None,
+        job: None,
     };
     let result = match name {
         "route" => run_route_tool(arguments, &tool_context),
@@ -3242,6 +3401,21 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_u32(args, "octilinear_max_iterations")? {
         config.octilinear_max_iterations = value;
     }
+    if let Some(value) = arg_bool(args, "checkpoint_on_best")? {
+        config.checkpoint_on_best = value;
+    }
+    if let Some(value) = arg_u64(args, "checkpoint_interval_ms")? {
+        config.checkpoint_interval_ms = value;
+    }
+    if let Some(value) = arg_bool(args, "checkpoint_drc")? {
+        config.checkpoint_drc = value;
+    }
+    if let Some(value) = arg_str(args, "checkpoint_output") {
+        config.checkpoint_output = Some(value.to_string());
+    }
+    if let Some(value) = arg_str(args, "checkpoint_drc_output") {
+        config.checkpoint_drc_output = Some(value.to_string());
+    }
     if let Some(value) = arg_string_list(args, "ignore_net_classes")? {
         config.ignore_net_classes = value;
     }
@@ -3300,7 +3474,10 @@ fn load_job_config(path: &str) -> Result<Value, String> {
                 .ok_or_else(|| "job config 'design' must be a string".to_string())?;
             let resolved = resolve_joined_path(base_dir, design)?;
             arguments.insert(key.clone(), json!(resolved));
-        } else if matches!(key.as_str(), "output" | "drc_output") {
+        } else if matches!(
+            key.as_str(),
+            "output" | "drc_output" | "checkpoint_output" | "checkpoint_drc_output"
+        ) {
             let path_value = value
                 .as_str()
                 .ok_or_else(|| format!("job config '{key}' must be a string"))?;
@@ -3433,6 +3610,11 @@ fn requested_options_json(
         "gpu_max_tiles": config.gpu_max_tiles,
         "octilinear_style_enabled": config.octilinear_style,
         "octilinear_max_iterations": config.octilinear_max_iterations,
+        "checkpoint_on_best": config.checkpoint_on_best,
+        "checkpoint_interval_ms": config.checkpoint_interval_ms,
+        "checkpoint_drc": config.checkpoint_drc,
+        "checkpoint_output": config.checkpoint_output,
+        "checkpoint_drc_output": config.checkpoint_drc_output,
         "time_budget_ms": time_budget_ms,
         "memory_budget_mb": memory_budget_mb,
     })
@@ -3528,6 +3710,16 @@ fn effective_options_json(
         "gpu_fallback_reason": routing.stats.gpu_status.failure,
         "octilinear_style_enabled": config.octilinear_style,
         "octilinear_max_iterations": config.octilinear_max_iterations,
+        "optimizer_applied": routing.status == RouteStatus::Completed
+            && config.optimizer
+            && config.optimizer_passes > 0,
+        "octilinear_applied": routing.status != RouteStatus::Cancelled
+            && config.octilinear_style,
+        "checkpoint_on_best": config.checkpoint_on_best,
+        "checkpoint_interval_ms": config.checkpoint_interval_ms,
+        "checkpoint_drc": config.checkpoint_drc,
+        "checkpoint_output": config.checkpoint_output,
+        "checkpoint_drc_output": config.checkpoint_drc_output,
         "time_budget_ms": time_budget_ms,
         "memory_budget_mb": memory_budget_mb,
         "estimated_memory_mb": estimated_memory_mb,
@@ -3591,6 +3783,9 @@ fn run_route_with_prepared_inner(
         })
         .transpose()?;
     let (board, session_name, copper_override, mut diagnostics) = load_design(args)?;
+    let include_session = arg_bool(args, "include_session")?.unwrap_or(false);
+    let output = arg_str(args, "output");
+    let drc_output = arg_str(args, "drc_output");
     if arg_f64(args, "copper_to_edge_um")?.is_none()
         && let Some(value) = copper_override
     {
@@ -3608,10 +3803,16 @@ fn run_route_with_prepared_inner(
         Ok(ticket) => ticket,
         Err(JobAcquireError::QueueFull(message)) => return Err(message),
         Err(JobAcquireError::Cancelled) => return Ok(cancelled_summary(&board, &requested_config)),
+        Err(JobAcquireError::Stopped) => return Ok(stopped_summary(&board, &requested_config)),
     };
-    let permit = match JobLimiter::wait(ticket, Some(context.cancel.as_ref())) {
+    let permit = match JobLimiter::wait(
+        ticket,
+        Some(context.cancel.as_ref()),
+        context.stop.as_deref(),
+    ) {
         Ok(permit) => Some(permit),
         Err(JobAcquireError::Cancelled) => None,
+        Err(JobAcquireError::Stopped) => return Ok(stopped_summary(&board, &requested_config)),
         Err(JobAcquireError::QueueFull(message)) => return Err(message),
     };
     let admission = permit.as_ref().map(|permit| permit.admission.clone());
@@ -3744,6 +3945,53 @@ fn run_route_with_prepared_inner(
             ),
         });
     }
+    let checkpoint_enabled =
+        effective_config.checkpoint_on_best || effective_config.checkpoint_interval_ms > 0;
+    let checkpoint_output = effective_config.checkpoint_output.as_deref().or(output);
+    let checkpoint_drc_output = effective_config
+        .checkpoint_drc_output
+        .as_deref()
+        .or(drc_output);
+    if checkpoint_enabled && checkpoint_output.is_none() {
+        return Err("checkpointing requires 'output' or 'checkpoint_output'".to_string());
+    }
+    if checkpoint_enabled && effective_config.checkpoint_drc && checkpoint_drc_output.is_none() {
+        return Err("checkpoint_drc requires 'drc_output' or 'checkpoint_drc_output'".to_string());
+    }
+    let final_output = output.or(checkpoint_enabled.then_some(checkpoint_output).flatten());
+    let final_drc_output = drc_output.or(checkpoint_enabled
+        .then_some(checkpoint_drc_output)
+        .flatten());
+    let checkpoint_writer = checkpoint_output
+        .filter(|_| checkpoint_enabled)
+        .map(|path| {
+            Arc::new(CheckpointWriter::new(
+                &board,
+                session_name.clone(),
+                options.map.copper_to_edge,
+                CheckpointConfig {
+                    on_best: effective_config.checkpoint_on_best,
+                    interval_ms: effective_config.checkpoint_interval_ms,
+                    drc: effective_config.checkpoint_drc,
+                    output: PathBuf::from(path),
+                    drc_output: checkpoint_drc_output.map(PathBuf::from),
+                    job_id: context.job_id.clone(),
+                },
+            ))
+        });
+    let checkpoint_sink: Option<RouteSnapshotSink> = checkpoint_writer.as_ref().map(|writer| {
+        let writer = Arc::clone(writer);
+        let logger = Arc::clone(logger);
+        let job = context.job.clone();
+        Arc::new(move |snapshot: &RouteSnapshot| {
+            if let Some(status) = writer.write_best(snapshot) {
+                logger.checkpoint(&status);
+                if let Some(job) = &job {
+                    job.note_checkpoint(&status);
+                }
+            }
+        }) as RouteSnapshotSink
+    });
     let progress_sink: Option<RouteProgressSink> =
         if context.progress.is_some() || context.server.config.log_enabled(LogLevel::Info) {
             let logger = Arc::clone(logger);
@@ -3763,14 +4011,17 @@ fn run_route_with_prepared_inner(
         Some(Arc::clone(&context.cancel)),
         progress_sink,
     )
+    .with_stop(context.stop.clone())
+    .with_snapshot_sink(checkpoint_sink)
     .with_round_progress(Arc::new(move |round: RoundStats| {
         round_logger.round(&round);
     }));
     let routing = route_board_with_control(&board, &options, &control);
-    let status = match routing.status {
-        RouteStatus::Completed => "completed",
-        RouteStatus::TimeBudgetExceeded => "partial",
-        RouteStatus::Cancelled => "cancelled",
+    let (status, stop_reason) = match routing.status {
+        RouteStatus::Completed => ("completed", None),
+        RouteStatus::TimeBudgetExceeded => ("partial", Some("time_budget")),
+        RouteStatus::Stopped => ("partial", Some("user_stop")),
+        RouteStatus::Cancelled => ("cancelled", Some("cancelled")),
     };
     if routing.stats.negotiation_stopped.as_deref() == Some("stagnation") {
         diagnostics.push(Diagnostic {
@@ -3786,17 +4037,51 @@ fn run_route_with_prepared_inner(
         });
     }
     if effective_config.optimizer && effective_config.optimizer_passes > 0 {
+        if routing.status == RouteStatus::Completed {
+            diagnostics.push(Diagnostic {
+                code: "optimizer_summary".to_string(),
+                severity: "info".to_string(),
+                message: format!(
+                    "optimizer considered {} candidate(s), improved {} connection(s) and saved {} via(s); weighted cost {} -> {}",
+                    routing.stats.optimizer_candidates,
+                    routing.stats.optimizer_improved,
+                    routing.stats.optimizer_vias_saved,
+                    routing.stats.optimizer_cost_before,
+                    routing.stats.optimizer_cost_after
+                ),
+            });
+        } else {
+            diagnostics.push(Diagnostic::warning(
+                "optimizer_skipped_partial",
+                format!(
+                    "optimizer was requested but only runs on completed routes; the {status} snapshot with status {} was not optimized",
+                    routing.status.as_str()
+                ),
+            ));
+        }
+    }
+    if effective_config.octilinear_style {
+        if routing.status == RouteStatus::Cancelled {
+            diagnostics.push(Diagnostic::warning(
+                "octilinear_skipped_cancelled",
+                "octilinear cleanup was skipped because routing was cancelled and no output is written",
+            ));
+        } else {
+            diagnostics.push(Diagnostic {
+                code: "octilinear_cleanup".to_string(),
+                severity: "info".to_string(),
+                message: format!(
+                    "octilinear cleanup rewrote {} trace(s) on the {status} snapshot",
+                    routing.stats.style_traces
+                ),
+            });
+        }
+    } else {
         diagnostics.push(Diagnostic {
-            code: "optimizer_summary".to_string(),
+            code: "octilinear_skipped_disabled".to_string(),
             severity: "info".to_string(),
-            message: format!(
-                "optimizer considered {} candidate(s), improved {} connection(s) and saved {} via(s); weighted cost {} -> {}",
-                routing.stats.optimizer_candidates,
-                routing.stats.optimizer_improved,
-                routing.stats.optimizer_vias_saved,
-                routing.stats.optimizer_cost_before,
-                routing.stats.optimizer_cost_after
-            ),
+            message: "octilinear cleanup was skipped because octilinear_style_enabled is false"
+                .to_string(),
         });
     }
     if effective_config.fanout {
@@ -3865,6 +4150,12 @@ fn run_route_with_prepared_inner(
             "time budget expired; returning the best complete snapshot reached so far",
         ));
     }
+    if routing.status == RouteStatus::Stopped {
+        diagnostics.push(Diagnostic::warning(
+            "stopped",
+            "routing was stopped gracefully; returning the best complete snapshot reached so far",
+        ));
+    }
     if routing.status == RouteStatus::Cancelled {
         diagnostics.push(Diagnostic::warning(
             "cancelled",
@@ -3914,11 +4205,8 @@ fn run_route_with_prepared_inner(
         control.report(RoutePhase::Drc, None, None, None, None, None);
         check_routed_board(&board, &routing, &options)
     };
-    let include_session = arg_bool(args, "include_session")?.unwrap_or(false);
-    let output = arg_str(args, "output");
-    let drc_output = arg_str(args, "drc_output");
     let write_outputs = routing.status != RouteStatus::Cancelled;
-    let ses_text = if include_session || (output.is_some() && write_outputs) {
+    let ses_text = if include_session || (final_output.is_some() && write_outputs) {
         Some(ses::write_ses(
             &board,
             &routing.traces,
@@ -3929,14 +4217,56 @@ fn run_route_with_prepared_inner(
         None
     };
     if write_outputs {
-        if let Some(path) = output {
+        if let Some(path) = final_output {
             control.report(RoutePhase::Output, None, None, None, None, None);
             let text = ses_text.as_deref().unwrap_or_default();
-            fs::write(path, text).map_err(|error| format!("cannot write {path}: {error}"))?;
-        }
-        if let Some(path) = drc_output {
-            fs::write(path, report.to_json())
+            checkpoint::write_bytes_atomic(Path::new(path), text.as_bytes())
                 .map_err(|error| format!("cannot write {path}: {error}"))?;
+        }
+        if let Some(path) = final_drc_output {
+            checkpoint::write_bytes_atomic(Path::new(path), report.to_json().as_bytes())
+                .map_err(|error| format!("cannot write {path}: {error}"))?;
+        }
+    }
+    let mut checkpoint_status = None;
+    if let Some(writer) = &checkpoint_writer {
+        let elapsed_ms = control.elapsed_ms();
+        let terminal_report = (routing.status != RouteStatus::Cancelled).then_some(&report);
+        if let Some(written) = writer.finalize(
+            &routing.traces,
+            &routing.vias,
+            routing.stats.routed,
+            routing.stats.connections,
+            status,
+            stop_reason,
+            elapsed_ms,
+            terminal_report,
+        ) {
+            logger.checkpoint(&written);
+            if let Some(job) = &context.job {
+                job.note_checkpoint(&written);
+            }
+            checkpoint_status = Some(written);
+        }
+        if let Some(error) = writer.last_error() {
+            diagnostics.push(Diagnostic::warning(
+                "checkpoint_failed",
+                format!("checkpoint write failed: {error}"),
+            ));
+        } else if writer.writes() > 0 || checkpoint_status.is_some() {
+            diagnostics.push(Diagnostic {
+                code: "checkpoint_summary".to_string(),
+                severity: "info".to_string(),
+                message: format!(
+                    "wrote {} checkpoint(s); sidecar {}; latest {}/{} routed",
+                    writer.writes(),
+                    writer.config().sidecar_path().display(),
+                    checkpoint_status.as_ref().map_or(0, |status| status.routed),
+                    checkpoint_status
+                        .as_ref()
+                        .map_or(0, |status| status.connections)
+                ),
+            });
         }
     }
     let routing_stats = &routing.stats;
@@ -3960,6 +4290,7 @@ fn run_route_with_prepared_inner(
     let success = status == "completed" && routing.unrouted.is_empty() && violations == 0;
     let mut summary = json!({
         "status": status,
+        "stop_reason": stop_reason,
         "success": success,
         "board": {
             "name": board.name,
@@ -4013,8 +4344,8 @@ fn run_route_with_prepared_inner(
         "unrouted": unrouted,
         "drc": drc_json,
         "wrote": {
-            "session": if write_outputs { output } else { None },
-            "drc": if write_outputs { drc_output } else { None },
+            "session": if write_outputs { final_output } else { None },
+            "drc": if write_outputs { final_drc_output } else { None },
         },
         "requested_options": requested_options_json(
             &requested_config,
@@ -4054,8 +4385,38 @@ fn check_routed_board(
 }
 
 fn cancelled_summary(board: &Board, config: &RouteConfig) -> Value {
+    interrupted_summary(
+        board,
+        config,
+        "cancelled",
+        "cancelled",
+        "cancelled_while_queued",
+        "cancellation was requested while waiting for a job slot",
+    )
+}
+
+fn stopped_summary(board: &Board, config: &RouteConfig) -> Value {
+    interrupted_summary(
+        board,
+        config,
+        "partial",
+        "user_stop",
+        "stopped_while_queued",
+        "a graceful stop was requested while the job was waiting for a slot",
+    )
+}
+
+fn interrupted_summary(
+    board: &Board,
+    config: &RouteConfig,
+    status: &str,
+    stop_reason: &str,
+    diagnostic_code: &str,
+    diagnostic_message: &str,
+) -> Value {
     json!({
-        "status": "cancelled",
+        "status": status,
+        "stop_reason": stop_reason,
         "success": false,
         "board": {
             "name": board.name,
@@ -4099,9 +4460,9 @@ fn cancelled_summary(board: &Board, config: &RouteConfig) -> Value {
         "requested_options": requested_options_json(config, None, None),
         "effective_options": requested_options_json(config, None, None),
         "diagnostics": [{
-            "code": "cancelled_while_queued",
+            "code": diagnostic_code,
             "severity": "warning",
-            "message": "cancellation was requested while waiting for a job slot",
+            "message": diagnostic_message,
         }],
     })
 }
@@ -4333,7 +4694,8 @@ HTTP ENDPOINTS:
   GET /.well-known/agent.json         public server metadata
   POST /jobs                          submit an asynchronous route job
   GET /jobs/<id>                      job status, progress and result
-  POST /jobs/<id>/cancel              request cooperative cancellation
+  POST /jobs/<id>/stop                request graceful stop with saved outputs
+  POST /jobs/<id>/cancel              request cooperative hard cancellation
 ";
 
 #[cfg(test)]
@@ -4351,9 +4713,10 @@ mod tests {
 
     use super::{
         AsyncJob, JobAcquireError, JobLimiter, JobResources, JobTicket, NotificationSink,
-        PROTOCOL_VERSION, RequestContext, RouteLogger, ServerConfig, ServerState,
-        cancellation_request_id, handle_http, handle_payload, handle_payload_with_context,
-        prune_finished_jobs, route_output_schema, route_request_id, validate_schema,
+        PROTOCOL_VERSION, RequestContext, RouteLogger, ServerConfig, ServerState, ToolContext,
+        cancellation_request_id, handle_http, handle_http_with_state, handle_payload,
+        handle_payload_with_context, prune_finished_jobs, route_output_schema, route_request_id,
+        run_route_with_prepared, stop_job_id_from_path, validate_schema,
     };
 
     fn fixture(name: &str) -> String {
@@ -4460,6 +4823,34 @@ mod tests {
         let server = std::thread::spawn(move || -> Result<(), String> {
             let (mut stream, _) = listener.accept().map_err(|error| error.to_string())?;
             handle_http(&mut stream, token.as_deref())
+        });
+        let mut client = TcpStream::connect(address).map_err(|error| error.to_string())?;
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|error| error.to_string())?;
+        client
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|error| error.to_string())?;
+        client
+            .write_all(request.as_bytes())
+            .map_err(|error| error.to_string())?;
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .map_err(|error| error.to_string())?;
+        server
+            .join()
+            .map_err(|_| "HTTP test server panicked".to_string())??;
+        String::from_utf8(response).map_err(|error| error.to_string())
+    }
+
+    fn http_exchange_with_state(request: &str, state: Arc<ServerState>) -> Result<String, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+        let address = listener.local_addr().map_err(|error| error.to_string())?;
+        let server = std::thread::spawn(move || -> Result<(), String> {
+            let (mut stream, _) = listener.accept().map_err(|error| error.to_string())?;
+            handle_http_with_state(&mut stream, None, &state)
         });
         let mut client = TcpStream::connect(address).map_err(|error| error.to_string())?;
         client
@@ -6171,7 +6562,7 @@ mod tests {
         });
         assert!(matches!(third, Err(JobAcquireError::QueueFull(_))));
         drop(first);
-        let second = JobLimiter::wait(second, None).map_err(|error| format!("{error:?}"))?;
+        let second = JobLimiter::wait(second, None, None).map_err(|error| format!("{error:?}"))?;
         assert_eq!(second.admission.threads, 4);
         assert_eq!(second.admission.memory_mb, Some(128));
         drop(second);
@@ -6223,7 +6614,7 @@ mod tests {
             })
             .map_err(|error| format!("{error:?}"))?;
         let cancel = AtomicBool::new(true);
-        let result = JobLimiter::wait(second, Some(&cancel));
+        let result = JobLimiter::wait(second, Some(&cancel), None);
         assert!(matches!(result, Err(JobAcquireError::Cancelled)));
         assert_eq!(limiter.snapshot().get("queued_jobs"), Some(&json!(0)));
         Ok(())
@@ -6503,6 +6894,311 @@ mod tests {
                 .pointer("/properties/memory_budget_mb")
                 .is_some()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn partial_route_reports_octilinear_cleanup_and_skipped_optimizer() -> Result<(), String> {
+        let result = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "grid_pitch_um": 20,
+                "time_budget_ms": 1,
+                "octilinear_style_enabled": true,
+            }),
+        )?;
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        assert_eq!(
+            structured.get("status").and_then(Value::as_str),
+            Some("partial")
+        );
+        assert_eq!(
+            structured.get("stop_reason").and_then(Value::as_str),
+            Some("time_budget")
+        );
+        let codes: Vec<&str> = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?
+            .iter()
+            .filter_map(|entry| entry.get("code").and_then(Value::as_str))
+            .collect();
+        assert!(codes.contains(&"optimizer_skipped_partial"), "{codes:?}");
+        assert!(codes.contains(&"octilinear_cleanup"), "{codes:?}");
+        assert_eq!(
+            structured
+                .pointer("/effective_options/optimizer_applied")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/octilinear_applied")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        validate_schema(&route_output_schema(), structured, "route")?;
+        Ok(())
+    }
+
+    #[test]
+    fn graceful_stop_writes_outputs_and_skips_optimizer() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "rurouting-stop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let output = dir.join("stopped.ses");
+        let drc_output = dir.join("stopped.drc.json");
+        let context = ToolContext {
+            server: ServerState::default_state(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            stop: Some(Arc::new(AtomicBool::new(true))),
+            progress: None,
+            started: None,
+            job_id: None,
+            job: None,
+        };
+        let result = run_route_with_prepared(
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "output": output.display().to_string(),
+                "drc_output": drc_output.display().to_string(),
+                "octilinear_style_enabled": true,
+            }),
+            &context,
+        );
+        let structured = result?;
+        let session_exists = output.is_file();
+        let drc_exists = drc_output.is_file();
+        let cleanup = fs::remove_dir_all(&dir).map_err(|error| error.to_string());
+        cleanup?;
+        assert!(session_exists, "stopped route wrote no SES");
+        assert!(drc_exists, "stopped route wrote no DRC report");
+        assert_eq!(
+            structured.get("status").and_then(Value::as_str),
+            Some("partial")
+        );
+        assert_eq!(
+            structured.get("stop_reason").and_then(Value::as_str),
+            Some("user_stop")
+        );
+        assert_eq!(
+            structured.pointer("/wrote/session").and_then(Value::as_str),
+            Some(output.display().to_string().as_str())
+        );
+        assert_eq!(
+            structured.pointer("/wrote/drc").and_then(Value::as_str),
+            Some(drc_output.display().to_string().as_str())
+        );
+        let codes: Vec<&str> = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?
+            .iter()
+            .filter_map(|entry| entry.get("code").and_then(Value::as_str))
+            .collect();
+        assert!(codes.contains(&"stopped"), "{codes:?}");
+        assert!(codes.contains(&"optimizer_skipped_partial"), "{codes:?}");
+        validate_schema(&route_output_schema(), &structured, "route")?;
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_on_best_writes_atomic_snapshot_and_sidecar() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "rurouting-checkpoint-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let output = dir.join("route.ses");
+        let drc_output = dir.join("route.drc.json");
+        let checkpoint = dir.join("live.ses");
+        let checkpoint_drc = dir.join("live.drc.json");
+        let result = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "output": output.display().to_string(),
+                "drc_output": drc_output.display().to_string(),
+                "checkpoint_on_best": true,
+                "checkpoint_drc": true,
+                "checkpoint_output": checkpoint.display().to_string(),
+                "checkpoint_drc_output": checkpoint_drc.display().to_string(),
+            }),
+        );
+        let structured = result?
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        let sidecar = checkpoint.with_file_name("live.ses.status.json");
+        let session_exists = checkpoint.is_file();
+        let drc_exists = checkpoint_drc.is_file();
+        let sidecar_text = fs::read_to_string(&sidecar).map_err(|error| error.to_string());
+        let output_exists = output.is_file();
+        let cleanup = fs::remove_dir_all(&dir);
+        cleanup.map_err(|error| error.to_string())?;
+        assert_eq!(
+            structured.get("status").and_then(Value::as_str),
+            Some("completed")
+        );
+        assert!(session_exists, "checkpoint session missing");
+        assert!(drc_exists, "checkpoint DRC missing");
+        assert!(output_exists, "final output missing");
+        let sidecar_text = sidecar_text?;
+        let sidecar: Value =
+            serde_json::from_str(&sidecar_text).map_err(|error| error.to_string())?;
+        assert_eq!(
+            sidecar.get("status").and_then(Value::as_str),
+            Some("completed")
+        );
+        assert_eq!(sidecar.get("job_id"), Some(&Value::Null));
+        assert_eq!(
+            sidecar.pointer("/routed").and_then(Value::as_u64),
+            sidecar.pointer("/connections").and_then(Value::as_u64)
+        );
+        assert_eq!(sidecar.pointer("/drc_violations"), Some(&json!(0)));
+        assert!(
+            sidecar
+                .pointer("/elapsed_ms")
+                .and_then(Value::as_u64)
+                .is_some_and(|elapsed| elapsed < 60_000),
+            "sidecar elapsed_ms should be route duration, not a timestamp: {sidecar}"
+        );
+        assert_eq!(
+            structured
+                .pointer("/requested_options/checkpoint_on_best")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/checkpoint_output")
+                .and_then(Value::as_str),
+            Some(checkpoint.display().to_string().as_str())
+        );
+        let codes: Vec<&str> = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?
+            .iter()
+            .filter_map(|entry| entry.get("code").and_then(Value::as_str))
+            .collect();
+        assert!(codes.contains(&"checkpoint_summary"), "{codes:?}");
+        validate_schema(&route_output_schema(), &structured, "route")?;
+        Ok(())
+    }
+
+    #[test]
+    fn job_stop_endpoint_is_idempotent_and_leaves_terminal_jobs_unchanged() -> Result<(), String> {
+        assert_eq!(stop_job_id_from_path("/jobs/7/stop"), Some("7"));
+        assert_eq!(stop_job_id_from_path("/jobs/7/cancel"), None);
+        let state = ServerState::default_state();
+        let queued = Arc::new(AsyncJob::new("queued".to_string()));
+        let terminal = Arc::new(AsyncJob::new("terminal".to_string()));
+        terminal.finish(Ok(json!({"status": "completed"})));
+        {
+            let mut jobs = state
+                .jobs
+                .lock()
+                .map_err(|_| "jobs lock poisoned".to_string())?;
+            jobs.insert("queued".to_string(), Arc::clone(&queued));
+            jobs.insert("terminal".to_string(), Arc::clone(&terminal));
+        }
+        let racing = AsyncJob::new("racing".to_string());
+        racing.request_stop();
+        racing.finish(Ok(json!({"status": "completed", "stop_reason": null})));
+        let racing_snapshot = racing.snapshot();
+        assert_eq!(
+            racing_snapshot.get("status").and_then(Value::as_str),
+            Some("completed")
+        );
+        assert_eq!(racing_snapshot.get("stop_reason"), Some(&Value::Null));
+        let request = http_request("POST", "/jobs/queued/stop", &[], "");
+        let response = http_exchange_with_state(&request, Arc::clone(&state))?;
+        let (head, body) = response
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| format!("malformed response: {response}"))?;
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        let snapshot: Value = serde_json::from_str(body).map_err(|error| error.to_string())?;
+        assert_eq!(
+            snapshot.get("stop_requested").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            snapshot.get("stop_reason").and_then(Value::as_str),
+            Some("user_stop")
+        );
+        assert_eq!(
+            snapshot.get("stop_url").and_then(Value::as_str),
+            Some("/jobs/queued/stop")
+        );
+        let response = http_exchange_with_state(&request, Arc::clone(&state))?;
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        let request = http_request("POST", "/jobs/terminal/stop", &[], "");
+        let response = http_exchange_with_state(&request, Arc::clone(&state))?;
+        let (_, body) = response
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| format!("malformed response: {response}"))?;
+        let snapshot: Value = serde_json::from_str(body).map_err(|error| error.to_string())?;
+        assert_eq!(
+            snapshot.get("status").and_then(Value::as_str),
+            Some("completed")
+        );
+        assert_eq!(
+            snapshot.get("stop_requested").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(snapshot.get("stop_reason"), Some(&Value::Null));
+        Ok(())
+    }
+
+    #[test]
+    fn limiter_wait_stops_a_queued_job() -> Result<(), String> {
+        let config = ServerConfig {
+            max_active_jobs: 1,
+            max_queue_length: 1,
+            max_total_threads: 1,
+            ..ServerConfig::default()
+        };
+        let limiter = ServerState::new(config).limiter.clone();
+        let first = limiter
+            .submit(JobResources {
+                requested_threads: 1,
+                requested_memory_mb: None,
+            })
+            .map_err(|error| format!("{error:?}"))?;
+        let JobTicket::Admitted(_permit) = first else {
+            return Err("first job should be admitted".to_string());
+        };
+        let second = limiter
+            .submit(JobResources {
+                requested_threads: 1,
+                requested_memory_mb: None,
+            })
+            .map_err(|error| format!("{error:?}"))?;
+        let cancel = AtomicBool::new(false);
+        let stop = AtomicBool::new(true);
+        let result = JobLimiter::wait(second, Some(&cancel), Some(&stop));
+        assert!(matches!(result, Err(JobAcquireError::Stopped)));
+        assert_eq!(limiter.snapshot().get("queued_jobs"), Some(&json!(0)));
         Ok(())
     }
 

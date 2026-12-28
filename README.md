@@ -29,7 +29,8 @@ and caveats.
   octilinear cleanup.
 - Writes Specctra SES and JSON DRC reports, and serves `route`, `drc` and
   `inspect` through MCP over stdio or HTTP, with bounded job configuration,
-  shared server resource limits, partial-result time budgets and cooperative
+  shared server resource limits, partial-result time budgets, graceful stop
+  with saved outputs, atomic live-best checkpoints and cooperative
   progress/cancellation (async `/jobs` over HTTP).
 - GPU obstacle-map rasterization is enabled by default in the `gpu` Cargo
   feature, with automatic CPU fallback when no supported adapter is available.

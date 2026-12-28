@@ -16,16 +16,17 @@
 | `src/model.rs` | 板、网络、网类、焊盘、过孔与禁布区模型 |
 | `src/connectivity.rs` | 对已有焊盘、走线、过孔和平面的并查集分析 |
 | `src/engine.rs` | 共享的布线/DRC 流水线与布线配置 |
+| `src/checkpoint.rs` | 实时最佳快照检查点:原子写出 SES/DRC、JSON sidecar 与间隔节流 |
 | `src/kicad.rs` | `KiCad` JSON 板读取器与 `.kicad_dru`/`.kicad_pro`/`.kicad_pcb` 补充 |
 | `src/specctra_rules.rs` | Specctra `.rules` 文件支持 |
 | `src/geom.rs` | 整数点/线段/多边形几何与形状距离 |
 | `src/grid.rs` | 自适应布线网格、走廊式栅格化与按网类的障碍图 |
 | `src/gpu.rs` | `wgpu` 适配器选择、tile/job 编码、调度与障碍图 CPU 回退 |
 | `src/gpu.wgsl` | 用于 GPU 障碍图栅格化的精确 64 位 WGSL compute kernel |
-| `src/router.rs` | 带可达性剪枝、状态循环/停滞早停、自适应细网格重试、过孔换层、拆线重布、优化器与可选正交/45 度风格清理的 radix-heap A* 布线及 rayon 工作线程池 |
+| `src/router.rs` | 带可达性剪枝、状态循环/停滞早停、优雅停止、全局最佳快照回调、自适应细网格重试、过孔换层、拆线重布、优化器与可选正交/45 度风格清理(覆盖会被序列化的快照)的 radix-heap A* 布线及 rayon 工作线程池 |
 | `src/drc.rs` | 间距检查与 JSON 报告 |
 | `src/ses.rs` | 保留布局锁定信息的 Specctra SES 写出 |
-| `src/mcp.rs` | MCP 2025-06-18 服务:stdio 与无状态 Streamable HTTP、JSON Schema 工具契约、`route`/`drc`/`inspect`、作业准入/进度/取消与异步 `/jobs` |
+| `src/mcp.rs` | MCP 2025-06-18 服务:stdio 与无状态 Streamable HTTP、JSON Schema 工具契约、`route`/`drc`/`inspect`、作业准入/进度/取消/优雅停止、检查点与异步 `/jobs` |
 | `src/mcp_config.rs` | MCP 服务器启动配置:严格 `rurouting-server/1` 解析、CLI 覆盖、校验与限制 |
 | `tests/cli.rs` | 端到端 CLI 测试,包括布线、GPU 选项回退、MCP stdio 与 HTTP |
 | `tests/fixtures/` | CLI 测试使用的自建 DSN 夹具 |

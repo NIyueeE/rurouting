@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Graceful early stop for async HTTP jobs: `POST /jobs/<id>/stop` requests a
+  cooperative stop distinct from hard cancellation, terminates queued jobs
+  without running, retains the best snapshot at the next safe boundary, runs
+  final DRC, writes `output`/`drc_output`, and returns `status: "partial"` with
+  `stop_reason: "user_stop"`. `GET /jobs/<id>` exposes `stop_requested` and
+  `stop_reason`; cancel takes priority over stop and stop takes priority over
+  the time-budget deadline.
+- Live best-snapshot checkpoints for long runs: `checkpoint_on_best`,
+  `checkpoint_interval_ms`, `checkpoint_drc`, `checkpoint_output` and
+  `checkpoint_drc_output` are available in the CLI, MCP `route`,
+  `rurouting-job/1` and requested/effective options. Checkpoints write the
+  strict global-best snapshot atomically, include a `<output>.status.json`
+  sidecar, and update `GET /jobs/<id>` with checkpoint metadata.
+  `POST /jobs/<id>/cancel` keeps its no-output hard-cancel semantics.
+
+### Fixed
+
+- Octilinear style cleanup now runs on every serialized snapshot, including
+  time-budget partial and gracefully stopped results, instead of only
+  `completed` routes; hard cancellation still skips cleanup and writes no
+  output. New `octilinear_cleanup`, `octilinear_skipped_cancelled` and
+  `octilinear_skipped_disabled` diagnostics report the pass.
+- The completed-only optimizer now reports `optimizer_skipped_partial` and
+  `effective_options.optimizer_applied: false` when a partial or stopped
+  snapshot is returned, instead of silently showing zero optimizer work.
 ## [0.2.2] - 2026-12-27
 
 ### Added
