@@ -269,9 +269,10 @@ home there:
 - D3-C 10-board subset is 9/10: `0496` still leaves 6 of 83 connections open
   under the default 45-degree rule (no non-connectivity DRC); it is the only
   open D3-C improvement target, not a default-policy relaxation.
-- Agent product M1/M2/M3 remain open (route-plan refinement, job lifecycle,
-  per-user auth/quotas, hosted hardening, agent evaluation/SDK, licensing
-  review); see issues #60/#61.
+- Agent product M1/M2/M3 are not currently planned: epic #60 and follow-ups
+  #52–#59/#62 were closed as not planned after M0 merged in #63. Reopen or
+  file new issues if route-plan refinement, hosted quotas/hardening, agent
+  evaluation/SDK, licensing review or engine R&D resumes.
 - `layout_score` calibration is intentionally lightweight; revisit its A*
   corridor factor, throughput and pressure constants only with broader route
   evidence, not by tuning on `0496`.
@@ -279,7 +280,8 @@ home there:
   still returns `route_with_tuning` because static risk precedence is checked
   before route assessment. M0 docs/instructions tell callers to use
   `route_summary.assessment == "clean"` and not reroute solely on the decision;
-  reroute suppression is tracked for M1 in #62.
+  issue #62 records the limitation (closed as not planned for now; no
+  reroute-suppression change is currently planned).
 
 ## Session commands
 

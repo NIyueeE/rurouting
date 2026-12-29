@@ -70,7 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a clean supplied `route_result` on a high-static-risk board keeps
   `route_with_tuning` in M0; callers should use `route_summary.assessment` and
   not reroute solely because of the static-risk decision. Reroute suppression
-  is tracked for M1 in issue #62.
+  is not currently planned; issue #62 records the M0 limitation.
 
 ## [0.2.5] - 2026-12-29
 
