@@ -480,6 +480,10 @@ pub struct Board {
     pub traces: Vec<Trace>,
     /// Existing vias.
     pub placed_vias: Vec<Via>,
+    /// Per-pin clearance floors imported from supplemental `KiCad` boards.
+    /// Footprint and pad local clearances are stored by component pin and
+    /// applied to every layer of a through-hole pin.
+    pub pad_local_clearances: HashMap<PinKey, i64>,
     /// Component placements for SES output.
     pub components: Vec<ComponentPlacement>,
     /// Default trace width.
@@ -555,6 +559,16 @@ impl Board {
         } else {
             ClearanceItem::Pin
         }
+    }
+
+    /// Returns the local clearance floor for a pad's component pin, or zero
+    /// when no footprint or pad override was imported.
+    #[must_use]
+    pub fn pad_local_clearance(&self, pad: &Pad) -> i64 {
+        self.pad_local_clearances
+            .get(&pad.pin)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Returns the clearance item class of a via in a net class.

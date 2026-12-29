@@ -474,6 +474,8 @@ pub struct MapSet {
     pub maps: Vec<ObstacleMap>,
     /// Largest via radius in the board.
     pub via_radius: i64,
+    /// Via radius selected for each net class.
+    pub class_via_radii: Vec<i64>,
     /// Number of net-class maps rasterized on the GPU.
     pub gpu_maps: usize,
     /// GPU adapter and fallback details.
@@ -506,6 +508,11 @@ impl MapSet {
             radius: trace.width / 2,
         };
         for (class, map) in self.maps.iter_mut().enumerate() {
+            let via_radius = self
+                .class_via_radii
+                .get(class)
+                .copied()
+                .unwrap_or(self.via_radius);
             let trace_clearance = board.clearance(class, net.class);
             let via_clearance = board.clearance_between(
                 board.via_clearance_for_class(class),
@@ -522,7 +529,7 @@ impl MapSet {
             map.mark_via(
                 trace.layer,
                 &shape,
-                via_clearance + self.via_radius,
+                via_clearance + via_radius,
                 net_value(trace.net),
                 false,
             );
@@ -542,6 +549,11 @@ impl MapSet {
             radius: definition.radius,
         };
         for (class, map) in self.maps.iter_mut().enumerate() {
+            let via_radius = self
+                .class_via_radii
+                .get(class)
+                .copied()
+                .unwrap_or(self.via_radius);
             let obstacle_via = board.via_clearance_item(via.net);
             let trace_clearance = board.clearance_to_item(class, obstacle_via);
             let via_clearance =
@@ -558,7 +570,7 @@ impl MapSet {
                 map.mark_via(
                     *layer,
                     &shape,
-                    via_clearance + self.via_radius,
+                    via_clearance + via_radius,
                     net_value(via.net),
                     false,
                 );
@@ -583,9 +595,14 @@ impl MapSet {
     pub fn apply_dfm(&mut self, board: &Board, dfm: &DfmOptions) {
         self.dfm = dfm.clone();
         if !dfm.via_touching_pad || !dfm.via_in_pad {
-            let via_radius = self.via_radius.saturating_add(1);
             let grid = self.grid;
-            for map in &mut self.maps {
+            for (class, map) in self.maps.iter_mut().enumerate() {
+                let via_radius = self
+                    .class_via_radii
+                    .get(class)
+                    .copied()
+                    .unwrap_or(self.via_radius)
+                    .saturating_add(1);
                 for pad in &board.pads {
                     if !pad.is_smd {
                         continue;
@@ -683,6 +700,9 @@ fn build_mapset_inner(board: &Board, options: &MapOptions, pool: Option<&ThreadP
     let classes = board.classes.len().max(1);
     let inside = inside_mask(&grid, &board.outlines);
     let via_radius = board.vias.iter().map(|via| via.radius).max().unwrap_or(0);
+    let class_via_radii: Vec<i64> = (0..classes)
+        .map(|class| class_via_radius(board, class, via_radius))
+        .collect();
     let mut gpu_status = GpuStatus::default();
     #[cfg(feature = "gpu")]
     if options.gpu {
@@ -692,13 +712,15 @@ fn build_mapset_inner(board: &Board, options: &MapOptions, pool: Option<&ThreadP
         if let Some(mut maps) = maps {
             if options.plane_as_obstacle {
                 for (class, map) in maps.iter_mut().enumerate() {
-                    add_planes(map, board, class, via_radius);
+                    let class_via = class_via_radii.get(class).copied().unwrap_or(via_radius);
+                    add_planes(map, board, class, class_via);
                 }
             }
             return MapSet {
                 grid,
                 maps,
                 via_radius,
+                class_via_radii,
                 gpu_maps: classes,
                 gpu_status,
                 dfm: DfmOptions::default(),
@@ -710,14 +732,15 @@ fn build_mapset_inner(board: &Board, options: &MapOptions, pool: Option<&ThreadP
         gpu_status = gpu_feature_missing_status(options);
     }
     let build = |class: usize| {
+        let class_via = class_via_radius(board, class, via_radius);
         let mut map = ObstacleMap::new(grid, layers);
         initialize_outline(&mut map, &inside);
-        add_outline_clearance(&mut map, board, class, options, via_radius);
-        add_keepouts(&mut map, board, class, via_radius);
-        add_pads(&mut map, board, class, via_radius);
-        add_existing_copper(&mut map, board, class, via_radius);
+        add_outline_clearance(&mut map, board, class, options, class_via);
+        add_keepouts(&mut map, board, class, class_via);
+        add_pads(&mut map, board, class, class_via);
+        add_existing_copper(&mut map, board, class, class_via);
         if options.plane_as_obstacle {
-            add_planes(&mut map, board, class, via_radius);
+            add_planes(&mut map, board, class, class_via);
         }
         map
     };
@@ -730,9 +753,38 @@ fn build_mapset_inner(board: &Board, options: &MapOptions, pool: Option<&ThreadP
         grid,
         maps,
         via_radius,
+        class_via_radii,
         gpu_maps: 0,
         gpu_status,
         dfm: DfmOptions::default(),
+    }
+}
+
+/// Returns the via radius used for via-clearance obstacles in one class map.
+/// A class with a selected via that spans every signal layer can use that
+/// smaller radius; otherwise the board-wide largest radius is kept as a safe
+/// fallback for layer transitions that may choose another definition.
+pub(crate) fn class_via_radius(board: &Board, class: usize, fallback: i64) -> i64 {
+    let Some(index) = board.classes.get(class).and_then(|entry| entry.use_via) else {
+        return fallback;
+    };
+    let Some(via) = board.vias.get(index) else {
+        return fallback;
+    };
+    let signal_layers: Vec<usize> = board
+        .layers
+        .iter()
+        .enumerate()
+        .filter_map(|(index, layer)| layer.signal.then_some(index))
+        .collect();
+    if signal_layers.len() <= 1
+        || signal_layers
+            .iter()
+            .all(|layer| via.shapes.iter().any(|(entry, _)| entry == layer))
+    {
+        via.radius
+    } else {
+        fallback
     }
 }
 
@@ -862,8 +914,14 @@ fn add_pads(map: &mut ObstacleMap, board: &Board, class: usize, via_radius: i64)
     let width = board.class_width(class);
     for pad in &board.pads {
         let pad_item = board.pad_clearance_item(pad);
-        let trace_clearance = board.clearance_to_item(class, pad_item);
-        let via_clearance = board.clearance_between(board.via_clearance_for_class(class), pad_item);
+        let local_clearance = board.pad_local_clearance(pad);
+        let trace_clearance = board
+            .clearance_to_item(class, pad_item)
+            .max(local_clearance);
+        let via_clearance = board
+            .clearance_between(board.via_clearance_for_class(class), pad_item)
+            .max(local_clearance);
+        let via_geometry_margin = pad_via_geometry_margin(board, &pad.shape);
         let value = pad.net.map_or(HARD_BLOCK, net_value);
         map.mark_trace(
             pad.layer,
@@ -875,10 +933,23 @@ fn add_pads(map: &mut ObstacleMap, board: &Board, class: usize, via_radius: i64)
         map.mark_via(
             pad.layer,
             &pad.shape,
-            via_clearance + via_radius,
+            via_clearance + via_radius + via_geometry_margin,
             value,
             true,
         );
+    }
+}
+
+/// Extra via-centre margin for pad shapes that Specctra stores as chord
+/// approximations of rounded arcs. The trace map already has a grid-pitch
+/// buffer; the via map does not, so a small fixed margin keeps vias out of the
+/// exact `KiCad` round-rectangle corner.
+pub(crate) fn pad_via_geometry_margin(board: &Board, shape: &Shape) -> i64 {
+    match shape {
+        Shape::Polygon { points } if points.len() > 4 => {
+            round_to_i64(10.0 * board.resolution.units_per_micrometer())
+        }
+        _ => 0,
     }
 }
 
@@ -1211,7 +1282,7 @@ fn round_to_i64(value: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use crate::geom::{Point, Shape};
-    use crate::model::{Board, Layer, Resolution, Unit};
+    use crate::model::{Board, Layer, Net, NetClass, Pad, PinKey, Resolution, Unit, ViaDef};
 
     use super::{
         DEFAULT_ADAPTIVE_PITCH_DIVISOR, DEFAULT_ADAPTIVE_PITCH_MAX_UM,
@@ -1249,6 +1320,7 @@ mod tests {
             components: Vec::new(),
             default_width: 100,
             default_clearance: 100,
+            pad_local_clearances: std::collections::HashMap::new(),
         }
     }
 
@@ -1301,6 +1373,115 @@ mod tests {
                 .as_deref()
                 .is_some_and(|reason| reason.contains("built without the gpu feature"))
         );
+    }
+
+    #[test]
+    fn local_pad_clearance_blocks_foreign_copper_cells() {
+        let mut board = empty_board();
+        board.nets.push(Net {
+            name: "A".to_string(),
+            class: 0,
+            pins: Vec::new(),
+            fromto: Vec::new(),
+        });
+        board.nets.push(Net {
+            name: "B".to_string(),
+            class: 0,
+            pins: Vec::new(),
+            fromto: Vec::new(),
+        });
+        board.classes.push(NetClass {
+            name: "default".to_string(),
+            width: 100,
+            clearance: 100,
+            nets: vec![0, 1],
+            explicit_clearance: false,
+            use_via: None,
+            via_drill: None,
+        });
+        let pin = PinKey {
+            component: "P1".to_string(),
+            pin: "1".to_string(),
+        };
+        board.pads.push(Pad {
+            net: Some(0),
+            pin: pin.clone(),
+            layer: 0,
+            is_smd: true,
+            shape: Shape::Circle {
+                center: Point::new(5_000, 5_000),
+                radius: 500,
+            },
+        });
+        let options = MapOptions {
+            pitch: Some(100),
+            gpu: false,
+            ..MapOptions::default()
+        };
+        let base = build_mapset(&board, &options);
+        let Some(cell) = base.grid.cell_of(Point::new(5_850, 4_950)) else {
+            panic!("test cell must be inside grid");
+        };
+        assert!(
+            base.for_class(0).trace_passable(0, cell, 1),
+            "base clearance should leave the cell free"
+        );
+        board.pad_local_clearances.insert(pin, 300);
+        let local = build_mapset(&board, &options);
+        assert!(
+            !local.for_class(0).trace_passable(0, cell, 1),
+            "the local clearance floor must block the foreign cell"
+        );
+    }
+
+    #[test]
+    fn class_via_radius_uses_selected_spanning_via() {
+        let mut board = empty_board();
+        board.layers.push(Layer {
+            name: "B.Cu".to_string(),
+            signal: true,
+        });
+        let via_shape = |radius| Shape::Circle {
+            center: Point::new(0, 0),
+            radius,
+        };
+        board.vias.push(ViaDef {
+            name: "small".to_string(),
+            shapes: vec![(0, via_shape(2_300)), (1, via_shape(2_300))],
+            radius: 2_300,
+            drill: Some(3_000),
+        });
+        board.vias.push(ViaDef {
+            name: "large".to_string(),
+            shapes: vec![(0, via_shape(4_000)), (1, via_shape(4_000))],
+            radius: 4_000,
+            drill: Some(4_000),
+        });
+        board.classes.push(NetClass {
+            name: "small_class".to_string(),
+            width: 100,
+            clearance: 100,
+            nets: Vec::new(),
+            explicit_clearance: false,
+            use_via: Some(0),
+            via_drill: None,
+        });
+        board.classes.push(NetClass {
+            name: "fallback_class".to_string(),
+            width: 100,
+            clearance: 100,
+            nets: Vec::new(),
+            explicit_clearance: false,
+            use_via: None,
+            via_drill: None,
+        });
+        let fallback = 4_000;
+        assert_eq!(super::class_via_radius(&board, 0, fallback), 2_300);
+        assert_eq!(super::class_via_radius(&board, 1, fallback), 4_000);
+        // A selected via that does not span every signal layer keeps the
+        // conservative board-wide fallback.
+        board.vias[0].shapes.pop();
+        assert_eq!(super::class_via_radius(&board, 0, fallback), 4_000);
     }
 
     #[test]

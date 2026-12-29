@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::geom::{BBox, Shape, polygon_edges};
 use crate::grid::{
-    EDGE_BLOCK, GpuBackend, GpuStatus, Grid, HARD_BLOCK, MapOptions, ObstacleMap, net_value,
+    EDGE_BLOCK, GpuBackend, GpuStatus, Grid, HARD_BLOCK, MapOptions, ObstacleMap, class_via_radius,
+    net_value, pad_via_geometry_margin,
 };
 use crate::model::{Board, ClearanceItem};
 
@@ -759,14 +760,21 @@ impl WorkBuilder<'_> {
 
         for pad in &self.board.pads {
             let item = self.board.pad_clearance_item(pad);
-            let trace_clearance = self.board.clearance_to_item(self.class, item);
+            let local_clearance = self.board.pad_local_clearance(pad);
+            let trace_clearance = self
+                .board
+                .clearance_to_item(self.class, item)
+                .max(local_clearance);
             let via_clearance = self
                 .board
-                .clearance_between(self.board.via_clearance_for_class(self.class), item);
+                .clearance_between(self.board.via_clearance_for_class(self.class), item)
+                .max(local_clearance);
             let trace_inflate = trace_clearance
                 .saturating_add(width / 2)
                 .saturating_add(self.pitch);
-            let via_inflate = via_clearance.saturating_add(self.via_radius);
+            let via_inflate = via_clearance
+                .saturating_add(self.via_radius)
+                .saturating_add(pad_via_geometry_margin(self.board, &pad.shape));
             let (phase, value) = match pad.net {
                 Some(net) => (Phase::Pad, net_value(net)),
                 None => (Phase::Stamp, HARD_BLOCK),
@@ -1326,7 +1334,7 @@ fn build_maps_inner(
             grid,
             class,
             layers,
-            via_radius,
+            via_radius: class_via_radius(board, class, via_radius),
             pitch: grid.pitch,
             max_tiles: options.gpu_max_tiles,
             trace: TargetWork::default(),

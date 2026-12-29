@@ -88,6 +88,7 @@ struct Item {
     net: Option<usize>,
     layer: usize,
     clearance: ClearanceItem,
+    local_clearance: i64,
     shape: Shape,
     bbox: BBox,
     label: &'static str,
@@ -109,6 +110,7 @@ pub fn check_board_with_options(
             net: pad.net,
             layer: pad.layer,
             clearance: board.pad_clearance_item(pad),
+            local_clearance: board.pad_local_clearance(pad),
             shape: pad.shape.clone(),
             bbox: pad.shape.bbox(),
             label: "pad",
@@ -123,6 +125,7 @@ pub fn check_board_with_options(
             net: Some(trace.net),
             layer: trace.layer,
             clearance: ClearanceItem::Trace(board.nets.get(trace.net).map_or(0, |net| net.class)),
+            local_clearance: 0,
             shape,
             bbox: trace_shape_bbox(trace),
             label: "trace",
@@ -141,6 +144,7 @@ pub fn check_board_with_options(
                 net: Some(via.net),
                 layer: *layer,
                 clearance: board.via_clearance_item(via.net),
+                local_clearance: 0,
                 shape: shape.clone(),
                 bbox: shape.bbox(),
                 label: "via",
@@ -153,12 +157,17 @@ pub fn check_board_with_options(
         fixed_input_dfm_findings: 0,
         items_checked: items.len(),
     };
-    let max_clearance = board.classes.iter().map(|class| class.clearance).fold(
-        board
-            .default_clearance
-            .max(board.clearance_matrix.max_value()),
-        i64::max,
-    );
+    let max_clearance = board
+        .classes
+        .iter()
+        .map(|class| class.clearance)
+        .chain(board.pad_local_clearances.values().copied())
+        .fold(
+            board
+                .default_clearance
+                .max(board.clearance_matrix.max_value()),
+            i64::max,
+        );
     for layer in 0..board.layers.len() {
         check_layer(board, &items, layer, max_clearance, &mut report);
     }
@@ -500,7 +509,9 @@ pub fn shape_is_clear(
         if pad.net == Some(net) || pad.layer != layer {
             continue;
         }
-        let required = board.clearance_between(candidate, board.pad_clearance_item(pad));
+        let required = board
+            .clearance_between(candidate, board.pad_clearance_item(pad))
+            .max(board.pad_local_clearance(pad));
         if shape.violates(&pad.shape, required) {
             return false;
         }
@@ -595,7 +606,10 @@ fn check_layer(
             if first.net.is_some() && first.net == second.net {
                 continue;
             }
-            let clearance = board.clearance_between(first.clearance, second.clearance);
+            let clearance = board
+                .clearance_between(first.clearance, second.clearance)
+                .max(first.local_clearance)
+                .max(second.local_clearance);
             if first.shape.violates(&second.shape, clearance) {
                 let center = first.shape.report_center();
                 report.violations.push(Violation {
@@ -762,6 +776,7 @@ mod tests {
             components: Vec::new(),
             default_width: 100,
             default_clearance: 100,
+            pad_local_clearances: std::collections::HashMap::new(),
         }
     }
 
@@ -772,6 +787,36 @@ mod tests {
             check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
         assert!(!report.is_clean());
         assert!(report.to_json().contains("clearance"));
+    }
+
+    #[test]
+    fn local_pad_clearance_raises_required_clearance() {
+        let mut board = board_with_two_pads();
+        // Surface gap is 200 board units, so the base 100-unit clearance is
+        // legal.
+        board.pads[1].shape = Shape::Circle {
+            center: Point::new(1_200, 0),
+            radius: 500,
+        };
+        let clean =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
+        assert!(clean.is_clean(), "{}", clean.to_json());
+        board.pad_local_clearances.insert(
+            PinKey {
+                component: "U1".to_string(),
+                pin: "1".to_string(),
+            },
+            300,
+        );
+        let report =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
+        assert!(!report.is_clean());
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|violation| violation.kind == "clearance" && violation.required >= 300)
+        );
     }
 
     #[test]

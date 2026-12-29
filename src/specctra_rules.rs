@@ -325,6 +325,7 @@ mod tests {
             components: Vec::new(),
             default_width: 250,
             default_clearance: 200,
+            pad_local_clearances: std::collections::HashMap::new(),
         }
     }
 

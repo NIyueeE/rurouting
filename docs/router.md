@@ -119,18 +119,25 @@ plane-target search, while trapped pads and keepout pockets fail in a few
 hundred cell visits instead of millions of A* expansions.
 
 A failed connection falls back to a soft search that may cross foreign nets at
-a high cost. The crossed nets are ripped up, the maps are rebuilt, and the
-pass loop retries them. `--router.autorouter.max_passes` bounds the passes in
-one negotiation round. Routed paths are straightened with a line-of-sight pass
-over the obstacle map using the active angle restriction, then collinear
-points are removed.
+a high cost. The router then tests several rip-up neighbourhoods: the nets
+crossed by the soft path, and the connections whose routes pass closest to the
+failed pins. For each candidate it removes those routes, routes the failed
+connection first, restores the ripped connections, and commits the trial only
+when every connection succeeds; otherwise it tries the next neighbourhood.
+`--router.autorouter.max_passes` bounds the passes in one negotiation round.
+Routed paths are straightened with a line-of-sight pass over the obstacle map
+using the active angle restriction, then collinear points are removed.
 
-After a round leaves connections unrouted, the router deposits an integer
-history cost on the grid cells along the Manhattan corridor between each failed
-connection's pins and starts another round from a fresh obstacle map. The next
-round orders failed connections first, keeping priority net classes ahead of
-other classes and then sorting by failure count, direct pin distance and
-index. The A* step cost includes the history cost of the entered cell, so
+Before the first round, connections are ordered by priority net class, then
+by whether they touch a dense component (at least eight unique pins), then by
+direct pin distance. Connections attached to dense components are therefore
+routed before unrelated point-to-point nets and cannot lose their escape and
+bus lanes to long detours first. After a round leaves connections unrouted,
+the router deposits an integer history cost on the grid cells along the
+Manhattan corridor between each failed connection's pins and starts another
+round from a fresh obstacle map. The next round orders failed connections
+first, keeping priority net classes ahead of other classes and then sorting by
+failure count, direct pin distance and index. The A* step cost includes the history cost of the entered cell, so
 later routes prefer to avoid repeatedly contested corridors. The router keeps
 the round with the most routed connections; consecutive rounds without an
 improvement stop the loop early after
@@ -257,8 +264,8 @@ segment back to the nominal class width wherever the grid cell remains legal at
 that width. Only segments that cannot use the nominal width, such as trapped
 SMD pad escapes or other locally tight spots, keep the reduced escape width.
 The retry uses the current angle restriction, via DFM and grid-refinement
-options; it skips fanout, teardrops and octilinear style cleanup, and for
-`any_angle` it keeps raw grid points so every segment can be checked cell by
+options; it skips fanout, teardrops, octilinear style cleanup and the
+optimizer, and keeps raw grid points so every segment can be checked cell by
 cell. It never enables via-in-pad. The result replaces the previous route only
 when it routes more connections; a stop, cancellation or time budget during the
 retry determines the final status instead of silently keeping the earlier
@@ -439,11 +446,13 @@ vendored.
   pass: it rewrites a trace
   only where a one- or two-segment octilinear shortcut is clear, can increase
   length or bend count, and does not change routing decisions or via count.
-- The `.kicad_pcb` reader imports setup minima, zone clearance floors and copper
-  text keepouts/refill hints, but not per-pad or per-footprint local clearance
-  overrides; those remain visible only to downstream KiCad DRC (the D3-C 0571
-  board carries 0.5 mm pad-local clearances and fails two pad-clearance checks
-  against the 0.2 mm class clearance).
+- The `.kicad_pcb` reader imports setup minima, zone clearance floors, copper
+  text keepouts/refill hints and footprint/pad local clearance overrides. Local
+  clearances are stored per component pin and applied as conservative floors to
+  every layer of a through-hole pin in both obstacle maps and DRC. Specctra
+  padstacks describe rounded pads as chord polygons; the via map keeps a
+  conservative 10 um geometry margin so placed vias also clear the exact
+  round-rectangle corners checked by KiCad DRC.
 - Via DFM hole checks only cover padstacks with resolved drill data; a DSN
   without `via_drills_um`, `default_via_drill_um` or connector-supplied drill
   data reports `via_drill_unknown` and cannot check hole spacing. Via-in-pad

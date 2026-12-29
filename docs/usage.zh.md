@@ -45,7 +45,7 @@ rurouting -de tests/fixtures/two_pin.dsn \
 | `.rules` | 补充:Specctra 宽度、间距、网类与焊盘栈规则 |
 | `.kicad_dru` | 补充:`KiCad` 间距与爬电规则 |
 | `.kicad_pro` | 最小走线/连接宽度、铜到板边间距(包括显式零值)与网类 `via_drill` |
-| `.kicad_pcb` | setup 走线下限、铜皮间距下限与铜层 `gr_text` keepout |
+| `.kicad_pcb` | setup 走线下限、铜皮间距下限、铜层 `gr_text` keepout 与逐封装/焊盘局部间距 |
 
 补充文件用 `+` 接在主输入之后:
 
@@ -83,7 +83,9 @@ KiCad 导出的 DSN 常把 pin 局部的 `(rotate ...)` 作用域放在引脚名
 
 补充 `.kicad_pcb` 会把规范的 `F.Cu`、`B.Cu` 和 `InN.Cu` 层映射到 DSN 层
 别名,并把顶层铜层 `gr_text` 转换为保守的矩形 keepout;多行文字按最长行
-计算宽度,而不是把换行符也计入字符总数。`.kicad_pro` 中的
+计算宽度,而不是把换行符也计入字符总数。封装与焊盘的 `(clearance ...)`
+覆盖会按元件引脚导入,并在障碍图与 DRC 中作为保守间距下限使用。
+`.kicad_pro` 中的
 `min_copper_edge_clearance: 0` 会覆盖默认的 250 um 板边规则。
 
 EasyEDA Pro 导出可能为同一板框同时写入两个 `boundary`;相同闭环会先归一化,
@@ -121,9 +123,9 @@ keepout 仍保持禁布。未知键、目标 net 不存在、非带宽 keepout�
 
 Specctra `.rules` 更新宽度、带类型的间距、网类和过孔焊盘栈。`.kicad_pro`
 提供最小宽度、铜到板边间距覆盖以及用于过孔 DFM 检查的网类 `via_drill`。
-`.kicad_pcb` 读取 setup 下限、铜皮间距下限与
-顶层铜文字。补充 `.kicad_dru` 翻译 `NetName` 与 `NetClass` 间距规则;其他
-条件项按保守方式处理。
+`.kicad_pcb` 读取 setup 下限、铜皮间距下限、顶层铜文字与逐封装/焊盘局部
+间距。补充 `.kicad_dru` 翻译 `NetName` 与 `NetClass` 间距规则;其他条件项
+按保守方式处理。
 
 ## 命令行
 

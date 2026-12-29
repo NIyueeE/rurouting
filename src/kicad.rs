@@ -494,6 +494,7 @@ pub fn parse_kicad_json(text: &str, fallback_name: &str) -> Result<Board, String
         components: components_placements,
         default_width,
         default_clearance,
+        pad_local_clearances: HashMap::default(),
     })
 }
 
@@ -973,10 +974,81 @@ pub fn apply_kicad_pcb(board: &mut Board, text: &str) -> Result<(), String> {
                     board.keepouts.push(keepout);
                 }
             }
+            Some("footprint" | "module") => {
+                apply_footprint_local_clearances(board, parts, units_per_micrometer);
+            }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// Imports footprint-level and pad-level local clearances from one `KiCad`
+/// footprint into the board's per-pin clearance floors.
+fn apply_footprint_local_clearances(board: &mut Board, parts: &[Sexp], units_per_micrometer: f64) {
+    let mut reference = None;
+    let mut footprint_clearance = None;
+    let mut pads: Vec<(String, i64)> = Vec::new();
+    for child in parts.iter().skip(1) {
+        let Some(fields) = child.list() else {
+            continue;
+        };
+        match child.head() {
+            Some("property") => {
+                if reference.is_none() && fields.get(1).and_then(Sexp::atom) == Some("Reference") {
+                    reference = fields.get(2).and_then(Sexp::atom).map(str::to_string);
+                }
+            }
+            Some("fp_text") => {
+                if reference.is_none() && fields.get(1).and_then(Sexp::atom) == Some("reference") {
+                    reference = fields.get(2).and_then(Sexp::atom).map(str::to_string);
+                }
+            }
+            Some("clearance") => {
+                footprint_clearance = fields
+                    .get(1)
+                    .and_then(Sexp::atom)
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .map(|value| round_i64(value * 1000.0 * units_per_micrometer).max(0));
+            }
+            Some("pad") => {
+                let pin = fields
+                    .get(1)
+                    .and_then(Sexp::atom)
+                    .unwrap_or_default()
+                    .to_string();
+                let pad_clearance = fields.iter().skip(2).find_map(|field| {
+                    (field.head() == Some("clearance"))
+                        .then(|| field.atom_at(1))
+                        .flatten()
+                        .and_then(|value| value.parse::<f64>().ok())
+                        .map(|value| round_i64(value * 1000.0 * units_per_micrometer).max(0))
+                });
+                pads.push((pin, pad_clearance.unwrap_or(0)));
+            }
+            _ => {}
+        }
+    }
+    let Some(reference) = reference else {
+        return;
+    };
+    let fallback = footprint_clearance.unwrap_or(0);
+    for (pin, pad_clearance) in pads {
+        let clearance = if pad_clearance > 0 {
+            pad_clearance
+        } else {
+            fallback
+        };
+        if clearance > 0 {
+            board.pad_local_clearances.insert(
+                PinKey {
+                    component: reference.clone(),
+                    pin,
+                },
+                clearance,
+            );
+        }
+    }
 }
 
 fn copper_text_keepout(
@@ -1113,7 +1185,7 @@ fn strip_comments(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{apply_kicad_dru, apply_kicad_pcb, apply_kicad_pro, parse_kicad_json};
-    use crate::model::{Board, ClearanceItem, Layer, Net, NetClass, Resolution, Unit};
+    use crate::model::{Board, ClearanceItem, Layer, Net, NetClass, PinKey, Resolution, Unit};
 
     fn board_with_net(name: &str) -> Board {
         Board {
@@ -1152,6 +1224,7 @@ mod tests {
             components: Vec::new(),
             default_width: 250,
             default_clearance: 200,
+            pad_local_clearances: std::collections::HashMap::new(),
         }
     }
 
@@ -1218,6 +1291,57 @@ mod tests {
         assert_eq!(board.keepouts.len(), 1);
         assert_eq!(board.keepouts[0].layers, vec![0]);
         let _ = ClearanceItem::Trace(0);
+        Ok(())
+    }
+
+    #[test]
+    fn imports_footprint_and_pad_local_clearances() -> Result<(), String> {
+        let mut board = board_with_net("+BATT");
+        apply_kicad_pcb(
+            &mut board,
+            r#"(kicad_pcb
+                (footprint "Wire_Pads:SolderWirePad_single_2mmDrill"
+                    (layer "F.Cu")
+                    (property "Reference" "P1" (at 0 0 0))
+                    (clearance 0.5)
+                    (pad "1" thru_hole rect (at 0 0) (size 4.5 4.5) (drill 2)
+                        (layers "*.Cu") (net 1 "+BATT") (clearance 0.7))
+                    (pad "2" thru_hole circle (at 5 0) (size 1 1) (drill 0.5)
+                        (layers "*.Cu"))
+                )
+                (footprint "Other:Part"
+                    (layer "F.Cu")
+                    (fp_text reference "P2" (at 0 0))
+                    (clearance 0.4)
+                    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu"))
+                )
+                (footprint "Other:Override"
+                    (layer "F.Cu")
+                    (property "Reference" "U1" (at 0 0 0))
+                    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (clearance 0.3))
+                )
+            )"#,
+        )?;
+        let key = |component: &str, pin: &str| PinKey {
+            component: component.to_string(),
+            pin: pin.to_string(),
+        };
+        assert_eq!(
+            board.pad_local_clearances.get(&key("P1", "1")),
+            Some(&7_000)
+        );
+        assert_eq!(
+            board.pad_local_clearances.get(&key("P1", "2")),
+            Some(&5_000)
+        );
+        assert_eq!(
+            board.pad_local_clearances.get(&key("P2", "1")),
+            Some(&4_000)
+        );
+        assert_eq!(
+            board.pad_local_clearances.get(&key("U1", "1")),
+            Some(&3_000)
+        );
         Ok(())
     }
 

@@ -49,7 +49,7 @@ clearance report.
 | `.rules` | supplemental Specctra width, clearance, class and padstack rules |
 | `.kicad_dru` | supplemental `KiCad` clearance and creepage rules |
 | `.kicad_pro` | minimum track/connection width, copper-to-edge clearance (including an explicit zero) and net-class `via_drill` |
-| `.kicad_pcb` | setup trace minima, zone clearance floors and copper `gr_text` keepouts |
+| `.kicad_pcb` | setup trace minima, zone clearance floors, copper `gr_text` keepouts and footprint/pad local clearances |
 
 Join supplemental files with `+` after the primary input:
 
@@ -91,7 +91,9 @@ mounting holes and connector shields are instantiated per placement.
 A supplemental `.kicad_pcb` maps canonical `F.Cu`, `B.Cu` and `InN.Cu` layer
 names onto DSN aliases. It also turns top-level copper `gr_text` into
 conservative rectangular keepouts; multiline text is bounded by its longest
-line rather than by the concatenated character count. A `.kicad_pro` value of
+line rather than by the concatenated character count. Footprint and pad
+`(clearance ...)` overrides are imported per component pin and used as
+conservative clearance floors in obstacle maps and DRC. A `.kicad_pro` value of
 `min_copper_edge_clearance: 0` overrides the default 250 um edge rule.
 
 EasyEDA Pro exports can contain two `boundary` entries for the same board
@@ -137,9 +139,10 @@ limitation is visible rather than silently changing connectivity.
 Specctra `.rules` updates widths, typed clearances, classes and via padstacks.
 `.kicad_pro` supplies minimum width, copper-to-edge overrides and per-net-class
 `via_drill` values for via DFM checks. `.kicad_pcb`
-reads setup minima, zone clearance floors and top-level copper text. A
-supplemental `.kicad_dru` translates `NetName` and `NetClass` clearance rules;
-other condition terms are applied conservatively.
+reads setup minima, zone clearance floors, top-level copper text and
+footprint/pad local clearances. A supplemental `.kicad_dru` translates
+`NetName` and `NetClass` clearance rules; other condition terms are applied
+conservatively.
 
 ## CLI
 
