@@ -310,6 +310,7 @@ mod tests {
             }],
             default_width: 20,
             default_clearance: 10,
+            pad_local_clearances: std::collections::HashMap::new(),
         };
         let traces = vec![Trace {
             net: 0,

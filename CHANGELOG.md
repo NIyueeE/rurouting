@@ -32,12 +32,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Recorded D3-C results for the fixed 10-board `hard.test` subset (7/10 Clean
+- Connections that touch a dense component (at least eight unique pins) are
+  now routed before unrelated point-to-point nets, shortest direct pin
+  distance first, while priority net classes still lead. This keeps long
+  detours from consuming a dense component's escape and bus lanes before its
+  own links are routed.
+- Obstacle maps now use each net class's selected via radius instead of the
+  board-wide largest radius, so a class with a smaller spanning via keeps its
+  true via keepout in both CPU and GPU maps.
+- Pad-escape neckdown recovery now routes raw grid paths and skips the
+  optimizer, so the widening pass can restore nominal widths segment by
+  segment and recovery does not consume cells that a later escape needs.
+- A failed connection now tries several strict local rip-up neighbourhoods:
+  the nets crossed by its soft path, and the connections whose routes pass
+  closest to its pins. Each trial routes the failed connection first, restores
+  the ripped connections, and is committed only when every connection
+  succeeds, instead of ripping unrelated copper and deferring the repair.
+- Recorded D3-C results for the fixed 10-board `hard.test` subset (9/10 Clean
   Pass) and added a protocol-aware consolidated PCBWorld comparison covering
   PCBWorld `@5`/`@1` and full 292-board D3-C results, PCBRouteAgent, Koppar,
   DeepPCB, ProtoFlow, TraceMaker and fluxpcb, plus a separate list of
-  non-PCBWorld benchmarks. D2/D3-A/D3-B results and geometry are unchanged
-  from v0.2.4.
+  non-PCBWorld benchmarks. D2/D3-A/D3-B remain at 100% Clean Pass with
+  unchanged split potentials and routability; their mean wirelength, via and
+  time values reflect the new ordering and clearance import.
 - DRC JSON reports now contain `violations` and `fixed_input_violations`;
   CLI and MCP `drc` results add diagnostics, fixed-copper counts and DRC
   effective options. Only blocking `violations` make route success or CLI
@@ -45,6 +62,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Supplemental `.kicad_pcb` footprint (`(clearance ...)`) and per-pad local
+  clearances are now imported per component pin and enforced as conservative
+  clearance floors in obstacle maps and DRC, including the GPU rasterizer.
+  Rounded Specctra pad polygons keep a 10 um via-placement margin so vias also
+  clear the exact KiCad round-rectangle corner.
 - Fixed or protected input vias that touch same-net pads or conflict only with
   other fixed input vias no longer block an otherwise clean route under the
   default policy; marking them `(type protect)` is no longer required.

@@ -1252,6 +1252,7 @@ fn build_board(
             components,
             default_width: raw.default_width,
             default_clearance: raw.default_clearance,
+            pad_local_clearances: std::collections::HashMap::new(),
         },
         diagnostics,
         fixed_copper,
