@@ -863,3 +863,74 @@ fn mcp_http_serves_stateless_mcp_with_bearer_token() -> Result<(), Box<dyn Error
     let _ = child.wait();
     result
 }
+
+#[test]
+fn placement_search_writes_report_and_adjusted_dsn() -> Result<(), Box<dyn Error>> {
+    let report_path = temp_path("placement", "json");
+    let adjusted_path = temp_path("placement", "dsn");
+    let ses_path = temp_path("placement", "ses");
+    let output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("-do")
+        .arg(&ses_path)
+        .arg("--router.placement.enabled")
+        .arg("true")
+        .arg("--router.placement.fixed_components")
+        .arg("U2")
+        .arg("--router.placement.max_rounds")
+        .arg("1")
+        .arg("--router.placement.max_candidates")
+        .arg("4")
+        .arg("--placement_report")
+        .arg(&report_path)
+        .arg("--adjusted_dsn")
+        .arg(&adjusted_path)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report_path)?)?;
+    assert_eq!(
+        report.get("selected_placement").and_then(|v| v.as_str()),
+        Some("adjusted")
+    );
+    assert_eq!(report.get("fixed_components"), Some(&json!(["U2"])));
+    let moved = report
+        .get("moved_components")
+        .and_then(|v| v.as_array())
+        .ok_or("missing moved_components")?;
+    assert_eq!(moved.len(), 1);
+    assert_eq!(
+        moved[0].get("reference").and_then(|v| v.as_str()),
+        Some("U1")
+    );
+    let adjusted = std::fs::read_to_string(&adjusted_path)?;
+    assert!(!adjusted.contains("(place U1 3000 "));
+    assert!(adjusted.contains("(place U2 17000 -10000 front 0)"));
+    let _ = std::fs::remove_file(&report_path);
+    let _ = std::fs::remove_file(&adjusted_path);
+    let _ = std::fs::remove_file(&ses_path);
+    Ok(())
+}
+
+#[test]
+fn placement_outputs_require_enabled_search() -> Result<(), Box<dyn Error>> {
+    let report_path = temp_path("placement-disabled", "json");
+    let output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("-do")
+        .arg(temp_path("placement-disabled", "ses"))
+        .arg("--placement_report")
+        .arg(&report_path)
+        .output()?;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("require --router.placement.enabled true")
+    );
+    assert!(!report_path.exists());
+    Ok(())
+}

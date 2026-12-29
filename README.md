@@ -22,6 +22,9 @@ errors). The trapped-pad D3-A board is routed by the automatic pad-escape
 neckdown fallback without enabling via-in-pad. See
 [Benchmarks and performance](docs/benchmarks.md) for the four-split results,
 D3-C per-board breakdown, consolidated protocol-aware comparison and caveats.
+Placement-search validation on the derived D2*/D3-A*/D3-B*/D3-C* sets with
+key components fixed is recorded there as well (D2* 128/128, D3-A* 99/99,
+D3-B* 10/10, D3-C* 9/10; fixed parts never moved).
 
 ## Features
 
@@ -49,6 +52,12 @@ D3-C per-board breakdown, consolidated protocol-aware comparison and caveats.
   and teardrop geometry, angle restriction, via DFM and drill mapping,
   octilinear cleanup, GPU adapter/backend/limits, and server job-retention
   limits, with structured diagnostics.
+- Optional router-guided placement micro-adjustment refines the existing
+  placement with bounded small moves (translations by default, rotations
+  opt-in). Locked and user-fixed components never move, large parts are
+  protected by default, the original result is kept unless a full route
+  improves, and the search writes a trial report plus adjusted DSN/PCB copies;
+  it is disabled by default and available through both the CLI and MCP.
 
 ## Quick start
 

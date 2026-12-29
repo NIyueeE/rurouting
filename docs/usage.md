@@ -287,6 +287,37 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   output.
 - `--checkpoint_drc_output <file>`: live-best DRC path; defaults to the `-drc`
   output.
+- `--router.placement.enabled <true|false>`: enable router-guided placement
+  micro-adjustment before the final route (default false).
+- `--router.placement.fixed_components <a,b>`: extra immovable component
+  references, in addition to DSN/KiCad-locked placements.
+- `--router.placement.movable_components <a,b>`: optional allowlist of movable
+  components; one of these with more than `max_movable_pins` pins is still
+  movable. When empty, every non-fixed component with at most
+  `max_movable_pins` pins is eligible.
+- `--router.placement.max_movable_pins <n>`: automatic-mode pin guard; larger
+  components stay in place unless listed in `movable_components` (default 40;
+  0 disables the guard).
+- `--router.placement.radius_um <um>`: maximum distance from a component's
+  original position (default 200; must be at least `step_um`).
+- `--router.placement.step_um <um>`: translation step for candidate positions
+  (default 100).
+- `--router.placement.rotations <deg,deg>`: optional rotation offsets in
+  degrees relative to each component's original orientation; empty means
+  translations only (the default).
+- `--router.placement.max_candidates <n>`: route-evaluated candidate moves per
+  greedy round (default 8).
+- `--router.placement.max_rounds <n>`: greedy rounds; at most one component is
+  moved per round (default 2).
+- `--router.placement.evaluation <quick|full>`: candidate routing mode
+  (default `quick`; `full` reuses full candidate routes as the final result).
+- `--router.placement.time_budget_ms <n>`: budget for the candidate search
+  stage; 0 disables the search-specific budget (default 0).
+- `--placement_report <file>`: write the placement search JSON report; requires
+  placement search.
+- `--adjusted_dsn <file>` / `--adjusted_pcb <file>`: write copies of the input
+  DSN / KiCad PCB with accepted placement moves applied; they copy the inputs
+  unchanged when the original placement is kept.
 - `--router.gpu.enabled <true|false>`: try GPU obstacle-map rasterization when
   built with the `gpu` feature (default true in the default build; CPU
   fallback when unavailable).
@@ -323,6 +354,77 @@ routed/connections, elapsed time, `updated_at` and DRC violations. The CLI
 prints one bounded `checkpoint:` line per write. The CLI has no graceful-stop
 signal: `SIGINT` terminates the process as before, but the last valid
 checkpoint remains usable. Graceful stop is an async HTTP job operation.
+
+### Placement micro-adjustment search
+
+`--router.placement.enabled true` refines the *existing* placement with small
+router-judged moves before the final route. It is not a global placer and
+preserves the macro placement plan:
+
+- locked DSN placements (`(lock_type position)`), KiCad `(locked yes)`
+  footprints imported from a supplemental `.kicad_pcb`, and references in
+  `fixed_components` never move;
+- in automatic mode, components with more than `max_movable_pins` pins stay
+  in place unless they are named in `movable_components`;
+- each moved component stays within `radius_um` of its original position;
+  candidates are translations only unless `rotations` is set, and side flips
+  are never attempted;
+- at most one component is accepted per round, so a default run moves at most
+  `max_rounds` (2) components;
+- the original placement and routing are kept unless the final full route
+  strictly improves the lexicographic objective: unrouted connections, router
+  DRC violations, combined routed cost (Euclidean wirelength plus 2 mm per
+  via), then displacement.
+
+Candidate translations are generated on the `step_um` lattice inside the
+radius and ranked by net half-perimeter wirelength change (components touching
+baseline-unrouted nets are tried first). Every candidate is legalized before
+routing: pads must stay inside the board with the copper-to-edge clearance, and
+must keep clearances to other pads, keepouts, fixed traces and fixed vias;
+same-net pads of different components must not overlap. Components whose nets
+already carry traces or vias are skipped because placement search never moves
+fixed copper. Footprint keepouts are treated as fixed obstacles; a component
+whose pads would overlap a footprint keepout cannot pass the legality gate, so
+such parts normally stay in place.
+
+`evaluation=quick` (default) routes candidates with a bounded probe (one
+negotiation round, no refinement, sequential retry or optimizer, at most four
+passes), then re-routes the selected placement with the full options and keeps
+the original result if it is not strictly better. `evaluation=full` routes each
+candidate with the full options and reuses the accepted candidate route; its
+probes also score DRC, while quick probes compare unrouted count, weighted cost
+and displacement. The final full route is always compared with the baseline on
+unrouted count, router DRC, weighted cost and displacement. The candidate
+search stage is bounded by `time_budget_ms` (0 = no extra limit;
+an MCP server job budget still applies). Placement search cannot be combined
+with checkpointing.
+
+Example:
+
+```bash
+rurouting -de board.dsn+board.kicad_pro+board.kicad_pcb \
+  -do board.ses -drc board.drc.json \
+  --router.placement.enabled true \
+  --router.placement.fixed_components J1,U1 \
+  --router.placement.movable_components R1,R2,C1 \
+  --router.placement.max_movable_pins 40 \
+  --router.placement.radius_um 200 --router.placement.step_um 100 \
+  --placement_report board.placement.json \
+  --adjusted_dsn board.adjusted.dsn \
+  --adjusted_pcb board.adjusted.kicad_pcb
+```
+
+The report records fixed/locked/configured/movable/skipped components,
+effective placement options, baseline and final metrics, moved components
+(`from`/`to` in KiCad millimetres and rotation degrees), every trial with proxy
+delta and probe metrics, `selected_placement`, `fallback_to_baseline`,
+displacement and timing fields. `wirelength_mm` is Euclidean routed wirelength
+and `via_penalty_um` documents the 2 mm per-via cost in the objective.
+`--adjusted_dsn` and `--adjusted_pcb` patch
+only moved placements; when the original placement is kept they copy the input
+files. The adjusted PCB carries the accepted footprint positions/rotations for
+KiCad and for scoring harnesses that convert SES output against the adjusted
+board.
 
 ## MCP server
 
@@ -411,8 +513,10 @@ covers execution after admission, not queue waiting.
 to a bounded `rurouting-job/1` JSON file (maximum 1 MiB). The forms are
 mutually exclusive. Job files reuse route option names and add `design`,
 `output`, `drc_output`, `include_session`, `checkpoint_output`,
-`checkpoint_drc_output`, `time_budget_ms` and `memory_budget_mb`; relative
-paths (including `fixed_copper_map`) resolve from the job file directory,
+`checkpoint_drc_output`, `placement_report_output`, `adjusted_dsn_output`,
+`adjusted_pcb_output`, `time_budget_ms` and `memory_budget_mb`; relative paths
+(including `fixed_copper_map` and the placement output paths) resolve from the
+job file directory,
 `fixed_copper_nets` and `via_dfm_fixed_copper` use the route option names,
 unknown fields and unsupported schema versions are rejected, and credentials
 do not belong in the file.
@@ -462,14 +566,28 @@ do not belong in the file.
   "checkpoint_drc": false,
   "checkpoint_output": "board.live.ses",
   "checkpoint_drc_output": "board.live.drc.json",
+  "placement_enabled": false,
+  "placement_fixed_components": ["J1", "U1"],
+  "placement_movable_components": [],
+  "placement_max_movable_pins": 40,
+  "placement_radius_um": 200,
+  "placement_step_um": 100,
+  "placement_rotations": [],
+  "placement_max_candidates": 8,
+  "placement_max_rounds": 2,
+  "placement_evaluation": "quick",
+  "placement_time_budget_ms": 0,
+  "placement_report_output": "board.placement.json",
   "ignore_net_classes": ["SKIP"]
 }
 ```
 
 All route options listed in the CLI section—including the cost model,
 optimizer, adaptive grid/refinement, fanout, teardrop, octilinear, checkpoint
-and GPU policy fields plus angle and via DFM fields—are accepted with the same
-names in job files; the example shows a representative subset.
+and GPU policy fields, placement search, and angle and via DFM fields—are
+accepted with the same names in job files; the example shows a representative
+subset. `adjusted_dsn_output` and `adjusted_pcb_output` require a file-based
+`design` containing a `.dsn` and a supplemental `.kicad_pcb` respectively.
 
 ### Execution lifecycle
 
@@ -566,6 +684,24 @@ graceful-stop output atomically replaces the last checkpoint and records the
 final result round/pass in the sidecar. `GET /jobs/<id>` reports
 `stop_requested`, `stop_reason`, `checkpoint` and `last_checkpoint_ms`.
 
+`route` exposes placement micro-adjustment through
+`placement_enabled`, `placement_fixed_components`,
+`placement_movable_components`, `placement_max_movable_pins`,
+`placement_radius_um`, `placement_step_um`, `placement_rotations`,
+`placement_max_candidates`, `placement_max_rounds`, `placement_evaluation`
+and `placement_time_budget_ms`, plus the optional outputs
+`placement_report_output`, `adjusted_dsn_output` and `adjusted_pcb_output`.
+The rules and macro-preservation guarantees are the same as the CLI; placement
+outputs require a file-based `design` and `placement_enabled=true`, and
+checkpointing cannot be combined with placement search. When enabled, the
+result includes a `placement` object with the same report fields as
+`--placement_report`, `wrote` reports the placement output paths, and
+diagnostics include `placement_summary` plus any skip/fallback notes. `inspect`
+returns `component_refs` and `locked_components` to help choose fixed or
+movable lists; placement search diagnostics also include
+`placement_large_components_fixed`, `placement_skipped_components`,
+`placement_search_stopped` and `placement_search_time_budget` when relevant.
+
 `routing.rounds` reports one object per negotiation round with `round`,
 `passes`, `end_routed`, `best_routed`, `stopped_by` and `elapsed_ms`.
 The retained `best_routed` count is updated before a pass-interrupting time
@@ -610,8 +746,10 @@ automatic pad-escape retry adds `escape_width_neckdown`. `GET /health` reports
 `retained_jobs`/`max_retained_jobs`, logging settings, the config-size limits
 and the `graceful_stop`/`checkpoints` capabilities.
 
-`inspect` returns the board summary plus `fixed_copper` conversion counts and
-input `diagnostics`. `drc` returns `violations`, `fixed_input_violations`,
+`inspect` returns the board summary plus sorted `component_refs`,
+`locked_components` (DSN `(lock_type position)` or KiCad `(locked yes)`),
+`fixed_copper` conversion counts and input `diagnostics`. `drc` returns
+`violations`, `fixed_input_violations`,
 the same `diagnostics` shape as `inspect`/`route`, `fixed_copper` and a compact
 `effective_options` object (`copper_to_edge_um`, `via_in_pad`,
 `via_touching_pad`, `hole_to_hole_clearance_um`, `hole_clearance_um`,
@@ -700,14 +838,15 @@ tool results.
   connections, the DRC report,
   written paths, `requested_options`, `effective_options` (final adaptive
   grid pitch, worker count, applied flags, checkpoint paths and fallback
-  diagnostics) and `diagnostics`.
+  diagnostics), optional `placement` search report and `diagnostics`.
 - `drc`: run clearance checking on an existing design, optionally write the
   report to `output`, and return the JSON report.
 - `inspect`: parse a design and return layers, nets, classes, planes and
   counts. New explicit counts are `placements`, `footprint_images`,
   `physical_pads`, `pad_layer_shapes`, `via_definitions` and `placed_vias`;
   legacy `components`, `pads` and `vias` remain for compatibility.
-  `diagnostics` reports non-fatal input deviations such as normalized
+  `component_refs` and `locked_components` help choose placement fixed/movable
+  lists. `diagnostics` reports non-fatal input deviations such as normalized
   duplicate outlines.
 
 The MCP layer follows the MCP 2025-06-18
@@ -722,12 +861,15 @@ official Rust SDK (`rmcp`) and MCP security guidance.
 The router reads the input formats above, builds a clearance-aware grid and
 routes with deterministic A*, negotiated rip-up, configurable finer-grid
 refinement (two levels by default), an optional optimizer, a default
-45-degree angle rule, via DFM constraints and optional octilinear cleanup. It writes
-SES and DRC JSON, and exposes the same engine through the CLI and MCP server.
-GPU rasterization is enabled by default in the default build and covers
-obstacle maps only; CPU is the fallback.
+45-degree angle rule, via DFM constraints and optional octilinear cleanup. It
+can optionally refine the existing placement with bounded router-guided moves
+(disabled by default; not a global placer). It writes SES and DRC JSON, and
+exposes the same engine through the CLI and MCP server. GPU rasterization is
+enabled by default in the default build and covers obstacle maps only; CPU is
+the fallback.
 
-Not implemented: a native GUI, a REST API, geometric push-and-shove, initial
-`.ses` input, full `KiCad` thermal, antipad and zone topology, and full BGA
-escape routing. The detailed algorithmic limits are in
+Not implemented: a native GUI, a REST API, geometric push-and-shove, global
+automatic placement, side flips or component swaps, initial `.ses` input,
+full `KiCad` thermal, antipad and zone topology, and full BGA escape routing.
+The detailed algorithmic limits are in
 [Router limitations](router.md#limitations).

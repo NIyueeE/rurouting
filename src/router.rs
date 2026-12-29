@@ -268,6 +268,24 @@ impl RouteControl {
         self
     }
 
+    /// Returns a control that shares this control's deadline, cancellation
+    /// and stop flags but emits no progress, round or snapshot callbacks.
+    ///
+    /// Placement search uses this for candidate probe routes so trying a
+    /// candidate neither disturbs job progress nor replaces checkpoint state.
+    #[must_use]
+    pub fn for_probe(&self) -> Self {
+        Self {
+            start: self.start,
+            deadline: self.deadline,
+            cancel: self.cancel.clone(),
+            stop: self.stop.clone(),
+            progress: None,
+            round_progress: None,
+            snapshots: None,
+        }
+    }
+
     /// Offers one candidate snapshot; only a strict global-best routed-count
     /// gain invokes the sink.
     pub fn report_snapshot(&self, snapshot: &RouteSnapshot) {

@@ -12,6 +12,7 @@ use crate::dsn::parse_dsn_with_fixed_copper_map;
 use crate::grid::{DEFAULT_MAX_CELLS_PER_LAYER, MapOptions, build_grid};
 use crate::kicad;
 use crate::model::{Board, Diagnostic, FixedCopperSummary};
+use crate::placement::PlacementConfig;
 use crate::router::RouterOptions;
 use crate::specctra_rules;
 
@@ -160,6 +161,8 @@ pub struct RouteConfig {
     pub checkpoint_output: Option<String>,
     /// Optional separate live-best DRC path; defaults to `drc_output`.
     pub checkpoint_drc_output: Option<String>,
+    /// Router-guided placement micro-adjustment search.
+    pub placement: PlacementConfig,
 }
 
 impl Default for RouteConfig {
@@ -232,6 +235,7 @@ impl Default for RouteConfig {
             checkpoint_drc: false,
             checkpoint_output: None,
             checkpoint_drc_output: None,
+            placement: PlacementConfig::default(),
         }
     }
 }
@@ -243,6 +247,10 @@ impl RouteConfig {
     ///
     /// Returns a human-readable error for a non-finite, negative or
     /// contradictory value.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "route config validation mirrors the flat option table"
+    )]
     pub fn validate(&self) -> Result<(), String> {
         if let Some(pitch) = self.grid_pitch_um
             && (!pitch.is_finite() || pitch <= 0.0)
@@ -343,6 +351,13 @@ impl RouteConfig {
         }
         self.validate_dfm()?;
         self.validate_checkpoint_paths()?;
+        self.placement.validate()?;
+        if self.placement.enabled && (self.checkpoint_on_best || self.checkpoint_interval_ms > 0) {
+            return Err(
+                "placement search cannot be combined with checkpointing; disable checkpoint_on_best and checkpoint_interval_ms"
+                    .to_string(),
+            );
+        }
         Ok(())
     }
 

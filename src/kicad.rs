@@ -976,11 +976,59 @@ pub fn apply_kicad_pcb(board: &mut Board, text: &str) -> Result<(), String> {
             }
             Some("footprint" | "module") => {
                 apply_footprint_local_clearances(board, parts, units_per_micrometer);
+                apply_footprint_lock(board, parts);
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// Copies a footprint's `(locked yes)` flag onto the matching DSN placement.
+///
+/// The DSN is the primary geometry input, but a supplemental `.kicad_pcb`
+/// often carries the locks a user set in `KiCad`. Respecting them keeps
+/// placement micro-adjustment from moving parts the board author locked.
+fn apply_footprint_lock(board: &mut Board, parts: &[Sexp]) {
+    let mut reference = None;
+    let mut locked = false;
+    for child in parts.iter().skip(1) {
+        let Some(fields) = child.list() else {
+            continue;
+        };
+        match child.head() {
+            Some("property") => {
+                if reference.is_none() && fields.get(1).and_then(Sexp::atom) == Some("Reference") {
+                    reference = fields.get(2).and_then(Sexp::atom).map(str::to_string);
+                }
+            }
+            Some("fp_text") => {
+                if reference.is_none() && fields.get(1).and_then(Sexp::atom) == Some("reference") {
+                    reference = fields.get(2).and_then(Sexp::atom).map(str::to_string);
+                }
+            }
+            Some("locked") => {
+                locked = fields
+                    .get(1)
+                    .and_then(Sexp::atom)
+                    .is_none_or(|value| matches!(value, "yes" | "true" | "1"));
+            }
+            _ => {}
+        }
+    }
+    let Some(reference) = reference else {
+        return;
+    };
+    if !locked {
+        return;
+    }
+    for component in &mut board.components {
+        for place in &mut component.places {
+            if place.reference == reference {
+                place.fixed = true;
+            }
+        }
+    }
 }
 
 /// Imports footprint-level and pad-level local clearances from one `KiCad`

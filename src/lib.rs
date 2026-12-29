@@ -22,6 +22,7 @@ mod kicad;
 mod mcp;
 mod mcp_config;
 mod model;
+mod placement;
 mod router;
 mod ses;
 mod sexpr;

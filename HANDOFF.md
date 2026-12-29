@@ -24,7 +24,7 @@ what is still open.
   evaluation before preparing a release.
 - Remote: `https://github.com/NIyueeE/rurouting`; releases are tag-driven.
 
-## Current state (2026-12-28)
+## Current state (2026-12-29)
 
 - Documentation is split by task. The README is the entry point; `usage` owns
   install, inputs, CLI and MCP; `benchmarks` owns measured results and scoring;
@@ -51,6 +51,18 @@ what is still open.
   (342.0/121.9/435.1 mm; 3.77/2.89/16.4 vias). The harness and scoring
   caveats are in [benchmarks](docs/benchmarks.md) and
   [bench/pcbworld](bench/pcbworld/README.md).
+- D* placement-search validation (fixed key parts, default placement search):
+  D2* 128/128 Clean Pass with mean KiCad wirelength 342.029 -> 341.440 mm and
+  vias 3.766 -> 3.695; D3-A* 99/99 Clean Pass with 121.914 -> 121.319 mm and
+  2.889 -> 2.717 vias; D3-B* 10/10 Clean Pass with 435.123 -> 434.411 mm and
+  unchanged 16.4 vias. Fixed/locked components were never moved; max
+  displacement was 200 um, all moves were translations, and at most two
+  components moved per board. D3-C* is 9/10 (0496 still 77/83, no new DRC)
+  with mean KiCad wirelength 1122.047 -> 1116.655 mm and 4 fallbacks; its
+  fixed key components include the QFN-64 and LCD on 0496. D3-C* search took
+  a mean 664.5 s versus 124.8 s baseline, so the default result above is
+  unchanged and search cost is a documented tradeoff. Full results are in
+  [benchmarks](docs/benchmarks.md).
 - The formerly trapped-pad D3-A board `0024_memsarray_mems_modules` is routed
   by the automatic pad-escape neckdown fallback; no `via_in_pad` opt-in is
   needed.
@@ -64,6 +76,17 @@ what is still open.
   adapter/backend/limit and server job-retention policies are configurable.
   It is a single Rust binary with an MCP server and GPU map rasterization
   enabled in the default build and runtime, with CPU fallback.
+- Placement micro-adjustment search is implemented as an opt-in stage
+  (`--router.placement.enabled`, MCP `placement_enabled`). It refines only the
+  existing placement: DSN/KiCad-locked and user-fixed components never move,
+  automatic mode protects parts above `max_movable_pins` (default 40), moves
+  are bounded by `radius_um` and translations-only unless rotations are
+  requested, and the original placement is kept unless the final full route
+  strictly improves the lexicographic objective (unrouted, router DRC,
+  Euclidean wirelength plus 2 mm per via, displacement). It writes a trial
+  report and adjusted DSN/PCB copies; it is disabled by default, cannot be
+  combined with checkpointing, and leaves the default D3-C result unchanged.
+  `inspect` now returns `component_refs` and `locked_components`.
 - Issue #6 is fixed: duplicate DSN boundaries are normalized, `wire_keepout`
   is parsed, `(type protect)` survives SES output, and per-class `use_via`
   selects the via padstack.
@@ -157,7 +180,8 @@ what is still open.
 - The CLI and MCP server are the supported interfaces. There is no GUI and no
   REST API.
 - Routing uses grid A* with rip-up/reroute and the optimizer; there is no
-  geometric push-and-shove or component movement.
+  geometric push-and-shove and no global auto-placement. Placement movement is
+  limited to the opt-in, bounded, router-judged micro-adjustment search.
 - Benchmark scoring uses the paper-era `drc_dense_promoted` reward through an
   independent scorer with stock KiCad DRC. It is a local comparison, not an
   official PCBWorld Engine leaderboard submission.
@@ -190,8 +214,8 @@ The maintained list of gaps is in [Router limitations](docs/router.md#limitation
 and [Usage scope](docs/usage.md#current-scope). Priorities that still need a
 home there:
 
-- Placement micro-adjustment after routing, with legalisation and an explicit
-  objective. Only locked-component metadata is implemented today.
+- Placement search is opt-in and local; global auto-placement, side flips,
+  component swaps and footprint-keepout-aware movement remain out of scope.
 - Full BGA escape/fanout and necked-width routing for dense pad fields.
 - GPU work beyond base map rasterization, and wider validation on Windows DX12.
 - More ways to spend a large search budget only on the last few open

@@ -25,13 +25,14 @@ scaffold and kept its lint policy and release pipeline.
 | `src/gpu.rs` | `wgpu` adapter selection, tile/job encoding, dispatch and CPU fallback for obstacle maps |
 | `src/gpu.wgsl` | exact 64-bit WGSL compute kernels for GPU obstacle rasterization |
 | `src/router.rs` | angle-restricted radix-heap A* router with reachability pruning, cycle/stagnation stops, graceful stop, pass-level global-best snapshot callbacks, adaptive grid refinement, via transitions and DFM, rip-up/reroute, optimizer, optional octilinear style cleanup on serialized snapshots and rayon worker pool |
+| `src/placement.rs` | opt-in router-guided placement micro-adjustment: fixed/movable resolution, bounded candidate moves, legality checks, probe/full route evaluation, no-regression fallback, trial report and DSN/KiCad placement patching |
 | `src/drc.rs` | clearance and configured via-DFM checking with JSON report |
 | `src/ses.rs` | Specctra SES writer with preserved placement locks |
 | `src/mcp.rs` | MCP 2025-06-18 server: stdio and stateless Streamable HTTP, JSON Schema tool contracts, `route`/`drc`/`inspect`, job admission/progress/cancellation/graceful stop, checkpoints and async `/jobs` |
 | `src/mcp_config.rs` | MCP server start-up configuration: strict `rurouting-server/1` parsing, CLI overrides, validation and limits |
 | `tests/cli.rs` | end-to-end CLI tests, including routing, GPU-option fallback, MCP stdio and HTTP |
 | `tests/fixtures/` | self-authored DSN fixtures used by the CLI tests |
-| `bench/pcbworld/` | PCBWorld-Bench route/score harness, paper-reward potential, and the PCBench outline-duplicate repair helper |
+| `bench/pcbworld/` | PCBWorld-Bench route/score harness with optional placement-search metrics, paper-reward potential, D* fixed-component dataset preparation and the PCBench outline-duplicate repair helper |
 | `Cargo.toml` | manifest: strict `[lints]`, tuned release profile, runtime dependencies (`radix-heap`, `rayon`, `serde_json`) and default `gpu`-feature dependencies (`wgpu`, `pollster`), package metadata |
 | `Cargo.lock` | committed (binary template convention) |
 | `rust-toolchain.toml` | `channel = "stable"` + clippy/rustfmt components |

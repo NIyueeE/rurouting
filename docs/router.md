@@ -25,8 +25,10 @@ For installation, input formats, the CLI and the MCP server, see
    DRC.
 4. `src/router.rs` decomposes nets into two-pin connections and routes them
    with A*, including vias, rip-up and path straightening.
-5. `src/drc.rs` checks clearances with a sweep line over each layer.
-6. `src/ses.rs` writes the routed session.
+5. `src/placement.rs` optionally refines the existing placement with
+   router-guided small moves before the final route.
+6. `src/drc.rs` checks clearances with a sweep line over each layer.
+7. `src/ses.rs` writes the routed session.
 
 Coordinates are exact integers: a DSN coordinate is multiplied by the file
 resolution, so a `(resolution um 10)` coordinate `100` becomes `1000` board
@@ -397,6 +399,76 @@ clearance violations, as they are in a full DRC. Pass
 copper carries `(type protect)`; newly routed copper does not. Coordinates and
 widths are in board units, using the resolution of the input file.
 
+## Placement micro-adjustment search
+
+`src/placement.rs` implements the opt-in search behind
+`--router.placement.enabled`. It is a refinement of the *existing* placement,
+not a global placer: it never changes sides, uses translations only unless
+rotations are explicitly requested, caps every component's displacement from
+its original position, and accepts at most one component move per greedy
+round. The default two rounds therefore move at most two components.
+
+The immovable set is resolved first: DSN placements with
+`(lock_type position)`, KiCad footprints with `(locked yes)` imported from a
+supplemental `.kicad_pcb`, and references listed in `fixed_components`.
+Automatic mode additionally leaves components with more than
+`max_movable_pins` pins in place (default 40) unless they are named in
+`movable_components`; an explicit allowlist is the opt-in for large parts.
+Components with no routed pads, no nets, or nets that already carry fixed
+traces/vias are skipped. Locked and configured fixed references always win
+over the movable list. The report lists fixed, locked, configured and movable
+references, plus skipped references with their reasons.
+
+Candidate poses are translations on the `step_um` lattice inside `radius_um`,
+optionally combined with rotation offsets. They are ranked by the change in
+net half-perimeter wirelength; components touching connections left unrouted
+by the baseline route are tried first. Per component, at most two legal
+candidates are retained, and a round shortlists at most `max_candidates` moves
+across components. Legality is a hard gate before routing: pad bounding boxes
+must stay inside the outer outline with the copper-to-edge clearance, and moved
+pads must satisfy the clearance matrix and per-pad local clearances against
+other pads, keepouts, fixed traces and fixed vias, plus same-net physical
+non-overlap between different components. Pad-pair checks take the larger of the
+modeled clearance and the net-class/default floor, so a DSN `smd_smd` exception
+smaller than the net-class clearance cannot produce a KiCad-visible clearance
+error. Footprint keepouts are not associated
+with a movable component and remain fixed; a move that would overlap a keepout
+is rejected by the legality gate, so components whose image keepout overlaps
+their pads stay in place. Since existing copper is never moved,
+components whose nets already own traces or vias are skipped.
+
+The baseline is routed first with the full options. In `quick` mode (default),
+candidate probes use one negotiation round, no refinement, no sequential
+retry, no optimizer and at most four passes; after the greedy rounds the
+selected placement is routed once with the full options. In `full` mode every
+candidate uses the full options and the accepted candidate's route is reused.
+Candidate probes suppress progress and snapshot callbacks while sharing the
+job's deadline, cancellation and stop flags. Each candidate replaces the
+current best only when its lexicographic score improves:
+`(unrouted, DRC violations, cost, displacement)` for full evaluation and
+`(unrouted, cost, displacement)` for quick probes, where `cost` is Euclidean
+routed wirelength plus 2 mm per via. The via cost keeps a small wirelength
+gain from paying for extra vias while still allowing a large improvement to
+use one. Probe metrics use the same Euclidean length definition as KiCad's
+track-length metric.
+The final full route is compared against the baseline full route and the
+original placement/routing is kept unless the objective strictly improves.
+The original placement therefore cannot regress on unrouted connections,
+router DRC or weighted routed cost. The candidate stage has an optional
+`time_budget_ms`; the enclosing MCP job budget still applies, and an
+interrupted final route falls back to the baseline. Checkpointing is rejected
+with placement search because live SES snapshots are written against the
+original placement.
+
+`adjusted_dsn` and `adjusted_pcb` patch only moved placements in the original
+text; unchanged placements and all other bytes are preserved. The DSN writer
+updates the `(place ...)` coordinates/rotation in user units. The KiCad writer
+updates each moved footprint's direct `(at x y rot)`; back-side DSN rotations
+convert to KiCad footprint rotations as `180 - rotation`. The report records
+the effective options, baseline/final metrics, moved components, every
+route-evaluated trial, screening counts, displacement, timing and fallback
+state.
+
 ## Prior art
 
 The batch pipeline follows Freerouting. The negotiated-congestion loop with
@@ -424,6 +496,24 @@ the parallel-conflict re-search and the four-round negotiation cap. Those
 ideas are implemented independently here; no external router source is
 vendored.
 
+Placement micro-adjustment follows prior work rather than introducing a new
+placement algorithm. [TraceMaker's placement
+closure](https://github.com/DingoOz/TraceMaker/blob/a094810f37f86bfaffc489b730796ae2a684fff9/docs/how-to/placement-closure.md)
+routes first, then tries bounded moves of unlocked parts with the router as the
+judge; [KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)
+uses a route → diagnose → move → re-route loop with a maximum displacement and
+locked parts; [kicad-tools](https://github.com/rjwalters/kicad-tools/blob/main/docs/guides/placement-optimization.md)
+warms placement optimization from the current layout and has a route-check
+acceptance path. [KiCad Autoplacer](https://github.com/ivarhak/Kicad-Autoplacer)
+and commercial tools such as Eremex TopoR, Pulsonix, Allegro and Altium put
+pre-placed/locked parts, keepouts and orientation constraints in the
+placement problem. The router-in-the-loop search here uses a bounded local
+move set, explicit fixed lists, a literal legalization gate and the existing
+grid router as fitness; the trial log and D* datasets are our validation
+protocol, since PCBWorld itself fixes placement and publishes no placement
+baseline. The general idea also mirrors detailed/ECO placement and macro
+legalization in VLSI, adapted to PCB clearances and a KiCad-native flow.
+
 ## Limitations
 
 - No geometric push-and-shove: conflicts are resolved by rip-up/reroute and
@@ -438,9 +528,16 @@ vendored.
   `.kicad_pcb` file renamed to `.json`.
 - Existing wiring is treated as fixed copper; the router does not optimize
   pre-existing traces.
-- Placement is fixed during routing. Locked component positions survive
-  parsing and SES output, but no automatic component micro-adjustment is
-  implemented.
+- Placement is fixed unless `--router.placement.enabled` is set. The opt-in
+  search only refines the existing placement with bounded small moves, never
+  moves locked or fixed parts, never flips sides and only rotates when
+  requested; it is not a global auto-placer, does not associate footprint
+  keepouts with moved parts, does not move existing copper, and cannot be
+  combined with checkpointing. Its candidate probes are approximations in
+  `quick` mode and the final full-route comparison guards against regression,
+  but placement legalization is a geometric approximation of full DRC (for
+  example it checks pad bboxes against the outline and keepout shapes with
+  zero clearance, and does not check planes or every KiCad footprint rule).
 - The default 45-degree rule is enforced during route construction and
   optimization. Octilinear style cleanup is an additional opt-in geometric
   pass: it rewrites a trace
