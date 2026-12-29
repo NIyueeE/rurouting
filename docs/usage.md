@@ -43,6 +43,13 @@ rurouting -de tests/fixtures/two_pin.dsn \
 `-de` reads the design, `-do` writes a Specctra SES and `-drc` writes a JSON
 clearance report.
 
+For a read-only short BoardProfile and `layout_score` summary (no routing and
+no files written):
+
+```bash
+rurouting profile -de tests/fixtures/two_pin.dsn
+```
+
 ## Input formats
 
 | Input | Role |
@@ -958,8 +965,10 @@ exposes the read-only DSN-routing agent workflow (`inspect.layout`,
 `layout_profile`, `review`) with the shared `rurouting-agent/1` envelope,
 router-aligned `layout_score`, the separate synchronous hosted
 `POST /layout-feedback` endpoint and route-only hosted jobs/artifacts; see
-[Agent routing](agent.md). GPU rasterization is enabled by default in the
-default build and covers obstacle maps only; CPU is the fallback.
+[Agent routing](agent.md). The CLI also exposes a read-only
+`rurouting profile -de <design>` summary of the BoardProfile and layout score
+without routing. GPU rasterization is enabled by default in the default build
+and covers obstacle maps only; CPU is the fallback.
 
 Not implemented: a native GUI, a general-purpose REST API, schematic
 generation, text-to-PCB or netlist synthesis, geometric push-and-shove, global

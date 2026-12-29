@@ -38,6 +38,12 @@ rurouting -de tests/fixtures/two_pin.dsn \
 
 `-de` 读取设计,`-do` 写出 Specctra SES,`-drc` 写出 JSON 间距报告。
 
+只读查看 BoardProfile 与 `layout_score` 的简短摘要(不布线、不写文件):
+
+```bash
+rurouting profile -de tests/fixtures/two_pin.dsn
+```
+
 ## 输入格式
 
 | 输入 | 用途 |
@@ -812,7 +818,9 @@ CLI 与 MCP 服务暴露同一引擎。MCP 服务还提供只读 DSN 布线代�
 (`inspect.layout`、`layout_profile`、`review`)、共享的 `rurouting-agent/1`
 信封、路由器对齐的 `layout_score`、独立的同步托管 `POST /layout-feedback`
 端点,以及仅接受路由作业的托管作业/产物;见[代理布线指南](agent.zh.md)。
-默认构建启用 GPU 栅格化且只覆盖障碍图;CPU 是回退路径。
+CLI 还提供只读的 `rurouting profile -de <design>`,用于输出 BoardProfile 与
+布局评分的简短摘要且不布线。默认构建启用 GPU 栅格化且只覆盖障碍图;CPU 是
+回退路径。
 
 尚未实现:native GUI、通用 REST API、原理图生成、文本转 PCB 或网表综合、几何
 推挤式 shove、全局自动布局、翻面或器件交换、初始 `.ses` 输入、完整的 `KiCad`

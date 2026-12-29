@@ -111,7 +111,7 @@ cargo build --release
 
 ### 项目记录
 
-- [HANDOFF.md](HANDOFF.md):下一会话需要的当前状态与开放事项。
+- [HANDOFF.md](HANDOFF.md):下一会话需要的当前状态、决策与暂缓事项。
 - [CHANGELOG.md](CHANGELOG.md):按版本记录的用户可见改动。
 - [CONTRIBUTING.md](CONTRIBUTING.md):贡献流程。
 - [SECURITY.md](SECURITY.md):漏洞报告。

@@ -20,9 +20,10 @@ what is still open.
 - Local loop: `just setup` once, then `just check` before a commit or push.
   `just verify`, `just build-release` and `just deps` are the CI and release
   gates.
-- Current release: `v0.2.5`. It includes the #40-#49 changes; releases are
-  tag-driven.
-- Remote: `https://github.com/NIyueeE/rurouting`; releases are tag-driven.
+- Current release: `v0.2.5`; the M0 agent workflow is on `main` under
+  `[Unreleased]`. Releases are tag-driven.
+- Remote: `https://github.com/NIyueeE/rurouting`; pushes to `main` run CI;
+  releases are tag-driven.
 
 ## Current state (2026-12-29)
 
@@ -37,7 +38,8 @@ what is still open.
 - The project is licensed under GPL-3.0-only. Published releases up to and
   including `v0.1.1` remain under MIT OR Apache-2.0. Release archives and the
   GHCR image now include `LICENSE`.
-- Agent-facing DSN routing M0 (#51 + #61) is implemented (unreleased):
+- Agent-facing DSN routing M0 (#51 + #61) is implemented and merged to main
+  via #63 (unreleased; docs follow-up #64):
   `layout_profile` and `review` MCP tools, `inspect.layout`, the shared
   `rurouting-agent/1` envelope and deterministic `rurouting-manifest/1` on all
   five tools, route-only `/jobs` with per-job SES/DRC artifacts
@@ -254,11 +256,12 @@ what is still open.
   keep their published MIT OR Apache-2.0 terms.
 - Releases are deliberate. Do not create a `v*` tag without an explicit request.
 
-## Open threads
+## Open and deferred threads
 
-The maintained list of gaps is in [Router limitations](docs/router.md#limitations)
-and [Usage scope](docs/usage.md#current-scope). Priorities that still need a
-home there:
+The maintained list of current limitations is in
+[Router limitations](docs/router.md#limitations) and
+[Usage scope](docs/usage.md#current-scope). Active engine gaps and future ideas
+that still need a home there:
 
 - Placement search is opt-in and local; global auto-placement, side flips,
   component swaps and footprint-keepout-aware movement remain out of scope.
@@ -269,13 +272,19 @@ home there:
 - D3-C 10-board subset is 9/10: `0496` still leaves 6 of 83 connections open
   under the default 45-degree rule (no non-connectivity DRC); it is the only
   open D3-C improvement target, not a default-policy relaxation.
+- `layout_score` calibration is intentionally lightweight; revisit its A*
+  corridor factor, throughput and pressure constants only with broader route
+  evidence, not by tuning on `0496`.
+
+### Deferred and closed backlog
+
+These items are not currently planned; the related issues are closed as not
+planned. Reopen or file new issues if priorities change.
+
 - Agent product M1/M2/M3 are not currently planned: epic #60 and follow-ups
   #52–#59/#62 were closed as not planned after M0 merged in #63. Reopen or
   file new issues if route-plan refinement, hosted quotas/hardening, agent
   evaluation/SDK, licensing review or engine R&D resumes.
-- `layout_score` calibration is intentionally lightweight; revisit its A*
-  corridor factor, throughput and pressure constants only with broader route
-  evidence, not by tuning on `0496`.
 - Post-route `review` with a clean `route_result` on a high-static-risk board
   still returns `route_with_tuning` because static risk precedence is checked
   before route assessment. M0 docs/instructions tell callers to use
@@ -289,6 +298,7 @@ home there:
 just check
 cargo run -- -de tests/fixtures/two_pin.dsn \
   -do /tmp/two_pin.ses -drc /tmp/two_pin.drc.json
+cargo run -- profile -de tests/fixtures/two_pin.dsn
 cargo test
 cargo test --no-default-features
 ```

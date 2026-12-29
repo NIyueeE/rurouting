@@ -132,8 +132,8 @@ workflow is in [Agent routing](docs/agent.md).
 
 ### Project records
 
-- [HANDOFF.md](HANDOFF.md): current state and open threads for the next
-  session.
+- [HANDOFF.md](HANDOFF.md): current state, decisions and deferred threads for
+  the next session.
 - [CHANGELOG.md](CHANGELOG.md): user-visible changes by release.
 - [CONTRIBUTING.md](CONTRIBUTING.md): contribution process.
 - [SECURITY.md](SECURITY.md): vulnerability reporting.

@@ -10,7 +10,7 @@
 |------|------|
 | `src/main.rs` | 二进制入口 |
 | `src/lib.rs` | 库入口与模块接线 |
-| `src/cli.rs` | 无头 CLI 解析与 DSN → 布线 → SES/DRC 流水线 |
+| `src/cli.rs` | 无头 CLI 解析、只读 `profile` 摘要与 DSN → 布线 → SES/DRC 流水线 |
 | `src/sexpr.rs` | S-expression 词法与语法解析,包括 `string_quote` |
 | `src/dsn.rs` | Specctra DSN 读取器:structure、placement(含锁定)、library、network、wiring |
 | `src/model.rs` | 板、网络、网类、焊盘、过孔与禁布区模型 |
@@ -27,12 +27,12 @@
 | `src/gpu.rs` | `wgpu` 适配器选择、tile/job 编码、调度与障碍图 CPU 回退 |
 | `src/gpu.wgsl` | 用于 GPU 障碍图栅格化的精确 64 位 WGSL compute kernel |
 | `src/router.rs` | 带角度限制、可达性剪枝、状态循环/停滞早停、优雅停止、pass 级全局最佳快照回调、自适应细网格重试、过孔换层与 DFM、拆线重布、优化器与可选正交/45 度风格清理(覆盖会被序列化的快照)的 radix-heap A* 布线及 rayon 工作线程池 |
-| `src/placement.rs` | 可选的由布线结果引导的布局微调:固定/可移动解析、有界候选移动、合法化检查、探测/完整布线评估、无回退比较、试验报告与 DSN/KiCad 摆放改写 |
+| `src/placement.rs` | 可选的由布线结果引导的布局微调:固定/可移动解析、有界候选移动、合法化检查、探测/完整布线评估、无回退比较、含基线画像与逐 trial 静态差值的试验报告,以及 DSN/KiCad 摆放改写 |
 | `src/drc.rs` | 间距与配置的过孔 DFM 检查及 JSON 报告 |
 | `src/ses.rs` | 保留布局锁定信息的 Specctra SES 写出 |
 | `src/mcp.rs` | MCP 2025-06-18 服务:stdio 与无状态 Streamable HTTP、JSON Schema 工具契约、`route`/`drc`/`inspect`/`layout_profile`/`review`、独立同步 `/layout-feedback` 端点、仅 route 的异步 `/jobs` 与准入/进度/取消/优雅停止、检查点及 route artifact 端点 |
 | `src/mcp_config.rs` | MCP 服务器启动配置:严格 `rurouting-server/1` 解析、CLI 覆盖、校验、限制与可选托管 `artifact_dir` |
-| `tests/cli.rs` | 端到端 CLI 测试,包括布线、GPU 选项回退、MCP stdio 与 HTTP |
+| `tests/cli.rs` | 端到端 CLI 测试,包括布线、只读 `profile` 摘要、布局报告、GPU 选项回退、MCP stdio 与 HTTP |
 | `tests/fixtures/` | CLI 测试使用的自建 DSN 夹具 |
 | `bench/pcbworld/` | PCBWorld-Bench 布线/评分工具(可选布局搜索指标)、论文 reward potential、D* 固定器件数据集准备与 PCBench 轮廓去重辅助脚本 |
 | `Cargo.toml` | 清单:严格 `[lints]`、调优后的 release profile、运行时依赖(`radix-heap`、`rayon`、`serde_json`)与默认 `gpu` feature 依赖(`wgpu`、`pollster`)、包元数据 |
