@@ -20,8 +20,8 @@ comparison is:
 | D3-B | 0.78 | 61.06 | 1.00 | 66.05 |
 | D3-C (10-board subset) | 0.40 | 141.80 | 0.90 | 158.38 |
 
-The local row is the current rerun (unreleased main after issues #40-#42;
-`Cargo.toml` is still 0.2.4); it used GPU obstacle maps on the container's
+The local row is the current rerun on the v0.2.5 codebase (main after issues
+#40-#48); it used GPU obstacle maps on the container's
 NVIDIA GeForce RTX 2060. The earlier v0.2.3 record fell back to CPU obstacle
 maps, so the time columns are not directly comparable. The D2/D3-A/D3-B
 published rows come from PCBWorld v5 Table 3 (`@5`); the D3-C row uses

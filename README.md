@@ -12,7 +12,7 @@ A headless autorouter for PCB designs that speak the Specctra DSN interface.
 It reads a `.dsn` design, builds the board and rule model, routes nets with a
 deterministic grid maze router, checks clearances and writes a `.ses` session.
 
-**PCBWorld-Bench (local, unreleased main after #40-#42):** D2 128/128, D3-A
+**PCBWorld-Bench (local, v0.2.5):** D2 128/128, D3-A
 99/99 and D3-B 10/10 Clean Pass with zero error-level KiCad DRC records on all
 237 boards, plus D3-C 9/10 on the fixed 10-board `hard.test` subset, matching
 the local reference layouts and the self-reported TraceMaker 90% result and

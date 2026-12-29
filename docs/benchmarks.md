@@ -50,9 +50,9 @@ error-level KiCad DRC records excluding missing-connection records (the
 scorer's combined `drc_errors` field counts both, so `drc_errors` is 6 for
 D3-C). All 237 D2/D3-A/D3-B boards route every connection with zero
 error-level KiCad DRC records; D3-C has one non-clean board with the
-breakdown below. This rerun used the current main after issues #40-#42 (the
-version in `Cargo.toml` is still 0.2.4; no release was cut for this record):
-D2/D3-A/D3-B remain at 100% Clean Pass with unchanged split potentials and
+breakdown below. This rerun used the v0.2.5 codebase (main after issues
+#40-#48; the version in `Cargo.toml` is 0.2.5): D2/D3-A/D3-B remain at 100%
+Clean Pass with unchanged split potentials and
 routability; the dense-component routing order, local clearance import and
 via-geometry margin moved their mean wirelength/via/time values slightly (see
 the table), and D3-C is new. The formerly trapped-pad D3-A board
@@ -413,7 +413,7 @@ the one-time GPU device and pipeline initialization (about 0.23-0.30 s per
 process) can exceed the map work; in a 12-board sample the GPU was faster only
 on that large board. A* and DRC still run on the CPU.
 
-The current rerun (unreleased main after issues #40-#42) finished D2
+The current rerun (v0.2.5, main after issues #40-#48) finished D2
 128/128, D3-A 99/99, D3-B 10/10 and D3-C 9/10 Clean Pass. D2/D3-A/D3-B remain
 at 100% with zero error-level DRC records; the new dense-component order,
 local clearance import and via-geometry margin moved their mean wirelength and

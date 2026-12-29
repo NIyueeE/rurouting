@@ -121,8 +121,8 @@ potential,而不是论文口径。
 `summary.json`;使用 `--placement` 时还包含 `placements/` 与 `adjusted/`。
 布线时间是 rurouting 子进程墙钟时间,不包含转换和 DRC 评分。
 
-记录中的 v0.2.4 默认运行 D3-A 为 99/99;D3-C 子集结果记录在
-[基准与性能](../../docs/benchmarks.zh.md)。原先被困焊盘的
+记录中的 v0.2.5 默认运行 D2/D3-A/D3-B 均为 100% Clean Pass,D3-C 为 9/10;
+全部结果记录在 [基准与性能](../../docs/benchmarks.zh.md)。原先被困焊盘的
 `0024_memsarray_mems_modules` 由自动焊盘逃逸降宽回退布通,不需要显式启用
 `via_in_pad`。无法保持网类标称宽度的走线会由 CLI 的 `neckdown` 行报告。
 

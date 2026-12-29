@@ -12,7 +12,7 @@
 板级与规则模型,用确定性的网格迷宫布线器连接网络,检查间距并写出 `.ses`
 会话文件。
 
-**PCBWorld-Bench(本地,issue #40-#42 之后的未发布 main):** D2 128/128、
+**PCBWorld-Bench(本地,v0.2.5):** D2 128/128、
 D3-A 99/99、D3-B 10/10 Clean Pass,全部 237 个板的 error 级 KiCad DRC 记录
 为 0;固定 10 板 `hard.test` 子集 D3-C 为 9/10,与本地参考布局和自报的
 TraceMaker 90% 结果持平,高于 fluxpcb 80%、论文时期的 PCBRouteAgent 4/10 与
