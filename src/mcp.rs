@@ -43,7 +43,7 @@ Agent workflow (DSN routing):
 3. Call review for a route decision (route_now, route_with_tuning, inspect_input or fix_layout), recommended route options and a time budget. review is DSN routing guidance only; it does not recommend placement search, schematic generation or text-to-PCB. If layout_score says completion is unlikely, the agent may rework the input layout externally and re-run layout feedback before routing.
 4. Call route with the recommended options and the same design input. A route is successful only when status is completed, routing.unrouted is empty and drc.violations is empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. Report partial, cancelled, unrouted or DRC results explicitly.
 5. Call drc when a separate confirmation is needed; drc does not route.
-6. Call review again with route_result and/or drc_result to summarize outcomes, then retrieve SES/DRC/profile/review artifacts from the explicit output paths or hosted artifact endpoints.
+6. Call review again with route_result and/or drc_result to summarize outcomes, then retrieve SES/DRC/profile/review artifacts from the explicit output paths or hosted artifact endpoints. If route_summary.assessment is clean, report the clean outcome and do not reroute solely because high static risk keeps decision route_with_tuning (M0 keeps static-risk precedence; reroute suppression is tracked for M1).
 
 Agent feedback and artifacts:
 - layout_profile and review share the rurouting-agent/1 envelope: schema_version, tool, reason_codes, input identity and manifest. review returns route_plan.recommended_options plus next_actions; pass those options to route unchanged and reuse the same design input.
@@ -53,7 +53,7 @@ Agent feedback and artifacts:
 
 Placement search (engine R&D, not an agent product workflow):
 - Placement micro-adjustment is opt-in through placement_enabled=true. It refines the existing placement by small moves inside placement_radius_um, keeps DSN/KiCad-locked parts and placement_fixed_components immovable, and judges candidates by routing them. Use placement_movable_components to restrict the movable set; inspect returns component_refs and locked_components to help choose lists.
-- The route result includes a placement report (selected placement, moved components, trial log, baseline/final metrics and fallback flag); placement_report_output, adjusted_dsn_output and adjusted_pcb_output optionally write the report and adjusted design copies. Placement search cannot be combined with checkpointing.
+- The route result includes a placement report (selected placement, moved components, trial log with per-trial static_delta, baseline_profile, baseline/final metrics and fallback flag); placement_report_output, adjusted_dsn_output and adjusted_pcb_output optionally write the report and adjusted design copies. Placement search cannot be combined with checkpointing.
 
 Input and paths:
 - design paths are interpreted by the server OS; use paths valid on that host and join supplemental .rules/.kicad_dru/.kicad_pro/.kicad_pcb files with '+'.

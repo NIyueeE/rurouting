@@ -99,6 +99,11 @@ files.
    DRC, profile and review files from their explicit paths; route SES/DRC
    artifacts can also be collected from hosted route artifact endpoints. Read
    `wrote` and `manifest.artifacts` to see what was actually written.
+   If `route_summary.assessment` is `clean`, report the clean outcome and do
+   not reroute solely because high static risk keeps
+   `decision: "route_with_tuning"`; M0 keeps static-risk precedence and
+   exposes the outcome in `route_summary`, while reroute suppression is
+   tracked for M1 in issue #62.
 
 Do not start overlapping route calls for the same board. For hosted runs,
 prefer route-only async `/jobs` with a time budget so progress, graceful stop
@@ -268,8 +273,13 @@ The BoardProfile (`rurouting-profile/1`) is a deterministic, read-only static
 view of the board. `layout_profile` returns it as `profile`, `inspect` returns
 the same object as `layout`, and `review` nests it as `profile`. Every
 BoardProfile includes `layout_score` (see below). When the opt-in placement
-search is enabled, its placement report includes `baseline_profile`; placement
-search is not part of the agent workflow.
+search is enabled, its placement report includes `baseline_profile` and each
+trial carries a `static_delta` (candidate minus baseline: connections, airwire
+HPWL/MST, estimated foreign crossings, peak 10 mm pins, layout-score percent,
+risk-tier and escape-risk transitions); placement search is not part of the
+agent workflow. The read-only `rurouting profile -de <design>` CLI command
+prints a short summary of the same profile and layout score without routing or
+writing files.
 
 | Section | Key fields |
 |---------|------------|
@@ -301,7 +311,10 @@ scalar and no routability probability beyond the separately exposed
 `connectivity.note` and issue actions describe the static evidence and expose
 the hard gate's blind spots. A fine-pitch/escape-heavy board such as `0496`
 reports high risk with localized reasons; a clean two-pin board reports low
-risk.
+risk. Fixed copper mapped into the board is part of the existing-copper
+connection model; via feasibility (via-in-pad, touching-pad, hole spacing and
+drill coverage) is checked by the hard gate's `fixed_input_drc`/`dfm_coverage`
+checks rather than a separate `connectivity.via_feasibility` field.
 
 Deterministic ordering applies to every array, keyed by stable values.
 Issues are localized where possible with `component`, `net` and
@@ -507,6 +520,10 @@ A `review` result looks like this (abridged; `profile` also includes
 Review decisions are DSN routing guidance only. They contain no internal
 placement search, schematic, text-to-PCB or global placement fields or
 recommendations, and `next_actions` never points at a placement workflow.
+In M0, high static risk takes precedence over a clean supplied `route_result`,
+so post-route `review` can still report `route_with_tuning`; the clean outcome
+is available in `route_summary.assessment` and callers must not reroute solely
+because of that decision (reroute suppression is tracked for M1 in issue #62).
 External layout-improvement advice lives only in
 `profile.layout_score.optimization`; acting on it is the caller's decision
 outside rurouting, and the review does not move parts.
@@ -908,6 +925,13 @@ reviewed plan produced 78/83 connections in 595.1 s on CPU obstacle maps
 harness or Python runner in this repository, and no layout benchmark tables are
 maintained here; router benchmark results are in
 [Benchmarks and performance](benchmarks.md).
+
+Development validation also ran profile/review on all 247 D* boards (D2 128,
+D3-A 99, D3-B 10, D3-C 10) with their supplemental KiCad project/PCB inputs:
+0 errors and 0 nondeterministic results across repeated calls; only `0045`
+reported `fix_layout`, and `0496` reported 27% (`unlikely`,
+`route_with_tuning`). Default CLI route SES and DRC outputs on five boards
+spanning D2/D3-A/D3-B/D3-C were byte-identical to the `main` baseline.
 
 ## Related pages
 

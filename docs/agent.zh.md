@@ -76,6 +76,9 @@ review/artifacts`。每一步都使用相同的设计输入;若调用方可能�
    `route_summary`/`drc_summary`,然后从显式路径返回 SES、DRC、profile 与 review
    文件;路由 SES/DRC 产物也可从托管路由产物端点获取。读取 `wrote` 与
    `manifest.artifacts` 确认实际写出的内容。
+   若 `route_summary.assessment` 为 `clean`,报告 clean 结果,不要仅因高静态风险
+   仍保持 `decision: "route_with_tuning"` 而重新布线;M0 保留静态风险优先级并在
+   `route_summary` 中给出结果,M1 的重跑抑制由 issue #62 跟踪。
 
 不要对同一块板并发启动重叠的 route 调用。托管运行优先使用仅接受路由作业的
 异步 `/jobs` 与时间预算,以便获得进度、优雅停止与路由产物。`POST /layout-feedback`
@@ -230,8 +233,11 @@ manifest 具有确定性:数组有序、不含时间戳与随机值。字段含�
 BoardProfile(`rurouting-profile/1`)是板级设计的确定性只读静态视图。
 `layout_profile` 将其作为 `profile` 返回,`inspect` 将同一对象作为 `layout`
 返回,`review` 将其嵌套为 `profile`。每个 BoardProfile 都包含 `layout_score`
-(见下文)。启用可选布局搜索时,其布局报告包含 `baseline_profile`;布局搜索不
-属于代理工作流。
+(见下文)。启用可选布局搜索时,其布局报告包含 `baseline_profile`,每个 trial
+还包含 `static_delta`(候选减基线:连接数、飞线 HPWL/MST、估算外部交叉、
+10 mm 窗口峰值引脚、layout_score 百分比、风险等级与逃逸风险迁移);布局搜索
+不属于代理工作流。只读的 `rurouting profile -de <design>` CLI 命令会打印同一
+画像与布局评分的简短摘要,不布线也不写文件。
 
 | 分区 | 关键字段 |
 |------|----------|
@@ -258,7 +264,10 @@ BoardProfile(`rurouting-profile/1`)是板级设计的确定性只读静态视图
 单一不透明风险标量,除单独暴露的 `layout_score` 外也不提供可布通概率。它绝不
 宣称不可布通;`risk.note`、`connectivity.note` 与问题操作说明描述静态依据,并
 暴露硬门槛未检查的范围。像 `0496` 这样的细间距/逃逸密集板会以局部原因报告高
-风险;干净的两引脚板报告低风险。
+风险;干净的两引脚板报告低风险。映射进板的固定铜属于已有铜连接模型;过孔可行性
+(过孔入盘、接触焊盘、钻孔间距与钻孔覆盖率)由硬门槛的
+`fixed_input_drc`/`dfm_coverage` 检查,而不是单独的
+`connectivity.via_feasibility` 字段。
 
 每个数组都按稳定键确定性排序。问题尽可能局部化,带 `component`、`net` 与
 `location_mm`,并包含 `code`、`severity`、`message` 与 `action`。
@@ -442,6 +451,9 @@ Review 决策只提供 DSN 布线指导。其中不包含内部布局搜索、�
 全局布局字段或建议,`next_actions` 也绝不指向布局工作流。外部布局改进建议只
 存在于 `profile.layout_score.optimization`;是否采取行动由调用方在 rurouting
 之外决定,review 本身不移动器件。
+M0 中高静态风险优先于传入的 clean `route_result`,因此路由后的 `review` 仍可能
+返回 `route_with_tuning`;clean 结果在 `route_summary.assessment` 中,调用方不应
+仅因该决策而重跑(重跑抑制由 M1 issue #62 跟踪)。
 
 ### route_plan
 
@@ -763,6 +775,12 @@ true,并建议在布局可改时改进外部输入布局。
 布线产生 83 条连接中的 78 条,在 CPU 障碍图上耗时 595.1 s(5 条未布通、
 0 条路由器 DRC、`success: false`)。本仓库没有外部评估工具或 Python 运行脚本,
 也不维护布局基准表;布线器基准结果见[基准与性能](benchmarks.zh.md)。
+
+开发期验证还对全部 247 块 D* 板(D2 128、D3-A 99、D3-B 10、D3-C 10)连同其
+KiCad 工程/PCB 补充输入运行了 profile/review:重复调用 0 错误、0 非确定性;
+仅 `0045` 报告 `fix_layout`,`0496` 为 27%(`unlikely`、`route_with_tuning`)。
+横跨 D2/D3-A/D3-B/D3-C 的 5 块板在默认 CLI 路由下的 SES 与 DRC 输出与 `main`
+基线逐字节一致。
 
 ## 相关页面
 

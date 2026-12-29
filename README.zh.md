@@ -49,8 +49,9 @@ Freerouting 3/10。D3-C 唯一未通过的是 `0496`(77/83 条连接,无非连�
   `rurouting-agent/1` 信封与含输入/选项/内容摘要的确定性
   `rurouting-manifest/1`、显式输出路径、独立的同步认证 `POST /layout-feedback`
   端点,以及仅接受路由作业的托管作业与 `route.ses`/`route.drc.json`/
-  `manifest.json` 产物。代理产品不提供原理图生成、文本转 PCB、内部布局搜索或
-  布局改写;见[代理布线指南](docs/agent.zh.md)。
+  `manifest.json` 产物,以及只读的 `rurouting profile` CLI 画像与评分摘要。
+  代理产品不提供原理图生成、文本转 PCB、内部布局搜索或布局改写;见
+  [代理布线指南](docs/agent.zh.md)。
 - GPU 障碍图栅格化默认由 `gpu` Cargo feature 启用;没有受支持的适配器时
   自动回退 CPU。
 - 路由策略可通过 CLI、MCP 与 `rurouting-job/1` 配置:轮/pass 保护条件、

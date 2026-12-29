@@ -59,9 +59,10 @@ D3-B* 10/10, D3-C* 9/10; fixed parts never moved).
   envelope and deterministic `rurouting-manifest/1` with input/options/content
   digests, explicit output paths, a separate synchronous authenticated
   `POST /layout-feedback` endpoint, and route-only hosted jobs with
-  `route.ses`/`route.drc.json`/`manifest.json` artifacts. The agent product
-  does not offer schematic generation, text-to-PCB, internal placement search
-  or layout editing; see [Agent routing](docs/agent.md).
+  `route.ses`/`route.drc.json`/`manifest.json` artifacts, plus a read-only
+  `rurouting profile` CLI summary of the BoardProfile and score. The agent
+  product does not offer schematic generation, text-to-PCB, internal placement
+  search or layout editing; see [Agent routing](docs/agent.md).
 - GPU obstacle-map rasterization is enabled by default in the `gpu` Cargo
   feature, with automatic CPU fallback when no supported adapter is available.
 - Route policy is configurable through the CLI, MCP and `rurouting-job/1`:

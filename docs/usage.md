@@ -151,10 +151,17 @@ conservatively.
 
 ```text
 rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
+rurouting profile -de <design.dsn> [options]
 ```
 
 - `-de <file>[+<extra>...]`: primary Specctra `.dsn` or `KiCad` `.json` board,
   plus optional `.rules`, `.kicad_dru`, `.kicad_pro` and `.kicad_pcb` files.
+- `rurouting profile -de <design> [options]`: read-only short summary of the
+  BoardProfile and `layout_score` (hard gate, risk dimensions, connections,
+  airwire and completion score) printed to stdout. It accepts the same input,
+  supplement and routing-policy options as `route`, but never routes and
+  writes no route, DRC or placement outputs; the score uses the default
+  900000 ms budget.
 - `-do <file>`: write a Specctra SES.
 - `-drc <file>`: write a JSON clearance report. With `-do` the report includes
   the newly routed copper; without it the report checks the input board.
@@ -419,10 +426,13 @@ rurouting -de board.dsn+board.kicad_pro+board.kicad_pcb \
 
 The report records fixed/locked/configured/movable/skipped components,
 effective placement options, baseline and final metrics, moved components
-(`from`/`to` in KiCad millimetres and rotation degrees), every trial with proxy
-delta and probe metrics, `selected_placement`, `fallback_to_baseline`,
-displacement and timing fields. `wirelength_mm` is Euclidean routed wirelength
-and `via_penalty_um` documents the 2 mm per-via cost in the objective.
+(`from`/`to` in KiCad millimetres and rotation degrees), `baseline_profile`,
+every trial with proxy delta, per-trial `static_delta` (candidate minus
+baseline: connections, airwire HPWL/MST, estimated foreign crossings, peak
+10 mm pins, layout-score percent and risk/escape transitions) and probe
+metrics, `selected_placement`, `fallback_to_baseline`, displacement and timing
+fields. `wirelength_mm` is Euclidean routed wirelength and `via_penalty_um`
+documents the 2 mm per-via cost in the objective.
 `--adjusted_dsn` and `--adjusted_pcb` patch
 only moved placements; when the original placement is kept they copy the input
 files. The adjusted PCB carries the accepted footprint positions/rotations for

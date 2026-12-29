@@ -42,7 +42,8 @@ what is still open.
   `rurouting-agent/1` envelope and deterministic `rurouting-manifest/1` on all
   five tools, route-only `/jobs` with per-job SES/DRC artifacts
   (`--artifact-dir`/`artifact_dir`), a separate synchronous
-  `/layout-feedback` endpoint, placement report `baseline_profile`, and
+  `/layout-feedback` endpoint, read-only `rurouting profile` CLI summary,
+  placement report `baseline_profile` plus per-trial `static_delta`, and
   `docs/agent` plus an example skill. The BoardProfile includes `layout_score`,
   a router-aligned static estimate of completing all residual connections
   within a finite time budget; its optimization advice is triage for the agent
@@ -53,6 +54,10 @@ what is still open.
   report high risk + `route_with_tuning` and a 27% / unlikely score at the
   default 900 s budget, while a release route with the review plan routed 78/83
   in 595.1 s on CPU obstacle maps (5 open, 0 router DRC, `success: false`).
+  Profile/review over all 247 D* boards with KiCad supplements was
+  deterministic (0 errors, 0 nondeterminism; only 0045 `fix_layout`), and
+  default CLI route SES/DRC on five boards across D2/D3-A/D3-B/D3-C were
+  byte-identical to the main baseline.
   The agent product is DSN routing only; it exposes no schematic, text-to-PCB
   or placement-search capability.
 - PCBWorld-Bench local results (current rerun, v0.2.5 codebase, GPU maps
@@ -272,8 +277,9 @@ home there:
   evidence, not by tuning on `0496`.
 - Post-route `review` with a clean `route_result` on a high-static-risk board
   still returns `route_with_tuning` because static risk precedence is checked
-  before route assessment; consider whether a completed clean route should
-  suppress rerouting in M1.
+  before route assessment. M0 docs/instructions tell callers to use
+  `route_summary.assessment == "clean"` and not reroute solely on the decision;
+  reroute suppression is tracked for M1 in #62.
 
 ## Session commands
 

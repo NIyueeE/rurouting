@@ -133,10 +133,15 @@ Specctra `.rules` 更新宽度、带类型的间距、网类和过孔焊盘栈�
 
 ```text
 rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
+rurouting profile -de <design.dsn> [options]
 ```
 
 - `-de <file>[+<extra>...]`:主输入 Specctra `.dsn` 或 `KiCad` `.json` 板,
   可再加可选 `.rules`、`.kicad_dru`、`.kicad_pro` 与 `.kicad_pcb` 文件。
+- `rurouting profile -de <design> [options]`:把 BoardProfile 与 `layout_score`
+  的简短摘要(硬门槛、风险维度、连接、飞线与完成评分)打印到 stdout。它接受与
+  `route` 相同的输入、补充文件与路由策略选项,但绝不布线,也不写路由、DRC 或
+  布局输出;评分使用默认 900000 ms 预算。
 - `-do <file>`:写出 Specctra SES。
 - `-drc <file>`:写出 JSON 间距报告。同时给出 `-do` 时报告包含新布的铜;
   否则检查输入板。
@@ -354,8 +359,10 @@ rurouting -de board.dsn+board.kicad_pro+board.kicad_pcb \
 ```
 
 报告记录固定/锁定/配置/可移动/跳过元件、有效布局选项、基线与最终指标、
-被移动元件(`from`/`to` 为 KiCad 毫米与旋转角度)、每次试验的代理变化与
-探测指标、`selected_placement`、`fallback_to_baseline`、位移与耗时字段。
+`baseline_profile`、被移动元件(`from`/`to` 为 KiCad 毫米与旋转角度)、每次
+试验的代理变化、每次试验的 `static_delta`(候选减基线:连接数、飞线 HPWL/MST、
+估算外部交叉、10 mm 窗口峰值引脚、layout_score 百分比、风险与逃逸风险迁移)
+与探测指标、`selected_placement`、`fallback_to_baseline`、位移与耗时字段。
 `wirelength_mm` 为欧氏布线线长,`via_penalty_um` 记录目标中每过孔 2 mm 的
 代价。
 `--adjusted_dsn` 与 `--adjusted_pcb` 只改写发生移动的摆放;保留原始布局时

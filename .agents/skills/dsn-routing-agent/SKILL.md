@@ -98,6 +98,10 @@ subset.
    `drc_result` to get `route_summary`/`drc_summary`. Report the outcome and
    hand back SES, DRC, profile and review artifacts from explicit paths or
    hosted route artifact URLs.
+   If `route_summary.assessment` is `clean`, report the clean outcome and do
+   not reroute solely because high static risk keeps `decision` at
+   `route_with_tuning`; M0 keeps static-risk precedence and exposes the
+   outcome in `route_summary`, while reroute suppression is tracked for M1.
 
 Do not start overlapping route calls for the same board. If routing twice
 with identical inputs, say so; identical runs are deterministic. Hosted

@@ -42,6 +42,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `<artifact_dir>/<job_id>/`) with `GET /jobs/<id>/artifacts` and
   `GET /jobs/<id>/artifacts/<name>`. Artifact jobs require inline `design_text`
   and reject server filesystem paths.
+- Read-only `rurouting profile -de <design>` CLI summary of the BoardProfile
+  and `layout_score` (hard gate, risk dimensions, connections, airwire and
+  completion score) that never routes or writes files. Placement reports now
+  include the `baseline_profile` plus a per-trial `static_delta` (candidate
+  minus baseline: connections, airwire HPWL/MST, estimated foreign crossings,
+  peak 10 mm pins, layout-score percent and risk/escape transitions).
 - Added `docs/agent.md` and `docs/agent.zh.md` for the agent contract,
   `layout_score`, layout-feedback and route-job workflow, and
   `.agents/skills/dsn-routing-agent/SKILL.md` as an example agent skill with
@@ -60,6 +66,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `manifest_output`, `artifact_dir`/`--artifact-dir`, the separate
   `/layout-feedback` endpoint, route-only `/jobs` and route artifact endpoints,
   with the full agent contract kept in `docs/agent`.
+- Agent docs, the example skill and MCP initialize instructions now state that
+  a clean supplied `route_result` on a high-static-risk board keeps
+  `route_with_tuning` in M0; callers should use `route_summary.assessment` and
+  not reroute solely because of the static-risk decision. Reroute suppression
+  is tracked for M1 in issue #62.
 
 ## [0.2.5] - 2026-12-29
 
