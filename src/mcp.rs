@@ -3,8 +3,9 @@
 //! `rurouting mcp` speaks newline-delimited JSON-RPC 2.0 over stdio.
 //! `rurouting mcp --http <address>` serves a stateless, JSON-only Streamable
 //! HTTP endpoint at `POST /mcp` (alias `POST /v1/mcp`). The server implements
-//! protocol version 2025-06-18 and exposes the `route`, `drc` and `inspect`
-//! tools with JSON Schema 2020-12 input/output contracts.
+//! protocol version 2025-06-18 and exposes the `route`, `drc`, `inspect`,
+//! `layout_profile` and `review` tools with JSON Schema 2020-12 input/output
+//! contracts.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -18,12 +19,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
+use crate::agent;
 use crate::checkpoint::{self, CheckpointConfig, CheckpointStatus, CheckpointWriter};
 use crate::drc;
 use crate::engine::{self, RouteConfig, RoutingMemoryEstimate, estimate_routing_memory_breakdown};
 use crate::mcp_config::{LogLevel, ServerConfig, parse_mcp_arguments};
 use crate::model::{Board, Diagnostic, FixedCopperSummary};
 use crate::placement::{self, PlacementEvaluation};
+use crate::profile;
 use crate::router::{
     RoundStats, RouteControl, RoutePhase, RouteProgress, RouteSnapshot, RouteSnapshotSink,
     RouteStatus,
@@ -34,15 +37,23 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 const MCP_INSTRUCTIONS: &str = "\
 Headless Specctra DSN/KiCad autorouter. Use the MCP tools for routing work.
 
-Workflow:
-1. Call inspect first to confirm layers, net classes, keepouts, existing copper and the exact class names to skip or prioritize.
-2. Call drc when input validation is needed; drc does not route.
-3. Call route only after the input is understood. A route is successful only when status is completed, routing.unrouted is empty and drc.violations is empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. Report partial, cancelled, unrouted or DRC results explicitly.
-4. Use inspect or drc again after routing when a separate confirmation is needed.
+Agent workflow (DSN routing):
+1. Call inspect first to confirm layers, net classes, keepouts, existing copper and the exact class names to skip or prioritize. inspect.layout contains the read-only BoardProfile.
+2. Call layout_profile, or the separate hosted POST /layout-feedback endpoint, for the read-only deterministic static profile and layout_score. layout_score estimates the probability that the current router policy completes all residual connections within a finite time budget; it exposes the router policy, planned-grid A* work estimate and pressure factors. layout_score.optimization advises whether improving the input layout outside rurouting is worth considering; it is advisory triage, not a routability guarantee. rurouting routes the supplied layout and never moves parts.
+3. Call review for a route decision (route_now, route_with_tuning, inspect_input or fix_layout), recommended route options and a time budget. review is DSN routing guidance only; it does not recommend placement search, schematic generation or text-to-PCB. If layout_score says completion is unlikely, the agent may rework the input layout externally and re-run layout feedback before routing.
+4. Call route with the recommended options and the same design input. A route is successful only when status is completed, routing.unrouted is empty and drc.violations is empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. Report partial, cancelled, unrouted or DRC results explicitly.
+5. Call drc when a separate confirmation is needed; drc does not route.
+6. Call review again with route_result and/or drc_result to summarize outcomes, then retrieve SES/DRC/profile/review artifacts from the explicit output paths or hosted artifact endpoints. If route_summary.assessment is clean, report the clean outcome and do not reroute solely because high static risk keeps decision route_with_tuning (M0 keeps static-risk precedence; reroute suppression is tracked for M1).
 
-Placement search:
+Agent feedback and artifacts:
+- layout_profile and review share the rurouting-agent/1 envelope: schema_version, tool, reason_codes, input identity and manifest. review returns route_plan.recommended_options plus next_actions; pass those options to route unchanged and reuse the same design input.
+- All tool outputs include a deterministic manifest (run_id, input digest, options digest, artifact digests). Explicit output/profile_output/review_output/manifest_output paths are the only paths written; never rely on implicit output locations. Hosted route artifact jobs use server-managed per-job directories and returned artifact URLs.
+- POST /layout-feedback is synchronous and separate from routing: it never enters the /jobs queue and never consumes route-job admission, worker or queue limits. POST /jobs accepts route jobs only; layout/review artifact jobs are not part of /jobs.
+- 0496-style high fine-pitch/escape risk must be routed with fanout/escape and repair budget, not by increasing passes or moving placement. Do not expose placement search as a product workflow; it remains an opt-in engine R&D option only. External layout improvement is an agent decision, not a rurouting capability.
+
+Placement search (engine R&D, not an agent product workflow):
 - Placement micro-adjustment is opt-in through placement_enabled=true. It refines the existing placement by small moves inside placement_radius_um, keeps DSN/KiCad-locked parts and placement_fixed_components immovable, and judges candidates by routing them. Use placement_movable_components to restrict the movable set; inspect returns component_refs and locked_components to help choose lists.
-- The route result includes a placement report (selected placement, moved components, trial log, baseline/final metrics and fallback flag); placement_report_output, adjusted_dsn_output and adjusted_pcb_output optionally write the report and adjusted design copies. Placement search cannot be combined with checkpointing.
+- The route result includes a placement report (selected placement, moved components, trial log with per-trial static_delta, baseline_profile, baseline/final metrics and fallback flag); placement_report_output, adjusted_dsn_output and adjusted_pcb_output optionally write the report and adjusted design copies. Placement search cannot be combined with checkpointing.
 
 Input and paths:
 - design paths are interpreted by the server OS; use paths valid on that host and join supplemental .rules/.kicad_dru/.kicad_pro/.kicad_pcb files with '+'.
@@ -66,10 +77,11 @@ Route behavior:
 - checkpoint_on_best and checkpoint_interval_ms persist the live global-best snapshot atomically while routing; snapshots are offered as soon as a pass improves the retained best, and a nonzero checkpoint_interval_ms is a real minimum interval across passes. checkpoint_output/checkpoint_drc_output can differ from final output/drc_output, and a .status.json sidecar records status, final round/pass, routed/connections and DRC count. Checkpoints never regress to a lower-routed pass.
 - octilinear_style_enabled rewrites final traces on every serialized snapshot, including time-budget partial and graceful-stop snapshots; hard cancellation skips it and writes no output.
 - Async job progress preserves the last round/pass/routed/best_routed/connections values across phase-only DRC/output events and fills the terminal progress from the final result; best_routed is never behind end_routed even when a pass is interrupted by a time budget or stop.
-- Routing is deterministic; prefer changing placement or options over repeating identical runs.
+- Routing is deterministic; prefer changing the input layout externally or routing options over repeating identical runs.
 - Router DRC is not manufacturing sign-off; verify generated output with the downstream PCB workflow.
 ";
 const MCP_PATHS: [&str; 2] = ["/mcp", "/v1/mcp"];
+const LAYOUT_FEEDBACK_PATH: &str = "/layout-feedback";
 const MAX_JOB_CONFIG_BYTES: u64 = 1024 * 1024;
 const JOB_SCHEMA: &str = "rurouting-job/1";
 
@@ -331,6 +343,7 @@ impl JobLimiter {
 
 struct AsyncJob {
     id: String,
+    tool: String,
     cancel: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     state: Mutex<AsyncJobState>,
@@ -353,6 +366,7 @@ impl AsyncJob {
     fn new(id: String) -> Self {
         Self {
             id,
+            tool: "route".to_string(),
             cancel: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
             state: Mutex::new(AsyncJobState {
@@ -385,6 +399,7 @@ impl AsyncJob {
         });
         json!({
             "job_id": self.id,
+            "tool": self.tool,
             "status": state.status,
             "cancel_requested": self.cancel.load(Ordering::Relaxed),
             "stop_requested": self.stop.load(Ordering::Relaxed),
@@ -480,7 +495,11 @@ impl AsyncJob {
                 let status = value
                     .get("status")
                     .and_then(Value::as_str)
-                    .unwrap_or("failed")
+                    .unwrap_or(if self.tool == "route" {
+                        "failed"
+                    } else {
+                        "completed"
+                    })
                     .to_string();
                 state.stop_reason = value
                     .get("stop_reason")
@@ -1209,7 +1228,10 @@ fn handle_http_with_state(
 }
 
 fn requires_auth(path: &str) -> bool {
-    MCP_PATHS.contains(&path) || path == "/jobs" || path.starts_with("/jobs/")
+    MCP_PATHS.contains(&path)
+        || path == "/jobs"
+        || path.starts_with("/jobs/")
+        || path == LAYOUT_FEEDBACK_PATH
 }
 
 const fn supported_protocol_version(version: &str) -> bool {
@@ -1505,6 +1527,10 @@ fn read_http_error(error: &std::io::Error, context: &str) -> HttpError {
     HttpError::new(status, format!("{context}: {error}"))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "HTTP routing groups method, auth, MCP, jobs and artifact endpoint dispatch in one place"
+)]
 fn dispatch_http(
     stream: &mut TcpStream,
     request: &HttpRequest,
@@ -1514,9 +1540,15 @@ fn dispatch_http(
     let method = request.method.as_str();
     let path = request.path.as_str();
     if method.eq_ignore_ascii_case("OPTIONS")
-        && (MCP_PATHS.contains(&path) || path == "/jobs" || path.starts_with("/jobs/"))
+        && (MCP_PATHS.contains(&path)
+            || path == "/jobs"
+            || path.starts_with("/jobs/")
+            || path == LAYOUT_FEEDBACK_PATH)
     {
         return handle_preflight(stream, allow_origin, path);
+    }
+    if method.eq_ignore_ascii_case("POST") && path == LAYOUT_FEEDBACK_PATH {
+        return handle_layout_feedback(stream, request, allow_origin);
     }
     if method.eq_ignore_ascii_case("POST") && MCP_PATHS.contains(&path) {
         return handle_mcp_post(stream, request, allow_origin, state);
@@ -1555,6 +1587,16 @@ fn dispatch_http(
     {
         return handle_job_stop(stream, allow_origin, state, job_id);
     }
+    if method.eq_ignore_ascii_case("GET")
+        && let Some(job_id) = job_artifacts_id_from_path(path)
+    {
+        return handle_job_artifacts(stream, allow_origin, state, job_id);
+    }
+    if method.eq_ignore_ascii_case("GET")
+        && let Some((job_id, name)) = job_artifact_download_from_path(path)
+    {
+        return handle_job_artifact_download(stream, allow_origin, state, job_id, name);
+    }
     if MCP_PATHS.contains(&path) {
         let mut headers = cors_headers(allow_origin);
         headers.push(("Allow", "POST, OPTIONS"));
@@ -1578,6 +1620,17 @@ fn dispatch_http(
         );
     }
     if path == "/jobs" {
+        let mut headers = cors_headers(allow_origin);
+        headers.push(("Allow", "POST, OPTIONS"));
+        return send_http_response(
+            stream,
+            "405 Method Not Allowed",
+            "application/json",
+            br#"{"error":"method not allowed"}"#,
+            &headers,
+        );
+    }
+    if path == LAYOUT_FEEDBACK_PATH {
         let mut headers = cors_headers(allow_origin);
         headers.push(("Allow", "POST, OPTIONS"));
         return send_http_response(
@@ -1615,7 +1668,7 @@ fn handle_preflight(
 ) -> Result<(), String> {
     let mut headers = cors_headers(allow_origin);
     if allow_origin.is_some() {
-        let methods = if MCP_PATHS.contains(&path) {
+        let methods = if MCP_PATHS.contains(&path) || path == LAYOUT_FEEDBACK_PATH {
             "POST, OPTIONS"
         } else {
             "GET, POST, OPTIONS"
@@ -1623,7 +1676,7 @@ fn handle_preflight(
         headers.push(("Access-Control-Allow-Methods", methods));
         headers.push((
             "Access-Control-Allow-Headers",
-            "Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Last-Event-ID",
+            "Content-Type, Accept, Authorization, MCP-Protocol-Version, Mcp-Session-Id, Last-Event-ID",
         ));
         headers.push(("Access-Control-Max-Age", "600"));
     }
@@ -1690,6 +1743,55 @@ fn handle_mcp_post(
     }
 }
 
+fn handle_layout_feedback(
+    stream: &mut TcpStream,
+    request: &HttpRequest,
+    allow_origin: Option<&str>,
+) -> Result<(), String> {
+    let cors = cors_headers(allow_origin);
+    let content_type = request.header("content-type").unwrap_or_default();
+    let media_type = content_type.split(';').next().unwrap_or_default().trim();
+    if !media_type.eq_ignore_ascii_case("application/json") {
+        return send_http_error(
+            stream,
+            "415 Unsupported Media Type",
+            "Content-Type must be application/json",
+            &cors,
+        );
+    }
+    if !accepts_json(request.header("accept")) {
+        return send_http_error(
+            stream,
+            "406 Not Acceptable",
+            "Accept must allow application/json",
+            &cors,
+        );
+    }
+    let value = match serde_json::from_slice::<Value>(&request.body) {
+        Ok(value) => value,
+        Err(error) => {
+            return send_http_error(
+                stream,
+                "400 Bad Request",
+                &format!("parse error: {error}"),
+                &cors,
+            );
+        }
+    };
+    if let Err(message) = validate_schema(&layout_feedback_input_schema(), &value, "arguments") {
+        return send_http_error(
+            stream,
+            "400 Bad Request",
+            &format!("Invalid arguments: {message}"),
+            &cors,
+        );
+    }
+    match run_layout_profile_tool(&value) {
+        Ok(result) => send_json_response(stream, "200 OK", &result, &cors),
+        Err(error) => send_http_error(stream, "400 Bad Request", &error, &cors),
+    }
+}
+
 fn send_json_response(
     stream: &mut TcpStream,
     status: &str,
@@ -1721,7 +1823,7 @@ fn health_value(state: &ServerState) -> Value {
         "gpu_compiled": cfg!(feature = "gpu"),
         "gpu": gpu_health_value(),
         "capabilities": {
-            "tools": ["route", "drc", "inspect"],
+            "tools": ["route", "drc", "inspect", "layout_profile", "review"],
             "stdio_progress": true,
             "http_progress": false,
             "async_jobs": true,
@@ -1729,6 +1831,10 @@ fn health_value(state: &ServerState) -> Value {
             "graceful_stop": true,
             "checkpoints": true,
             "job_config": true,
+            "agent_schema": agent::AGENT_SCHEMA_VERSION,
+            "artifacts": state.config.artifact_dir.is_some(),
+            "layout_feedback": true,
+            "layout_feedback_endpoint": LAYOUT_FEEDBACK_PATH,
         },
         "limits": {
             "max_connections": state.config.max_connections,
@@ -1746,6 +1852,7 @@ fn health_value(state: &ServerState) -> Value {
             "max_retained_jobs": state.config.max_retained_jobs,
             "max_job_config_bytes": MAX_JOB_CONFIG_BYTES,
             "max_server_config_bytes": crate::mcp_config::MAX_SERVER_CONFIG_BYTES,
+            "artifact_dir_configured": state.config.artifact_dir.is_some(),
         },
         "jobs": jobs,
     })
@@ -1796,6 +1903,26 @@ fn stop_job_id_from_path(path: &str) -> Option<&str> {
     (!id.is_empty() && !id.contains('/')).then_some(id)
 }
 
+fn job_artifacts_id_from_path(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/jobs/")?.strip_suffix("/artifacts")?;
+    (!id.is_empty() && !id.contains('/')).then_some(id)
+}
+
+fn job_artifact_download_from_path(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("/jobs/")?;
+    let (id, name) = rest.split_once("/artifacts/")?;
+    if id.is_empty()
+        || id.contains('/')
+        || name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || matches!(name, "." | "..")
+    {
+        return None;
+    }
+    Some((id, name))
+}
+
 fn prune_finished_jobs(jobs: &mut HashMap<String, Arc<AsyncJob>>, max_retained: usize) {
     if jobs.len() <= max_retained {
         return;
@@ -1811,6 +1938,160 @@ fn prune_finished_jobs(jobs: &mut HashMap<String, Arc<AsyncJob>>, max_retained: 
         }
         jobs.remove(&id);
     }
+}
+
+struct PreparedJob {
+    arguments: Value,
+    artifact_root: Option<PathBuf>,
+}
+
+enum JobSubmitError {
+    BadRequest(String),
+}
+
+fn prepare_job_submission(
+    body: &Value,
+    state: &ServerState,
+) -> Result<PreparedJob, JobSubmitError> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| JobSubmitError::BadRequest("job body must be a JSON object".to_string()))?;
+    let envelope = object.contains_key("tool")
+        || object.contains_key("arguments")
+        || object.contains_key("artifacts");
+    if !envelope {
+        validate_schema(&route_input_schema(), body, "arguments")
+            .map_err(JobSubmitError::BadRequest)?;
+        let prepared = prepare_route_args(body).map_err(JobSubmitError::BadRequest)?;
+        return Ok(PreparedJob {
+            arguments: prepared,
+            artifact_root: None,
+        });
+    }
+    for key in object.keys() {
+        if !matches!(key.as_str(), "tool" | "arguments" | "artifacts") {
+            return Err(JobSubmitError::BadRequest(format!(
+                "unknown job envelope field '{key}'"
+            )));
+        }
+    }
+    let tool = object.get("tool").and_then(Value::as_str).ok_or_else(|| {
+        JobSubmitError::BadRequest("job envelope requires string 'tool' (route)".to_string())
+    })?;
+    if tool != "route" {
+        return Err(JobSubmitError::BadRequest(format!(
+            "unsupported job envelope tool '{tool}'; /jobs accepts route only (use /layout-feedback for layout feedback)"
+        )));
+    }
+    let arguments = object
+        .get("arguments")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| {
+            JobSubmitError::BadRequest("job envelope requires object 'arguments'".to_string())
+        })?;
+    let artifacts = match object.get("artifacts") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(JobSubmitError::BadRequest(
+                "job envelope 'artifacts' must be a boolean".to_string(),
+            ));
+        }
+    };
+    validate_schema(&route_input_schema(), arguments, "arguments")
+        .map_err(JobSubmitError::BadRequest)?;
+    let prepared = prepare_route_args(arguments).map_err(JobSubmitError::BadRequest)?;
+    let artifact_root = if artifacts {
+        let root = state.config.artifact_dir.clone().ok_or_else(|| {
+            JobSubmitError::BadRequest(
+                "artifact jobs require server artifact_dir; start the server with --artifact-dir or server config artifact_dir"
+                    .to_string(),
+            )
+        })?;
+        for key in [
+            "design",
+            "job_config",
+            "fixed_copper_map",
+            "output",
+            "drc_output",
+            "manifest_output",
+            "profile_output",
+            "checkpoint_output",
+            "checkpoint_drc_output",
+            "placement_report_output",
+            "adjusted_dsn_output",
+            "adjusted_pcb_output",
+        ] {
+            if prepared.get(key).is_some() {
+                return Err(JobSubmitError::BadRequest(format!(
+                    "artifact jobs require inline design_text and reject server path field '{key}'"
+                )));
+            }
+        }
+        if prepared
+            .get("design_text")
+            .and_then(Value::as_str)
+            .is_none()
+        {
+            return Err(JobSubmitError::BadRequest(
+                "artifact jobs require inline 'design_text'".to_string(),
+            ));
+        }
+        Some(root)
+    } else {
+        None
+    };
+    Ok(PreparedJob {
+        arguments: prepared,
+        artifact_root,
+    })
+}
+
+fn attach_artifact_arguments(
+    arguments: &mut Value,
+    job_id: &str,
+    root: &Path,
+) -> Result<PathBuf, String> {
+    let job_dir = root.join(job_id);
+    if job_dir.exists() {
+        fs::remove_dir_all(&job_dir).map_err(|error| {
+            format!(
+                "cannot clear stale artifact directory {}: {error}",
+                job_dir.display()
+            )
+        })?;
+    }
+    fs::create_dir_all(&job_dir).map_err(|error| {
+        format!(
+            "cannot create artifact directory {}: {error}",
+            job_dir.display()
+        )
+    })?;
+    let manifest = job_dir.join("manifest.json");
+    let Some(object) = arguments.as_object_mut() else {
+        return Err("job arguments must be an object".to_string());
+    };
+    object.insert(
+        "output".to_string(),
+        json!(job_dir.join("route.ses").to_string_lossy()),
+    );
+    object.insert(
+        "drc_output".to_string(),
+        json!(job_dir.join("route.drc.json").to_string_lossy()),
+    );
+    object.insert(
+        "manifest_output".to_string(),
+        json!(manifest.to_string_lossy()),
+    );
+    Ok(job_dir)
+}
+
+fn job_snapshot(state: &ServerState, job: &AsyncJob) -> Value {
+    let mut snapshot = job.snapshot();
+    if state.config.artifact_dir.is_some() {
+        snapshot["artifacts_url"] = json!(format!("/jobs/{}/artifacts", job.id));
+    }
+    snapshot
 }
 
 fn handle_job_submit(
@@ -1849,24 +2130,30 @@ fn handle_job_submit(
             );
         }
     };
-    if let Err(message) = validate_schema(&route_input_schema(), &value, "arguments") {
-        return send_http_error(
-            stream,
-            "400 Bad Request",
-            &format!("Invalid arguments: {message}"),
-            &cors,
-        );
-    }
-    let prepared = match prepare_route_args(&value) {
+    let prepared = match prepare_job_submission(&value, state) {
         Ok(prepared) => prepared,
-        Err(error) => {
-            return send_http_error(stream, "400 Bad Request", &error, &cors);
+        Err(JobSubmitError::BadRequest(message)) => {
+            return send_http_error(
+                stream,
+                "400 Bad Request",
+                &format!("Invalid arguments: {message}"),
+                &cors,
+            );
         }
     };
     let job_id = state
         .next_job_id
         .fetch_add(1, Ordering::Relaxed)
         .to_string();
+    let mut arguments = prepared.arguments;
+    if let Some(root) = prepared.artifact_root.as_deref() {
+        match attach_artifact_arguments(&mut arguments, &job_id, root) {
+            Ok(_) => {}
+            Err(message) => {
+                return send_http_error(stream, "500 Internal Server Error", &message, &cors);
+            }
+        }
+    }
     let job = Arc::new(AsyncJob::new(job_id.clone()));
     {
         let mut jobs = match state.jobs.lock() {
@@ -1889,7 +2176,7 @@ fn handle_job_submit(
     let worker_job = Arc::clone(&job);
     let spawned = std::thread::Builder::new()
         .name(format!("rurouting-job-{job_id}"))
-        .spawn(move || run_async_job(&worker_state, &worker_job, &prepared));
+        .spawn(move || run_async_job(&worker_state, &worker_job, &arguments));
     if let Err(error) = spawned {
         let mut jobs = match state.jobs.lock() {
             Ok(jobs) => jobs,
@@ -1905,7 +2192,7 @@ fn handle_job_submit(
             &cors,
         );
     }
-    send_json_response(stream, "202 Accepted", &job.snapshot(), &cors)
+    send_json_response(stream, "202 Accepted", &job_snapshot(state, &job), &cors)
 }
 
 fn run_async_job(state: &Arc<ServerState>, job: &Arc<AsyncJob>, arguments: &Value) {
@@ -1954,7 +2241,7 @@ fn handle_job_status(
     send_json_response(
         stream,
         "200 OK",
-        &job.snapshot(),
+        &job_snapshot(state, &job),
         &cors_headers(allow_origin),
     )
 }
@@ -1984,7 +2271,7 @@ fn handle_job_cancel(
     send_json_response(
         stream,
         "200 OK",
-        &job.snapshot(),
+        &job_snapshot(state, &job),
         &cors_headers(allow_origin),
     )
 }
@@ -2014,9 +2301,161 @@ fn handle_job_stop(
     send_json_response(
         stream,
         "200 OK",
-        &job.snapshot(),
+        &job_snapshot(state, &job),
         &cors_headers(allow_origin),
     )
+}
+
+fn has_extension(name: &str, extension: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+}
+
+fn artifact_kind_for_name(name: &str) -> &'static str {
+    if name == "manifest.json" {
+        "manifest"
+    } else if has_extension(name, "ses") {
+        "ses"
+    } else if name.contains("drc") {
+        "drc"
+    } else if name.contains("review") {
+        "review"
+    } else if name.contains("profile") {
+        "profile"
+    } else {
+        "artifact"
+    }
+}
+
+fn handle_job_artifacts(
+    stream: &mut TcpStream,
+    allow_origin: Option<&str>,
+    state: &Arc<ServerState>,
+    job_id: &str,
+) -> Result<(), String> {
+    let cors = cors_headers(allow_origin);
+    let known = {
+        let jobs = match state.jobs.lock() {
+            Ok(jobs) => jobs,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        jobs.get(job_id).is_some()
+    };
+    if !known {
+        return send_http_error(stream, "404 Not Found", "unknown job id", &cors);
+    }
+    let Some(root) = state.config.artifact_dir.as_deref() else {
+        return send_http_error(
+            stream,
+            "404 Not Found",
+            "artifacts are not configured on this server",
+            &cors,
+        );
+    };
+    let job_dir = root.join(job_id);
+    if !job_dir.is_dir() {
+        return send_http_error(
+            stream,
+            "404 Not Found",
+            "no artifacts were written for this job",
+            &cors,
+        );
+    }
+    let manifest_path = job_dir.join("manifest.json");
+    let manifest = if manifest_path.is_file() {
+        let text = fs::read_to_string(&manifest_path)
+            .map_err(|error| format!("read {}: {error}", manifest_path.display()))?;
+        Some(
+            serde_json::from_str::<Value>(&text)
+                .map_err(|error| format!("parse {}: {error}", manifest_path.display()))?,
+        )
+    } else {
+        None
+    };
+    let mut names = Vec::new();
+    for entry in
+        fs::read_dir(&job_dir).map_err(|error| format!("read {}: {error}", job_dir.display()))?
+    {
+        let entry = entry.map_err(|error| format!("read artifact entry: {error}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("read artifact type: {error}"))?;
+        if file_type.is_file() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+    if names.is_empty() {
+        return send_http_error(
+            stream,
+            "404 Not Found",
+            "no artifacts were written for this job",
+            &cors,
+        );
+    }
+    let mut artifacts = Vec::new();
+    for name in names {
+        let path = job_dir.join(&name);
+        let record =
+            agent::artifact_record(artifact_kind_for_name(&name), &path.to_string_lossy())?;
+        artifacts.push(json!({
+            "kind": record.get("kind").cloned().unwrap_or(Value::Null),
+            "name": record.get("name").cloned().unwrap_or(Value::Null),
+            "bytes": record.get("bytes").cloned().unwrap_or(Value::Null),
+            "digest": record.get("digest").cloned().unwrap_or(Value::Null),
+            "url": format!("/jobs/{job_id}/artifacts/{name}"),
+        }));
+    }
+    let body = json!({
+        "job_id": job_id,
+        "artifacts_url": format!("/jobs/{job_id}/artifacts"),
+        "manifest": manifest,
+        "artifacts": artifacts,
+    });
+    send_json_response(stream, "200 OK", &body, &cors)
+}
+
+fn handle_job_artifact_download(
+    stream: &mut TcpStream,
+    allow_origin: Option<&str>,
+    state: &Arc<ServerState>,
+    job_id: &str,
+    name: &str,
+) -> Result<(), String> {
+    let cors = cors_headers(allow_origin);
+    let known = {
+        let jobs = match state.jobs.lock() {
+            Ok(jobs) => jobs,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        jobs.get(job_id).is_some()
+    };
+    if !known {
+        return send_http_error(stream, "404 Not Found", "unknown job id", &cors);
+    }
+    let Some(root) = state.config.artifact_dir.as_deref() else {
+        return send_http_error(
+            stream,
+            "404 Not Found",
+            "artifacts are not configured on this server",
+            &cors,
+        );
+    };
+    let path = root.join(job_id).join(name);
+    if !path.is_file() {
+        return send_http_error(stream, "404 Not Found", "unknown artifact", &cors);
+    }
+    let bytes = fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let content_type = if has_extension(name, "json") {
+        "application/json"
+    } else if has_extension(name, "ses") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    };
+    send_http_response(stream, "200 OK", content_type, &bytes, &cors)
 }
 
 fn accepts_json(accept: Option<&str>) -> bool {
@@ -2110,7 +2549,11 @@ fn agent_card(state: &ServerState) -> Value {
             "gracefulStop": true,
             "checkpoints": true,
             "jobConfig": true,
+            "artifacts": state.config.artifact_dir.is_some(),
+            "layoutFeedback": true,
         },
+        "agentSchema": agent::AGENT_SCHEMA_VERSION,
+        "tools": ["route", "drc", "inspect", "layout_profile", "review"],
         "gpuCompiled": cfg!(feature = "gpu"),
         "limits": {
             "max_active_jobs": state.config.max_active_jobs,
@@ -2131,8 +2574,12 @@ fn agent_card(state: &ServerState) -> Value {
             "mcp": "/mcp",
             "mcpV1": "/v1/mcp",
             "jobs": "/jobs",
+            "layoutFeedback": LAYOUT_FEEDBACK_PATH,
+            "artifacts": "/jobs/<id>/artifacts",
+            "artifact": "/jobs/<id>/artifacts/<name>",
             "health": "/health",
             "stop": "/jobs/<id>/stop",
+            "cancel": "/jobs/<id>/cancel",
         },
     })
 }
@@ -2369,11 +2816,37 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "inspect",
             "title": "Inspect PCB",
-            "description": "Read-only preflight: parse a design and return layers, classes, keepouts, existing copper, component_refs, locked_components and unambiguous counts (placements, footprint_images, physical_pads, pad_layer_shapes, via_definitions, placed_vias), plus fixed_copper conversion counts and diagnostics such as fixed copper exported as keepouts. Use component_refs and locked_components to choose placement_fixed_components or placement_movable_components for the route tool. Accepts fixed_copper_nets or fixed_copper_map to normalize named fixed copper before inspecting. Use the route schema for cost/optimizer/grid/fanout/teardrop/GPU policy knobs.",
+            "description": "Read-only preflight: parse a design and return layers, classes, keepouts, existing copper, component_refs, locked_components and unambiguous counts (placements, footprint_images, physical_pads, pad_layer_shapes, via_definitions, placed_vias), plus fixed_copper conversion counts and diagnostics such as fixed copper exported as keepouts. Also returns layout: the read-only rurouting-profile/1 BoardProfile for static risk review (hard gate, residual router connections, airwire, density/escape, approximate crossings). Use component_refs and locked_components to choose placement_fixed_components or placement_movable_components for the route tool. Accepts fixed_copper_nets or fixed_copper_map to normalize named fixed copper before inspecting. Use the route schema for cost/optimizer/grid/fanout/teardrop/GPU policy knobs.",
             "inputSchema": inspect_input_schema(),
             "outputSchema": inspect_output_schema(),
             "annotations": {
                 "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            },
+        }),
+        json!({
+            "name": "layout_profile",
+            "title": "Profile PCB Layout",
+            "description": "Read-only static layout review (rurouting-profile/1): parses a DSN/KiCad design and returns a deterministic BoardProfile with hard-gate checks, residual router connection counts, airwire HPWL/MST, local pin density, fine-pitch/escape risk, an approximate straight-line foreign-crossing indicator, localized issues and layout_score. layout_score estimates the probability that the current router policy completes all residual connections within a finite time budget, using the router connection model, planned-grid A* work, failure-pressure retries and layout pressure factors; its optimization advice may suggest improving the input layout externally, while rurouting itself never routes or moves parts and never claims exact routability or infeasibility. Optional output and manifest_output write the full tool result and its manifest; otherwise no file is written. Use review for a route decision and recommended options.",
+            "inputSchema": layout_profile_input_schema(),
+            "outputSchema": layout_profile_output_schema(),
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            },
+        }),
+        json!({
+            "name": "review",
+            "title": "Review Routing Plan",
+            "description": "Read-only DSN routing review: computes the BoardProfile (including layout_score and its external-layout optimization advice), optionally runs DRC, and returns decision (route_now, route_with_tuning, inspect_input or fix_layout), a route_plan with recommended route options/budget/stages, localized issues, next_actions and optional drc_summary/route_summary from supplied route_result or drc_result. It gives routing guidance only: no placement search, schematic generation, text-to-PCB or global placement. 0496-style high fine-pitch/escape risk is route_with_tuning with fanout/escape/repair emphasis. Deterministic rurouting-agent/1 envelope with reason_codes, input identity and manifest; optional output, profile_output and manifest_output write artifacts explicitly.",
+            "inputSchema": review_input_schema(),
+            "outputSchema": review_output_schema(),
+            "annotations": {
+                "readOnlyHint": false,
                 "destructiveHint": false,
                 "idempotentHint": true,
                 "openWorldHint": false,
@@ -2387,6 +2860,8 @@ fn tool_input_schema(name: &str) -> Option<Value> {
         "route" => Some(route_input_schema()),
         "drc" => Some(drc_input_schema()),
         "inspect" => Some(inspect_input_schema()),
+        "layout_profile" => Some(layout_profile_input_schema()),
+        "review" => Some(review_input_schema()),
         _ => None,
     }
 }
@@ -2449,6 +2924,11 @@ fn output_options_schema() -> Value {
             "type": "string",
             "minLength": 1,
             "description": "Optional output path for the JSON DRC report."
+        },
+        "manifest_output": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional output path for the deterministic rurouting-manifest/1 JSON document."
         },
         "include_session": {
             "type": "boolean",
@@ -2921,6 +3401,11 @@ fn drc_input_schema() -> Value {
                 "minLength": 1,
                 "description": "Optional output path for the JSON DRC report."
             },
+            "manifest_output": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional output path for the deterministic rurouting-manifest/1 JSON document."
+            },
             "copper_to_edge_um": {
                 "type": "number",
                 "minimum": 0,
@@ -3056,7 +3541,8 @@ fn drc_tool_output_schema() -> Value {
         "additionalProperties": false,
         "required": [
             "violations", "fixed_input_violations", "diagnostics",
-            "fixed_copper", "effective_options"
+            "fixed_copper", "effective_options", "wrote",
+            "schema_version", "tool", "reason_codes", "input", "manifest"
         ],
         "properties": {
             "violations": {
@@ -3070,6 +3556,20 @@ fn drc_tool_output_schema() -> Value {
             "diagnostics": diagnostics_schema(),
             "fixed_copper": fixed_copper_summary_schema(),
             "effective_options": {"type": "object"},
+            "wrote": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["output", "manifest"],
+                "properties": {
+                    "output": {"type": ["string", "null"]},
+                    "manifest": {"type": ["string", "null"]},
+                },
+            },
+            "schema_version": {"type": "string", "enum": ["rurouting-agent/1"]},
+            "tool": {"type": "string", "enum": ["drc"]},
+            "reason_codes": {"type": "array", "items": {"type": "string"}},
+            "input": input_identity_schema(),
+            "manifest": manifest_schema(),
         },
     })
 }
@@ -3129,7 +3629,8 @@ fn route_output_schema() -> Value {
         "additionalProperties": false,
         "required": [
             "status", "success", "board", "routing", "unrouted", "drc", "wrote",
-            "requested_options", "effective_options", "diagnostics", "fixed_copper"
+            "requested_options", "effective_options", "diagnostics", "fixed_copper",
+            "schema_version", "tool", "reason_codes", "input", "manifest"
         ],
         "properties": {
             "status": {
@@ -3215,10 +3716,11 @@ fn route_output_schema() -> Value {
             "wrote": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["session", "drc"],
+                "required": ["session", "drc", "manifest"],
                 "properties": {
                     "session": {"type": ["string", "null"]},
                     "drc": {"type": ["string", "null"]},
+                    "manifest": {"type": ["string", "null"]},
                     "placement_report": {"type": ["string", "null"]},
                     "adjusted_dsn": {"type": ["string", "null"]},
                     "adjusted_pcb": {"type": ["string", "null"]},
@@ -3232,10 +3734,19 @@ fn route_output_schema() -> Value {
             "effective_options": {"type": "object"},
             "diagnostics": diagnostics_schema(),
             "session": {"type": "string"},
+            "schema_version": {"type": "string", "enum": ["rurouting-agent/1"]},
+            "tool": {"type": "string", "enum": ["route"]},
+            "reason_codes": {"type": "array", "items": {"type": "string"}},
+            "input": input_identity_schema(),
+            "manifest": manifest_schema(),
         },
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the inspect output schema is the public preflight contract and reads better as one object"
+)]
 fn inspect_output_schema() -> Value {
     json!({
         "type": "object",
@@ -3245,7 +3756,8 @@ fn inspect_output_schema() -> Value {
             "planes", "keepouts", "existing_traces", "existing_vias", "components",
             "placements", "footprint_images", "physical_pads", "pad_layer_shapes",
             "via_definitions", "placed_vias", "component_refs", "locked_components",
-            "diagnostics", "fixed_copper"
+            "diagnostics", "fixed_copper", "layout", "schema_version", "tool",
+            "reason_codes", "input", "manifest"
         ],
         "properties": {
             "name": {"type": "string"},
@@ -3335,6 +3847,800 @@ fn inspect_output_schema() -> Value {
             },
             "diagnostics": diagnostics_schema(),
             "fixed_copper": fixed_copper_summary_schema(),
+            "layout": profile_schema(),
+            "schema_version": {"type": "string", "enum": ["rurouting-agent/1"]},
+            "tool": {"type": "string", "enum": ["inspect"]},
+            "reason_codes": {"type": "array", "items": {"type": "string"}},
+            "input": input_identity_schema(),
+            "manifest": manifest_schema(),
+        },
+    })
+}
+
+fn input_identity_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "kind", "design", "supplements", "name", "content_digest",
+            "digest_algorithm"
+        ],
+        "properties": {
+            "kind": {"type": "string", "enum": ["file", "inline"]},
+            "design": {"type": ["string", "null"]},
+            "supplements": {"type": "array", "items": {"type": "string"}},
+            "name": {"type": "string"},
+            "content_digest": {"type": "string"},
+            "digest_algorithm": {"type": "string", "enum": ["fnv1a64"]},
+        },
+    })
+}
+
+fn artifact_record_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "name", "path", "bytes", "digest"],
+        "properties": {
+            "kind": {"type": "string"},
+            "name": {"type": "string"},
+            "path": {"type": "string"},
+            "bytes": {"type": "integer"},
+            "digest": {"type": "string"},
+        },
+    })
+}
+
+fn manifest_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "schema_version", "run_id", "tool", "engine", "input",
+            "options_digest", "reason_codes", "artifacts"
+        ],
+        "properties": {
+            "schema_version": {"type": "string", "enum": ["rurouting-manifest/1"]},
+            "run_id": {"type": "string"},
+            "tool": {"type": "string"},
+            "engine": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name", "version", "agent_schema", "profile_schema"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "version": {"type": "string"},
+                    "agent_schema": {"type": "string"},
+                    "profile_schema": {"type": "string"},
+                },
+            },
+            "input": input_identity_schema(),
+            "options_digest": {"type": "string"},
+            "reason_codes": {"type": "array", "items": {"type": "string"}},
+            "artifacts": {"type": "array", "items": artifact_record_schema()},
+        },
+    })
+}
+
+fn point_mm_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["x", "y"],
+        "properties": {
+            "x": {"type": "number"},
+            "y": {"type": "number"},
+        },
+    })
+}
+
+fn profile_issue_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "severity", "message", "action"],
+        "properties": {
+            "code": {"type": "string"},
+            "severity": {"type": "string", "enum": ["info", "warning", "error"]},
+            "component": {"type": ["string", "null"]},
+            "net": {"type": ["string", "null"]},
+            "location_mm": {
+                "oneOf": [
+                    point_mm_schema(),
+                    {"type": "null"},
+                ],
+            },
+            "message": {"type": "string"},
+            "action": {"type": "string"},
+        },
+    })
+}
+
+fn reason_code_list_schema() -> Value {
+    json!({"type": "array", "items": {"type": "string"}})
+}
+
+fn profile_issue_list_schema() -> Value {
+    json!({"type": "array", "items": profile_issue_schema()})
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the rurouting-layout-score/1 schema is a public contract and reads better as one nested object"
+)]
+fn layout_score_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "schema_version", "semantics", "time_budget_ms", "probability",
+            "percent", "band", "probability_by_budget_ms", "structural_factor",
+            "factors", "router_policy", "estimated", "optimization", "summary",
+            "note"
+        ],
+        "properties": {
+            "schema_version": {"type": "string", "enum": ["rurouting-layout-score/1"]},
+            "semantics": {"type": "string"},
+            "time_budget_ms": {"type": "integer", "minimum": 1},
+            "probability": {"type": "number", "minimum": 0, "maximum": 1},
+            "percent": {"type": "integer", "minimum": 0, "maximum": 100},
+            "band": {
+                "type": "string",
+                "enum": ["likely", "possible", "unlikely", "blocked"],
+            },
+            "probability_by_budget_ms": {
+                "type": "object",
+                "additionalProperties": {"type": "number"},
+            },
+            "structural_factor": {"type": "number"},
+            "factors": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name", "level", "factor"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "level": {"type": "string"},
+                        "factor": {"type": "number"},
+                    },
+                },
+            },
+            "router_policy": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "angle_restriction", "fanout_enabled", "max_grid_refinements",
+                    "negotiation_rounds", "optimizer_enabled",
+                    "sequential_retry_enabled", "via_in_pad", "via_touching_pad"
+                ],
+                "properties": {
+                    "angle_restriction": {"type": "string"},
+                    "fanout_enabled": {"type": "boolean"},
+                    "max_grid_refinements": {"type": "integer"},
+                    "negotiation_rounds": {"type": "integer"},
+                    "optimizer_enabled": {"type": "boolean"},
+                    "sequential_retry_enabled": {"type": "boolean"},
+                    "via_in_pad": {"type": "boolean"},
+                    "via_touching_pad": {"type": "boolean"},
+                },
+            },
+            "estimated": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "connections", "layers", "grid_pitch_um",
+                    "base_grid_pitch_um", "base_grid_cells_per_layer",
+                    "grid_pitch_reason", "grid_refinement_levels",
+                    "grid_width", "grid_height",
+                    "grid_cells_per_layer", "airwire_grid_steps",
+                    "a_star_nodes_per_step", "a_star_work_units",
+                    "capacity_work_units", "failure_pressure", "work_units",
+                    "throughput_units_per_second", "estimated_route_ms"
+                ],
+                "properties": {
+                    "connections": {"type": "integer"},
+                    "layers": {"type": "integer"},
+                    "base_grid_pitch_um": {"type": "number"},
+                    "base_grid_cells_per_layer": {"type": "integer"},
+                    "grid_pitch_um": {"type": "number"},
+                    "grid_pitch_reason": {"type": "string"},
+                    "grid_refinement_levels": {"type": "integer"},
+                    "grid_width": {"type": "integer"},
+                    "grid_height": {"type": "integer"},
+                    "grid_cells_per_layer": {"type": "integer"},
+                    "airwire_grid_steps": {"type": "number"},
+                    "a_star_nodes_per_step": {"type": "number"},
+                    "a_star_work_units": {"type": "number"},
+                    "capacity_work_units": {"type": "number"},
+                    "failure_pressure": {"type": "number"},
+                    "work_units": {"type": "number"},
+                    "throughput_units_per_second": {"type": "number"},
+                    "estimated_route_ms": {"type": "number"},
+                },
+            },
+            "optimization": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["priority", "recommended", "message", "note"],
+                "properties": {
+                    "priority": {
+                        "type": "string",
+                        "enum": ["required", "recommended", "consider", "none"],
+                    },
+                    "recommended": {"type": "boolean"},
+                    "message": {"type": "string"},
+                    "note": {"type": "string"},
+                },
+            },
+            "summary": {"type": "string"},
+            "note": {"type": "string"},
+        },
+    })
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the rurouting-profile/1 schema is a public contract and reads better as one nested object"
+)]
+fn profile_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "schema_version", "reason_codes", "design", "hard_gate",
+            "connectivity", "airwire", "density", "escape", "crossings",
+            "risk", "layout_score"
+        ],
+        "properties": {
+            "schema_version": {"type": "string", "enum": ["rurouting-profile/1"]},
+            "reason_codes": reason_code_list_schema(),
+            "design": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "name", "layers", "signal_layers", "nets", "components",
+                    "placements", "physical_pads", "connections", "existing_traces",
+                    "existing_vias", "planes", "keepouts", "outline_present",
+                    "board_area_mm2"
+                ],
+                "properties": {
+                    "name": {"type": "string"},
+                    "layers": {"type": "integer"},
+                    "signal_layers": {"type": "integer"},
+                    "nets": {"type": "integer"},
+                    "components": {"type": "integer"},
+                    "placements": {"type": "integer"},
+                    "physical_pads": {"type": "integer"},
+                    "connections": {"type": "integer"},
+                    "existing_traces": {"type": "integer"},
+                    "existing_vias": {"type": "integer"},
+                    "planes": {"type": "integer"},
+                    "keepouts": {"type": "integer"},
+                    "outline_present": {"type": "boolean"},
+                    "board_area_mm2": {"type": "number"},
+                },
+            },
+            "hard_gate": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ok", "reasons", "checked", "not_checked"],
+                "properties": {
+                    "ok": {"type": "boolean"},
+                    "reasons": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["code", "severity", "message"],
+                            "properties": {
+                                "code": {"type": "string"},
+                                "severity": {"type": "string", "enum": ["info", "warning", "error"]},
+                                "message": {"type": "string"},
+                            },
+                        },
+                    },
+                    "checked": {"type": "array", "items": {"type": "string"}},
+                    "not_checked": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+            "connectivity": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "connections", "pin_connections", "plane_connections",
+                    "nets_with_connections", "dangling_pins",
+                    "nets_with_dangling_pins", "existing_copper_nets",
+                    "ignored_classes", "note"
+                ],
+                "properties": {
+                    "connections": {"type": "integer"},
+                    "pin_connections": {"type": "integer"},
+                    "plane_connections": {"type": "integer"},
+                    "nets_with_connections": {"type": "integer"},
+                    "dangling_pins": {"type": "integer"},
+                    "nets_with_dangling_pins": {"type": "array", "items": {"type": "string"}},
+                    "existing_copper_nets": {"type": "integer"},
+                    "ignored_classes": {"type": "array", "items": {"type": "string"}},
+                    "note": {"type": "string"},
+                },
+            },
+            "airwire": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "unit", "connections_measured", "connections_without_airwire",
+                    "hpwl_total_mm", "hpwl_p50_mm", "hpwl_p95_mm", "hpwl_max_mm",
+                    "mst_total_mm", "by_class", "longest"
+                ],
+                "properties": {
+                    "unit": {"type": "string", "enum": ["mm"]},
+                    "connections_measured": {"type": "integer"},
+                    "connections_without_airwire": {"type": "integer"},
+                    "hpwl_total_mm": {"type": "number"},
+                    "hpwl_p50_mm": {"type": "number"},
+                    "hpwl_p95_mm": {"type": "number"},
+                    "hpwl_max_mm": {"type": "number"},
+                    "mst_total_mm": {"type": "number"},
+                    "by_class": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["class", "connections", "hpwl_total_mm", "mst_total_mm"],
+                            "properties": {
+                                "class": {"type": "string"},
+                                "connections": {"type": "integer"},
+                                "hpwl_total_mm": {"type": "number"},
+                                "mst_total_mm": {"type": "number"},
+                            },
+                        },
+                    },
+                    "longest": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["net", "from", "to", "hpwl_mm"],
+                            "properties": {
+                                "net": {"type": "string"},
+                                "from": {"type": "string"},
+                                "to": {"type": "string"},
+                                "hpwl_mm": {"type": "number"},
+                            },
+                        },
+                    },
+                },
+            },
+            "density": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "pin_pads", "pins_per_100mm2", "connections_per_100mm2",
+                    "peak_pins_in_10mm_window", "peak_window_center_mm",
+                    "pins_per_component_max", "min_pin_pitch_mm",
+                    "min_pad_to_edge_mm", "largest_components"
+                ],
+                "properties": {
+                    "pin_pads": {"type": "integer"},
+                    "pins_per_100mm2": {"type": "number"},
+                    "connections_per_100mm2": {"type": "number"},
+                    "peak_pins_in_10mm_window": {"type": "integer"},
+                    "peak_window_center_mm": {
+                        "oneOf": [
+                            point_mm_schema(),
+                            {"type": "null"},
+                        ],
+                    },
+                    "pins_per_component_max": {"type": "integer"},
+                    "min_pin_pitch_mm": {"type": ["number", "null"]},
+                    "min_pad_to_edge_mm": {"type": ["number", "null"]},
+                    "largest_components": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                                "reference", "pins", "min_pin_pitch_mm",
+                                "center_mm", "fine_pitch"
+                            ],
+                            "properties": {
+                                "reference": {"type": "string"},
+                                "pins": {"type": "integer"},
+                                "min_pin_pitch_mm": {"type": ["number", "null"]},
+                                "center_mm": point_mm_schema(),
+                                "fine_pitch": {"type": "boolean"},
+                            },
+                        },
+                    },
+                },
+            },
+            "escape": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "risk", "fine_pitch_components", "fine_pitch_component_count",
+                    "high_risk_component_count"
+                ],
+                "properties": {
+                    "risk": {"type": "string", "enum": ["low", "moderate", "high"]},
+                    "fine_pitch_components": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["reference", "pins", "min_pin_pitch_mm", "center_mm", "risk"],
+                            "properties": {
+                                "reference": {"type": "string"},
+                                "pins": {"type": "integer"},
+                                "min_pin_pitch_mm": {"type": ["number", "null"]},
+                                "center_mm": point_mm_schema(),
+                                "risk": {"type": "string", "enum": ["low", "moderate", "high"]},
+                            },
+                        },
+                    },
+                    "fine_pitch_component_count": {"type": "integer"},
+                    "high_risk_component_count": {"type": "integer"},
+                },
+            },
+            "crossings": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "estimated_foreign_crossings", "connections_measured",
+                    "crossings_per_connection", "method"
+                ],
+                "properties": {
+                    "estimated_foreign_crossings": {"type": "integer"},
+                    "connections_measured": {"type": "integer"},
+                    "crossings_per_connection": {"type": "number"},
+                    "method": {"type": "string"},
+                },
+            },
+            "risk": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["tier", "dimensions", "reason_codes", "issues", "note"],
+                "properties": {
+                    "tier": {"type": "string", "enum": ["low", "moderate", "high"]},
+                    "dimensions": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                            "hard_gate", "fine_pitch_escape", "local_density",
+                            "airwire_crossings", "board_scale"
+                        ],
+                        "properties": {
+                            "hard_gate": {"type": "string", "enum": ["ok", "blocked"]},
+                            "fine_pitch_escape": {"type": "string", "enum": ["low", "moderate", "high"]},
+                            "local_density": {"type": "string", "enum": ["low", "moderate", "high"]},
+                            "airwire_crossings": {"type": "string", "enum": ["low", "moderate", "high"]},
+                            "board_scale": {"type": "string", "enum": ["low", "moderate", "high"]},
+                        },
+                    },
+                    "reason_codes": reason_code_list_schema(),
+                    "issues": profile_issue_list_schema(),
+                    "note": {"type": "string"},
+                },
+            },
+            "layout_score": layout_score_schema(),
+        },
+    })
+}
+
+fn profile_wrote_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["output", "profile", "manifest"],
+        "properties": {
+            "output": {"type": ["string", "null"]},
+            "profile": {"type": ["string", "null"]},
+            "manifest": {"type": ["string", "null"]},
+        },
+    })
+}
+
+fn layout_profile_input_schema() -> Value {
+    let properties = merge_properties(&[
+        design_input_schema(),
+        fixed_copper_input_schema(),
+        json!({
+            "ignore_net_classes": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "description": "Net class names skipped when building residual router connections."
+            },
+            "time_budget_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Finite route time budget in milliseconds used by the layout completion-probability estimate (default 900000)."
+            },
+            "output": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional output path for the full layout_profile tool result."
+            },
+            "manifest_output": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional output path for the deterministic manifest."
+            },
+        }),
+    ]);
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "oneOf": [
+            {"required": ["design"]},
+            {"required": ["design_text"]},
+        ],
+        "properties": properties,
+    })
+}
+
+fn layout_feedback_input_schema() -> Value {
+    let properties = merge_properties(&[
+        design_input_schema(),
+        fixed_copper_input_schema(),
+        json!({
+            "ignore_net_classes": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "description": "Net class names skipped when building residual router connections."
+            },
+            "time_budget_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Finite route time budget in milliseconds used by the layout completion-probability estimate (default 900000)."
+            },
+        }),
+    ]);
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "oneOf": [
+            {"required": ["design"]},
+            {"required": ["design_text"]},
+        ],
+        "properties": properties,
+    })
+}
+
+fn layout_profile_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "schema_version", "tool", "reason_codes", "input", "manifest",
+            "profile", "wrote"
+        ],
+        "properties": {
+            "schema_version": {"type": "string", "enum": ["rurouting-agent/1"]},
+            "tool": {"type": "string", "enum": ["layout_profile"]},
+            "reason_codes": reason_code_list_schema(),
+            "input": input_identity_schema(),
+            "manifest": manifest_schema(),
+            "profile": profile_schema(),
+            "wrote": profile_wrote_schema(),
+        },
+    })
+}
+
+fn review_input_schema() -> Value {
+    let properties = merge_properties(&[
+        design_input_schema(),
+        fixed_copper_input_schema(),
+        json!({
+            "ignore_net_classes": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "description": "Net class names skipped when building residual router connections."
+            },
+            "time_budget_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Requested route wall-clock budget in milliseconds; review recommends a larger budget when risk warrants it."
+            },
+            "max_threads": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Requested route worker threads; 0 requests all available."
+            },
+            "memory_budget_mb": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Requested route soft memory budget in MiB."
+            },
+            "include_drc": {
+                "type": "boolean",
+                "description": "Run read-only DRC and include drc_summary (default true; ignored when drc_result is supplied)."
+            },
+            "copper_to_edge_um": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Copper-to-board-edge clearance in micrometres for the DRC summary (default 250 or supplemental KiCad project value)."
+            },
+            "via_dfm_fixed_copper": {
+                "type": "string",
+                "enum": ["error", "warn", "ignore"],
+                "description": "Policy for fixed-input via DFM findings in the DRC summary."
+            },
+            "route_result": {
+                "type": "object",
+                "description": "Optional route tool result or summary to assess in route_summary."
+            },
+            "drc_result": {
+                "type": "object",
+                "description": "Optional drc tool result or summary to assess instead of running DRC."
+            },
+            "output": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional output path for the full review tool result."
+            },
+            "profile_output": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional output path for the plain rurouting-profile/1 BoardProfile JSON."
+            },
+            "manifest_output": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional output path for the deterministic manifest."
+            },
+        }),
+    ]);
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "oneOf": [
+            {"required": ["design"]},
+            {"required": ["design_text"]},
+        ],
+        "properties": properties,
+    })
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the review output schema is a public contract and reads better as one nested object"
+)]
+fn review_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "schema_version", "tool", "reason_codes", "input", "manifest",
+            "decision", "summary", "profile", "route_plan", "issues",
+            "next_actions", "drc_summary", "route_summary", "wrote"
+        ],
+        "properties": {
+            "schema_version": {"type": "string", "enum": ["rurouting-agent/1"]},
+            "tool": {"type": "string", "enum": ["review"]},
+            "reason_codes": reason_code_list_schema(),
+            "input": input_identity_schema(),
+            "manifest": manifest_schema(),
+            "decision": {
+                "type": "string",
+                "enum": ["route_now", "route_with_tuning", "inspect_input", "fix_layout"],
+            },
+            "summary": {"type": "string"},
+            "profile": profile_schema(),
+            "route_plan": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["route", "recommended_options", "budget", "stages", "rationale", "avoid"],
+                "properties": {
+                    "route": {"type": "boolean"},
+                    "recommended_options": {"type": "object"},
+                    "budget": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                            "recommended_time_budget_ms", "requested_time_budget_ms",
+                            "max_threads", "memory_budget_mb"
+                        ],
+                        "properties": {
+                            "recommended_time_budget_ms": {"type": "integer"},
+                            "requested_time_budget_ms": {"type": ["integer", "null"]},
+                            "max_threads": {"type": ["integer", "null"]},
+                            "memory_budget_mb": {"type": ["integer", "null"]},
+                        },
+                    },
+                    "stages": {"type": "array", "items": {"type": "string"}},
+                    "rationale": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["code", "message"],
+                            "properties": {
+                                "code": {"type": "string"},
+                                "message": {"type": "string"},
+                            },
+                        },
+                    },
+                    "avoid": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["code", "message"],
+                            "properties": {
+                                "code": {"type": "string"},
+                                "message": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+            },
+            "issues": profile_issue_list_schema(),
+            "next_actions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["code", "tool", "message", "reuse_input", "arguments"],
+                    "properties": {
+                        "code": {"type": "string"},
+                        "tool": {"type": "string"},
+                        "message": {"type": "string"},
+                        "reuse_input": {"type": "boolean"},
+                        "arguments": {"type": "object"},
+                    },
+                },
+            },
+            "drc_summary": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                            "included", "source", "clean", "violations",
+                            "fixed_input_violations", "via_dfm_checked"
+                        ],
+                        "properties": {
+                            "included": {"type": "boolean"},
+                            "source": {"type": "string", "enum": ["computed", "provided"]},
+                            "clean": {"type": "boolean"},
+                            "violations": {"type": "integer"},
+                            "fixed_input_violations": {"type": "integer"},
+                            "via_dfm_checked": {"type": ["boolean", "null"]},
+                        },
+                    },
+                    {"type": "null"},
+                ],
+            },
+            "route_summary": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                            "status", "success", "connections", "routed", "unrouted",
+                            "drc_violations", "fixed_input_violations", "stop_reason",
+                            "assessment"
+                        ],
+                        "properties": {
+                            "status": {"type": ["string", "null"]},
+                            "success": {"type": ["boolean", "null"]},
+                            "connections": {"type": ["integer", "null"]},
+                            "routed": {"type": ["integer", "null"]},
+                            "unrouted": {"type": ["integer", "null"]},
+                            "drc_violations": {"type": ["integer", "null"]},
+                            "fixed_input_violations": {"type": ["integer", "null"]},
+                            "stop_reason": {"type": ["string", "null"]},
+                            "assessment": {
+                                "type": "string",
+                                "enum": ["clean", "incomplete", "drc_failed", "failed"],
+                            },
+                        },
+                    },
+                    {"type": "null"},
+                ],
+            },
+            "wrote": profile_wrote_schema(),
         },
     })
 }
@@ -3413,6 +4719,8 @@ fn call_tool(params: &Value, context: &RequestContext) -> Result<Value, RpcError
         "route" => run_route_tool(arguments, &tool_context),
         "drc" => run_drc_tool(arguments),
         "inspect" => run_inspect_tool(arguments),
+        "layout_profile" => run_layout_profile_tool(arguments),
+        "review" => run_review_tool(arguments),
         _ => return Err(RpcError::invalid_params(format!("Unknown tool: {name}"))),
     };
     Ok(tool_result(result))
@@ -3854,6 +5162,7 @@ fn load_job_config(path: &str) -> Result<Value, String> {
                 | "adjusted_dsn_output"
                 | "adjusted_pcb_output"
                 | "fixed_copper_map"
+                | "manifest_output"
         ) {
             let path_value = value
                 .as_str()
@@ -3916,6 +5225,11 @@ fn job_file_schema() -> Value {
         "include_session": {
             "type": "boolean",
             "description": "Include generated SES text in the result."
+        },
+        "manifest_output": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional manifest output path relative to the job file."
         },
     });
     let properties = merge_properties(&[
@@ -4192,12 +5506,72 @@ fn run_route_with_prepared(args: &Value, context: &ToolContext) -> Result<Value,
         Arc::clone(&context.server.config),
         context.job_id.as_deref(),
     ));
-    let result = run_route_with_prepared_inner(args, context, &logger);
+    let result = run_route_with_prepared_inner(args, context, &logger)
+        .and_then(|mut value| finalize_route_result(args, &mut value).map(|()| value));
     match &result {
         Ok(value) => logger.terminal_value(value),
         Err(error) => logger.terminal_error(error),
     }
     result
+}
+
+fn finalize_route_result(args: &Value, value: &mut Value) -> Result<(), String> {
+    let mut artifacts = Vec::new();
+    let manifest_path = agent::manifest_output_path(args);
+    if let Some(manifest) = manifest_path.as_deref() {
+        for key in [
+            "output",
+            "drc_output",
+            "checkpoint_output",
+            "checkpoint_drc_output",
+            "placement_report_output",
+            "adjusted_dsn_output",
+            "adjusted_pcb_output",
+        ] {
+            if arg_str(args, key) == Some(manifest) {
+                return Err(format!(
+                    "'manifest_output' must be different from the '{key}' output path"
+                ));
+            }
+        }
+    }
+    if let Some(wrote) = value.get("wrote").and_then(Value::as_object) {
+        for (key, kind) in [
+            ("session", "ses"),
+            ("drc", "drc"),
+            ("placement_report", "placement_report"),
+            ("adjusted_dsn", "adjusted_dsn"),
+            ("adjusted_pcb", "adjusted_pcb"),
+        ] {
+            if let Some(path) = wrote.get(key).and_then(Value::as_str) {
+                if manifest_path.as_deref() == Some(path) {
+                    return Err(format!(
+                        "'manifest_output' must be different from the '{key}' output path"
+                    ));
+                }
+                artifacts.push(agent::artifact_record(kind, path)?);
+            }
+        }
+    }
+    let reason_codes = agent::route_reason_codes(value);
+    value["reason_codes"] = json!(reason_codes);
+    agent::attach_agent_metadata("route", args, value, &artifacts)?;
+    let status = value
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("failed");
+    let written_manifest = if status == "cancelled" {
+        None
+    } else if let Some(path) = manifest_path.as_deref() {
+        agent::write_manifest_file(path, value)?;
+        Some(path.to_string())
+    } else {
+        None
+    };
+    if let Some(wrote) = value.get_mut("wrote").and_then(Value::as_object_mut) {
+        wrote.insert("manifest".to_string(), json!(written_manifest));
+    }
+    Ok(())
 }
 
 #[expect(
@@ -4230,6 +5604,26 @@ fn run_route_with_prepared_inner(
     let placement_report_output = arg_str(args, "placement_report_output");
     let adjusted_dsn_output = arg_str(args, "adjusted_dsn_output");
     let adjusted_pcb_output = arg_str(args, "adjusted_pcb_output");
+    if let Some(manifest) = agent::manifest_output_path(args) {
+        for (name, path) in [
+            ("output", output),
+            ("drc_output", drc_output),
+            ("placement_report_output", placement_report_output),
+            ("adjusted_dsn_output", adjusted_dsn_output),
+            ("adjusted_pcb_output", adjusted_pcb_output),
+            ("checkpoint_output", config.checkpoint_output.as_deref()),
+            (
+                "checkpoint_drc_output",
+                config.checkpoint_drc_output.as_deref(),
+            ),
+        ] {
+            if path == Some(manifest.as_str()) {
+                return Err(format!(
+                    "'manifest_output' must be different from the '{name}' output path"
+                ));
+            }
+        }
+    }
     let placement_outputs_requested = placement_report_output.is_some()
         || adjusted_dsn_output.is_some()
         || adjusted_pcb_output.is_some();
@@ -5096,13 +6490,29 @@ fn run_drc_tool(args: &Value) -> Result<Value, String> {
     result["diagnostics"] = json!(diagnostics_json(&diagnostics));
     result["fixed_copper"] = engine::fixed_copper_json(&fixed_copper);
     result["effective_options"] = engine::drc_effective_options_json(&board, &config);
-    if let Some(path) = arg_str(args, "output") {
-        let text = serde_json::to_string_pretty(&result)
-            .map_err(|error| format!("serialize DRC report: {error}"))?;
-        fs::write(path, format!("{text}\n"))
-            .map_err(|error| format!("cannot write {path}: {error}"))?;
+    let output_path = arg_str(args, "output").map(str::to_string);
+    let manifest_path = agent::manifest_output_path(args);
+    if output_path.is_some() && output_path == manifest_path {
+        return Err("'output' and 'manifest_output' must be different paths".to_string());
+    }
+    let reason_codes = agent::drc_reason_codes(&result);
+    result["reason_codes"] = json!(reason_codes);
+    result["wrote"] = json!({"output": output_path, "manifest": null});
+    agent::attach_agent_metadata("drc", args, &mut result, &[])?;
+    if let Some(path) = manifest_path {
+        agent::write_manifest_file(&path, &result)?;
+        result["wrote"]["manifest"] = json!(path);
+    }
+    if let Some(path) = output_path.as_deref() {
+        write_json_file(path, &result)?;
     }
     Ok(result)
+}
+
+fn write_json_file(path: &str, value: &Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|error| format!("serialize JSON output: {error}"))?;
+    fs::write(path, format!("{text}\n")).map_err(|error| format!("cannot write {path}: {error}"))
 }
 
 #[expect(
@@ -5113,10 +6523,16 @@ fn run_inspect_tool(args: &Value) -> Result<Value, String> {
     let fixed_copper_nets = fixed_copper_map_from_args(args)?;
     let LoadedToolDesign {
         board,
+        copper_to_edge_um: copper_override,
         diagnostics,
         fixed_copper,
         ..
     } = load_design(args, &fixed_copper_nets)?;
+    let mut profile_config = RouteConfig::default();
+    if let Some(value) = copper_override {
+        profile_config.copper_to_edge_um = value;
+    }
+    let layout = profile::build_board_profile(&board, &profile_config, Some(&fixed_copper));
     let layers: Vec<Value> = board
         .layers
         .iter()
@@ -5187,7 +6603,7 @@ fn run_inspect_tool(args: &Value) -> Result<Value, String> {
         .collect();
     locked_components.sort();
     locked_components.dedup();
-    Ok(json!({
+    let mut result = json!({
         "name": board.name,
         "resolution": {
             "unit": board.resolution.unit.as_str(),
@@ -5213,7 +6629,180 @@ fn run_inspect_tool(args: &Value) -> Result<Value, String> {
         "locked_components": locked_components,
         "fixed_copper": engine::fixed_copper_json(&fixed_copper),
         "diagnostics": diagnostics_json(&diagnostics),
-    }))
+        "layout": layout,
+    });
+    let reason_codes = agent::inspect_reason_codes(&result);
+    result["reason_codes"] = json!(reason_codes);
+    agent::attach_agent_metadata("inspect", args, &mut result, &[])?;
+    Ok(result)
+}
+
+fn profile_reason_codes(profile: &Value) -> Vec<String> {
+    let mut codes = Vec::new();
+    let hard_ok = profile
+        .pointer("/hard_gate/ok")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    codes.push(
+        if hard_ok {
+            "layout_profile_ok"
+        } else {
+            "layout_profile_blocked"
+        }
+        .to_string(),
+    );
+    if let Some(entries) = profile.get("reason_codes").and_then(Value::as_array) {
+        for code in entries.iter().filter_map(Value::as_str) {
+            if !codes.iter().any(|existing| existing == code) {
+                codes.push(code.to_string());
+            }
+        }
+    }
+    if let Some(entries) = profile
+        .pointer("/risk/reason_codes")
+        .and_then(Value::as_array)
+    {
+        for code in entries.iter().filter_map(Value::as_str) {
+            if !codes.iter().any(|existing| existing == code) {
+                codes.push(code.to_string());
+            }
+        }
+    }
+    codes
+}
+
+fn profile_config_from_args(args: &Value) -> Result<RouteConfig, String> {
+    let config = config_from_args(args)?;
+    config.validate()?;
+    Ok(config)
+}
+
+fn run_layout_profile_tool(args: &Value) -> Result<Value, String> {
+    let fixed_copper_nets = fixed_copper_map_from_args(args)?;
+    let LoadedToolDesign {
+        board,
+        copper_to_edge_um: copper_override,
+        fixed_copper,
+        ..
+    } = load_design(args, &fixed_copper_nets)?;
+    let mut config = profile_config_from_args(args)?;
+    if arg_f64(args, "copper_to_edge_um")?.is_none()
+        && let Some(value) = copper_override
+    {
+        config.copper_to_edge_um = value;
+    }
+    let profile = profile::build_board_profile_with_budget(
+        &board,
+        &config,
+        Some(&fixed_copper),
+        arg_u64(args, "time_budget_ms")?,
+    );
+    let output_path = arg_str(args, "output").map(str::to_string);
+    let manifest_path = arg_str(args, "manifest_output").map(str::to_string);
+    if output_path.is_some() && output_path == manifest_path {
+        return Err("'output' and 'manifest_output' must be different paths".to_string());
+    }
+    let reason_codes = profile_reason_codes(&profile);
+    let mut result = json!({
+        "schema_version": agent::AGENT_SCHEMA_VERSION,
+        "tool": "layout_profile",
+        "reason_codes": reason_codes,
+        "profile": profile,
+        "wrote": {
+            "output": output_path,
+            "profile": output_path,
+            "manifest": null,
+        },
+    });
+    agent::attach_agent_metadata("layout_profile", args, &mut result, &[])?;
+    if let Some(path) = manifest_path.as_deref() {
+        agent::write_manifest_file(path, &result)?;
+        result["wrote"]["manifest"] = json!(path);
+    }
+    if let Some(path) = output_path.as_deref() {
+        write_json_file(path, &result)?;
+    }
+    Ok(result)
+}
+
+fn computed_drc_summary(board: &Board, config: &RouteConfig) -> Value {
+    let options = config.to_router_options(board);
+    let report =
+        drc::check_board_with_options(board, &[], &[], options.map.copper_to_edge, &options.dfm);
+    let (resolved, total) = options.dfm.drill_coverage(board);
+    json!({
+        "included": true,
+        "source": "computed",
+        "clean": report.violations.is_empty(),
+        "violations": report.violations.len(),
+        "fixed_input_violations": report.fixed_input_violations.len(),
+        "via_dfm_checked": resolved == total,
+    })
+}
+
+fn run_review_tool(args: &Value) -> Result<Value, String> {
+    let fixed_copper_nets = fixed_copper_map_from_args(args)?;
+    let LoadedToolDesign {
+        board,
+        copper_to_edge_um: copper_override,
+        fixed_copper,
+        ..
+    } = load_design(args, &fixed_copper_nets)?;
+    let mut config = profile_config_from_args(args)?;
+    if arg_f64(args, "copper_to_edge_um")?.is_none()
+        && let Some(value) = copper_override
+    {
+        config.copper_to_edge_um = value;
+    }
+    let profile = profile::build_board_profile_with_budget(
+        &board,
+        &config,
+        Some(&fixed_copper),
+        arg_u64(args, "time_budget_ms")?,
+    );
+    let provided_drc = args.get("drc_result").is_some_and(Value::is_object);
+    let include_drc = arg_bool(args, "include_drc")?.unwrap_or(true);
+    let computed_drc = if include_drc && !provided_drc {
+        Some(computed_drc_summary(&board, &config))
+    } else {
+        None
+    };
+    let mut result = agent::build_review_body(args, &profile, computed_drc.as_ref())?;
+    let output_path = arg_str(args, "output").map(str::to_string);
+    let profile_output = arg_str(args, "profile_output").map(str::to_string);
+    let manifest_path = arg_str(args, "manifest_output").map(str::to_string);
+    let paths = [
+        ("output", output_path.as_deref()),
+        ("profile_output", profile_output.as_deref()),
+        ("manifest_output", manifest_path.as_deref()),
+    ];
+    for (index, (first_name, first)) in paths.iter().enumerate() {
+        for (second_name, second) in paths.iter().skip(index + 1) {
+            if first.is_some() && first == second {
+                return Err(format!(
+                    "'{first_name}' and '{second_name}' must be different paths"
+                ));
+            }
+        }
+    }
+    let mut artifacts = Vec::new();
+    if let Some(path) = profile_output.as_deref() {
+        artifacts.push(agent::write_json_artifact("profile", path, &profile)?);
+    }
+    result["wrote"] = json!({
+        "output": output_path,
+        "profile": profile_output,
+        "manifest": null,
+    });
+    agent::attach_agent_metadata("review", args, &mut result, &artifacts)?;
+    if let Some(path) = manifest_path.as_deref() {
+        agent::write_manifest_file(path, &result)?;
+        result["wrote"]["manifest"] = json!(path);
+    }
+    if let Some(path) = output_path.as_deref() {
+        write_json_file(path, &result)?;
+    }
+    Ok(result)
 }
 
 struct LoadedToolDesign {
@@ -5449,18 +7038,24 @@ SERVER OPTIONS (CLI values override --config):
   --log-level <level>                stderr log level: error, warn, info, debug or trace
   --log-progress-interval-ms <n>     info routing heartbeat interval in ms (default 60000; 0 = off)
   --max-retained-jobs <n>            retained async jobs in memory (default 256)
+  --artifact-dir <path>              hosted per-job artifact root; enables artifact jobs
 
 TOOLS:
   route     route a DSN/KiCad design, optionally write SES/DRC files
   drc       run DRC on an existing design
   inspect   return a board summary
+  layout_profile  read-only static BoardProfile (risk, density, escape, crossings)
+  review    DSN routing review: decision, route plan/options/budget, next actions
 
 HTTP ENDPOINTS:
   POST /mcp                           stateless synchronous MCP JSON-RPC
+  POST /layout-feedback               synchronous static layout score/feedback (separate from /jobs routing)
   GET /health                         JSON capabilities, limits and job state
   GET /.well-known/agent.json         public server metadata
   POST /jobs                          submit an asynchronous route job
   GET /jobs/<id>                      job status, progress and result
+  GET /jobs/<id>/artifacts            artifact manifest and download URLs
+  GET /jobs/<id>/artifacts/<name>     download one artifact
   POST /jobs/<id>/stop                request graceful stop with saved outputs
   POST /jobs/<id>/cancel              request cooperative hard cancellation
 ";
@@ -5479,9 +7074,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        AsyncJob, JobAcquireError, JobLimiter, JobResources, JobTicket, NotificationSink,
-        PROTOCOL_VERSION, RequestContext, RouteLogger, ServerConfig, ServerState, ToolContext,
-        cancellation_request_id, handle_http, handle_http_with_state, handle_payload,
+        AsyncJob, JobAcquireError, JobLimiter, JobResources, JobTicket, LAYOUT_FEEDBACK_PATH,
+        NotificationSink, PROTOCOL_VERSION, RequestContext, RouteLogger, ServerConfig, ServerState,
+        ToolContext, cancellation_request_id, handle_http, handle_http_with_state, handle_payload,
         handle_payload_with_context, prune_finished_jobs, route_output_schema, route_request_id,
         run_async_job, run_route_with_prepared, stop_job_id_from_path, validate_schema,
     };
@@ -6070,7 +7665,7 @@ mod tests {
         reason = "one test validates every published tool schema and annotation"
     )]
     fn tools_list_publishes_schemas_and_annotations() -> Result<(), String> {
-        for name in ["route", "drc", "inspect"] {
+        for name in ["route", "drc", "inspect", "layout_profile", "review"] {
             let tool = tool_definition(name)?;
             assert!(tool.get("title").and_then(Value::as_str).is_some());
             assert!(tool.get("description").and_then(Value::as_str).is_some());
@@ -6159,6 +7754,61 @@ mod tests {
                 .and_then(Value::as_str),
             Some("integer")
         );
+        let layout_profile = tool_definition("layout_profile")?;
+        assert_eq!(
+            layout_profile
+                .pointer("/annotations/readOnlyHint")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            layout_profile
+                .pointer("/annotations/destructiveHint")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert!(
+            layout_profile
+                .pointer("/inputSchema/properties/design")
+                .is_some()
+        );
+        assert!(
+            layout_profile
+                .pointer("/outputSchema/properties/profile/required")
+                .is_some()
+        );
+        let review = tool_definition("review")?;
+        assert!(
+            review
+                .pointer("/inputSchema/properties/route_result")
+                .is_some()
+        );
+        assert!(
+            review
+                .pointer("/inputSchema/properties/time_budget_ms")
+                .is_some()
+        );
+        assert!(
+            review
+                .pointer("/outputSchema/properties/route_plan/required")
+                .is_some()
+        );
+        assert!(
+            review
+                .pointer("/outputSchema/properties/decision/enum")
+                .and_then(Value::as_array)
+                .is_some_and(|values| values.len() == 4)
+        );
+        for name in ["route", "drc", "inspect", "layout_profile", "review"] {
+            let tool = tool_definition(name)?;
+            for field in ["schema_version", "reason_codes", "input", "manifest"] {
+                assert!(
+                    tool.pointer(&format!("/outputSchema/properties/{field}"))
+                        .is_some(),
+                    "{name} output schema missing {field}"
+                );
+            }
+        }
         let config = super::config_from_args(&json!({"gpu_enabled": true}))?;
         assert!(config.gpu);
         for property in [
@@ -6293,6 +7943,8 @@ mod tests {
             ),
             ("drc", json!({"design": fixture("two_pin.dsn")})),
             ("inspect", json!({"design": fixture("two_pin.dsn")})),
+            ("layout_profile", json!({"design": fixture("two_pin.dsn")})),
+            ("review", json!({"design": fixture("two_pin.dsn")})),
         ] {
             let result = call_tool_result(name, &arguments)?;
             assert_eq!(result.get("isError"), Some(&json!(false)));
@@ -6337,6 +7989,32 @@ mod tests {
                     assert_eq!(
                         structured.get("name").and_then(Value::as_str),
                         Some("two_pin")
+                    );
+                    assert!(
+                        structured
+                            .pointer("/layout/risk/tier")
+                            .and_then(Value::as_str)
+                            .is_some()
+                    );
+                }
+                "layout_profile" => {
+                    assert_eq!(
+                        structured
+                            .pointer("/profile/risk/tier")
+                            .and_then(Value::as_str),
+                        Some("low")
+                    );
+                    assert_eq!(
+                        structured
+                            .pointer("/profile/design/connections")
+                            .and_then(Value::as_u64),
+                        Some(1)
+                    );
+                }
+                "review" => {
+                    assert_eq!(
+                        structured.get("decision").and_then(Value::as_str),
+                        Some("route_now")
                     );
                 }
                 _ => {}
@@ -6544,6 +8222,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one scenario covers HTTP methods, preflight, health and agent-card capabilities"
+    )]
     fn http_notifications_methods_and_preflight() -> Result<(), String> {
         let notification = http_exchange(&http_request(
             "POST",
@@ -6577,6 +8259,11 @@ mod tests {
             delete_mcp.starts_with("HTTP/1.1 405 Method Not Allowed"),
             "{delete_mcp}"
         );
+        let get_feedback = http_exchange(&http_request("GET", LAYOUT_FEEDBACK_PATH, &[], ""))?;
+        assert!(
+            get_feedback.starts_with("HTTP/1.1 405 Method Not Allowed"),
+            "{get_feedback}"
+        );
 
         let health = http_exchange(&http_request("GET", "/health", &[], ""))?;
         assert!(health.starts_with("HTTP/1.1 200 OK"), "{health}");
@@ -6598,6 +8285,30 @@ mod tests {
                 .and_then(Value::as_bool),
             Some(true)
         );
+        assert_eq!(
+            health
+                .pointer("/capabilities/layout_feedback")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            health
+                .pointer("/capabilities/layout_feedback_endpoint")
+                .and_then(Value::as_str),
+            Some(LAYOUT_FEEDBACK_PATH)
+        );
+        let health_tools = health
+            .pointer("/capabilities/tools")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "health missing tools".to_string())?;
+        for tool in ["route", "drc", "inspect", "layout_profile", "review"] {
+            assert!(
+                health_tools
+                    .iter()
+                    .any(|entry| entry.as_str() == Some(tool)),
+                "health tools missing {tool}"
+            );
+        }
 
         let card = http_exchange(&http_request("GET", "/.well-known/agent.json", &[], ""))?;
         let (_, card_body) = split_http_response(&card)?;
@@ -6609,6 +8320,24 @@ mod tests {
         assert_eq!(
             parsed.pointer("/endpoints/mcp").and_then(Value::as_str),
             Some("/mcp")
+        );
+        assert_eq!(
+            parsed
+                .pointer("/endpoints/artifacts")
+                .and_then(Value::as_str),
+            Some("/jobs/<id>/artifacts")
+        );
+        assert_eq!(
+            parsed
+                .pointer("/endpoints/layoutFeedback")
+                .and_then(Value::as_str),
+            Some(LAYOUT_FEEDBACK_PATH)
+        );
+        assert!(
+            parsed
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| tools.iter().any(|tool| tool.as_str() == Some("review")))
         );
 
         let preflight = http_exchange(&http_request(
@@ -6691,6 +8420,31 @@ mod tests {
         );
         let response = http_exchange_with_token(&authorized, Some("secret-token"))?;
         assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+
+        let jobs_unauthorized = http_exchange_with_token(
+            &http_request("POST", "/jobs", &[], "{}"),
+            Some("secret-token"),
+        )?;
+        assert!(
+            jobs_unauthorized.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{jobs_unauthorized}"
+        );
+        let artifacts_unauthorized = http_exchange_with_token(
+            &http_request("GET", "/jobs/1/artifacts", &[], ""),
+            Some("secret-token"),
+        )?;
+        assert!(
+            artifacts_unauthorized.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{artifacts_unauthorized}"
+        );
+        let feedback_unauthorized = http_exchange_with_token(
+            &http_request("POST", LAYOUT_FEEDBACK_PATH, &[], "{}"),
+            Some("secret-token"),
+        )?;
+        assert!(
+            feedback_unauthorized.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{feedback_unauthorized}"
+        );
         Ok(())
     }
 
@@ -7641,6 +9395,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one test covers initialize instructions and descriptions for all five public tools"
+    )]
     fn instructions_and_tool_descriptions_cover_safe_workflow() -> Result<(), String> {
         let response = dispatch(&initialize_request(PROTOCOL_VERSION))?;
         let instructions = response
@@ -7666,6 +9424,13 @@ mod tests {
             "teardrop_width_ratio",
             "gpu_fallback_reason",
             "max_retained_jobs",
+            "layout_profile",
+            "layout_score",
+            "layout-feedback",
+            "route jobs only",
+            "route_with_tuning",
+            "manifest",
+            "artifact",
         ] {
             assert!(instructions.contains(term), "instructions missing '{term}'");
         }
@@ -7707,6 +9472,42 @@ mod tests {
             assert!(
                 inspect_description.contains(term),
                 "inspect description missing '{term}'"
+            );
+        }
+        let layout_profile = tool_definition("layout_profile")?;
+        let layout_description = layout_profile
+            .get("description")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "layout_profile missing description".to_string())?
+            .to_lowercase();
+        for term in [
+            "read-only",
+            "hard-gate",
+            "escape",
+            "infeasibility",
+            "layout_score",
+        ] {
+            assert!(
+                layout_description.contains(term),
+                "layout_profile description missing '{term}'"
+            );
+        }
+        let review = tool_definition("review")?;
+        let review_description = review
+            .get("description")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "review missing description".to_string())?
+            .to_lowercase();
+        for term in [
+            "route_plan",
+            "next_actions",
+            "no placement",
+            "route_with_tuning",
+            "layout_score",
+        ] {
+            assert!(
+                review_description.contains(term),
+                "review description missing '{term}'"
             );
         }
         let route_input = route
@@ -8871,6 +10672,18 @@ mod tests {
             .ok_or_else(|| "missing placement report".to_string())?;
         assert_eq!(placement.get("fixed_components"), Some(&json!(["U2"])));
         assert_eq!(
+            placement
+                .pointer("/baseline_profile/schema_version")
+                .and_then(Value::as_str),
+            Some("rurouting-profile/1")
+        );
+        assert!(
+            placement
+                .pointer("/baseline_profile/risk/tier")
+                .and_then(Value::as_str)
+                .is_some()
+        );
+        assert_eq!(
             placement.get("selected_placement").and_then(Value::as_str),
             Some("adjusted")
         );
@@ -8911,6 +10724,599 @@ mod tests {
             inspect_structured.get("locked_components"),
             Some(&json!([]))
         );
+        let _ = fs::remove_dir_all(&directory);
+        Ok(())
+    }
+
+    fn http_json(state: Arc<ServerState>, request: &str) -> Result<(String, Value), String> {
+        let response = http_exchange_with_state(request, state)?;
+        let (head, body) = split_http_response(&response)?;
+        let value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(body).map_err(|error| error.to_string())?
+        };
+        Ok((head.to_string(), value))
+    }
+
+    fn http_raw(state: Arc<ServerState>, request: &str) -> Result<(String, String), String> {
+        let response = http_exchange_with_state(request, state)?;
+        let (head, body) = split_http_response(&response)?;
+        Ok((head.to_string(), body.to_string()))
+    }
+
+    fn submit_json(state: &Arc<ServerState>, body: &Value) -> Result<(String, Value), String> {
+        let request = http_request(
+            "POST",
+            "/jobs",
+            &[
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json"),
+            ],
+            &body.to_string(),
+        );
+        http_json(Arc::clone(state), &request)
+    }
+
+    fn wait_job(state: &Arc<ServerState>, job_id: &str) -> Result<Value, String> {
+        let path = format!("/jobs/{job_id}");
+        for _ in 0..400 {
+            let request = http_request("GET", &path, &[], "");
+            let (head, value) = http_json(Arc::clone(state), &request)?;
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "{head} {value}");
+            let status = value
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if matches!(status, "completed" | "partial" | "cancelled" | "failed") {
+                return Ok(value);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Err(format!("job {job_id} did not finish"))
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one scenario covers profile/review contract, inspect layout reuse and local/HTTP parity"
+    )]
+    fn layout_profile_review_contract_and_local_http_parity() -> Result<(), String> {
+        let design = fixture("two_pin.dsn");
+        let local_profile = call_tool_result("layout_profile", &json!({"design": design}))?;
+        let profile_structured = local_profile
+            .get("structuredContent")
+            .ok_or_else(|| "layout_profile missing structuredContent".to_string())?;
+        validate_schema(
+            tool_definition("layout_profile")?
+                .get("outputSchema")
+                .ok_or("layout_profile missing outputSchema")?,
+            profile_structured,
+            "layout_profile",
+        )?;
+        assert_eq!(
+            profile_structured
+                .pointer("/profile/risk/tier")
+                .and_then(Value::as_str),
+            Some("low")
+        );
+        assert_eq!(
+            profile_structured
+                .pointer("/profile/design/connections")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            profile_structured
+                .pointer("/profile/connectivity/connections")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            profile_structured
+                .pointer("/profile/hard_gate/ok")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        let repeat = call_tool_result("layout_profile", &json!({"design": design}))?;
+        let repeat_structured = repeat
+            .get("structuredContent")
+            .ok_or_else(|| "layout_profile repeat missing structuredContent".to_string())?;
+        assert_eq!(
+            profile_structured
+                .pointer("/manifest/run_id")
+                .and_then(Value::as_str),
+            repeat_structured
+                .pointer("/manifest/run_id")
+                .and_then(Value::as_str)
+        );
+        assert_eq!(
+            profile_structured.get("profile"),
+            repeat_structured.get("profile")
+        );
+
+        let inspect = call_tool_result("inspect", &json!({"design": design}))?;
+        let inspect_structured = inspect
+            .get("structuredContent")
+            .ok_or_else(|| "inspect missing structuredContent".to_string())?;
+        assert_eq!(
+            inspect_structured.get("layout"),
+            profile_structured.get("profile")
+        );
+
+        let local_review = call_tool_result("review", &json!({"design": design}))?;
+        let local_structured = local_review
+            .get("structuredContent")
+            .ok_or_else(|| "review missing structuredContent".to_string())?;
+        validate_schema(
+            tool_definition("review")?
+                .get("outputSchema")
+                .ok_or("review missing outputSchema")?,
+            local_structured,
+            "review",
+        )?;
+        assert_eq!(
+            local_structured.get("decision").and_then(Value::as_str),
+            Some("route_now")
+        );
+        assert_eq!(
+            local_structured.get("profile"),
+            profile_structured.get("profile")
+        );
+        assert!(
+            local_structured
+                .pointer("/route_plan/route")
+                .and_then(Value::as_bool)
+                .is_some()
+        );
+        let actions = local_structured
+            .get("next_actions")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "review missing next_actions".to_string())?;
+        assert!(
+            actions
+                .iter()
+                .any(|action| { action.get("tool").and_then(Value::as_str) == Some("route") })
+        );
+        let plan_text = serde_json::to_string(
+            local_structured
+                .get("route_plan")
+                .ok_or_else(|| "review missing route_plan".to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        assert!(!plan_text.contains("placement"), "{plan_text}");
+
+        let http_body = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "review", "arguments": {"design": design}},
+        }))
+        .map_err(|error| error.to_string())?;
+        let request = http_request(
+            "POST",
+            "/mcp",
+            &[
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json"),
+            ],
+            &http_body,
+        );
+        let (head, value) = http_json(ServerState::default_state(), &request)?;
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head} {value}");
+        let http_structured = value
+            .pointer("/result/structuredContent")
+            .ok_or_else(|| format!("hosted review missing structuredContent: {value}"))?;
+        validate_schema(
+            tool_definition("review")?
+                .get("outputSchema")
+                .ok_or("review missing outputSchema")?,
+            http_structured,
+            "hosted review",
+        )?;
+        assert_eq!(
+            local_review.get("isError"),
+            Some(&json!(false)),
+            "local review failed: {local_review}"
+        );
+        assert_eq!(
+            http_structured, local_structured,
+            "local and hosted review results differ"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn review_0496_is_high_risk_and_recommends_escape_tuning() -> Result<(), String> {
+        let board = format!(
+            "{}/reference/pcbworld_data_d3c/pcbench/exacad_sorted_dsn/0496_kitspace_f-91w/processed_v9_guide_v3_unrouted.dsn",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        if !std::path::Path::new(&board).is_file() {
+            return Ok(());
+        }
+        let result = call_tool_result("review", &json!({"design": board}))?;
+        assert_eq!(result.get("isError"), Some(&json!(false)), "{result}");
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "review missing structuredContent".to_string())?;
+        validate_schema(
+            tool_definition("review")?
+                .get("outputSchema")
+                .ok_or("review missing outputSchema")?,
+            structured,
+            "review",
+        )?;
+        assert_eq!(
+            structured
+                .pointer("/profile/risk/tier")
+                .and_then(Value::as_str),
+            Some("high")
+        );
+        assert_eq!(
+            structured
+                .pointer("/profile/connectivity/connections")
+                .and_then(Value::as_u64),
+            Some(83)
+        );
+        assert_eq!(
+            structured.get("decision").and_then(Value::as_str),
+            Some("route_with_tuning")
+        );
+        assert_eq!(
+            structured
+                .pointer("/route_plan/recommended_options/fanout_enabled")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            structured
+                .pointer("/profile/layout_score/band")
+                .and_then(Value::as_str),
+            Some("unlikely")
+        );
+        assert_eq!(
+            structured
+                .pointer("/profile/layout_score/percent")
+                .and_then(Value::as_u64),
+            Some(27)
+        );
+        assert_eq!(
+            structured
+                .pointer("/profile/layout_score/optimization/priority")
+                .and_then(Value::as_str),
+            Some("recommended")
+        );
+        assert_eq!(
+            structured
+                .pointer("/profile/layout_score/optimization/recommended")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(
+            structured
+                .pointer("/profile/layout_score/optimization/message")
+                .and_then(Value::as_str)
+                .is_some_and(|message| !message.to_lowercase().contains("placement")),
+            "layout guidance must not recommend internal placement search"
+        );
+        let issues = structured
+            .pointer("/profile/risk/issues")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "review profile missing issues".to_string())?;
+        assert!(
+            issues.iter().any(|issue| {
+                issue
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|message| {
+                        message.to_lowercase().contains("pitch")
+                            || message.to_lowercase().contains("escape")
+                    })
+            }),
+            "{issues:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one scenario covers route-only artifact jobs, layout-feedback separation and isolation rejections"
+    )]
+    fn hosted_route_artifacts_and_layout_feedback_are_separate() -> Result<(), String> {
+        let artifact_root = temp_dir("artifacts")?;
+        let state = Arc::new(ServerState::new(ServerConfig {
+            artifact_dir: Some(artifact_root.clone()),
+            max_active_jobs: 1,
+            ..ServerConfig::default()
+        }));
+        let design_text =
+            fs::read_to_string(fixture("two_pin.dsn")).map_err(|error| error.to_string())?;
+
+        // Layout feedback is synchronous and independent of the route job
+        // limiter: hold the only route admission slot while calling it.
+        let permit = state
+            .limiter
+            .submit(JobResources {
+                requested_threads: 1,
+                requested_memory_mb: None,
+            })
+            .map_err(|_| "cannot acquire test route permit".to_string())?;
+        let feedback_body = serde_json::to_string(&json!({
+            "design_text": design_text.clone(),
+            "name": "two_pin",
+            "time_budget_ms": 900_000,
+        }))
+        .map_err(|error| error.to_string())?;
+        let feedback_request = http_request(
+            "POST",
+            LAYOUT_FEEDBACK_PATH,
+            &[
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json"),
+            ],
+            &feedback_body,
+        );
+        let (feedback_head, feedback) = http_json(Arc::clone(&state), &feedback_request)?;
+        drop(permit);
+        assert!(
+            feedback_head.starts_with("HTTP/1.1 200 OK"),
+            "{feedback_head} {feedback}"
+        );
+        assert_eq!(
+            feedback.get("tool").and_then(Value::as_str),
+            Some("layout_profile")
+        );
+        validate_schema(
+            tool_definition("layout_profile")?
+                .get("outputSchema")
+                .ok_or("layout_profile missing outputSchema")?,
+            &feedback,
+            "layout feedback",
+        )?;
+        assert_eq!(
+            feedback
+                .pointer("/profile/layout_score/band")
+                .and_then(Value::as_str),
+            Some("likely")
+        );
+        assert_eq!(
+            feedback
+                .pointer("/profile/layout_score/probability")
+                .and_then(Value::as_f64),
+            Some(1.0)
+        );
+        assert!(
+            state
+                .jobs
+                .lock()
+                .map_err(|_| "jobs lock poisoned".to_string())?
+                .is_empty(),
+            "layout feedback must not create a route job"
+        );
+        let get_feedback = http_request("GET", LAYOUT_FEEDBACK_PATH, &[], "");
+        let response = http_exchange_with_state(&get_feedback, Arc::clone(&state))?;
+        assert!(
+            response.starts_with("HTTP/1.1 405 Method Not Allowed"),
+            "{response}"
+        );
+
+        // Existing route artifact jobs remain isolated and retrievable.
+        let (route_head, route_accepted) = submit_json(
+            &state,
+            &json!({
+                "tool": "route",
+                "arguments": {
+                    "design_text": design_text.clone(),
+                    "name": "two_pin",
+                    "max_threads": 1,
+                    "gpu_enabled": false,
+                },
+                "artifacts": true,
+            }),
+        )?;
+        assert!(
+            route_head.starts_with("HTTP/1.1 202 Accepted"),
+            "{route_head} {route_accepted}"
+        );
+        assert_eq!(
+            route_accepted.get("tool").and_then(Value::as_str),
+            Some("route")
+        );
+        let route_job = route_accepted
+            .get("job_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "route job response missing job_id".to_string())?;
+        let expected_artifacts_url = format!("/jobs/{route_job}/artifacts");
+        assert_eq!(
+            route_accepted.get("artifacts_url").and_then(Value::as_str),
+            Some(expected_artifacts_url.as_str())
+        );
+        let route_finished = wait_job(&state, route_job)?;
+        assert_eq!(
+            route_finished.get("status").and_then(Value::as_str),
+            Some("completed"),
+            "{route_finished}"
+        );
+        let route_result = route_finished
+            .get("result")
+            .ok_or_else(|| format!("route job missing result: {route_finished}"))?;
+        validate_schema(&route_output_schema(), route_result, "route")?;
+        assert_eq!(
+            route_result.get("status").and_then(Value::as_str),
+            Some("completed")
+        );
+        let route_artifacts = route_result
+            .pointer("/manifest/artifacts")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "route manifest missing artifacts".to_string())?;
+        for kind in ["ses", "drc"] {
+            assert!(
+                route_artifacts
+                    .iter()
+                    .any(|artifact| artifact.get("kind").and_then(Value::as_str) == Some(kind)),
+                "{route_artifacts:?}"
+            );
+        }
+
+        let artifacts_request =
+            http_request("GET", &format!("/jobs/{route_job}/artifacts"), &[], "");
+        let (artifact_head, artifact_index) = http_json(Arc::clone(&state), &artifacts_request)?;
+        assert!(
+            artifact_head.starts_with("HTTP/1.1 200 OK"),
+            "{artifact_head}"
+        );
+        assert!(
+            artifact_index.get("manifest").is_some_and(Value::is_object),
+            "{artifact_index}"
+        );
+        let names: Vec<&str> = artifact_index
+            .get("artifacts")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "artifact index missing artifacts".to_string())?
+            .iter()
+            .filter_map(|artifact| artifact.get("name").and_then(Value::as_str))
+            .collect();
+        for expected in ["route.ses", "route.drc.json", "manifest.json"] {
+            assert!(names.contains(&expected), "{names:?}");
+        }
+        let ses_request = http_request(
+            "GET",
+            &format!("/jobs/{route_job}/artifacts/route.ses"),
+            &[],
+            "",
+        );
+        let (ses_head, ses_body) = http_raw(Arc::clone(&state), &ses_request)?;
+        assert!(ses_head.starts_with("HTTP/1.1 200 OK"), "{ses_head}");
+        assert!(ses_body.contains("(session"), "{ses_body}");
+        let drc_request = http_request(
+            "GET",
+            &format!("/jobs/{route_job}/artifacts/route.drc.json"),
+            &[],
+            "",
+        );
+        let (drc_head, drc_artifact) = http_json(Arc::clone(&state), &drc_request)?;
+        assert!(drc_head.starts_with("HTTP/1.1 200 OK"), "{drc_head}");
+        assert!(
+            drc_artifact
+                .get("violations")
+                .and_then(Value::as_array)
+                .is_some(),
+            "{drc_artifact}"
+        );
+
+        let (review_job_head, _) = submit_json(
+            &state,
+            &json!({
+                "tool": "review",
+                "arguments": {"design_text": design_text.clone(), "name": "two_pin"},
+                "artifacts": true,
+            }),
+        )?;
+        assert!(
+            review_job_head.starts_with("HTTP/1.1 400 Bad Request"),
+            "{review_job_head}"
+        );
+        let (bad_head, _) = submit_json(
+            &state,
+            &json!({
+                "tool": "route",
+                "arguments": {"design": fixture("two_pin.dsn")},
+                "artifacts": true,
+            }),
+        )?;
+        assert!(
+            bad_head.starts_with("HTTP/1.1 400 Bad Request"),
+            "{bad_head}"
+        );
+        let (bad_output_head, _) = submit_json(
+            &state,
+            &json!({
+                "tool": "route",
+                "arguments": {
+                    "design_text": design_text.clone(),
+                    "name": "two_pin",
+                    "output": "/tmp/escape.ses",
+                },
+                "artifacts": true,
+            }),
+        )?;
+        assert!(
+            bad_output_head.starts_with("HTTP/1.1 400 Bad Request"),
+            "{bad_output_head}"
+        );
+        let (no_root_head, _) = submit_json(
+            &ServerState::default_state(),
+            &json!({
+                "tool": "route",
+                "arguments": {"design_text": design_text.clone(), "name": "two_pin"},
+                "artifacts": true,
+            }),
+        )?;
+        assert!(
+            no_root_head.starts_with("HTTP/1.1 400 Bad Request"),
+            "{no_root_head}"
+        );
+        let _ = fs::remove_dir_all(&artifact_root);
+        Ok(())
+    }
+
+    #[test]
+    fn tool_output_paths_must_be_distinct_and_fail_before_writing() -> Result<(), String> {
+        let directory = temp_dir("path-collisions")?;
+        let shared = directory.join("shared.out");
+        let shared_path = shared.to_string_lossy().into_owned();
+        let route = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "output": shared_path.clone(),
+                "manifest_output": shared_path.clone(),
+            }),
+        )?;
+        assert_eq!(route.get("isError"), Some(&json!(true)), "{route}");
+        assert!(
+            !shared.exists(),
+            "colliding route output must not be written"
+        );
+
+        for (tool, arguments) in [
+            (
+                "drc",
+                json!({
+                    "design": fixture("two_pin.dsn"),
+                    "output": shared_path.clone(),
+                    "manifest_output": shared_path.clone(),
+                }),
+            ),
+            (
+                "layout_profile",
+                json!({
+                    "design": fixture("two_pin.dsn"),
+                    "output": shared_path.clone(),
+                    "manifest_output": shared_path.clone(),
+                }),
+            ),
+            (
+                "review",
+                json!({
+                    "design": fixture("two_pin.dsn"),
+                    "output": shared_path.clone(),
+                    "profile_output": shared_path.clone(),
+                }),
+            ),
+        ] {
+            let result = call_tool_result(tool, &arguments)?;
+            assert_eq!(
+                result.get("isError"),
+                Some(&json!(true)),
+                "{tool} should reject duplicate output paths: {result}"
+            );
+        }
+        assert!(!shared.exists(), "colliding outputs must not be written");
         let _ = fs::remove_dir_all(&directory);
         Ok(())
     }

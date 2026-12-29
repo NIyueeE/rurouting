@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use serde_json::Value;
+
 use crate::drc;
 use crate::engine::{self, DEFAULT_COPPER_TO_EDGE_UM, RouteConfig};
 use crate::mcp;
@@ -122,6 +124,11 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::SUCCESS;
         }
     }
+    let (profile_only, args) = if args.first().is_some_and(|argument| argument == "profile") {
+        (true, &args[1..])
+    } else {
+        (false, args)
+    };
     let cli = match parse_args(args) {
         Ok(cli) => cli,
         Err(error) => {
@@ -316,6 +323,29 @@ pub fn run(args: &[String]) -> ExitCode {
         eprintln!("rurouting: {error}");
         return ExitCode::from(2);
     }
+    let router_options = config.to_router_options(&board);
+    if profile_only {
+        let output_requested = cli.output.is_some()
+            || cli.drc.is_some()
+            || cli.placement_report.is_some()
+            || cli.adjusted_dsn.is_some()
+            || cli.adjusted_pcb.is_some()
+            || cli.checkpoint_output.is_some()
+            || cli.checkpoint_drc_output.is_some();
+        if output_requested {
+            eprintln!(
+                "rurouting: profile prints a short summary to stdout and does not write route, DRC or placement outputs"
+            );
+            return ExitCode::from(2);
+        }
+        let profile = crate::profile::build_board_profile_with_options(
+            &board,
+            &router_options,
+            Some(&loaded.fixed_copper),
+        );
+        println!("{}", profile_summary(&profile));
+        return ExitCode::SUCCESS;
+    }
     let placement_outputs_requested =
         cli.placement_report.is_some() || cli.adjusted_dsn.is_some() || cli.adjusted_pcb.is_some();
     if !config.placement.enabled && placement_outputs_requested {
@@ -329,7 +359,6 @@ pub fn run(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
     let placement_options = config.placement.to_options(&board);
-    let router_options = config.to_router_options(&board);
     let copper_to_edge = router_options.map.copper_to_edge;
     let fixed_non_compliant =
         router::non_compliant_fixed_trace_count(&board, router_options.angle_restriction);
@@ -708,6 +737,94 @@ pub fn run(args: &[String]) -> ExitCode {
         println!("no output requested; parsed the design only");
     }
     exit_code
+}
+
+fn profile_text<'a>(profile: &'a Value, pointer: &str) -> &'a str {
+    profile
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .unwrap_or("?")
+}
+
+fn profile_summary(profile: &Value) -> String {
+    let name = profile_text(profile, "/design/name");
+    let hard_ok = profile
+        .pointer("/hard_gate/ok")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let hard_reasons: Vec<&str> = profile
+        .pointer("/hard_gate/reasons")
+        .and_then(Value::as_array)
+        .map_or_else(Vec::new, |entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.get("code").and_then(Value::as_str))
+                .collect()
+        });
+    let not_checked: Vec<&str> = profile
+        .pointer("/hard_gate/not_checked")
+        .and_then(Value::as_array)
+        .map_or_else(Vec::new, |entries| {
+            entries.iter().filter_map(Value::as_str).collect()
+        });
+    let gate = if hard_ok {
+        "ok".to_string()
+    } else if hard_reasons.is_empty() {
+        "blocked".to_string()
+    } else {
+        format!("blocked ({})", hard_reasons.join(", "))
+    };
+    let gate_line = if not_checked.is_empty() {
+        format!("hard gate: {gate}")
+    } else {
+        format!("hard gate: {gate}; not checked: {}", not_checked.join(", "))
+    };
+    let tier = profile_text(profile, "/risk/tier");
+    let fine = profile_text(profile, "/risk/dimensions/fine_pitch_escape");
+    let density = profile_text(profile, "/risk/dimensions/local_density");
+    let crossings = profile_text(profile, "/risk/dimensions/airwire_crossings");
+    let scale = profile_text(profile, "/risk/dimensions/board_scale");
+    let connections = profile
+        .pointer("/connectivity/connections")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let pin_connections = profile
+        .pointer("/connectivity/pin_connections")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let plane_connections = profile
+        .pointer("/connectivity/plane_connections")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let dangling = profile
+        .pointer("/connectivity/dangling_pins")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let hpwl = profile
+        .pointer("/airwire/hpwl_total_mm")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let mst = profile
+        .pointer("/airwire/mst_total_mm")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let foreign_crossings = profile
+        .pointer("/crossings/estimated_foreign_crossings")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let percent = profile
+        .pointer("/layout_score/percent")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let band = profile_text(profile, "/layout_score/band");
+    let budget = profile
+        .pointer("/layout_score/time_budget_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let priority = profile_text(profile, "/layout_score/optimization/priority");
+    format!(
+        "profile: {name}\n{gate_line}\nrisk: {tier} (fine_pitch_escape={fine}, local_density={density}, airwire_crossings={crossings}, board_scale={scale})\nconnections: {connections} (pin {pin_connections}, plane {plane_connections}), dangling pins: {dangling}\nairwire: HPWL {hpwl:.3} mm, MST {mst:.3} mm, estimated foreign crossings: {foreign_crossings}\nlayout score: {percent}% ({band}) at {budget} ms; optimization priority {priority}"
+    )
 }
 
 #[expect(
@@ -1238,6 +1355,8 @@ rurouting — headless Specctra DSN autorouter
 USAGE:
   rurouting -de <design> -do <output.ses> [options]
   rurouting -de <design> -drc <report.json> [options]
+  rurouting profile -de <design> [options]
+                              read-only BoardProfile + layout-score short summary
   rurouting mcp [--http <addr>]  MCP server (stdio or HTTP JSON-RPC)
   rurouting hello             smoke-test command
 

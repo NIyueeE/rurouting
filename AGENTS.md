@@ -99,7 +99,9 @@ code-level.**
   `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`) are English-only by
   decision — do not create `*.zh.md` for them.
 - **Page ownership.** The README is the landing page. `docs/usage.md` owns
-  installation, input formats, the CLI and the MCP server;
+  installation, input formats, the CLI and the MCP server; `docs/agent.md` owns
+  the agent workflow, the shared `rurouting-agent/1` contract, BoardProfile,
+  review decisions and hosted artifacts;
   `docs/benchmarks.md` owns measurements, scoring and dataset preparation;
   `docs/performance-notes.md` owns the causal explanation behind those
   measurements; `docs/router.md` owns design and algorithm; `docs/checks.md`,
@@ -290,6 +292,7 @@ code-level.**
 | Question | Where |
 |----------|-------|
 | How do I install, configure the CLI or use MCP? | docs/usage.md |
+| How do I drive rurouting as an agent? | docs/agent.md |
 | What are the benchmark results and how are they scored? | docs/benchmarks.md |
 | How does the router work? | docs/router.md |
 | Why are the benchmark results strong? | docs/performance-notes.md |

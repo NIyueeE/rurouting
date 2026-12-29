@@ -16,6 +16,8 @@ scaffold and kept its lint policy and release pipeline.
 | `src/model.rs` | board, net, net-class, pad, via and keepout model |
 | `src/connectivity.rs` | union-find over existing pads, traces, vias and planes |
 | `src/engine.rs` | shared route/DRC pipeline and route configuration |
+| `src/profile.rs` | read-only deterministic `rurouting-profile/1` BoardProfile: hard gate, router-model connectivity, airwire, density/escape, approximate crossings, risk issues and a router-aligned static completion probability (`layout_score`) |
+| `src/agent.rs` | shared `rurouting-agent/1` envelope, input/options digests, run manifest and artifact records, review decision and route-plan builder |
 | `src/checkpoint.rs` | live-best snapshot checkpoints: atomic SES/DRC writes, JSON sidecar and interval throttling |
 | `src/dfm.rs` | shared via DFM policy: resolved drill data, same-net SMD pad rules and hole spacing |
 | `src/kicad.rs` | `KiCad` JSON board reader and `.kicad_dru`/`.kicad_pro`/`.kicad_pcb` supplements |
@@ -28,8 +30,8 @@ scaffold and kept its lint policy and release pipeline.
 | `src/placement.rs` | opt-in router-guided placement micro-adjustment: fixed/movable resolution, bounded candidate moves, legality checks, probe/full route evaluation, no-regression fallback, trial report and DSN/KiCad placement patching |
 | `src/drc.rs` | clearance and configured via-DFM checking with JSON report |
 | `src/ses.rs` | Specctra SES writer with preserved placement locks |
-| `src/mcp.rs` | MCP 2025-06-18 server: stdio and stateless Streamable HTTP, JSON Schema tool contracts, `route`/`drc`/`inspect`, job admission/progress/cancellation/graceful stop, checkpoints and async `/jobs` |
-| `src/mcp_config.rs` | MCP server start-up configuration: strict `rurouting-server/1` parsing, CLI overrides, validation and limits |
+| `src/mcp.rs` | MCP 2025-06-18 server: stdio and stateless Streamable HTTP, JSON Schema tool contracts, `route`/`drc`/`inspect`/`layout_profile`/`review`, separate synchronous `/layout-feedback` endpoint, route-only async `/jobs` with admission/progress/cancellation/graceful stop, checkpoints and route artifact endpoints |
+| `src/mcp_config.rs` | MCP server start-up configuration: strict `rurouting-server/1` parsing, CLI overrides, validation, limits and the optional hosted `artifact_dir` |
 | `tests/cli.rs` | end-to-end CLI tests, including routing, GPU-option fallback, MCP stdio and HTTP |
 | `tests/fixtures/` | self-authored DSN fixtures used by the CLI tests |
 | `bench/pcbworld/` | PCBWorld-Bench route/score harness with optional placement-search metrics, paper-reward potential, D* fixed-component dataset preparation and the PCBench outline-duplicate repair helper |
@@ -60,10 +62,10 @@ scaffold and kept its lint policy and release pipeline.
 | `.dockerignore` | image build context: the binary, `LICENSE` and `Containerfile` |
 | `tests/check-docs.sh` | self-test: a broken docs mirror must fail |
 | `.editorconfig` | cross-editor formatting basics |
-| `.agents/skills/` | project-level skill root: each `<name>/SKILL.md` (or `<name>.md`) is discovered for sessions in this repo; `.gitkeep` keeps the empty directory tracked |
+| `.agents/skills/` | project-level skill root: each `<name>/SKILL.md` (or `<name>.md`) is discovered for sessions in this repo; `dsn-routing-agent/SKILL.md` demonstrates the agent workflow |
 | `docs/` | documentation for use, benchmarks, design and development |
 
-See also: [Usage](usage.md) · [Benchmarks](benchmarks.md) ·
+See also: [Usage](usage.md) · [Agent workflow](agent.md) · [Benchmarks](benchmarks.md) ·
 [Performance notes](performance-notes.md) · [Router](router.md) ·
 [Checks](checks.md) · [Lint policy](lint-policy.md) · [Release](release.md) ·
 [Using this template](using-this-template.md)

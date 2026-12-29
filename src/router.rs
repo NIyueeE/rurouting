@@ -1194,6 +1194,34 @@ fn refinement_level_count(options: &RouterOptions) -> u32 {
     }
 }
 
+/// Returns the finest grid the router could plan to use with automatic
+/// refinement, plus the number of refinement levels that fit the cell cap.
+///
+/// This mirrors the refinement pitch selection used during routing without
+/// running any search; read-only layout scoring uses it for its work estimate.
+#[must_use]
+pub(crate) fn planning_grid(board: &Board, options: &RouterOptions) -> (crate::grid::Grid, u32) {
+    let base = build_grid(board, &options.map);
+    let base_pitch = base.pitch;
+    let mut grid = base;
+    let mut current_pitch = base_pitch;
+    let mut levels = 0_u32;
+    for level in 0..refinement_level_count(options) {
+        let Some(refined) = refined_options(board, options, base_pitch, level, current_pitch)
+        else {
+            break;
+        };
+        let candidate = build_grid(board, &refined.map);
+        if candidate.pitch == current_pitch {
+            break;
+        }
+        current_pitch = candidate.pitch;
+        grid = candidate;
+        levels = level.saturating_add(1);
+    }
+    (grid, levels)
+}
+
 fn refined_options(
     board: &Board,
     options: &RouterOptions,
@@ -3292,6 +3320,53 @@ fn pin_center(
 ) -> Option<Point> {
     let pad_index = pin_pads.get(pin)?.first()?;
     Some(board.pads.get(*pad_index)?.shape.report_center())
+}
+
+/// One residual connection in the router's connection model, with endpoint
+/// centers for read-only layout analysis.
+#[derive(Debug, Clone)]
+pub(crate) struct ConnectionSummary {
+    /// Net index.
+    pub net: usize,
+    /// Source pin.
+    pub from: PinKey,
+    /// Destination pin; `None` when the connection targets a plane.
+    pub to: Option<PinKey>,
+    /// Center of the source pin's first pad, when the pin has a placed pad.
+    pub from_center: Option<Point>,
+    /// Center of the destination pin's first pad; `None` for plane targets.
+    pub to_center: Option<Point>,
+}
+
+/// Returns the residual connections of `board` using the same connection model
+/// as routing: existing copper and planes are honored, `fromto` pairs are
+/// preserved and multi-pin nets use a minimum spanning tree over copper
+/// groups. `ignore_classes` matches net class names case-insensitively.
+#[must_use]
+pub(crate) fn connection_summaries(
+    board: &Board,
+    ignore_classes: &[String],
+) -> Vec<ConnectionSummary> {
+    let pin_pads = board.pin_pads();
+    build_connections(board, &pin_pads, ignore_classes)
+        .into_iter()
+        .map(|connection| {
+            let from_center = pin_center(board, &pin_pads, &connection.from);
+            let (to, to_center) = match &connection.to {
+                ConnectionTarget::Pin(pin) => {
+                    (Some(pin.clone()), pin_center(board, &pin_pads, pin))
+                }
+                ConnectionTarget::Plane => (None, None),
+            };
+            ConnectionSummary {
+                net: connection.net,
+                from: connection.from,
+                to,
+                from_center,
+                to_center,
+            }
+        })
+        .collect()
 }
 
 fn pin_cells(

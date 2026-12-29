@@ -45,6 +45,40 @@ fn version_is_reported() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn profile_command_prints_short_summary() -> Result<(), Box<dyn Error>> {
+    let output = Command::new(binary())
+        .arg("profile")
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .output()?;
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    for expected in [
+        "profile: two_pin",
+        "hard gate: ok",
+        "risk: low",
+        "connections: 1",
+        "airwire: HPWL",
+        "layout score: 100% (likely)",
+        "optimization priority none",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "profile summary missing {expected:?}: {stdout}"
+        );
+    }
+    assert!(
+        !stdout.contains("\"schema_version\""),
+        "profile command must print a short summary, not JSON: {stdout}"
+    );
+    Ok(())
+}
+
+#[test]
 fn routes_a_two_pin_board_and_passes_drc() -> Result<(), Box<dyn Error>> {
     let ses_path = temp_path("two-pin", "ses");
     let drc_path = temp_path("two-pin", "json");
@@ -313,7 +347,15 @@ fn mcp_stdio_answers_initialize_and_tool_calls() -> Result<(), Box<dyn Error>> {
         .pointer("/result/tools")
         .and_then(serde_json::Value::as_array)
         .ok_or("missing tools")?;
-    assert_eq!(tools.len(), 3);
+    assert_eq!(tools.len(), 5);
+    for expected in ["route", "drc", "inspect", "layout_profile", "review"] {
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool.get("name").and_then(serde_json::Value::as_str) == Some(expected)),
+            "missing tool {expected}"
+        );
+    }
     assert!(
         tools
             .iter()
@@ -898,6 +940,38 @@ fn placement_search_writes_report_and_adjusted_dsn() -> Result<(), Box<dyn Error
         Some("adjusted")
     );
     assert_eq!(report.get("fixed_components"), Some(&json!(["U2"])));
+    assert_eq!(
+        report
+            .pointer("/baseline_profile/schema_version")
+            .and_then(|value| value.as_str()),
+        Some("rurouting-profile/1")
+    );
+    let trial = report
+        .get("trials")
+        .and_then(|value| value.as_array())
+        .and_then(|trials| trials.first())
+        .ok_or("missing placement trial")?;
+    let delta = trial.get("static_delta").ok_or("missing static_delta")?;
+    for key in [
+        "connections",
+        "airwire_hpwl_mm",
+        "airwire_mst_mm",
+        "estimated_foreign_crossings",
+        "peak_pins_in_10mm_window",
+        "layout_score_percent",
+    ] {
+        assert!(
+            delta.get(key).and_then(serde_json::Value::as_f64).is_some(),
+            "static_delta missing numeric field {key}"
+        );
+    }
+    assert!(
+        delta
+            .pointer("/risk_tier/from")
+            .and_then(|value| value.as_str())
+            .is_some(),
+        "static_delta missing risk_tier transition"
+    );
     let moved = report
         .get("moved_components")
         .and_then(|v| v.as_array())

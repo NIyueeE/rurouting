@@ -3,8 +3,11 @@
 > English | [简体中文](usage.zh.md)
 
 This page covers installation, input formats, the CLI and the MCP server. For
-the internal router design see [Router architecture](router.md); for measured
-results see [Benchmarks and performance](benchmarks.md).
+the DSN-routing agent workflow, the `rurouting-agent/1` contract, BoardProfile
+with `layout_score`, layout feedback, review decisions and hosted route jobs
+and artifacts see [Agent routing](agent.md). For the internal router design see
+[Router architecture](router.md); for measured results see
+[Benchmarks and performance](benchmarks.md).
 
 ## Install
 
@@ -148,10 +151,17 @@ conservatively.
 
 ```text
 rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
+rurouting profile -de <design.dsn> [options]
 ```
 
 - `-de <file>[+<extra>...]`: primary Specctra `.dsn` or `KiCad` `.json` board,
   plus optional `.rules`, `.kicad_dru`, `.kicad_pro` and `.kicad_pcb` files.
+- `rurouting profile -de <design> [options]`: read-only short summary of the
+  BoardProfile and `layout_score` (hard gate, risk dimensions, connections,
+  airwire and completion score) printed to stdout. It accepts the same input,
+  supplement and routing-policy options as `route`, but never routes and
+  writes no route, DRC or placement outputs; the score uses the default
+  900000 ms budget.
 - `-do <file>`: write a Specctra SES.
 - `-drc <file>`: write a JSON clearance report. With `-do` the report includes
   the newly routed copper; without it the report checks the input board.
@@ -328,8 +338,8 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `--router.gpu.max_elements <n>` and `--router.gpu.max_tiles <n>`: GPU
   layer-cell and work-tile ceilings (defaults 40000000 and 4000000).
 - `--gui.enabled=false`, `--api_server.enabled=false` and
-  `--mcp_server.enabled=false` are accepted for compatibility. The GUI and
-  REST API are not implemented.
+  `--mcp_server.enabled=false` are accepted for compatibility. The GUI and a
+  general-purpose REST API are not implemented.
 - `rurouting hello`: smoke-test command used by the image recipe.
 
 When adaptive grid refinement has attempted or skipped levels, the CLI prints
@@ -416,10 +426,13 @@ rurouting -de board.dsn+board.kicad_pro+board.kicad_pcb \
 
 The report records fixed/locked/configured/movable/skipped components,
 effective placement options, baseline and final metrics, moved components
-(`from`/`to` in KiCad millimetres and rotation degrees), every trial with proxy
-delta and probe metrics, `selected_placement`, `fallback_to_baseline`,
-displacement and timing fields. `wirelength_mm` is Euclidean routed wirelength
-and `via_penalty_um` documents the 2 mm per-via cost in the objective.
+(`from`/`to` in KiCad millimetres and rotation degrees), `baseline_profile`,
+every trial with proxy delta, per-trial `static_delta` (candidate minus
+baseline: connections, airwire HPWL/MST, estimated foreign crossings, peak
+10 mm pins, layout-score percent and risk/escape transitions) and probe
+metrics, `selected_placement`, `fallback_to_baseline`, displacement and timing
+fields. `wirelength_mm` is Euclidean routed wirelength and `via_penalty_um`
+documents the 2 mm per-via cost in the objective.
 `--adjusted_dsn` and `--adjusted_pcb` patch
 only moved placements; when the original placement is kept they copy the input
 files. The adjusted PCB carries the accepted footprint positions/rotations for
@@ -431,7 +444,12 @@ board.
 `rurouting mcp` speaks newline-delimited JSON-RPC 2.0 over stdio.
 `rurouting mcp --http <address>` serves a stateless, JSON-only MCP 2025-06-18
 Streamable HTTP endpoint at `POST /mcp` (alias `POST /v1/mcp`), plus
-`GET /health` and `GET /.well-known/agent.json`.
+`GET /health` and `GET /.well-known/agent.json`. The hosted server also
+exposes the separate synchronous `POST /layout-feedback` endpoint and
+route-only async `/jobs` with route artifacts. Both transports expose the same
+five tools (`route`, `drc`, `inspect`, `layout_profile`, `review`) and return
+the shared `rurouting-agent/1` envelope; the full agent contract is in
+[Agent routing](agent.md).
 
 ### Configuration
 
@@ -454,7 +472,8 @@ The server starts with built-in defaults and accepts an optional
   "default_job_time_budget_ms": 300000,
   "log_level": "info",
   "log_progress_interval_ms": 60000,
-  "max_retained_jobs": 256
+  "max_retained_jobs": 256,
+  "artifact_dir": "/var/lib/rurouting/artifacts"
 }
 ```
 
@@ -465,8 +484,11 @@ rurouting mcp --http 127.0.0.1:8765 --config server.json --max-active-jobs 1
 CLI flags override the file. The file and CLI values are strictly validated:
 unknown keys, wrong types, unsupported `schema` values and a default budget
 above the maximum are rejected. `RURUTING_MCP_TOKEN` remains an environment
-variable and is never read from configuration. `http` in the file or
-`--http` selects HTTP; with neither the server uses stdio. Built-in HTTP
+variable and is never read from configuration. `artifact_dir` (or
+`--artifact-dir <path>`) sets the hosted route-artifact root and enables
+route artifact jobs; see
+[Agent routing](agent.md#hosted-route-jobs-and-artifacts). `http` in the file
+or `--http` selects HTTP; with neither the server uses stdio. Built-in HTTP
 defaults are 32 connections, 32 MiB bodies, 64 KiB headers and 30 s socket
 timeouts; the corresponding fields override them. HTTP and job CLI options
 are listed by `rurouting mcp --help`.
@@ -499,24 +521,30 @@ tokens or inline design text.
 A shared thread budget (`max_total_threads`) is reserved per job; a job cannot
 exceed the server ceiling and waits when no worker budget is free.
 `max_retained_jobs` (default 256) bounds the in-memory finished-job history;
-`/health` reports `retained_jobs`, `max_retained_jobs`, and the fixed
-`max_job_config_bytes` (1 MiB) and `max_server_config_bytes` (64 KiB) limits.
-`max_total_memory_mb` is a soft admission budget: active jobs reserve their
-effective budget, and a deterministic grid/search preflight rejects a job
-whose estimated working set exceeds its effective `memory_budget_mb`. It is
-not an OS-enforced memory limit. Time budgets are resolved from built-in
-defaults through server default/maximum caps to the job request, and every
-clamp, default or fallback is reported in `diagnostics`. `time_budget_ms`
-covers execution after admission, not queue waiting.
+`/health` reports `retained_jobs`, `max_retained_jobs`, the `artifacts` and
+`layout_feedback` capabilities (including `layout_feedback_endpoint`),
+`artifact_dir_configured`, and the fixed `max_job_config_bytes` (1 MiB) and
+`max_server_config_bytes` (64 KiB) limits. Route artifact files under
+`artifact_dir` persist until the operator removes them; they are not pruned
+with job history. `max_total_memory_mb` is a soft admission budget: active
+jobs reserve their effective budget, and a deterministic grid/search preflight
+rejects a job whose estimated working set exceeds its effective
+`memory_budget_mb`. It is not an OS-enforced memory limit. Time budgets are
+resolved from built-in defaults through server default/maximum caps to the job
+request, and every clamp, default or fallback is reported in `diagnostics`.
+`time_budget_ms` on a route job covers execution after admission, not queue
+waiting. `POST /layout-feedback` and the synchronous MCP tools bypass route job
+admission, workers and queue limits; see
+[Agent routing](agent.md#hosted-layout-feedback).
 
 `route` accepts either the existing inline arguments or `job_config` pointing
 to a bounded `rurouting-job/1` JSON file (maximum 1 MiB). The forms are
 mutually exclusive. Job files reuse route option names and add `design`,
-`output`, `drc_output`, `include_session`, `checkpoint_output`,
-`checkpoint_drc_output`, `placement_report_output`, `adjusted_dsn_output`,
-`adjusted_pcb_output`, `time_budget_ms` and `memory_budget_mb`; relative paths
-(including `fixed_copper_map` and the placement output paths) resolve from the
-job file directory,
+`output`, `drc_output`, `include_session`, `manifest_output`,
+`checkpoint_output`, `checkpoint_drc_output`, `placement_report_output`,
+`adjusted_dsn_output`, `adjusted_pcb_output`, `time_budget_ms` and
+`memory_budget_mb`; relative paths (including `fixed_copper_map` and the
+placement output paths) resolve from the job file directory,
 `fixed_copper_nets` and `via_dfm_fixed_copper` use the route option names,
 unknown fields and unsupported schema versions are rejected, and credentials
 do not belong in the file.
@@ -748,7 +776,9 @@ and the `graceful_stop`/`checkpoints` capabilities.
 
 `inspect` returns the board summary plus sorted `component_refs`,
 `locked_components` (DSN `(lock_type position)` or KiCad `(locked yes)`),
-`fixed_copper` conversion counts and input `diagnostics`. `drc` returns
+`fixed_copper` conversion counts, input `diagnostics` and `layout` (the
+read-only `rurouting-profile/1` BoardProfile, including `layout_score` at the
+default 900000 ms budget). `drc` returns
 `violations`, `fixed_input_violations`,
 the same `diagnostics` shape as `inspect`/`route`, `fixed_copper` and a compact
 `effective_options` object (`copper_to_edge_um`, `via_in_pad`,
@@ -760,6 +790,16 @@ it returns. `drc` accepts `fixed_copper_nets` or `fixed_copper_map` and
 `via_dfm_fixed_copper` so DRC-only callers see the same input diagnostics,
 fixed-copper conversion and drill coverage as `inspect` and `route`.
 
+Every MCP tool result carries the shared `rurouting-agent/1` fields
+(`schema_version`, `tool`, `reason_codes`, `input` and `manifest`); existing
+route/DRC fields are unchanged. Every BoardProfile includes `layout_score`;
+`layout_profile` and `review` accept `time_budget_ms`, and the hosted server
+exposes the same layout feedback through `POST /layout-feedback`. `route`,
+`drc`, `layout_profile` and `review` accept `manifest_output` and report the
+written path in `wrote.manifest`; `review` also accepts `profile_output`. The
+field tables, BoardProfile/layout-score sections, review decisions and
+manifest/artifact semantics are in [Agent routing](agent.md).
+
 Over stdio, `tools/call` accepts `_meta.progressToken` and emits standard
 `notifications/progress` for grid, routing passes, refinement, optimizer, DRC
 and output. Events are bounded to major phases and include phase/round/pass/
@@ -770,17 +810,28 @@ routing.
 
 The HTTP `/mcp` endpoint stays stateless synchronous JSON-RPC and has no
 server-to-client notification stream. For progress, status and cancellation
-over HTTP use the async job API:
+over HTTP use the async job API. `POST /layout-feedback` is a separate
+synchronous endpoint: it takes the `layout_profile` inputs (`design`/
+`design_text`, optional `name`, `fixed_copper_nets`/`fixed_copper_map`,
+`ignore_net_classes` and `time_budget_ms`, and no output paths), returns the
+`layout_profile` result with `layout_score`, and is not a `/jobs` job; it never
+consumes route job admission, workers or queue capacity. It is authenticated
+like `/jobs` when `RURUTING_MCP_TOKEN` is set. See
+[Agent routing](agent.md#hosted-layout-feedback).
 
-- `POST /jobs` with the same arguments object as the `route` tool returns
-  `202 Accepted` with `job_id`, `status`, `status_url`, `stop_url` and
-  `cancel_url`.
-- `GET /jobs/<id>` returns `status` (`queued`, `running`, `completed`,
+- `POST /jobs` accepts route jobs only: legacy route arguments, or an envelope
+  `{"tool": "route", "arguments": {...}, "artifacts": true|false}`. Any other
+  `tool` value is rejected with `400 Bad Request` and a message pointing to
+  `/layout-feedback`. It returns `202 Accepted` with `job_id`, `tool`,
+  `status`, `status_url`, `stop_url` and `cancel_url`, plus `artifacts_url`
+  when artifact storage is configured.
+- `GET /jobs/<id>` returns `tool`, `status` (`queued`, `running`, `completed`,
   `partial`, `cancelled` or `failed`), `stop_requested`, `stop_reason`, the
   latest `progress` (preserving last known round/pass/routed/best_routed/
   connections across phase-only DRC/output events and populated from the
   final result at completion), elapsed time, the latest `checkpoint` metadata
-  and `last_checkpoint_ms`, the route result (`result`) or `error`.
+  and `last_checkpoint_ms`, the route result (`result`, including its
+  `manifest`) or `error`, and `artifacts_url` when configured.
 - `POST /jobs/<id>/stop` requests a graceful stop: queued jobs leave the queue
   without running, running jobs stop at the next safe boundary, retain the
   best snapshot, run DRC, write configured outputs and finish with `status:
@@ -789,11 +840,22 @@ over HTTP use the async job API:
 - `POST /jobs/<id>/cancel` requests cooperative hard cancellation; queued jobs
   leave the queue at admission and running jobs stop at the next safe
   boundary without DRC or output writes. Cancel takes priority over stop.
+- `GET /jobs/<id>/artifacts` returns the job manifest plus artifact names,
+  sizes, digests and download URLs; `GET /jobs/<id>/artifacts/<name>` returns
+  one artifact. Route artifact jobs (`artifacts: true`) require `artifact_dir`,
+  accept inline `design_text` only, reject server filesystem path fields and
+  write `route.ses`, `route.drc.json` and `manifest.json` under
+  `<artifact_dir>/<job_id>/`. There are no `layout_profile` or `review` job
+  artifacts; call those tools synchronously via `/mcp` or stdio. The envelope,
+  artifact layout and isolation rules are in
+  [Agent routing](agent.md#hosted-route-jobs-and-artifacts).
 
 Async jobs share the same server limits and authentication rules as MCP.
-`GET /health` returns JSON with the version, `gpu_compiled`, capabilities,
-configured limits and active/queued/reserved job state. The agent card adds
-compiled capabilities and configured limits.
+`GET /health` returns JSON with the version, `gpu_compiled`, capabilities
+(including `artifacts`, `layout_feedback`, `layout_feedback_endpoint` and
+`agent_schema`), configured limits and active/queued/reserved job state. The
+agent card adds compiled capabilities, the `layoutFeedback` endpoint and
+configured limits.
 
 Supported methods are `initialize`, `ping`, `tools/list` and `tools/call`.
 Notifications are accepted without a response, client responses are ignored,
@@ -814,18 +876,20 @@ Requests are limited by the configured header, body, connection and socket
 timeout values (defaults: 64 KiB headers, 32 MiB body, 32 concurrent
 connections and 30 s socket timeouts). `Origin` headers are restricted to
 loopback hosts. CORS echoes only the validated origin and never sends `*`.
-Setting `RURUTING_MCP_TOKEN` requires `Authorization: Bearer <token>` on MCP
-endpoint requests; preflight `OPTIONS` remains unauthenticated, and binding a
-non-loopback address without a token logs a warning. `/health` and the agent
-card remain public metadata.
+Setting `RURUTING_MCP_TOKEN` requires `Authorization: Bearer <token>` on MCP,
+`/jobs` and `POST /layout-feedback` endpoint requests (including stop, cancel
+and artifact downloads); preflight `OPTIONS` remains unauthenticated, and
+binding a non-loopback address without a token logs a warning. `/health` and
+the agent card remain public metadata.
 
-The three tools declare JSON Schema 2020-12 `inputSchema`/`outputSchema`
+The five tools declare JSON Schema 2020-12 `inputSchema`/`outputSchema`
 contracts, titles, descriptions and behavior annotations. Input schemas forbid
-unknown properties, require exactly one of `design`/`design_text`/`job_config`,
-and encode type and range constraints. Successful `tools/call` results include
-a pretty JSON text block and a `structuredContent` object that matches the
-output schema. Invalid arguments return protocol error `-32602`; design
-parsing, I/O, queue rejection and routing failures return `isError: true`
+unknown properties, require exactly one input form (`route` accepts `design`,
+`design_text` or `job_config`; the other four accept `design` or
+`design_text`), and encode type and range constraints. Successful `tools/call`
+results include a pretty JSON text block and a `structuredContent` object that
+matches the output schema. Invalid arguments return protocol error `-32602`;
+design parsing, I/O, queue rejection and routing failures return `isError: true`
 tool results.
 
 - `route`: load a DSN/KiCad file or inline `design_text`, route with optional
@@ -838,16 +902,41 @@ tool results.
   connections, the DRC report,
   written paths, `requested_options`, `effective_options` (final adaptive
   grid pitch, worker count, applied flags, checkpoint paths and fallback
-  diagnostics), optional `placement` search report and `diagnostics`.
+  diagnostics), optional `placement` search report, `diagnostics`, and the
+  common `rurouting-agent/1` fields plus `manifest`. `manifest_output` writes
+  the manifest.
 - `drc`: run clearance checking on an existing design, optionally write the
-  report to `output`, and return the JSON report.
+  report to `output`, and return the JSON report with the common
+  `rurouting-agent/1` fields and `manifest`; `manifest_output` writes the
+  manifest.
 - `inspect`: parse a design and return layers, nets, classes, planes and
   counts. New explicit counts are `placements`, `footprint_images`,
   `physical_pads`, `pad_layer_shapes`, `via_definitions` and `placed_vias`;
   legacy `components`, `pads` and `vias` remain for compatibility.
   `component_refs` and `locked_components` help choose placement fixed/movable
-  lists. `diagnostics` reports non-fatal input deviations such as normalized
-  duplicate outlines.
+  lists. `layout` returns the read-only `rurouting-profile/1` BoardProfile,
+  including `layout_score` at the default 900000 ms budget. `diagnostics`
+  reports non-fatal input deviations such as normalized duplicate outlines.
+  The common `rurouting-agent/1` fields and `manifest` are included; `inspect`
+  writes no output files and has no `manifest_output`.
+- `layout_profile`: read-only static review returning the BoardProfile (hard
+  gate, residual router connections, airwire, density, escape, approximate
+  crossings and router-aligned `layout_score`) with the common envelope.
+  `time_budget_ms` (default 900000) selects the layout-score horizon; optional
+  `output` writes the full tool result and `manifest_output` writes the
+  manifest. It never routes, recommends internal placement or reworks the
+  layout; `layout_score.optimization` only advises whether external layout
+  improvement is worth considering before routing. Use `review` for a routing
+  decision.
+- `review`: read-only DSN routing review returning a decision (`route_now`,
+  `route_with_tuning`, `inspect_input` or `fix_layout`), summary, BoardProfile
+  (including `layout_score` at the requested `time_budget_ms`), `route_plan`
+  (recommended route options, budget, stages, rationale, avoid), localized
+  issues, `next_actions` and optional `drc_summary`/`route_summary`. Optional
+  `output`, `profile_output` and `manifest_output` write the full result, plain
+  profile and manifest. It never recommends internal placement search,
+  schematics or text-to-PCB. The envelope, layout score, decision rules, 0496
+  guidance and example output are in [Agent routing](agent.md).
 
 The MCP layer follows the MCP 2025-06-18
 [lifecycle](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle),
@@ -864,12 +953,17 @@ refinement (two levels by default), an optional optimizer, a default
 45-degree angle rule, via DFM constraints and optional octilinear cleanup. It
 can optionally refine the existing placement with bounded router-guided moves
 (disabled by default; not a global placer). It writes SES and DRC JSON, and
-exposes the same engine through the CLI and MCP server. GPU rasterization is
-enabled by default in the default build and covers obstacle maps only; CPU is
-the fallback.
+exposes the same engine through the CLI and MCP server. The MCP server also
+exposes the read-only DSN-routing agent workflow (`inspect.layout`,
+`layout_profile`, `review`) with the shared `rurouting-agent/1` envelope,
+router-aligned `layout_score`, the separate synchronous hosted
+`POST /layout-feedback` endpoint and route-only hosted jobs/artifacts; see
+[Agent routing](agent.md). GPU rasterization is enabled by default in the
+default build and covers obstacle maps only; CPU is the fallback.
 
-Not implemented: a native GUI, a REST API, geometric push-and-shove, global
-automatic placement, side flips or component swaps, initial `.ses` input,
-full `KiCad` thermal, antipad and zone topology, and full BGA escape routing.
-The detailed algorithmic limits are in
+Not implemented: a native GUI, a general-purpose REST API, schematic
+generation, text-to-PCB or netlist synthesis, geometric push-and-shove, global
+automatic placement, side flips or component swaps, initial `.ses` input, full
+`KiCad` thermal, antipad and zone topology, and full BGA escape routing. The
+agent product is DSN routing only. The detailed algorithmic limits are in
 [Router limitations](router.md#limitations).

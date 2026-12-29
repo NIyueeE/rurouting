@@ -2,7 +2,9 @@
 
 > [English](usage.md) | 简体中文
 
-本页说明安装、输入格式、命令行和 MCP 服务。内部布线设计见
+本页说明安装、输入格式、命令行和 MCP 服务。DSN 布线代理工作流、
+`rurouting-agent/1` 契约、带 `layout_score` 的 BoardProfile、布局反馈、review
+决策与托管路由作业/产物见[代理布线指南](agent.zh.md)。内部布线设计见
 [布线器架构](router.zh.md);测量结果见[基准与性能](benchmarks.zh.md)。
 
 ## 安装
@@ -131,10 +133,15 @@ Specctra `.rules` 更新宽度、带类型的间距、网类和过孔焊盘栈�
 
 ```text
 rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
+rurouting profile -de <design.dsn> [options]
 ```
 
 - `-de <file>[+<extra>...]`:主输入 Specctra `.dsn` 或 `KiCad` `.json` 板,
   可再加可选 `.rules`、`.kicad_dru`、`.kicad_pro` 与 `.kicad_pcb` 文件。
+- `rurouting profile -de <design> [options]`:把 BoardProfile 与 `layout_score`
+  的简短摘要(硬门槛、风险维度、连接、飞线与完成评分)打印到 stdout。它接受与
+  `route` 相同的输入、补充文件与路由策略选项,但绝不布线,也不写路由、DRC 或
+  布局输出;评分使用默认 900000 ms 预算。
 - `-do <file>`:写出 Specctra SES。
 - `-drc <file>`:写出 JSON 间距报告。同时给出 `-do` 时报告包含新布的铜;
   否则检查输入板。
@@ -284,7 +291,7 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
 - `--router.gpu.max_elements <n>` 与 `--router.gpu.max_tiles <n>`:GPU
   层单元数与工作瓦片数上限(默认 40000000 与 4000000)。
 - `--gui.enabled=false`、`--api_server.enabled=false` 与
-  `--mcp_server.enabled=false` 为兼容性接受。GUI 与 REST API 未实现。
+  `--mcp_server.enabled=false` 为兼容性接受。GUI 与通用 REST API 未实现。
 - `rurouting hello`:镜像 recipe 使用的冒烟测试命令。
 
 自适应细网格细化有尝试或跳过的层时会打印
@@ -352,8 +359,10 @@ rurouting -de board.dsn+board.kicad_pro+board.kicad_pcb \
 ```
 
 报告记录固定/锁定/配置/可移动/跳过元件、有效布局选项、基线与最终指标、
-被移动元件(`from`/`to` 为 KiCad 毫米与旋转角度)、每次试验的代理变化与
-探测指标、`selected_placement`、`fallback_to_baseline`、位移与耗时字段。
+`baseline_profile`、被移动元件(`from`/`to` 为 KiCad 毫米与旋转角度)、每次
+试验的代理变化、每次试验的 `static_delta`(候选减基线:连接数、飞线 HPWL/MST、
+估算外部交叉、10 mm 窗口峰值引脚、layout_score 百分比、风险与逃逸风险迁移)
+与探测指标、`selected_placement`、`fallback_to_baseline`、位移与耗时字段。
 `wirelength_mm` 为欧氏布线线长,`via_penalty_um` 记录目标中每过孔 2 mm 的
 代价。
 `--adjusted_dsn` 与 `--adjusted_pcb` 只改写发生移动的摆放;保留原始布局时
@@ -365,7 +374,10 @@ rurouting -de board.dsn+board.kicad_pro+board.kicad_pcb \
 `rurouting mcp` 通过 stdio 提供按行分隔的 JSON-RPC 2.0。
 `rurouting mcp --http <地址>` 在 `POST /mcp`(别名 `POST /v1/mcp`)提供无状态、
 仅 JSON 的 MCP 2025-06-18 Streamable HTTP 端点,另有 `GET /health` 与
-`GET /.well-known/agent.json`。
+`GET /.well-known/agent.json`。托管服务还提供独立的同步 `POST /layout-feedback`
+端点,以及仅接受路由作业并产出路由产物的异步 `/jobs`。两种传输提供相同的五个
+工具(`route`、`drc`、`inspect`、`layout_profile`、`review`)并返回共享的
+`rurouting-agent/1` 信封;完整代理契约见[代理布线指南](agent.zh.md)。
 
 ### 配置
 
@@ -387,7 +399,8 @@ rurouting -de board.dsn+board.kicad_pro+board.kicad_pcb \
   "default_job_time_budget_ms": 300000,
   "log_level": "info",
   "log_progress_interval_ms": 60000,
-  "max_retained_jobs": 256
+  "max_retained_jobs": 256,
+  "artifact_dir": "/var/lib/rurouting/artifacts"
 }
 ```
 
@@ -397,10 +410,12 @@ rurouting mcp --http 127.0.0.1:8765 --config server.json --max-active-jobs 1
 
 CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误类型、不支持的
 `schema`、以及默认预算大于上限都会被拒绝。`RURUTING_MCP_TOKEN` 仍是环境
-变量,绝不从配置读取。文件中的 `http` 或 `--http` 选择 HTTP;两者都没有时
-使用 stdio。HTTP 默认限制为 32 个连接、32 MiB 请求体、64 KiB 请求头与
-30 秒套接字超时;对应字段可覆盖它们。`rurouting mcp --help` 列出 HTTP 与
-作业相关的全部 CLI 参数。
+变量,绝不从配置读取。`artifact_dir`(或 `--artifact-dir <path>`)设置托管
+路由产物根目录并启用路由产物作业,详见
+[代理布线指南](agent.zh.md#托管路由作业与产物)。文件中的 `http` 或 `--http`
+选择 HTTP;两者都没有时使用 stdio。HTTP 默认限制为 32 个连接、32 MiB 请求体、
+64 KiB 请求头与 30 秒套接字超时;对应字段可覆盖它们。`rurouting mcp --help`
+列出 HTTP 与作业相关的全部 CLI 参数。
 
 ### 服务日志
 
@@ -430,18 +445,21 @@ CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误�
 应用或回退都写入 `diagnostics`。`time_budget_ms` 覆盖准入后的执行时间,
 不包含排队等待。
 `max_retained_jobs`(默认 256)限制内存中保留的已完成作业历史;`/health`
-报告 `retained_jobs`、`max_retained_jobs`,以及固定的 `max_job_config_bytes`
-(1 MiB)与 `max_server_config_bytes`(64 KiB)限制。
+报告 `retained_jobs`、`max_retained_jobs`、`artifacts` 与 `layout_feedback`
+能力(含 `layout_feedback_endpoint`)、`artifact_dir_configured`,以及固定的
+`max_job_config_bytes`(1 MiB)与 `max_server_config_bytes`(64 KiB)限制。
+`artifact_dir` 下的路由产物文件会保留到运维删除,不随作业历史清理。
+`POST /layout-feedback` 与同步 MCP 工具绕过路由作业准入、工作者与队列限制;
+详见[代理布线指南](agent.zh.md#托管布局反馈)。
 
 `route` 接受现有内联参数,或指向有大小上限的 `rurouting-job/1` JSON 文件
 (最大 1 MiB)的 `job_config`。两种形式互斥。作业文件复用 route 参数名,
-并增加 `design`、`output`、`drc_output`、`include_session`、
+并增加 `design`、`output`、`drc_output`、`include_session`、`manifest_output`、
 `checkpoint_output`、`checkpoint_drc_output`、`placement_report_output`、
 `adjusted_dsn_output`、`adjusted_pcb_output`、`time_budget_ms` 与
 `memory_budget_mb`;相对路径(包括 `fixed_copper_map` 与布局输出路径)从
 作业文件所在目录解析,`fixed_copper_nets` 与 `via_dfm_fixed_copper` 使用
-route 参数名,
-未知字段和不支持的 schema 版本会被拒绝,凭据不应写入该文件。
+route 参数名,未知字段和不支持的 schema 版本会被拒绝,凭据不应写入该文件。
 
 ```json
 {
@@ -643,7 +661,9 @@ partial 快照还会报告 `optimizer_skipped_partial`、`octilinear_cleanup`(�
 
 `inspect` 返回板级摘要、排序后的 `component_refs` 与 `locked_components`
 (DSN `(lock_type position)` 或 KiCad `(locked yes)`)、`fixed_copper`
-转换计数与输入 `diagnostics`。`drc` 返回 `violations`、`fixed_input_violations`、与 `inspect`/`route`
+转换计数、输入 `diagnostics` 与 `layout`(只读 `rurouting-profile/1`
+BoardProfile,包含默认 900000 ms 预算下的 `layout_score`)。`drc` 返回
+`violations`、`fixed_input_violations`、与 `inspect`/`route`
 相同形状的 `diagnostics`、`fixed_copper` 以及紧凑的 `effective_options`
 (`copper_to_edge_um`、`via_in_pad`、`via_touching_pad`、
 `hole_to_hole_clearance_um`、`hole_clearance_um`、`via_dfm_fixed_copper`、
@@ -653,6 +673,15 @@ partial 快照还会报告 `optimizer_skipped_partial`、`octilinear_cleanup`(�
 `fixed_copper_nets`/`fixed_copper_map` 与 `via_dfm_fixed_copper`,让仅调用
 DRC 的集成方看到与 `inspect`/`route` 相同的输入诊断、固定铜转换与钻孔覆盖。
 
+每个 MCP 工具结果都携带共享的 `rurouting-agent/1` 字段(`schema_version`、
+`tool`、`reason_codes`、`input` 与 `manifest`);既有 route/DRC 字段不变。
+每个 BoardProfile 都包含 `layout_score`;`layout_profile` 与 `review` 接受
+`time_budget_ms`,托管服务还通过 `POST /layout-feedback` 提供相同布局反馈。
+`route`、`drc`、`layout_profile` 与 `review` 接受 `manifest_output` 并在
+`wrote.manifest` 中报告写入路径;`review` 还接受 `profile_output`。字段表、
+BoardProfile/布局评分分区、review 决策与 manifest/产物语义见
+[代理布线指南](agent.zh.md)。
+
 stdio 下,`tools/call` 接受 `_meta.progressToken`,并为网格、布线 pass、
 细网格重试、优化器、DRC 与输出阶段发出标准 `notifications/progress`。事件
 只覆盖主要阶段,包含 phase/round/pass/routed/best_routed/elapsed 数据。客户端可以发送
@@ -660,26 +689,44 @@ stdio 下,`tools/call` 接受 `_meta.progressToken`,并为网格、布线 pass�
 边界停止。route 调用在工作线程执行,因此布线期间可以处理进度与取消。
 
 HTTP `/mcp` 端点保持无状态同步 JSON-RPC,没有服务器到客户端的通知流。
-HTTP 下的进度、状态与取消使用异步作业 API:
+HTTP 下的进度、状态与取消使用异步作业 API。`POST /layout-feedback` 是独立的
+同步端点:接受 `layout_profile` 输入(`design`/`design_text`、可选 `name`、
+`fixed_copper_nets`/`fixed_copper_map`、`ignore_net_classes` 与
+`time_budget_ms`,且不接受输出路径),返回带 `layout_score` 的
+`layout_profile` 结果。它不是 `/jobs` 作业,绝不消耗路由作业准入、工作者或
+队列容量;设置 `RURUTING_MCP_TOKEN` 时与 `/jobs` 一样需要认证。详见
+[代理布线指南](agent.zh.md#托管布局反馈)。
 
-- `POST /jobs` 接受与 `route` 工具相同的参数对象,返回 `202 Accepted` 与
-  `job_id`、`status`、`status_url`、`stop_url`、`cancel_url`。
-- `GET /jobs/<id>` 返回 `status`(`queued`、`running`、`completed`、
+- `POST /jobs` 只接受路由作业:旧 route 参数,或信封
+  `{"tool": "route", "arguments": {...}, "artifacts": true|false}`。其他 `tool`
+  值会返回 `400 Bad Request`,错误信息会指向 `/layout-feedback`。成功返回
+  `202 Accepted` 与 `job_id`、`tool`、`status`、`status_url`、`stop_url`、
+  `cancel_url`;配置了产物存储时还包含 `artifacts_url`。
+- `GET /jobs/<id>` 返回 `tool`、`status`(`queued`、`running`、`completed`、
   `partial`、`cancelled` 或 `failed`)、`stop_requested`、`stop_reason`、
   最新 `progress`(在仅阶段 DRC/output 事件间保留最近的
   round/pass/routed/best_routed/connections,完成时用最终结果回填)、
   已用时间、最新的 `checkpoint` 元数据与 `last_checkpoint_ms`、route 结果
-  (`result`)或 `error`。
+  (`result`,含其 `manifest`)或 `error`;配置了产物存储时还包含
+  `artifacts_url`。
 - `POST /jobs/<id>/stop` 请求优雅停止:排队作业不运行即离开队列;运行中的
   作业在下一个安全边界停止,保留最佳快照,运行 DRC,写出配置的输出,并以
   `status: "partial"` 与 `stop_reason: "user_stop"` 结束。对已终止作业重复
   调用是无操作。
 - `POST /jobs/<id>/cancel` 请求协作式硬取消;排队作业在准入时离开队列,运行
   中的作业在下一个安全边界停止,不写 DRC 或输出文件。cancel 优先于 stop。
+- `GET /jobs/<id>/artifacts` 返回作业 manifest 及产物名称、大小、摘要与
+  下载 URL;`GET /jobs/<id>/artifacts/<name>` 返回单个产物。路由产物作业
+  (`artifacts: true`)要求配置 `artifact_dir`,只接受内联 `design_text`,拒绝
+  服务器文件系统路径字段,并在 `<artifact_dir>/<job_id>/` 下写出
+  `route.ses`、`route.drc.json` 与 `manifest.json`。不存在 `layout_profile` 或
+  `review` 作业产物;请通过 `/mcp` 或 stdio 同步调用这些工具。信封、产物布局
+  与隔离规则见[代理布线指南](agent.zh.md#托管路由作业与产物)。
 
 异步作业与 MCP 共用同一套服务器限制和认证规则。`GET /health` 返回包含
-版本、`gpu_compiled`、能力、配置限制以及活动/排队/预留言状态 JSON。agent
-card 额外提供编译能力与配置限制。
+版本、`gpu_compiled`、能力(含 `artifacts`、`layout_feedback`、
+`layout_feedback_endpoint` 与 `agent_schema`)、配置限制以及活动/排队/预留状态
+JSON。agent card 额外提供编译能力、`layoutFeedback` 端点与配置限制。
 
 支持的方法为 `initialize`、`ping`、`tools/list` 与 `tools/call`。通知被接受
 但不返回响应,客户端响应被忽略,JSON-RPC 批量请求按 2025-06-18 规范拒绝。
@@ -696,13 +743,15 @@ HTTP 传输是无状态的:不发放 `Mcp-Session-Id`,不提供 SSE 流,对 MCP 
 请求受配置的请求头、请求体、连接数和套接字超时限制(默认 64 KiB 请求头、
 32 MiB 请求体、32 个并发连接、30 秒套接字超时)。`Origin` 只允许本地回环
 主机。CORS 只回显通过校验的 Origin,不发送 `*`。
-设置 `RURUTING_MCP_TOKEN` 后,MCP 端点请求必须携带
-`Authorization: Bearer <token>`;预检 `OPTIONS` 仍不要求认证,绑定非回环地址
-且未设置 token 时会输出警告。`/health` 与 agent card 仍是公开元数据。
+设置 `RURUTING_MCP_TOKEN` 后,MCP、`/jobs` 与 `POST /layout-feedback` 端点请求
+(含 stop、cancel 与产物下载)必须携带 `Authorization: Bearer <token>`;预检
+`OPTIONS` 仍不要求认证,绑定非回环地址且未设置 token 时会输出警告。`/health`
+与 agent card 仍是公开元数据。
 
-三个工具声明 JSON Schema 2020-12 的 `inputSchema`/`outputSchema`、标题、描述
-与行为注解。输入 schema 禁止未知属性,要求 `design`/`design_text`/
-`job_config` 恰好提供一种,并编码类型与取值范围约束。成功的 `tools/call`
+五个工具声明 JSON Schema 2020-12 的 `inputSchema`/`outputSchema`、标题、描述
+与行为注解。输入 schema 禁止未知属性,要求恰好提供一种输入形式(`route` 接受
+`design`、`design_text` 或 `job_config`;其余四个接受 `design` 或
+`design_text`),并编码类型与取值范围约束。成功的 `tools/call`
 结果同时包含格式化 JSON 文本块和符合输出 schema 的 `structuredContent`
 对象。非法参数返回协议错误 `-32602`;设计解析、I/O、队列拒绝与布线失败返回
 `isError: true` 的工具结果。
@@ -716,17 +765,36 @@ HTTP 传输是无状态的:不发放 `Mcp-Session-Id`,不提供 SSE 流,对 MCP 
   `stop_reason`、未布通连接、DRC 报告、已写路径、
   `requested_options`、
   `effective_options`(最终自适应网格间距、工作线程数、应用标记、检查点
-  路径与回退信息)、`fixed_copper` 转换计数、可选的 `placement` 搜索报告以及
-  `diagnostics`。
+  路径与回退信息)、`fixed_copper` 转换计数、可选的 `placement` 搜索报告、
+  `diagnostics`,以及公共 `rurouting-agent/1` 字段与 `manifest`;
+  `manifest_output` 写出 manifest。
 - `drc`:对已有设计运行间距检查,可按需把报告写到 `output`,并返回包含
-  `violations`、`fixed_input_violations`、`diagnostics`、`fixed_copper` 与
-  DRC `effective_options` 的 JSON 结果。
+  `violations`、`fixed_input_violations`、`diagnostics`、`fixed_copper`、
+  DRC `effective_options`、公共 `rurouting-agent/1` 字段与 `manifest` 的
+  JSON 结果;`manifest_output` 写出 manifest。
 - `inspect`:解析设计并返回层、网络、网类、平面与计数。新增显式计数字段
   `placements`、`footprint_images`、`physical_pads`、`pad_layer_shapes`、
   `via_definitions` 与 `placed_vias`;旧字段 `components`、`pads`、`vias`
   保留以兼容。`component_refs` 与 `locked_components` 可帮助选择布局固定/
-  可移动列表。`fixed_copper` 报告固定铜映射转换计数;`diagnostics` 报告
-  重复板框归一化、固定铜导出等非致命输入偏差。
+  可移动列表。`layout` 返回只读 `rurouting-profile/1` BoardProfile,包含默认
+  900000 ms 预算下的 `layout_score`。`fixed_copper` 报告固定铜映射转换计数;
+  `diagnostics` 报告重复板框归一化、固定铜导出等非致命输入偏差。结果包含
+  公共 `rurouting-agent/1` 字段与 `manifest`;`inspect` 不写输出文件,也没有
+  `manifest_output`。
+- `layout_profile`:只读静态评审,返回 BoardProfile(硬门槛、路由器剩余连接、
+  飞线、密度、逃逸、近似交叉与路由器对齐的 `layout_score`)与公共信封。
+  `time_budget_ms`(默认 900000)选择布局评分时间范围;可选 `output` 写出完整
+  工具结果,`manifest_output` 写出 manifest。它不布线、不推荐内部布局,也不
+  改写布局;`layout_score.optimization` 只建议布线前是否值得考虑改进外部布局。
+  需要布线决策时使用 `review`。
+- `review`:只读 DSN 布线评审,返回决策(`route_now`、`route_with_tuning`、
+  `inspect_input` 或 `fix_layout`)、摘要、BoardProfile(包含请求
+  `time_budget_ms` 下的 `layout_score`)、`route_plan`(推荐路由选项、预算、
+  阶段、rationale、avoid)、局部问题、`next_actions` 以及可选
+  `drc_summary`/`route_summary`。可选 `output`、`profile_output` 与
+  `manifest_output` 分别写出完整结果、纯 profile 与 manifest。它绝不推荐
+  内部布局搜索、原理图或文本转 PCB。信封、布局评分、决策规则、0496 指导与
+  结果示例见[代理布线指南](agent.zh.md)。
 
 MCP 层遵循 MCP 2025-06-18 的
 [生命周期](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle)、
@@ -740,9 +808,13 @@ MCP 层遵循 MCP 2025-06-18 的
 可配置的细网格细化(默认两层)、可选优化器、默认 45 度角度规则、过孔 DFM
 约束与可选 octilinear 清理进行布线。它还可选地对现有布局做有界、由布线
 结果引导的微调(默认关闭,不是全局布局器)。它写出 SES 与 DRC JSON,并通过
-CLI 与 MCP 服务暴露同一引擎。默认构建启用 GPU 栅格化且只覆盖障碍图;CPU 是
-回退路径。
+CLI 与 MCP 服务暴露同一引擎。MCP 服务还提供只读 DSN 布线代理工作流
+(`inspect.layout`、`layout_profile`、`review`)、共享的 `rurouting-agent/1`
+信封、路由器对齐的 `layout_score`、独立的同步托管 `POST /layout-feedback`
+端点,以及仅接受路由作业的托管作业/产物;见[代理布线指南](agent.zh.md)。
+默认构建启用 GPU 栅格化且只覆盖障碍图;CPU 是回退路径。
 
-尚未实现:native GUI、REST API、几何推挤式 shove、全局自动布局、翻面或器件
-交换、初始 `.ses` 输入、完整的 `KiCad` 热焊盘/反焊盘/铜皮拓扑,以及
-完整的 BGA 逃逸布线。算法层面的详细限制见[布线器限制](router.zh.md#限制)。
+尚未实现:native GUI、通用 REST API、原理图生成、文本转 PCB 或网表综合、几何
+推挤式 shove、全局自动布局、翻面或器件交换、初始 `.ses` 输入、完整的 `KiCad`
+热焊盘/反焊盘/铜皮拓扑,以及完整的 BGA 逃逸布线。代理产品只覆盖 DSN 布线。
+算法层面的详细限制见[布线器限制](router.zh.md#限制)。

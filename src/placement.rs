@@ -474,6 +474,7 @@ pub fn search_and_route(
         None
     };
     let baseline_metrics = route_metrics(board, &baseline_routing, baseline_drc);
+    let baseline_profile = crate::profile::build_board_profile_with_options(board, options, None);
     let resolved = resolve_components(board, placement, &baseline_routing, &mut diagnostics);
 
     if !baseline_ok {
@@ -502,6 +503,7 @@ pub fn search_and_route(
             control,
             &baseline_routing,
             &baseline_metrics,
+            &baseline_profile,
             &resolved,
             &mut diagnostics,
         ))
@@ -602,6 +604,7 @@ pub fn search_and_route(
     let report_value = json!({
         "enabled": true,
         "evaluation": placement.evaluation.as_str(),
+        "baseline_profile": baseline_profile,
         "fixed_components": resolved.fixed_components,
         "locked_components": resolved.locked_components,
         "configured_fixed_components": resolved.configured_fixed_components,
@@ -666,6 +669,7 @@ fn run_search(
     control: &RouteControl,
     baseline_routing: &RoutingResult,
     baseline_metrics: &RouteMetrics,
+    baseline_profile: &Value,
     resolved: &ResolvedComponents,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> SearchResult {
@@ -780,6 +784,9 @@ fn run_search(
                 placement.evaluation == PlacementEvaluation::Full,
             );
             let accepted_by_score = score < current_score;
+            let candidate_profile =
+                crate::profile::build_board_profile_with_options(&candidate_board, options, None);
+            let static_delta = static_profile_delta(baseline_profile, &candidate_profile);
             let trial_index = trials.len();
             trials.push(json!({
                 "round": round,
@@ -791,6 +798,7 @@ fn run_search(
                     candidate.hpwl_delta,
                     units_per_um,
                 )),
+                "static_delta": static_delta,
                 "probe": metrics_json(&metrics, units_per_um),
                 "accepted": false,
             }));
@@ -2103,6 +2111,53 @@ fn round_i64(value: f64) -> i64 {
 
 fn round_metric(value: f64) -> f64 {
     (value * 10_000.0).round() / 10_000.0
+}
+
+fn profile_number_delta(baseline: &Value, candidate: &Value, pointer: &str) -> f64 {
+    let baseline_value = baseline
+        .pointer(pointer)
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let candidate_value = candidate
+        .pointer(pointer)
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    round_metric(candidate_value - baseline_value)
+}
+
+fn profile_transition(baseline: &Value, candidate: &Value, pointer: &str) -> Value {
+    json!({
+        "from": baseline.pointer(pointer).and_then(Value::as_str),
+        "to": candidate.pointer(pointer).and_then(Value::as_str),
+    })
+}
+
+/// Per-trial `BoardProfile` deltas (candidate minus baseline) for the placement
+/// report. Numeric fields are signed deltas; tier/escape risk are from/to
+/// transitions. The full baseline profile is the report's `baseline_profile`.
+fn static_profile_delta(baseline: &Value, candidate: &Value) -> Value {
+    json!({
+        "connections": profile_number_delta(baseline, candidate, "/connectivity/connections"),
+        "airwire_hpwl_mm": profile_number_delta(baseline, candidate, "/airwire/hpwl_total_mm"),
+        "airwire_mst_mm": profile_number_delta(baseline, candidate, "/airwire/mst_total_mm"),
+        "estimated_foreign_crossings": profile_number_delta(
+            baseline,
+            candidate,
+            "/crossings/estimated_foreign_crossings",
+        ),
+        "peak_pins_in_10mm_window": profile_number_delta(
+            baseline,
+            candidate,
+            "/density/peak_pins_in_10mm_window",
+        ),
+        "layout_score_percent": profile_number_delta(
+            baseline,
+            candidate,
+            "/layout_score/percent",
+        ),
+        "risk_tier": profile_transition(baseline, candidate, "/risk/tier"),
+        "escape_risk": profile_transition(baseline, candidate, "/escape/risk"),
+    })
 }
 
 fn round_coordinate(value: f64) -> f64 {

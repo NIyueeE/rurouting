@@ -16,6 +16,8 @@
 | `src/model.rs` | 板、网络、网类、焊盘、过孔与禁布区模型 |
 | `src/connectivity.rs` | 对已有焊盘、走线、过孔和平面的并查集分析 |
 | `src/engine.rs` | 共享的布线/DRC 流水线与布线配置 |
+| `src/profile.rs` | 只读、确定性的 `rurouting-profile/1` BoardProfile:硬门、布线器连接模型连通性、飞线、密度/逃逸、近似交叉、风险问题,以及与布线逻辑对齐的静态完成概率(`layout_score`) |
+| `src/agent.rs` | 共享的 `rurouting-agent/1` 信封、输入/选项摘要、运行 manifest 与 artifact 记录,以及 review 决策与布线计划构造 |
 | `src/checkpoint.rs` | 实时最佳快照检查点:原子写出 SES/DRC、JSON sidecar 与间隔节流 |
 | `src/dfm.rs` | 共享过孔 DFM 规则:钻孔数据解析、同网 SMD 焊盘约束与钻孔间距 |
 | `src/kicad.rs` | `KiCad` JSON 板读取器与 `.kicad_dru`/`.kicad_pro`/`.kicad_pcb` 补充 |
@@ -28,8 +30,8 @@
 | `src/placement.rs` | 可选的由布线结果引导的布局微调:固定/可移动解析、有界候选移动、合法化检查、探测/完整布线评估、无回退比较、试验报告与 DSN/KiCad 摆放改写 |
 | `src/drc.rs` | 间距与配置的过孔 DFM 检查及 JSON 报告 |
 | `src/ses.rs` | 保留布局锁定信息的 Specctra SES 写出 |
-| `src/mcp.rs` | MCP 2025-06-18 服务:stdio 与无状态 Streamable HTTP、JSON Schema 工具契约、`route`/`drc`/`inspect`、作业准入/进度/取消/优雅停止、检查点与异步 `/jobs` |
-| `src/mcp_config.rs` | MCP 服务器启动配置:严格 `rurouting-server/1` 解析、CLI 覆盖、校验与限制 |
+| `src/mcp.rs` | MCP 2025-06-18 服务:stdio 与无状态 Streamable HTTP、JSON Schema 工具契约、`route`/`drc`/`inspect`/`layout_profile`/`review`、独立同步 `/layout-feedback` 端点、仅 route 的异步 `/jobs` 与准入/进度/取消/优雅停止、检查点及 route artifact 端点 |
+| `src/mcp_config.rs` | MCP 服务器启动配置:严格 `rurouting-server/1` 解析、CLI 覆盖、校验、限制与可选托管 `artifact_dir` |
 | `tests/cli.rs` | 端到端 CLI 测试,包括布线、GPU 选项回退、MCP stdio 与 HTTP |
 | `tests/fixtures/` | CLI 测试使用的自建 DSN 夹具 |
 | `bench/pcbworld/` | PCBWorld-Bench 布线/评分工具(可选布局搜索指标)、论文 reward potential、D* 固定器件数据集准备与 PCBench 轮廓去重辅助脚本 |
@@ -60,10 +62,10 @@
 | `.dockerignore` | 镜像构建上下文:二进制、`LICENSE` 和 `Containerfile` |
 | `tests/check-docs.sh` | 自测:坏掉的文档镜像必须失败 |
 | `.editorconfig` | 跨编辑器基础格式约定 |
-| `.agents/skills/` | 项目级 skill 根目录:每个 `<name>/SKILL.md`(或 `<name>.md`)会被本仓库会话发现;`.gitkeep` 用于跟踪空目录 |
+| `.agents/skills/` | 项目级 skill 根目录:每个 `<name>/SKILL.md`(或 `<name>.md`)会被本仓库会话发现;`dsn-routing-agent/SKILL.md` 演示 agent 工作流 |
 | `docs/` | 使用、基准、设计与开发文档 |
 
-延伸阅读:[使用指南](usage.zh.md) · [基准与性能](benchmarks.zh.md) ·
+延伸阅读:[使用指南](usage.zh.md) · [Agent 工作流](agent.zh.md) · [基准与性能](benchmarks.zh.md) ·
 [性能说明](performance-notes.zh.md) · [布线器](router.zh.md) ·
 [检查](checks.zh.md) · [Lint 策略](lint-policy.zh.md) · [发布](release.zh.md) ·
 [从本模板派生](using-this-template.zh.md)

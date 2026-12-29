@@ -7,6 +7,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- DSN-routing agent workflow through MCP: new read-only `layout_profile`
+  (`rurouting-profile/1` BoardProfile with hard gate, residual router
+  connections, airwire, density/escape, crossings and a router-aligned
+  `rurouting-layout-score/1` `layout_score` completion-probability estimate)
+  and `review` (`route_now`, `route_with_tuning`, `inspect_input` or
+  `fix_layout` decisions, `route_plan` with recommended options/budget/stages,
+  localized issues, `next_actions` and optional DRC/route summaries) tools.
+  `inspect` now returns `layout`; every BoardProfile includes `layout_score`
+  with probability, percent, band, budget sweep, pressure factors, default
+  router policy, estimated grid/work and external-layout `optimization` triage
+  (`required`/`recommended`/`consider`/`none`). All five MCP tools share the
+  `rurouting-agent/1` envelope (`reason_codes`, input identity and a
+  deterministic `rurouting-manifest/1` with content/options digests and
+  artifact records); `route`, `drc`, `layout_profile` and `review` accept
+  `manifest_output`. Default routing policy and output geometry are unchanged;
+  the agent product is DSN routing only, never recommends internal placement
+  search, and the agent workflow does not move parts.
+- Separate synchronous hosted `POST /layout-feedback` endpoint in the same
+  binary: accepts `layout_profile` inputs (`design`/`design_text`, optional
+  `name`, fixed-copper map, `ignore_net_classes` and `time_budget_ms`) and
+  returns the `layout_profile` result with `layout_score`. It is authenticated
+  like `/jobs` when `RURUTING_MCP_TOKEN` is set, is not a `/jobs` job, and does
+  not consume route admission, workers or queue capacity. `GET /health` reports
+  `layout_feedback`/`layout_feedback_endpoint`; the agent card exposes the
+  `layoutFeedback` capability and endpoint.
+- Route-only hosted jobs and artifacts: `POST /jobs` accepts legacy route
+  arguments or a `{"tool":"route","arguments":{...},"artifacts":bool}` envelope
+  and rejects other tools with a pointer to `/layout-feedback`;
+  `--artifact-dir` or server config `artifact_dir` enables route artifacts
+  (`route.ses`, `route.drc.json`, `manifest.json` under
+  `<artifact_dir>/<job_id>/`) with `GET /jobs/<id>/artifacts` and
+  `GET /jobs/<id>/artifacts/<name>`. Artifact jobs require inline `design_text`
+  and reject server filesystem paths.
+- Read-only `rurouting profile -de <design>` CLI summary of the BoardProfile
+  and `layout_score` (hard gate, risk dimensions, connections, airwire and
+  completion score) that never routes or writes files. Placement reports now
+  include the `baseline_profile` plus a per-trial `static_delta` (candidate
+  minus baseline: connections, airwire HPWL/MST, estimated foreign crossings,
+  peak 10 mm pins, layout-score percent and risk/escape transitions).
+- Added `docs/agent.md` and `docs/agent.zh.md` for the agent contract,
+  `layout_score`, layout-feedback and route-job workflow, and
+  `.agents/skills/dsn-routing-agent/SKILL.md` as an example agent skill with
+  safe defaults, budgets, stop/cancel handling, explicit route artifacts and
+  no internal placement guidance.
+
+### Changed
+
+- MCP server exposes five tools (`route`, `drc`, `inspect`, `layout_profile`,
+  `review`) over stdio and HTTP, with shared tool schemas and result shapes;
+  `GET /health` reports the `artifacts`, `layout_feedback` and `agent_schema`
+  capabilities, `layout_feedback_endpoint` and `artifact_dir_configured`; the
+  agent card reports compiled capabilities, the `layoutFeedback` endpoint and
+  configured limits.
+- `docs/usage` documents the new tools, `inspect.layout` and `layout_score`,
+  `manifest_output`, `artifact_dir`/`--artifact-dir`, the separate
+  `/layout-feedback` endpoint, route-only `/jobs` and route artifact endpoints,
+  with the full agent contract kept in `docs/agent`.
+- Agent docs, the example skill and MCP initialize instructions now state that
+  a clean supplied `route_result` on a high-static-risk board keeps
+  `route_with_tuning` in M0; callers should use `route_summary.assessment` and
+  not reroute solely because of the static-risk decision. Reroute suppression
+  is tracked for M1 in issue #62.
+
 ## [0.2.5] - 2026-12-29
 
 ### Added
