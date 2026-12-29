@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `inspect` now returns `layout`; every BoardProfile includes `layout_score`
   with probability, percent, band, budget sweep, pressure factors, default
   router policy, estimated grid/work and external-layout `optimization` triage
-  (`required`/`recommended`/`consider`/`none`). All five MCP tools share the
+  (`required`/`recommended`/`consider`/`none`). The five routing/review MCP
+  tools share the
   `rurouting-agent/1` envelope (`reason_codes`, input identity and a
   deterministic `rurouting-manifest/1` with content/options digests and
   artifact records); `route`, `drc`, `layout_profile` and `review` accept
@@ -42,6 +43,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `<artifact_dir>/<job_id>/`) with `GET /jobs/<id>/artifacts` and
   `GET /jobs/<id>/artifacts/<name>`. Artifact jobs require inline `design_text`
   and reject server filesystem paths.
+- Six MCP job tools wrapping the route-only `/jobs` lifecycle and artifacts:
+  `job_submit` (same route arguments plus optional `artifacts`), `job_status`,
+  `job_stop`, `job_cancel`, `job_artifacts` and `job_artifact`. They share the
+  server-side job registry, admission limits and artifact directory with
+  `/jobs`; `job_submit`/`job_status`/`job_stop`/`job_cancel` return the shared
+  job snapshot, a finished job's `result` carries the route envelope and
+  manifest, and `job_artifact` returns UTF-8 text content for listed artifacts
+  (non-UTF-8 artifacts remain on the HTTP download endpoint). Artifact jobs
+  keep the inline `design_text`/`artifact_dir` isolation; MCP clients no longer
+  need direct `/jobs` calls for submission, status, stop/cancel or text
+  artifacts.
 - Read-only `rurouting profile -de <design>` CLI summary of the BoardProfile
   and `layout_score` (hard gate, risk dimensions, connections, airwire and
   completion score) that never routes or writes files. Placement reports now
@@ -56,16 +68,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- MCP server exposes five tools (`route`, `drc`, `inspect`, `layout_profile`,
-  `review`) over stdio and HTTP, with shared tool schemas and result shapes;
+- MCP server exposes five routing/review tools (`route`, `drc`, `inspect`,
+  `layout_profile`, `review`) plus six job tools (`job_submit`, `job_status`,
+  `job_stop`, `job_cancel`, `job_artifacts`, `job_artifact`) over stdio and
+  HTTP, with shared tool schemas and result shapes;
   `GET /health` reports the `artifacts`, `layout_feedback` and `agent_schema`
   capabilities, `layout_feedback_endpoint` and `artifact_dir_configured`; the
   agent card reports compiled capabilities, the `layoutFeedback` endpoint and
   configured limits.
-- `docs/usage` documents the new tools, `inspect.layout` and `layout_score`,
-  `manifest_output`, `artifact_dir`/`--artifact-dir`, the separate
-  `/layout-feedback` endpoint, route-only `/jobs` and route artifact endpoints,
-  with the full agent contract kept in `docs/agent`.
+- `docs/usage` documents the new routing/review and job tools,
+  `inspect.layout` and `layout_score`, `manifest_output`,
+  `artifact_dir`/`--artifact-dir`, the separate `/layout-feedback` endpoint,
+  route-only `/jobs`, route artifact endpoints and MCP job wrappers, with the
+  full agent contract kept in `docs/agent`.
 - Agent docs, the example skill and MCP initialize instructions now state that
   a clean supplied `route_result` on a high-static-risk board keeps
   `route_with_tuning` in M0; callers should use `route_summary.assessment` and

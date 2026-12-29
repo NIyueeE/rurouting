@@ -453,10 +453,13 @@ board.
 Streamable HTTP endpoint at `POST /mcp` (alias `POST /v1/mcp`), plus
 `GET /health` and `GET /.well-known/agent.json`. The hosted server also
 exposes the separate synchronous `POST /layout-feedback` endpoint and
-route-only async `/jobs` with route artifacts. Both transports expose the same
-five tools (`route`, `drc`, `inspect`, `layout_profile`, `review`) and return
-the shared `rurouting-agent/1` envelope; the full agent contract is in
-[Agent routing](agent.md).
+route-only async `/jobs` with route artifacts. Both transports expose the five
+routing/review tools (`route`, `drc`, `inspect`, `layout_profile`, `review`)
+and the six job tools (`job_submit`, `job_status`, `job_stop`, `job_cancel`,
+`job_artifacts`, `job_artifact`). Routing/review results use the shared
+`rurouting-agent/1` envelope; job tools return the shared job snapshot (a
+completed job's `result` carries the route envelope and manifest). The full
+agent contract is in [Agent routing](agent.md).
 
 ### Configuration
 
@@ -797,9 +800,14 @@ it returns. `drc` accepts `fixed_copper_nets` or `fixed_copper_map` and
 `via_dfm_fixed_copper` so DRC-only callers see the same input diagnostics,
 fixed-copper conversion and drill coverage as `inspect` and `route`.
 
-Every MCP tool result carries the shared `rurouting-agent/1` fields
+The five routing/review MCP tools carry the shared `rurouting-agent/1` fields
 (`schema_version`, `tool`, `reason_codes`, `input` and `manifest`); existing
-route/DRC fields are unchanged. Every BoardProfile includes `layout_score`;
+route/DRC fields are unchanged. The job tools return the shared job snapshot
+(`job_id`, `tool`, `status`, `progress`, `elapsed_ms`, `checkpoint`, stop
+flags/reason, `result`/`error` and relative HTTP URL fields); a completed job's
+`result` is the route tool result with its envelope and manifest. Job state is
+server-process state shared with `/jobs`; the MCP transport remains stateless.
+Every BoardProfile includes `layout_score`;
 `layout_profile` and `review` accept `time_budget_ms`, and the hosted server
 exposes the same layout feedback through `POST /layout-feedback`. `route`,
 `drc`, `layout_profile` and `review` accept `manifest_output` and report the
@@ -816,8 +824,11 @@ run in a worker thread so progress and cancellation are processed while
 routing.
 
 The HTTP `/mcp` endpoint stays stateless synchronous JSON-RPC and has no
-server-to-client notification stream. For progress, status and cancellation
-over HTTP use the async job API. `POST /layout-feedback` is a separate
+server-to-client notification stream. For long routes, MCP clients should use
+`job_submit`, poll `job_status`, and control execution with `job_stop` or
+`job_cancel`; `job_artifacts`/`job_artifact` retrieve route artifacts. The
+`/jobs` and artifact HTTP endpoints below remain for non-MCP HTTP clients and
+share the same server-side job registry and limits. `POST /layout-feedback` is a separate
 synchronous endpoint: it takes the `layout_profile` inputs (`design`/
 `design_text`, optional `name`, `fixed_copper_nets`/`fixed_copper_map`,
 `ignore_net_classes` and `time_budget_ms`, and no output paths), returns the
@@ -889,11 +900,13 @@ and artifact downloads); preflight `OPTIONS` remains unauthenticated, and
 binding a non-loopback address without a token logs a warning. `/health` and
 the agent card remain public metadata.
 
-The five tools declare JSON Schema 2020-12 `inputSchema`/`outputSchema`
+All eleven tools declare JSON Schema 2020-12 `inputSchema`/`outputSchema`
 contracts, titles, descriptions and behavior annotations. Input schemas forbid
 unknown properties, require exactly one input form (`route` accepts `design`,
-`design_text` or `job_config`; the other four accept `design` or
-`design_text`), and encode type and range constraints. Successful `tools/call`
+`design_text` or `job_config`; `drc`/`inspect`/`layout_profile`/`review` accept
+`design` or `design_text`; `job_submit` accepts route arguments plus
+`artifacts`; `job_artifact` requires `job_id` and `name`; the other job tools
+require `job_id`), and encode type and range constraints. Successful `tools/call`
 results include a pretty JSON text block and a `structuredContent` object that
 matches the output schema. Invalid arguments return protocol error `-32602`;
 design parsing, I/O, queue rejection and routing failures return `isError: true`
@@ -944,6 +957,24 @@ tool results.
   profile and manifest. It never recommends internal placement search,
   schematics or text-to-PCB. The envelope, layout score, decision rules, 0496
   guidance and example output are in [Agent routing](agent.md).
+- `job_submit`: submit an asynchronous route job with the same arguments as
+  `route` plus optional `artifacts` (default false). Returns the shared job
+  snapshot with `job_id`; poll `job_status`. With `artifacts=true`, requires
+  server `artifact_dir` and inline `design_text`, and rejects server path and
+  output fields (the same isolation rule as `/jobs` artifact jobs). MCP
+  wrapper for `POST /jobs`.
+- `job_status`: return the shared job snapshot for a `job_id` (status,
+  progress, elapsed/checkpoint metadata, result/error, stop flags). MCP
+  wrapper for `GET /jobs/<id>`.
+- `job_stop` / `job_cancel`: request graceful stop (partial result, DRC and
+  configured outputs) or cooperative hard cancellation (cancelled, no
+  outputs); both return the updated snapshot. MCP wrappers for
+  `/jobs/<id>/stop` and `/jobs/<id>/cancel`.
+- `job_artifacts`: list an artifact job's manifest and artifact metadata
+  (`kind`, `name`, `bytes`, `digest`, relative `url`); `job_artifact` returns
+  one UTF-8 text artifact (`route.ses`, `route.drc.json`, `manifest.json`)
+  with content and digest. Non-UTF-8 artifacts return an error; use the hosted
+  HTTP download endpoint for binary artifacts.
 
 The MCP layer follows the MCP 2025-06-18
 [lifecycle](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle),
@@ -964,7 +995,9 @@ exposes the same engine through the CLI and MCP server. The MCP server also
 exposes the read-only DSN-routing agent workflow (`inspect.layout`,
 `layout_profile`, `review`) with the shared `rurouting-agent/1` envelope,
 router-aligned `layout_score`, the separate synchronous hosted
-`POST /layout-feedback` endpoint and route-only hosted jobs/artifacts; see
+`POST /layout-feedback` endpoint, route-only hosted jobs/artifacts and the
+MCP job tools (`job_submit`, `job_status`, `job_stop`, `job_cancel`,
+`job_artifacts`, `job_artifact`); see
 [Agent routing](agent.md). The CLI also exposes a read-only
 `rurouting profile -de <design>` summary of the BoardProfile and layout score
 without routing. GPU rasterization is enabled by default in the default build

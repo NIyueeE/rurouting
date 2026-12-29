@@ -30,7 +30,7 @@
 | `src/placement.rs` | 可选的由布线结果引导的布局微调:固定/可移动解析、有界候选移动、合法化检查、探测/完整布线评估、无回退比较、含基线画像与逐 trial 静态差值的试验报告,以及 DSN/KiCad 摆放改写 |
 | `src/drc.rs` | 间距与配置的过孔 DFM 检查及 JSON 报告 |
 | `src/ses.rs` | 保留布局锁定信息的 Specctra SES 写出 |
-| `src/mcp.rs` | MCP 2025-06-18 服务:stdio 与无状态 Streamable HTTP、JSON Schema 工具契约、`route`/`drc`/`inspect`/`layout_profile`/`review`、独立同步 `/layout-feedback` 端点、仅 route 的异步 `/jobs` 与准入/进度/取消/优雅停止、检查点及 route artifact 端点 |
+| `src/mcp.rs` | MCP 2025-06-18 服务:stdio 与无状态 Streamable HTTP、JSON Schema 工具契约、`route`/`drc`/`inspect`/`layout_profile`/`review`,以及包装仅 route `/jobs` 生命周期与产物的 `job_submit`/`job_status`/`job_stop`/`job_cancel`/`job_artifacts`/`job_artifact` 工具;独立同步 `/layout-feedback` 端点、`/jobs` 准入/进度/取消/优雅停止、检查点及 route artifact 端点 |
 | `src/mcp_config.rs` | MCP 服务器启动配置:严格 `rurouting-server/1` 解析、CLI 覆盖、校验、限制与可选托管 `artifact_dir` |
 | `tests/cli.rs` | 端到端 CLI 测试,包括布线、只读 `profile` 摘要、布局报告、GPU 选项回退、MCP stdio 与 HTTP |
 | `tests/fixtures/` | CLI 测试使用的自建 DSN 夹具 |

@@ -30,7 +30,7 @@ scaffold and kept its lint policy and release pipeline.
 | `src/placement.rs` | opt-in router-guided placement micro-adjustment: fixed/movable resolution, bounded candidate moves, legality checks, probe/full route evaluation, no-regression fallback, trial report with baseline profile and per-trial static deltas, and DSN/KiCad placement patching |
 | `src/drc.rs` | clearance and configured via-DFM checking with JSON report |
 | `src/ses.rs` | Specctra SES writer with preserved placement locks |
-| `src/mcp.rs` | MCP 2025-06-18 server: stdio and stateless Streamable HTTP, JSON Schema tool contracts, `route`/`drc`/`inspect`/`layout_profile`/`review`, separate synchronous `/layout-feedback` endpoint, route-only async `/jobs` with admission/progress/cancellation/graceful stop, checkpoints and route artifact endpoints |
+| `src/mcp.rs` | MCP 2025-06-18 server: stdio and stateless Streamable HTTP, JSON Schema tool contracts, `route`/`drc`/`inspect`/`layout_profile`/`review` plus `job_submit`/`job_status`/`job_stop`/`job_cancel`/`job_artifacts`/`job_artifact` wrappers for the route-only `/jobs` lifecycle and artifacts, separate synchronous `/layout-feedback` endpoint, `/jobs` admission/progress/cancellation/graceful stop, checkpoints and route artifact endpoints |
 | `src/mcp_config.rs` | MCP server start-up configuration: strict `rurouting-server/1` parsing, CLI overrides, validation, limits and the optional hosted `artifact_dir` |
 | `tests/cli.rs` | end-to-end CLI tests, including routing, the read-only `profile` summary, placement reports, GPU-option fallback, MCP stdio and HTTP |
 | `tests/fixtures/` | self-authored DSN fixtures used by the CLI tests |

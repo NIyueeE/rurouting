@@ -38,7 +38,9 @@ Freerouting 3/10。D3-C 唯一未通过的是 `0496`(77/83 条连接,无非连�
   接触焊盘与钻孔间距)以及 completed 布线仍有未布通连接时的自动焊盘逃逸降宽
   重试。
 - 写出 Specctra SES 与 JSON DRC 报告,并通过 stdio 或 HTTP 的 MCP 服务提供
-  `route`、`drc`、`inspect`、`layout_profile` 与 `review` 五个工具,支持
+  `route`、`drc`、`inspect`、`layout_profile`、`review` 与 job 工具
+  (`job_submit`、`job_status`、`job_stop`、`job_cancel`、`job_artifacts`、
+  `job_artifact`),支持
   有界作业配置、服务器共享资源限制、部分结果时间预算、带输出保存的优雅
   停止、原子实时最佳检查点以及协作式进度/取消(HTTP 使用异步路由作业 `/jobs`);
   `drc` 返回输入诊断、固定铜计数与 DRC 有效范围,并把固定输入的过孔 DFM
@@ -49,7 +51,8 @@ Freerouting 3/10。D3-C 唯一未通过的是 `0496`(77/83 条连接,无非连�
   `rurouting-agent/1` 信封与含输入/选项/内容摘要的确定性
   `rurouting-manifest/1`、显式输出路径、独立的同步认证 `POST /layout-feedback`
   端点,以及仅接受路由作业的托管作业与 `route.ses`/`route.drc.json`/
-  `manifest.json` 产物,以及只读的 `rurouting profile` CLI 画像与评分摘要。
+  `manifest.json` 产物,并通过 MCP job 生命周期与产物工具暴露,以及只读的
+  `rurouting profile` CLI 画像与评分摘要。
   代理产品不提供原理图生成、文本转 PCB、内部布局搜索或布局改写;见
   [代理布线指南](docs/agent.zh.md)。
 - GPU 障碍图栅格化默认由 `gpu` Cargo feature 启用;没有受支持的适配器时
@@ -85,7 +88,7 @@ cargo build --release
 - [使用指南](docs/usage.zh.md):安装、输入格式、命令行、MCP 服务与当前范围。
 - [代理布线指南](docs/agent.zh.md):DSN 布线代理工作流、BoardProfile 与
   `layout_score`、布局反馈、review 决策、共享 `rurouting-agent/1` 契约、
-  本地/托管一致性、路由作业/产物与示例技能。
+  本地/托管一致性、路由作业/产物、MCP job 生命周期工具与示例技能。
 
 ### 评估
 

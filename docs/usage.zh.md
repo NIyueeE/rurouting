@@ -381,9 +381,12 @@ rurouting -de board.dsn+board.kicad_pro+board.kicad_pcb \
 `rurouting mcp --http <地址>` 在 `POST /mcp`(别名 `POST /v1/mcp`)提供无状态、
 仅 JSON 的 MCP 2025-06-18 Streamable HTTP 端点,另有 `GET /health` 与
 `GET /.well-known/agent.json`。托管服务还提供独立的同步 `POST /layout-feedback`
-端点,以及仅接受路由作业并产出路由产物的异步 `/jobs`。两种传输提供相同的五个
-工具(`route`、`drc`、`inspect`、`layout_profile`、`review`)并返回共享的
-`rurouting-agent/1` 信封;完整代理契约见[代理布线指南](agent.zh.md)。
+端点,以及仅接受路由作业并产出路由产物的异步 `/jobs`。两种传输提供五个路由/评审
+工具(`route`、`drc`、`inspect`、`layout_profile`、`review`)与六个 job 工具
+(`job_submit`、`job_status`、`job_stop`、`job_cancel`、`job_artifacts`、
+`job_artifact`)。路由/评审结果使用共享 `rurouting-agent/1` 信封;job 工具返回
+共享 job snapshot(完成 job 的 `result` 携带 route 信封与 manifest);完整代理
+契约见[代理布线指南](agent.zh.md)。
 
 ### 配置
 
@@ -679,8 +682,12 @@ BoardProfile,包含默认 900000 ms 预算下的 `layout_score`)。`drc` 返回
 `fixed_copper_nets`/`fixed_copper_map` 与 `via_dfm_fixed_copper`,让仅调用
 DRC 的集成方看到与 `inspect`/`route` 相同的输入诊断、固定铜转换与钻孔覆盖。
 
-每个 MCP 工具结果都携带共享的 `rurouting-agent/1` 字段(`schema_version`、
+五个路由/评审 MCP 工具携带共享的 `rurouting-agent/1` 字段(`schema_version`、
 `tool`、`reason_codes`、`input` 与 `manifest`);既有 route/DRC 字段不变。
+job 工具返回共享 job snapshot(`job_id`、`tool`、`status`、`progress`、
+`elapsed_ms`、`checkpoint`、停止标记/原因、`result`/`error` 与相对 HTTP URL
+字段);完成 job 的 `result` 是携带信封与 manifest 的 route 工具结果。job 状态是
+与 `/jobs` 共享的服务端进程状态;MCP 传输仍保持无状态。
 每个 BoardProfile 都包含 `layout_score`;`layout_profile` 与 `review` 接受
 `time_budget_ms`,托管服务还通过 `POST /layout-feedback` 提供相同布局反馈。
 `route`、`drc`、`layout_profile` 与 `review` 接受 `manifest_output` 并在
@@ -695,7 +702,10 @@ stdio 下,`tools/call` 接受 `_meta.progressToken`,并为网格、布线 pass�
 边界停止。route 调用在工作线程执行,因此布线期间可以处理进度与取消。
 
 HTTP `/mcp` 端点保持无状态同步 JSON-RPC,没有服务器到客户端的通知流。
-HTTP 下的进度、状态与取消使用异步作业 API。`POST /layout-feedback` 是独立的
+长路由时 MCP 客户端应使用 `job_submit`,轮询 `job_status`,以 `job_stop` 或
+`job_cancel` 控制执行,并通过 `job_artifacts`/`job_artifact` 取产物;下面列出的
+`/jobs` 与产物 HTTP 端点仍面向非 MCP 客户端,并与 MCP job 工具共享服务端作业
+注册表与限制。`POST /layout-feedback` 是独立的
 同步端点:接受 `layout_profile` 输入(`design`/`design_text`、可选 `name`、
 `fixed_copper_nets`/`fixed_copper_map`、`ignore_net_classes` 与
 `time_budget_ms`,且不接受输出路径),返回带 `layout_score` 的
@@ -754,10 +764,12 @@ HTTP 传输是无状态的:不发放 `Mcp-Session-Id`,不提供 SSE 流,对 MCP 
 `OPTIONS` 仍不要求认证,绑定非回环地址且未设置 token 时会输出警告。`/health`
 与 agent card 仍是公开元数据。
 
-五个工具声明 JSON Schema 2020-12 的 `inputSchema`/`outputSchema`、标题、描述
-与行为注解。输入 schema 禁止未知属性,要求恰好提供一种输入形式(`route` 接受
-`design`、`design_text` 或 `job_config`;其余四个接受 `design` 或
-`design_text`),并编码类型与取值范围约束。成功的 `tools/call`
+全部十一个工具声明 JSON Schema 2020-12 的 `inputSchema`/`outputSchema`、标题、
+描述与行为注解。输入 schema 禁止未知属性,要求恰好提供一种输入形式(`route`
+接受 `design`、`design_text` 或 `job_config`;`drc`/`inspect`/`layout_profile`/
+`review` 接受 `design` 或 `design_text`;`job_submit` 接受 route 参数与
+`artifacts`;`job_artifact` 要求 `job_id` 与 `name`;其他 job 工具要求
+`job_id`),并编码类型与取值范围约束。成功的 `tools/call`
 结果同时包含格式化 JSON 文本块和符合输出 schema 的 `structuredContent`
 对象。非法参数返回协议错误 `-32602`;设计解析、I/O、队列拒绝与布线失败返回
 `isError: true` 的工具结果。
@@ -801,6 +813,20 @@ HTTP 传输是无状态的:不发放 `Mcp-Session-Id`,不提供 SSE 流,对 MCP 
   `manifest_output` 分别写出完整结果、纯 profile 与 manifest。它绝不推荐
   内部布局搜索、原理图或文本转 PCB。信封、布局评分、决策规则、0496 指导与
   结果示例见[代理布线指南](agent.zh.md)。
+- `job_submit`:提交异步路由作业,参数与 `route` 相同并增加可选 `artifacts`
+  (默认 false)。返回带 `job_id` 的共享 job snapshot;轮询 `job_status`。当
+  `artifacts=true` 时要求配置服务端 `artifact_dir` 且使用内联 `design_text`,
+  并拒绝服务端路径与输出字段(与 `/jobs` artifact job 相同的隔离规则)。对应
+  `POST /jobs` 的 MCP 包装。
+- `job_status`:按 `job_id` 返回共享 job snapshot(status、progress、已用时间/
+  checkpoint 元数据、result/error、停止标记)。对应 `GET /jobs/<id>`。
+- `job_stop` / `job_cancel`:请求优雅停止(partial 结果、DRC 与配置的输出)或
+  协作式硬取消(cancelled、不写输出);均返回更新后的 snapshot。对应
+  `/jobs/<id>/stop` 与 `/jobs/<id>/cancel`。
+- `job_artifacts`:列出 artifact job 的 manifest 与产物元数据(`kind`、`name`、
+  `bytes`、`digest`、相对 `url`);`job_artifact` 返回单个 UTF-8 文本产物
+  (`route.ses`、`route.drc.json`、`manifest.json`)的内容与摘要。非 UTF-8
+  产物返回错误;二进制产物请使用托管 HTTP 下载端点。
 
 MCP 层遵循 MCP 2025-06-18 的
 [生命周期](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle)、
@@ -817,8 +843,10 @@ MCP 层遵循 MCP 2025-06-18 的
 CLI 与 MCP 服务暴露同一引擎。MCP 服务还提供只读 DSN 布线代理工作流
 (`inspect.layout`、`layout_profile`、`review`)、共享的 `rurouting-agent/1`
 信封、路由器对齐的 `layout_score`、独立的同步托管 `POST /layout-feedback`
-端点,以及仅接受路由作业的托管作业/产物;见[代理布线指南](agent.zh.md)。
-CLI 还提供只读的 `rurouting profile -de <design>`,用于输出 BoardProfile 与
+端点、仅接受路由作业的托管作业/产物,以及 MCP job 工具(`job_submit`、
+`job_status`、`job_stop`、`job_cancel`、`job_artifacts`、`job_artifact`);
+见[代理布线指南](agent.zh.md)。CLI 还提供只读的 `rurouting profile -de
+<design>`,用于输出 BoardProfile 与
 布局评分的简短摘要且不布线。默认构建启用 GPU 栅格化且只覆盖障碍图;CPU 是
 回退路径。
 

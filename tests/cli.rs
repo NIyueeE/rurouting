@@ -282,6 +282,10 @@ fn cli_fixed_copper_map_converts_and_reports_counts() -> Result<(), Box<dyn Erro
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end test covers tool discovery, schemas, MCP calls and route/DRC behavior"
+)]
 fn mcp_stdio_answers_initialize_and_tool_calls() -> Result<(), Box<dyn Error>> {
     let mut child = Command::new(binary())
         .arg("mcp")
@@ -347,8 +351,20 @@ fn mcp_stdio_answers_initialize_and_tool_calls() -> Result<(), Box<dyn Error>> {
         .pointer("/result/tools")
         .and_then(serde_json::Value::as_array)
         .ok_or("missing tools")?;
-    assert_eq!(tools.len(), 5);
-    for expected in ["route", "drc", "inspect", "layout_profile", "review"] {
+    assert_eq!(tools.len(), 11);
+    for expected in [
+        "route",
+        "drc",
+        "inspect",
+        "layout_profile",
+        "review",
+        "job_submit",
+        "job_status",
+        "job_stop",
+        "job_cancel",
+        "job_artifacts",
+        "job_artifact",
+    ] {
         assert!(
             tools
                 .iter()

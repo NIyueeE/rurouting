@@ -1,6 +1,6 @@
 ---
 name: dsn-routing-agent
-description: Route an existing Specctra DSN or KiCad JSON board with rurouting's MCP agent workflow (inspect, layout feedback/layout_score, review, route, drc, review), using explicit artifacts, bounded budgets and no internal placement search.
+description: Route an existing Specctra DSN or KiCad JSON board with rurouting's MCP agent workflow (inspect, layout feedback/layout_score, review, route or job_submit/job_status, drc, review/artifacts), using explicit artifacts, bounded budgets and no internal placement search.
 ---
 
 # DSN routing agent
@@ -23,12 +23,16 @@ transport details are in `docs/usage.md`.
   `notifications/cancelled` are available per request.
 - Hosted: run `rurouting mcp --http <address> --artifact-dir <path>` (or set
   `artifact_dir` in `rurouting-server/1` config). Use `POST /mcp` for
-  synchronous calls, `POST /layout-feedback` for synchronous layout feedback,
-  and route-only `POST /jobs` for long routes, graceful stop, cancellation and
-  per-job route artifacts.
+  synchronous calls. For long routes prefer the MCP job tools: `job_submit`
+  then poll `job_status`; use `job_stop`/`job_cancel` and
+  `job_artifacts`/`job_artifact` for control and artifacts. Route-only
+  `/jobs` and its artifact endpoints remain available for non-MCP HTTP
+  clients; `POST /layout-feedback` is the non-MCP synchronous layout-feedback
+  endpoint.
 - If the server sets `RURUTING_MCP_TOKEN`, send
   `Authorization: Bearer <token>` on `/mcp`, `/jobs`, `/jobs/<id>...` and
-  `POST /layout-feedback`. Read the token from the environment; never put it in
+  `POST /layout-feedback`. MCP job tools inherit `/mcp` authentication. Read the
+  token from the environment; never put it in
   job bodies, design files or output text.
 - Keep one design input for the whole flow. Record `input.content_digest` from
   the first call and confirm it does not change. Route artifact jobs require
@@ -91,13 +95,17 @@ subset.
    `drc.violations` is empty. Fixed-input via DFM findings in
    `drc.fixed_input_violations` do not block success under the default
    `via_dfm_fixed_copper: "warn"` policy. Always report `partial`, `stopped`,
-   `cancelled`, unrouted connections and DRC counts explicitly.
+   `cancelled`, unrouted connections and DRC counts explicitly. For long runs,
+   use `job_submit` with the same options (and `artifacts: true` for an
+   artifact job), poll `job_status`, and control it with `job_stop` or
+   `job_cancel`.
 6. **Confirm.** Call `drc` only when a standalone clearance check is needed;
    `drc` does not route.
 7. **Summarize and deliver.** Call `review` again with `route_result` and/or
    `drc_result` to get `route_summary`/`drc_summary`. Report the outcome and
-   hand back SES, DRC, profile and review artifacts from explicit paths or
-   hosted route artifact URLs.
+   hand back SES, DRC, profile and review artifacts from explicit paths; for a
+   job, read `job_status.result` and fetch files with `job_artifacts` and
+   `job_artifact`.
    If `route_summary.assessment` is `clean`, report the clean outcome and do
    not reroute solely because high static risk keeps `decision` at
    `route_with_tuning`; M0 keeps static-risk precedence and exposes the
@@ -138,13 +146,15 @@ are.
 - If a route ends `partial` with `stop_reason: "time_budget"`, report the
   partial snapshot; raise the budget at most once if the caller agrees and the
   recommendation calls for it.
-- Use route-only hosted `/jobs` for long runs. `POST /jobs/<id>/stop` requests
-  a graceful stop: the best snapshot is retained, DRC runs, configured outputs
+- Use MCP `job_submit` + `job_status` for long runs (non-MCP HTTP clients can
+  use route-only `/jobs`). `job_stop` (or `POST /jobs/<id>/stop`) requests a
+  graceful stop: the best snapshot is retained, DRC runs, configured outputs
   are written, and the job finishes `partial` with `stop_reason: "user_stop"`.
-- `POST /jobs/<id>/cancel` (or stdio `notifications/cancelled`) is hard
-  cancellation: it retains the best snapshot in the result but writes no DRC
-  or output files. Hard cancel wins over graceful stop, which wins over the
-  time-budget deadline. Repeating stop/cancel on a terminal job is a no-op.
+- `job_cancel` (or `POST /jobs/<id>/cancel`, or stdio
+  `notifications/cancelled` for a synchronous route) is hard cancellation: it
+  retains the best snapshot in the result but writes no DRC or output files.
+  Hard cancel wins over graceful stop, which wins over the time-budget
+  deadline. Repeating stop/cancel on a terminal job is a no-op.
 - The CLI has no graceful-stop signal; `SIGINT` terminates it. Prefer checkpoints
   (`checkpoint_on_best`, `checkpoint_output`) for long runs when graceful stop
   is unavailable.
@@ -163,13 +173,14 @@ are.
   and `manifest.artifacts` to see what was written; primary outputs and the
   manifest are named in `wrote`, supporting files are listed in
   `manifest.artifacts` with sizes and digests.
-- Hosted route artifact jobs (`"artifacts": true`) require server
-  `artifact_dir`. Send inline `design_text` only; server path fields are
-  rejected. Collect `GET /jobs/<id>/artifacts` and download each
-  `GET /jobs/<id>/artifacts/<name>` (`route.ses`, `route.drc.json`,
-  `manifest.json`). `/jobs` accepts `route` only; `layout_profile` and `review`
-  are not job tools and have no job artifacts. Artifact files persist until the
-  operator removes them.
+- Hosted route artifact jobs (`job_submit` with `"artifacts": true`) require
+  server `artifact_dir`. Send inline `design_text` only; server path and
+  output fields are rejected. Use `job_artifacts` to list
+  (`route.ses`, `route.drc.json`, `manifest.json`) and `job_artifact` to read
+  UTF-8 text content; the HTTP `GET /jobs/<id>/artifacts[/<name>]` endpoints
+  remain for non-MCP clients and binary artifacts. `/jobs` accepts `route`
+  only; `layout_profile` and `review` are not job tools and have no job
+  artifacts. Artifact files persist until the operator removes them.
 - Never claim a file exists unless `wrote` reports it or the artifact endpoint
   returned it.
 
@@ -186,7 +197,7 @@ Include in the final report:
 - the exact route outcome: `status`, `stop_reason`, connections/routed/
   unrouted, DRC `violations` and `fixed_input_violations`, and whether
   `via_dfm_checked` was true;
-- artifact paths or URLs with manifest digests;
+- artifact paths, artifact names/content used, or URLs with manifest digests;
 - any limitation that affects the claim: the profile and `layout_score` are
   static advisory estimates, not a routability guarantee or infeasibility
   certificate; router DRC is not manufacturing sign-off; default angle/via
