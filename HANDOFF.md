@@ -19,9 +19,8 @@ what is still open.
 - Local loop: `just setup` once, then `just check` before a commit or push.
   `just verify`, `just build-release` and `just deps` are the CI and release
   gates.
-- Current release: `v0.2.4`. `main` contains the unreleased #40-#48 changes;
-  releases are tag-driven and no new tag has been created. Wait for human
-  evaluation before preparing a release.
+- Current release: `v0.2.5`. It includes the #40-#49 changes; releases are
+  tag-driven.
 - Remote: `https://github.com/NIyueeE/rurouting`; releases are tag-driven.
 
 ## Current state (2026-12-29)
@@ -35,8 +34,8 @@ what is still open.
 - The project is licensed under GPL-3.0-only. Published releases up to and
   including `v0.1.1` remain under MIT OR Apache-2.0. Release archives and the
   GHCR image now include `LICENSE`.
-- PCBWorld-Bench local results (current rerun, unreleased main after
-  #40-#48, GPU maps restored): D2 128/128, D3-A 99/99, D3-B 10/10 and D3-C
+- PCBWorld-Bench local results (current rerun, v0.2.5 codebase, GPU maps
+  restored): D2 128/128, D3-A 99/99, D3-B 10/10 and D3-C
   9/10 Clean Pass. All 237 D2/D3-A/D3-B boards and nine D3-C boards have zero
   error-level KiCad DRC records. The only D3-C failure is `0496` (77/83; six
   unrouted under the 45-degree rule; no non-connectivity DRC; the pad-escape
@@ -144,8 +143,8 @@ what is still open.
   (`truncated: false` for all trials). The local D3-C run (9/10 Clean Pass,
   only `0496` failing; `0473`, `0571` and `0599` fixed under the same
   defaults), its per-board breakdown, the `--dataset d3c` harness membership
-  check and the consolidated PCBWorld-protocol comparison are included in the
-  unreleased main (PR #45).
+  check and the consolidated PCBWorld-protocol comparison are included in
+  `v0.2.5` (PR #45).
   PCBWorld v5
   actually publishes full 292-board D3-C results (Tables 4/30); the 10-board
   `hard.test` subset is a separate, non-comparable evaluation set. The
