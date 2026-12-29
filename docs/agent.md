@@ -102,8 +102,8 @@ files.
    If `route_summary.assessment` is `clean`, report the clean outcome and do
    not reroute solely because high static risk keeps
    `decision: "route_with_tuning"`; M0 keeps static-risk precedence and
-   exposes the outcome in `route_summary`, while reroute suppression is
-   tracked for M1 in issue #62.
+   exposes the outcome in `route_summary`; the limitation is recorded in issue
+   #62 and no reroute-suppression change is currently planned.
 
 Do not start overlapping route calls for the same board. For hosted runs,
 prefer route-only async `/jobs` with a time budget so progress, graceful stop
@@ -523,7 +523,8 @@ recommendations, and `next_actions` never points at a placement workflow.
 In M0, high static risk takes precedence over a clean supplied `route_result`,
 so post-route `review` can still report `route_with_tuning`; the clean outcome
 is available in `route_summary.assessment` and callers must not reroute solely
-because of that decision (reroute suppression is tracked for M1 in issue #62).
+because of that decision (the limitation is recorded in issue #62; no
+reroute-suppression change is currently planned).
 External layout-improvement advice lives only in
 `profile.layout_score.optimization`; acting on it is the caller's decision
 outside rurouting, and the review does not move parts.

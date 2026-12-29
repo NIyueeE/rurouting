@@ -101,7 +101,8 @@ subset.
    If `route_summary.assessment` is `clean`, report the clean outcome and do
    not reroute solely because high static risk keeps `decision` at
    `route_with_tuning`; M0 keeps static-risk precedence and exposes the
-   outcome in `route_summary`, while reroute suppression is tracked for M1.
+   outcome in `route_summary`; the limitation is recorded in issue #62 and no
+   reroute-suppression change is currently planned.
 
 Do not start overlapping route calls for the same board. If routing twice
 with identical inputs, say so; identical runs are deterministic. Hosted

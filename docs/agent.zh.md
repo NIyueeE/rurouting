@@ -78,7 +78,8 @@ review/artifacts`。每一步都使用相同的设计输入;若调用方可能�
    `manifest.artifacts` 确认实际写出的内容。
    若 `route_summary.assessment` 为 `clean`,报告 clean 结果,不要仅因高静态风险
    仍保持 `decision: "route_with_tuning"` 而重新布线;M0 保留静态风险优先级并在
-   `route_summary` 中给出结果,M1 的重跑抑制由 issue #62 跟踪。
+   `route_summary` 中给出结果;该限制记录在 issue #62 中,当前不计划修改重跑
+   抑制行为。
 
 不要对同一块板并发启动重叠的 route 调用。托管运行优先使用仅接受路由作业的
 异步 `/jobs` 与时间预算,以便获得进度、优雅停止与路由产物。`POST /layout-feedback`
@@ -453,7 +454,7 @@ Review 决策只提供 DSN 布线指导。其中不包含内部布局搜索、�
 之外决定,review 本身不移动器件。
 M0 中高静态风险优先于传入的 clean `route_result`,因此路由后的 `review` 仍可能
 返回 `route_with_tuning`;clean 结果在 `route_summary.assessment` 中,调用方不应
-仅因该决策而重跑(重跑抑制由 M1 issue #62 跟踪)。
+仅因该决策而重跑(该限制记录在 issue #62 中;当前不计划修改重跑抑制行为)。
 
 ### route_plan
 
