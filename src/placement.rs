@@ -602,6 +602,11 @@ pub fn search_and_route(
     let report_value = json!({
         "enabled": true,
         "evaluation": placement.evaluation.as_str(),
+        "baseline_profile": crate::profile::build_board_profile_with_options(
+            board,
+            options,
+            None
+        ),
         "fixed_components": resolved.fixed_components,
         "locked_components": resolved.locked_components,
         "configured_fixed_components": resolved.configured_fixed_components,

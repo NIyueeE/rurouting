@@ -88,6 +88,9 @@ pub struct ServerConfig {
     pub log_progress_interval_ms: u64,
     /// Maximum retained async jobs in memory, including finished jobs.
     pub max_retained_jobs: usize,
+    /// Root directory for hosted per-job artifacts; artifact jobs are rejected
+    /// when this is unset.
+    pub artifact_dir: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -108,6 +111,7 @@ impl Default for ServerConfig {
             log_level: LogLevel::Info,
             log_progress_interval_ms: 60_000,
             max_retained_jobs: 256,
+            artifact_dir: None,
         }
     }
 }
@@ -178,6 +182,7 @@ impl ServerConfig {
                 "log_level",
                 "log_progress_interval_ms",
                 "max_retained_jobs",
+                "artifact_dir",
             ],
             "server config",
         )?;
@@ -236,6 +241,13 @@ impl ServerConfig {
         if let Some(value) = optional_usize(object, "max_retained_jobs", "server config")? {
             config.max_retained_jobs = value;
         }
+        if let Some(value) = optional_string(object, "artifact_dir", "server config")? {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err("server config 'artifact_dir' must not be empty".to_string());
+            }
+            config.artifact_dir = Some(PathBuf::from(trimmed));
+        }
         config.validate()?;
         Ok(config)
     }
@@ -291,6 +303,12 @@ impl ServerConfig {
         if let Some(value) = overrides.max_retained_jobs {
             self.max_retained_jobs = value;
         }
+        if let Some(value) = &overrides.artifact_dir {
+            if value.as_os_str().is_empty() {
+                return Err("--artifact-dir must not be empty".to_string());
+            }
+            self.artifact_dir = Some(value.clone());
+        }
         self.validate()
     }
 
@@ -334,6 +352,11 @@ impl ServerConfig {
                 "server config default_job_time_budget_ms ({default}) exceeds max_job_time_budget_ms ({max})"
             ));
         }
+        if let Some(artifact_dir) = &self.artifact_dir
+            && artifact_dir.as_os_str().is_empty()
+        {
+            return Err("server config 'artifact_dir' must not be empty".to_string());
+        }
         Ok(())
     }
 
@@ -375,6 +398,8 @@ pub struct ServerConfigOverrides {
     pub log_progress_interval_ms: Option<u64>,
     /// Retained job cap override.
     pub max_retained_jobs: Option<usize>,
+    /// Hosted artifact root override.
+    pub artifact_dir: Option<PathBuf>,
 }
 
 /// Parsed MCP subcommand arguments before combining with a config file.
@@ -456,6 +481,13 @@ pub fn parse_mcp_arguments(args: &[String]) -> Result<McpArguments, String> {
             }
             "max-retained-jobs" => {
                 parsed.overrides.max_retained_jobs = Some(parse_usize(&value(name)?, name)?);
+            }
+            "artifact-dir" => {
+                let raw = value(name)?;
+                if raw.trim().is_empty() {
+                    return Err("--artifact-dir must not be empty".to_string());
+                }
+                parsed.overrides.artifact_dir = Some(PathBuf::from(raw));
             }
             other => return Err(format!("unknown argument '--{other}'")),
         }
@@ -550,6 +582,7 @@ mod tests {
             "log_level": "debug",
             "log_progress_interval_ms": 15_000,
             "max_retained_jobs": 32,
+            "artifact_dir": "/tmp/rurouting-artifacts",
         }))?;
         assert_eq!(config.http.as_deref(), Some("127.0.0.1:8765"));
         assert_eq!(config.max_active_jobs, 2);
@@ -557,6 +590,10 @@ mod tests {
         assert_eq!(config.log_level, LogLevel::Debug);
         assert_eq!(config.log_progress_interval_ms, 15_000);
         assert_eq!(config.max_retained_jobs, 32);
+        assert_eq!(
+            config.artifact_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/rurouting-artifacts"))
+        );
         let parsed = parse_mcp_arguments(&[
             "--config".to_string(),
             "server.json".to_string(),
@@ -569,6 +606,8 @@ mod tests {
             "5000".to_string(),
             "--max-retained-jobs".to_string(),
             "64".to_string(),
+            "--artifact-dir".to_string(),
+            "/tmp/artifacts".to_string(),
         ])?;
         assert_eq!(
             parsed.config.as_deref(),
@@ -579,17 +618,26 @@ mod tests {
         assert_eq!(parsed.overrides.max_total_memory_mb, Some(4096));
         assert_eq!(parsed.overrides.log_progress_interval_ms, Some(5000));
         assert_eq!(parsed.overrides.max_retained_jobs, Some(64));
+        assert_eq!(
+            parsed.overrides.artifact_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/artifacts"))
+        );
         config.apply_overrides(&ServerConfigOverrides {
             max_active_jobs: Some(3),
             log_level: Some(LogLevel::Warn),
             log_progress_interval_ms: Some(5000),
             max_retained_jobs: Some(64),
+            artifact_dir: Some(std::path::PathBuf::from("/tmp/artifacts")),
             ..ServerConfigOverrides::default()
         })?;
         assert_eq!(config.max_active_jobs, 3);
         assert_eq!(config.log_level, LogLevel::Warn);
         assert_eq!(config.log_progress_interval_ms, 5000);
         assert_eq!(config.max_retained_jobs, 64);
+        assert_eq!(
+            config.artifact_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/artifacts"))
+        );
         Ok(())
     }
 
@@ -608,6 +656,7 @@ mod tests {
             }),
             json!({"schema": "rurouting-server/1", "log_level": "verbose"}),
             json!({"schema": "rurouting-server/1", "max_total_threads": 1.5}),
+            json!({"schema": "rurouting-server/1", "artifact_dir": "  "}),
         ] {
             assert!(
                 ServerConfig::from_json(&value).is_err(),
@@ -622,6 +671,8 @@ mod tests {
             vec!["--unknown".to_string()],
             vec!["--max-active-jobs".to_string()],
             vec!["--max-active-jobs=abc".to_string()],
+            vec!["--artifact-dir".to_string()],
+            vec!["--artifact-dir=".to_string()],
         ] {
             assert!(parse_mcp_arguments(&arguments).is_err());
         }

@@ -1,0 +1,772 @@
+# 代理布线指南
+
+> [English](agent.md) | 简体中文
+
+本页定义 DSN 布线代理产品:共享响应契约、带路由器对齐 `layout_score` 的只读
+BoardProfile、review 决策、布局反馈与布线工作流,以及托管路由作业与产物。
+安装、输入格式、命令行与 MCP 传输细节见[使用指南](usage.zh.md);布线器测量
+结果见[基准与性能](benchmarks.zh.md)。
+
+## 适用范围
+
+rurouting 是面向 Specctra DSN 与 KiCad JSON 的无头自动布线器。代理产品只覆盖
+对现有板级设计的布线:
+
+- 只读预检与静态风险画像,包括路由器对齐的完成概率估计(`layout_score`);
+- 给出布线决策,包括推荐的路由选项、预算与下一步操作;
+- 执行布线、DRC,并返回确定性结果元数据;
+- 通过显式输出路径或托管路由产物交付结果。
+
+代理层不提供原理图生成、文本转 PCB、网表综合或全局布局。布局微调仍是针对现有
+布局的可选引擎研发选项(默认关闭),不属于 review 决策、下一步操作或代理工作流,
+`review` 也绝不会推荐布局搜索、原理图或文本转 PCB。若 `layout_score` 提示输入
+布局限制完成率,由调用方决定是否改进外部布局;代理工作流只对给定布局布线,
+不移动器件。
+
+布线引擎及其默认策略保持不变:`layout_profile` 与 `POST /layout-feedback` 提供
+静态画像与布局评分分诊,`review` 推荐现有路由选项。它们不会调整默认值,也不会
+改变布线输出几何。
+
+本地 stdio MCP 服务与托管 HTTP MCP 服务以一致的工具契约提供该接口。托管服务还
+提供独立的同步 `POST /layout-feedback` 端点用于布局反馈,以及仅接受路由作业并
+产出路由产物的异步 `/jobs`。CLI 维持现有的布线与 DRC 接口。
+
+## 代理工作流
+
+标准流程为 `inspect -> 布局反馈 -> 外部布局决策 -> review -> route -> drc ->
+review/artifacts`。每一步都使用相同的设计输入;若调用方可能改过文件,可比较
+`input.content_digest`。
+
+1. **检查。** 调用 `inspect` 确认设计可解析,并读取层、网类、禁布区、已有铜、
+   `component_refs`、`locked_components`、`fixed_copper` 计数与输入
+   `diagnostics`。`inspect.layout` 已包含默认 900000 ms 预算下的 BoardProfile 与
+   `layout_score`,因此不需要其他预算或输出文件时,只调用 inspect 可能已经足够。
+   返回的网类名可用于 `ignore_net_classes`(以及 `route` 的
+   `priority_net_classes`)。
+2. **布局反馈。** 调用 `layout_profile`(本地 stdio 或托管 `/mcp`),或托管同步
+   `POST /layout-feedback` 端点。传入设计与可选的 `time_budget_ms`(默认
+   900000),读取 `profile.layout_score`:`probability`/`percent`、`band`、
+   `optimization`、压力 `factors`、`router_policy` 与 `estimated` 工作量。
+   `band: blocked` 表示硬门槛失败;`band: unlikely` 表示当前布局与策略在该预算
+   内预计会留下未布通连接。
+3. **决定是否改进外部布局。** `layout_score` 是提示性分诊:
+   - `blocked`(硬门槛失败):不要布线。修复输入或布局后重新运行布局反馈。
+     `review` 也会拒绝布线:布局/物理类硬门槛失败返回 `fix_layout`,输入/网表
+     完整性失败返回 `inspect_input`。
+   - `unlikely` 且 `optimization.priority: recommended`,或 `possible` 且
+     `consider`:与调用方决定是否值得改进外部输入布局。代理工作流不会移动器件、
+     改写布局,也不会给未提供的布局布线。若调用方能改进布局,就在外部修改后
+     重新运行布局反馈再布线;否则继续 `review` 与 `route`,并接受路由实际返回
+     的结果。
+   - `likely` 且 `none`:无需布局返工,继续。
+   把该评分当作提示性静态估计,而不是事实依据;`route` 与 `drc` 结果才是事实
+   依据。
+4. **评审。** 调用 `review` 获取决策、摘要、局部问题、推荐路由选项、预算、阶段与
+   `next_actions`。把 `route_plan.recommended_options` 原样传给 `route`,并复用
+   同一设计输入;替换选项可能改变 review 所描述的结果。即使 `layout_score` 建议
+   改进外部布局,高静态风险仍可能让决策保持 `route_with_tuning`(`0496` 是参考
+   用例);是否改进外部布局仍由调用方决定,不是 review 的布局动作。
+5. **布线。** 使用评审后的选项与显式输出路径(或 `job_config` 文件)调用 `route`。
+   只有 `status` 为 `completed`、`routing.unrouted` 为空且 `drc.violations` 为空时,
+   布线才算成功。在默认 `via_dfm_fixed_copper: "warn"` 策略下,固定输入的过孔
+   DFM 发现留在 `drc.fixed_input_violations`,不阻挡成功。必须如实报告 partial、
+   stopped、cancelled、未布通与 DRC 结果。
+6. **确认。** 需要独立间距检查时调用 `drc`。`drc` 只检查输入板,不执行布线。
+7. **总结与交付。** 再次调用 `review`,传入 `route_result` 和/或 `drc_result`,获取
+   `route_summary`/`drc_summary`,然后从显式路径返回 SES、DRC、profile 与 review
+   文件;路由 SES/DRC 产物也可从托管路由产物端点获取。读取 `wrote` 与
+   `manifest.artifacts` 确认实际写出的内容。
+
+不要对同一块板并发启动重叠的 route 调用。托管运行优先使用仅接受路由作业的
+异步 `/jobs` 与时间预算,以便获得进度、优雅停止与路由产物。`POST /layout-feedback`
+是同步接口,与 `/jobs` 分离;它绝不排队作业,也绝不等待路由准入。若 route 因预算
+耗尽以 `partial` 结束,要么按 `review` 的建议提高预算,要么如实报告 partial
+结果,不要静默当作完成。
+
+## 契约
+
+### Schema 标识
+
+| 标识 | 版本 | 作用域 |
+|------|------|--------|
+| `rurouting-agent/1` | 代理信封 | 每个 MCP 工具结果、`/layout-feedback` 响应与托管作业结果 |
+| `rurouting-profile/1` | 板级画像 | `layout_profile.profile`、`inspect.layout`、`review.profile` |
+| `rurouting-layout-score/1` | 布局评分 | 每个 BoardProfile 内嵌的 `layout_score` |
+| `rurouting-manifest/1` | 运行 manifest | 每个工具结果中的 `manifest` 与 `manifest_output` 文件 |
+
+代理层不改变默认路由策略或布线输出几何。
+
+### 公共响应字段
+
+每个 MCP 工具结果都包含以下共享顶层字段;会写文件的工具额外返回 `wrote`:
+
+| 字段 | 含义 |
+|------|------|
+| `schema_version` | 始终为 `rurouting-agent/1` |
+| `tool` | `route`、`drc`、`inspect`、`layout_profile` 或 `review` |
+| `reason_codes` | 确定性的有序代码,描述工具结果以及检测到的风险或问题 |
+| `input` | 输入标识对象(见下文) |
+| `manifest` | 本次调用的 `rurouting-manifest/1` 对象 |
+| `wrote` | 已写路径;出现在 `route`、`drc`、`layout_profile` 与 `review` 上 |
+
+工具结果的既有字段保持不变,并增加工具专属字段:`inspect` 增加 `layout`;
+`layout_profile` 增加 `profile`;`review` 增加 `decision`、`summary`、`profile`、
+`route_plan`、`issues`、`next_actions`、`drc_summary` 与 `route_summary`。每个
+BoardProfile 都包含 `layout_score`。既有的 route 与 DRC 语义(`status`、
+`success`、`unrouted`、DRC 发现、`wrote`)不变,只增加元数据字段。
+
+`POST /layout-feedback` 返回相同的 `layout_profile` 结果形状(`rurouting-agent/1`
+信封、`tool: "layout_profile"`、含 `layout_score` 的 `profile`、`manifest` 以及
+全为 null 的 `wrote` 路径)。
+
+`reason_codes` 是确定性的有序列表,不是封闭枚举。当前示例:
+
+- route:`route_completed`、`route_partial`、`route_cancelled`、
+  `route_failed`、`route_clean`、`route_unrouted_connections`、
+  `route_drc_violations`、`route_fixed_input_violations`;
+- drc:`drc_clean`、`drc_violations`、`drc_fixed_input_violations`、
+  `drc_via_dfm_checked`、`drc_via_dfm_unchecked`;
+- inspect:`inspect_ok` 或 `inspect_input_errors`、`inspect_input_warnings`、
+  `inspect_locked_components`、`inspect_fixed_copper_converted`、
+  `inspect_fixed_copper_issues`,随后是嵌套画像代码;
+- layout_profile:`layout_profile_ok` 或 `layout_profile_blocked`,随后是
+  `profile_ok`、`risk_high_fine_pitch_escape` 等画像代码;
+- review:`review_{decision}` 加上硬门槛、画像风险、
+  `budget_below_recommendation`、DRC 与 `route_result_{assessment}` 代码。
+
+干净完成布线为 `["route_completed", "route_clean"]`;高风险画像的调优评审为
+`["review_route_with_tuning", "risk_high_fine_pitch_escape"]`。
+`review.route_plan.rationale`/`avoid` 与 `issues` 给出决策背后的局部代码。
+
+带信封与 manifest 的 route 结果:
+
+```json
+{
+  "schema_version": "rurouting-agent/1",
+  "tool": "route",
+  "reason_codes": ["route_completed", "route_clean"],
+  "input": {
+    "kind": "file",
+    "design": "path/to/a.dsn+path/to/a.rules",
+    "supplements": ["path/to/a.rules"],
+    "name": "a",
+    "content_digest": "fnv1a64:0123456789abcdef",
+    "digest_algorithm": "fnv1a64"
+  },
+  "manifest": {
+    "schema_version": "rurouting-manifest/1",
+    "run_id": "rr-0123456789abcdef",
+    "tool": "route",
+    "engine": {
+      "name": "rurouting",
+      "version": "0.2.5",
+      "agent_schema": "rurouting-agent/1",
+      "profile_schema": "rurouting-profile/1"
+    },
+    "input": { "...": "same input object" },
+    "options_digest": "fnv1a64:0123456789abcdef",
+    "reason_codes": ["route_completed", "route_clean"],
+    "artifacts": [
+      {
+        "kind": "ses",
+        "name": "a.ses",
+        "path": "path/to/a.ses",
+        "bytes": 1234,
+        "digest": "fnv1a64:0123456789abcdef"
+      }
+    ]
+  },
+  "status": "completed",
+  "success": true,
+  "...": "existing route fields plus wrote"
+}
+```
+
+### 输入标识
+
+`input` 在响应与 `manifest.input` 中完全相同:
+
+| 字段 | 含义 |
+|------|------|
+| `kind` | 使用 `design` 路径时为 `"file"`,使用 `design_text` 时为 `"inline"` |
+| `design` | 主设计路径与 `+` 连接的补充文件;内联输入为 `null` |
+| `supplements` | 按连接顺序排列的补充文件;内联输入为 `[]` |
+| `name` | 解析或提供的设计名 |
+| `content_digest` | `fnv1a64:<16 hex>`:对主设计字节及按序追加的每个补充文件字节计算(每个补充文件前有域分隔符),或对内联 `design_text` 计算 |
+| `digest_algorithm` | `"fnv1a64"` |
+
+摘要具有确定性且与文件路径无关,因此相同字节在本地与托管传输上得到相同标识。
+
+### Manifest 与产物
+
+manifest 具有确定性:数组有序、不含时间戳与随机值。字段含义:
+
+| 字段 | 含义 |
+|------|------|
+| `run_id` | `rr-<16 hex>`;对代理 schema、工具名、引擎版本、`content_digest` 与 `options_digest` 计算 FNV-1a 64 |
+| `tool` | 产生该结果的工具 |
+| `engine` | 引擎名/版本以及代理与画像 schema 版本 |
+| `input` | 与响应相同的输入标识对象 |
+| `options_digest` | `fnv1a64:<16 hex>`;对功能性工具参数的规范 JSON 计算,排除设计/名称字段与只写路径 |
+| `reason_codes` | 与响应相同的有序代码 |
+| `artifacts` | 本次调用实际写出的支撑文件 |
+
+每条产物记录包含 `kind`、`name`(文件名)、`path`、`bytes` 与 `fnv1a64:` 内容摘要。
+主结果输出与 manifest 文件本身记录在 `wrote` 中,不列入 `manifest.artifacts`,
+因为 manifest 无法包含自身的内容摘要。SES、DRC JSON、布局报告以及单独的纯
+`profile.json` 等支撑文件会列入。例如,托管路由产物作业会列出 `route.ses` 与
+`route.drc.json`,并在 `wrote` 中指明 `manifest.json`;带 `profile_output` 的
+`review` 调用会把纯 `profile.json` 列为产物,而 `review.json` 是 `wrote` 中的
+主输出。
+
+每个响应都携带 `manifest`。提供 `manifest_output` 时(`route`、`drc`、
+`layout_profile` 与 `review` 接受该参数),同一对象会写入该路径,且路径出现在
+`wrote.manifest`。硬取消不写任何输出,因此即使请求了 `manifest_output`,被取消
+的 route 也没有 manifest 文件;其 manifest 仍在工具结果中。
+`POST /layout-feedback` 不接受输出路径也不写文件;其 `wrote` 路径全为 null。
+
+### 板级画像
+
+BoardProfile(`rurouting-profile/1`)是板级设计的确定性只读静态视图。
+`layout_profile` 将其作为 `profile` 返回,`inspect` 将同一对象作为 `layout`
+返回,`review` 将其嵌套为 `profile`。每个 BoardProfile 都包含 `layout_score`
+(见下文)。启用可选布局搜索时,其布局报告包含 `baseline_profile`;布局搜索不
+属于代理工作流。
+
+| 分区 | 关键字段 |
+|------|----------|
+| `design` | `name`、`layers`、`signal_layers`、`nets`、`components`、`placements`、`physical_pads`、`connections`、`existing_traces`、`existing_vias`、`planes`、`keepouts`、`outline_present`、`board_area_mm2` |
+| `hard_gate` | `ok`、`reasons`(`code`、`severity`、`message`)、`checked`、`not_checked` |
+| `connectivity` | `connections`、`pin_connections`、`plane_connections`、`nets_with_connections`、`dangling_pins`、`nets_with_dangling_pins`、`existing_copper_nets`、`ignored_classes`、`note` |
+| `airwire` | `unit`(mm)、`connections_measured`、`connections_without_airwire`、HPWL 总计/p50/p95/max、`mst_total_mm`、`by_class`、`longest` |
+| `density` | `pin_pads`、每 100 mm2 的引脚与连接数、10 mm 窗口内的峰值引脚数及中心、单器件最大引脚数、最小引脚间距、最小焊盘到板边距离、`largest_components` |
+| `escape` | `risk`、`fine_pitch_components`、`fine_pitch_component_count`、`high_risk_component_count` |
+| `crossings` | `estimated_foreign_crossings`、`connections_measured`、`crossings_per_connection`、`method` |
+| `risk` | `tier`、`dimensions`、`reason_codes`、`issues`、`note` |
+| `layout_score` | `rurouting-layout-score/1` 完成概率估计;见[布局评分](#布局评分) |
+
+`hard_gate.checked` 覆盖 `board_outline`、`net_pin_integrity`、
+`pad_layer_integrity`、`fixed_input_drc` 与 `dfm_coverage`。
+`hard_gate.not_checked` 明确列出 `plane_topology`、`footprint_body_keepout`、
+`thermal_emi` 与 `manufacturing_signoff`;硬门槛之外的项目既未检查,也不代表通过。
+`risk.tier` 为 `low`、`moderate` 或 `high`。风险维度包括 `hard_gate`(`ok` 或
+`blocked`),以及 `fine_pitch_escape`、`local_density`、`airwire_crossings` 与
+`board_scale`(`low`、`moderate` 或 `high`)。
+
+连通性计数来自路由器实际的连接模型(含已有铜与平面),而不是简单的引脚对计数。
+`crossings` 是直线飞线相交估算:它是布线压力指标,不是可布通性结论。画像不提供
+单一不透明风险标量,除单独暴露的 `layout_score` 外也不提供可布通概率。它绝不
+宣称不可布通;`risk.note`、`connectivity.note` 与问题操作说明描述静态依据,并
+暴露硬门槛未检查的范围。像 `0496` 这样的细间距/逃逸密集板会以局部原因报告高
+风险;干净的两引脚板报告低风险。
+
+每个数组都按稳定键确定性排序。问题尽可能局部化,带 `component`、`net` 与
+`location_mm`,并包含 `code`、`severity`、`message` 与 `action`。
+
+### 布局评分
+
+`layout_score`(`rurouting-layout-score/1`)是路由器对齐的静态估计:当前路由器
+策略在有限 `time_budget_ms` 内布通所有剩余连接的概率。它包含在每个 BoardProfile
+中:`inspect.layout`、`layout_profile.profile`、`review.profile` 与
+`POST /layout-feedback` 响应。`layout_profile`、`review` 与 `/layout-feedback`
+接受 `time_budget_ms`;`inspect` 始终使用默认 900000 ms。在 `review` 中,请求的
+`time_budget_ms` 同时用于布局评分与 `route_plan.budget`。
+
+| 字段 | 含义 |
+|------|------|
+| `schema_version` | `rurouting-layout-score/1` |
+| `semantics` | 该估计的一句话含义 |
+| `time_budget_ms` | 参与评分的有限预算;默认 `900000` |
+| `probability` | 估计完成概率,0..1 |
+| `percent` | 整数百分比 0..100 |
+| `band` | `likely`(>= 0.75)、`possible`(>= 0.45)、`unlikely`(< 0.45)或 `blocked`(硬门槛失败) |
+| `probability_by_budget_ms` | 60000、300000、900000、1800000 ms 与请求预算下的概率 |
+| `structural_factor` | 压力因子的乘积;硬门槛失败为 0,无剩余连接为 1 |
+| `factors` | `{name, level, factor}` 条目,覆盖 `hard_gate`、`fine_pitch_escape`、`local_density`、`airwire_crossings`、`board_scale` 与 `time_budget`(无剩余连接时为 `hard_gate`、`connections`、`time_budget`) |
+| `router_policy` | 使用的默认路由策略:`angle_restriction`、`fanout_enabled`、`max_grid_refinements`、`negotiation_rounds`、`optimizer_enabled`、`sequential_retry_enabled`、`via_in_pad`、`via_touching_pad` |
+| `estimated` | `connections`、`layers`、基础与规划网格间距/单元数、`grid_pitch_reason`、`grid_refinement_levels`、网格宽高、`grid_cells_per_layer`、`airwire_grid_steps`、`a_star_nodes_per_step`、`a_star_work_units`、`capacity_work_units`、`failure_pressure`、`work_units`、`throughput_units_per_second` 与 `estimated_route_ms` |
+| `optimization` | `priority`(`required`、`recommended`、`consider` 或 `none`)、`recommended`(布尔)、`message` 与 `note` |
+| `summary` | 人类可读摘要,含百分比、连接数、预算、等级与压力原因 |
+| `note` | 提示性免责声明:A* 工作与重试压力是规划近似,route/DRC 仍是事实依据 |
+
+该估计与路由器流水线对齐:剩余连接来自路由器连接模型,网格与细化计划来自
+路由器实际网格构造,策略为默认路由策略,压力因子对应静态风险维度。`semantics`
+说明该估计是当前路由器策略在 `time_budget_ms` 内布通所有剩余连接的概率,来源
+包括路由器连接、规划网格 A* 工作、失败压力重试与布局压力因子。基线工作是
+按规划间距与飞线 HPWL 推算的 A* 走廊搜索(`airwire_grid_steps` 乘以
+`a_star_nodes_per_step`,本构建为每步 400 个节点);预期协商与拆线工作是全网格
+容量(`connections` 乘以规划网格单元数与层数)再乘以 `failure_pressure`
+(`1 - structural_factor`,硬门槛失败时为 1)。`work_units` 为两者之和,
+`estimated_route_ms` 将其除以校准吞吐量(本构建为每秒 2,000,000 工作单元)。
+对硬门槛通过且有剩余连接的板,
+`probability = structural_factor * (1 - exp(-time_budget_ms / estimated_route_ms))`;
+`probability_by_budget_ms` 展示相同估计在更短与更长预算下的结果。该模型是静态
+规划分诊,不是运行时预测;`note` 标明 A* 工作与重试压力是规划近似,route/DRC 仍是
+事实依据。由于模型透明,调用方可以直接检查各因子与工作量估计,而不必把评分当作
+黑盒。
+
+硬门槛失败会把硬门槛因子置 0,因此 `probability` 与 `percent` 为 0,
+`band` 为 `blocked`,`optimization.priority` 为 `required`,
+`optimization.recommended` 为 true。硬门槛通过且没有剩余连接的板评分为 1.0
+(`likely`,优先级 `none`)。其他情况下,`optimization.priority` 在低于 0.45 时为
+`recommended`,0.45 至低于 0.75 为 `consider`,0.75 及以上为 `none`;
+`optimization.recommended` 在 `required` 与 `recommended` 时为 true。
+
+`optimization.message` 可能建议改进外部输入布局并重新运行布局反馈;它绝不推荐
+内部布局搜索、原理图生成或文本转 PCB。`layout_score` 只是提示:它不是可布通性
+保证或不可布通证书,校准刻意保持轻量,route/DRC 结果才是事实依据。布局反馈
+不会改写布局或移动器件。
+
+参考值:`0496_kitspace_f-91w` 在默认 900000 ms 预算下报告 27% 完成概率
+(`unlikely`),`optimization.priority: recommended`,并给出外部布局改进建议;
+干净的两引脚板报告 100%(`likely`,优先级 `none`)。本地记录的 `0496` review 仍返回
+`route_with_tuning`;见 [0496 指导](#0496-指导)与[验证](#验证)。
+
+## 工具
+
+五个工具都可通过 stdio 与 `POST /mcp` 使用。`inspect` 与 `drc` 是同步工具;
+`layout_profile` 与 `review` 是同步只读工具,不被 `/jobs` 接受。`route` 是唯一
+的 `/jobs` 工具。每个工具都返回上述公共信封;`POST /layout-feedback` 作为独立
+同步端点返回 `layout_profile` 结果。
+
+- `inspect`:解析设计并返回层、网类、禁布区、已有铜、显式计数、排序后的
+  `component_refs`、`locked_components`、`fixed_copper` 转换计数与输入
+  `diagnostics`。`layout` 携带默认 900000 ms 预算下的 BoardProfile 与
+  `layout_score`。它接受 `design`/`design_text`、可选 `name` 与固定铜选项;
+  不写任何文件。
+- `layout_profile`:只读静态 BoardProfile 与 `layout_score`。接受
+  `design`/`design_text`、可选 `name`、`fixed_copper_nets`/`fixed_copper_map`、
+  `ignore_net_classes`、`time_budget_ms`(默认 900000),以及可选 `output`/
+  `manifest_output`。`output` 写出完整工具结果。它不布线、不修改设计,也不宣称
+  可布通性;其 `layout_score.optimization` 建议仅用于外部布局分诊。
+- `review`:只读布线评审。接受 `design`/`design_text`、可选 `name`、固定铜选项、
+  `ignore_net_classes`、`time_budget_ms`、`max_threads`、`memory_budget_mb`、
+  `include_drc`(默认 true)、`copper_to_edge_um`、`via_dfm_fixed_copper`、可选
+  `route_result` 与 `drc_result` 对象,以及可选 `output`、`profile_output` 与
+  `manifest_output`。其 `profile` 包含请求 `time_budget_ms` 下的 `layout_score`;
+  同一预算也是请求的路由预算。详见
+  [Review 决策与指导](#review-决策与指导)。
+- `route`:现有 route 工具。字段、成功规则、partial/停止/取消语义与布局研发选项
+  均不变;结果增加公共信封、manifest 与可选 `manifest_output`。
+- `drc`:现有 DRC 工具。它检查输入板(或带固定铜映射的设计)而不布线,增加公共
+  信封、manifest 与可选 `manifest_output`;提供 `output` 时写出完整结果。
+
+## Review 决策与指导
+
+`review` 结果示例(节选;`profile` 还包含 `layout_score`):
+
+```json
+{
+  "schema_version": "rurouting-agent/1",
+  "tool": "review",
+  "reason_codes": ["review_route_with_tuning", "risk_high_fine_pitch_escape"],
+  "decision": "route_with_tuning",
+  "summary": "High fine-pitch/escape risk; route with fanout, refinement and repair budget.",
+  "profile": { "schema_version": "rurouting-profile/1", "...": "BoardProfile with layout_score" },
+  "route_plan": {
+    "route": true,
+    "recommended_options": {
+      "time_budget_ms": 900000,
+      "max_threads": 0,
+      "max_passes": 12,
+      "max_ripups": 300,
+      "keep_best_pass": true,
+      "negotiation_rounds": 4,
+      "max_grid_refinements": 2,
+      "fanout_enabled": true,
+      "fanout_min_pins": 12,
+      "optimizer_enabled": true,
+      "optimizer_passes": 2,
+      "angle_restriction": "45_degree",
+      "via_in_pad": false,
+      "via_touching_pad": false,
+      "hole_to_hole_clearance_um": 250,
+      "hole_clearance_um": 250
+    },
+    "budget": {
+      "recommended_time_budget_ms": 900000,
+      "requested_time_budget_ms": null,
+      "max_threads": 0,
+      "memory_budget_mb": null
+    },
+    "stages": [
+      "inspect", "drc", "route",
+      "automatic_pad_escape_neckdown", "drc", "review"
+    ],
+    "rationale": [{ "code": "fine_pitch_escape_risk", "message": "..." }],
+    "avoid": [{ "code": "route_passes_before_escape", "message": "..." }]
+  },
+  "issues": [
+    {
+      "code": "fine_pitch_escape_risk",
+      "severity": "warning",
+      "component": "U1",
+      "net": null,
+      "location_mm": { "x": 58.0, "y": -98.5 },
+      "message": "...",
+      "action": "..."
+    }
+  ],
+  "next_actions": [
+    {
+      "code": "route_with_tuning",
+      "tool": "route",
+      "message": "Run route with the recommended options and reuse the same design input.",
+      "reuse_input": true,
+      "arguments": { "...": "recommended options" }
+    }
+  ],
+  "drc_summary": {
+    "included": true,
+    "source": "computed",
+    "clean": true,
+    "violations": 0,
+    "fixed_input_violations": 0,
+    "via_dfm_checked": true
+  },
+  "route_summary": null,
+  "wrote": { "output": null, "profile": null, "manifest": null }
+}
+```
+
+### 决策值
+
+| 决策 | 含义 |
+|------|------|
+| `route_now` | 静态风险低;以安全默认值布线。 |
+| `route_with_tuning` | 带指导地布线:fanout/细化/协商/修复选项与时间预算。用于静态风险中/高、请求预算低于推荐值,或提供的 `route_result` 非 clean 的情况。即使 `layout_score` 建议改进外部布局,高静态风险仍保持该决策。 |
+| `inspect_input` | 硬门槛的输入、网表或完整性问题,需先检查或修复再布线。 |
+| `fix_layout` | 硬门槛的板框、焊盘摆放或固定输入物理问题,或阻塞性 DRC 违规,需先修复再布线。 |
+
+Review 决策只提供 DSN 布线指导。其中不包含内部布局搜索、原理图、文本转 PCB 或
+全局布局字段或建议,`next_actions` 也绝不指向布局工作流。外部布局改进建议只
+存在于 `profile.layout_score.optimization`;是否采取行动由调用方在 rurouting
+之外决定,review 本身不移动器件。
+
+### route_plan
+
+| 字段 | 含义 |
+|------|------|
+| `route` | 当前是否建议布线。 |
+| `recommended_options` | 可直接原样传给 `route` 的路由参数对象;按需覆盖预算、pass/拆线保护、协商、网格细化、fanout、优化器与角度/过孔 DFM 字段。 |
+| `budget` | `recommended_time_budget_ms`、`requested_time_budget_ms`、`max_threads` 与 `memory_budget_mb`。 |
+| `stages` | review 建议的有序阶段。`route_with_tuning` 使用 `inspect`、`drc`、`route`、`automatic_pad_escape_neckdown`、`drc`、`review`;其他决策使用更短列表,例如 `route_now` 的 `inspect`、`drc`、`route`、`drc`、`review`,或 `inspect_input` 的 `inspect`、`fix_input`、`review`。 |
+| `rationale` | `code`/`message` 条目,解释画像得出的决策。 |
+| `avoid` | `code`/`message` 条目,指出不值得花费预算的选项或做法。 |
+
+### 问题与下一步操作
+
+`issues` 与画像问题一致,并附带 review 的操作指导。`next_actions` 条目包含
+`code`、`tool`、`message`、`reuse_input` 与 `arguments`。当 `reuse_input` 为 true
+时,使用同一设计输入与提供的参数调用指定工具。当前决策中,
+`route_now`/`route_with_tuning` 指向 `route`,`inspect_input` 指向 `inspect`,
+`fix_layout` 指向 `drc`。`include_drc` 为 true 或提供了
+`drc_result` 时给出 `drc_summary`;`source` 为 `computed` 或 `provided`,摘要报告
+`clean`、`violations`、`fixed_input_violations` 与 `via_dfm_checked`;否则
+`drc_summary` 为 `null`。提供 `route_result` 时给出 `route_summary`,汇总
+`status`、`success`、连接/已布通/未布通数、`drc_violations`、
+`fixed_input_violations`、`stop_reason` 以及 `clean`、`incomplete`、`drc_failed` 或
+`failed` 的 `assessment`;否则为 `null`。
+
+### 0496 指导
+
+`0496_kitspace_f-91w` 是参考高风险板:两层、0.5 mm 间距的 QFN-64 与密集 fanout。
+其画像以局部原因报告高细间距/逃逸与局部密度风险
+(`risk_high_fine_pitch_escape`、`fine_pitch_escape_risk`)。在默认 900000 ms
+预算下,`layout_score` 报告 27% 完成概率(`probability` 0.273)、`band` 为
+`unlikely`、`structural_factor` 为 0.28、`failure_pressure` 为 0.72、
+`estimated_route_ms` 约 244575 ms(约 245 s);`probability_by_budget_ms` 在
+60000 ms 时为 0.061、300000 ms 时为 0.198、900000 ms 时为 0.273、1800000 ms
+时为 0.28。该评分 `optimization.priority` 为 `recommended`,`recommended` 为
+true,并建议在布局可改时改进外部输入布局。
+
+`review` 仍返回 `route_with_tuning`,并强调 fanout、逃逸与修复。计划启用 fanout,
+倾向保留最佳 pass 与网格细化,为布线分配更大时间预算,其 `avoid` 指导提醒不要
+在 fanout/逃逸与修复之前把预算花在额外 pass 上。它绝不推荐内部布局搜索、全局
+布局、原理图修改或文本转 PCB。若布局可在外部编辑,调用方可先改进布局并在布线
+前重新运行布局反馈;否则调用方按评审计划布线,并接受 route 实际报告的结果。
+
+这是对现有选项的指导,而不是调参:代理层不改变默认策略。在默认 45 度规则与策略
+默认值下,`0496` 在基准记录中仍留下 83 条连接中的 6 条未布通(见
+[基准与性能](benchmarks.zh.md))。`layout_score` 是静态估计;按评审计划布线
+`0496` 仍是 partial(见[验证](#验证))。硬门槛失败会更早处理:`layout_score`
+为 `blocked`/`required`,`review` 不布线(布局或固定输入物理失败返回
+`fix_layout`,输入或网表完整性失败返回 `inspect_input`)。干净的两引脚板仍会得到
+`route_now` 这类低风险决策,评分 likely,且提示无需布局返工。
+
+## 本地 MCP 与托管 HTTP
+
+| 接口面 | 端点 | 范围 | 进度与取消 |
+|--------|------|------|------------|
+| 本地 stdio MCP | `rurouting mcp` | 全部五个工具 | 每个请求支持 `notifications/progress` 与 `notifications/cancelled` |
+| 托管 HTTP MCP | `POST /mcp`(别名 `POST /v1/mcp`) | 全部五个工具 | 同步 JSON-RPC;没有服务器到客户端的通知流 |
+| 托管布局反馈 | `POST /layout-feedback` | 同步 `layout_profile` 结果与 `layout_score`;不是作业 | 同步;没有 job id、进度或取消 |
+| 托管路由作业 | `POST /jobs` | 仅 `route`(旧 route 参数或 `tool: "route"` 信封) | `GET /jobs/<id>` 进度、`POST /jobs/<id>/stop` 与 `/cancel` |
+| 托管路由产物 | `GET /jobs/<id>/artifacts[/<name>]` | 仅路由产物 | 只读 |
+
+本地与托管 MCP 暴露相同的工具、输入/输出 schema 与结果形状,包括相同的
+`rurouting-agent/1` 信封、manifest、BoardProfile、`layout_score` 与 review 决策。
+通过 MCP 调用 `layout_profile` 与 `POST /layout-feedback` 返回相同的
+`layout_profile` 结果形状;相同输入下 profile/评分一致。该端点不接受输出路径,
+因此其 `wrote` 路径为 null,而 `layout_profile` 在提供显式路径时可写出 profile
+与 manifest 文件。本地与托管 `/mcp` 的一致性由[验证](#验证)中的 Rust 测试覆盖。
+传输差异体现在 `wrote` 路径(托管上为服务器本地路径或逐作业路径)与产物 URL。
+
+同步 MCP 调用(`inspect`、`drc`、`layout_profile`、`review`)与
+`POST /layout-feedback` 绕过路由作业准入、工作者与队列限制,绝不会阻塞 `/jobs`。
+`POST /mcp` 保持无状态同步;需要托管路由进度、优雅停止、取消或路由产物时使用
+仅接受路由作业的 `/jobs`。`drc`、`inspect`、`layout_profile` 与 `review` 不是
+`/jobs` 工具。
+
+## 托管布局反馈
+
+### 端点与输入
+
+`POST /layout-feedback` 是与 MCP 服务同一 Rust 二进制中的同步 JSON 端点。它
+不是 MCP 工具,也不是 `/jobs` 作业。它接受与 `layout_profile` 相同的设计输入:
+`design`(可带 `+` 连接的补充文件)或 `design_text` 恰好一种、可选 `name`、
+`fixed_copper_nets`/`fixed_copper_map`、`ignore_net_classes` 与
+`time_budget_ms`(默认 900000)。它不接受输出路径(`output`/`manifest_output`
+会被拒绝),不写文件,并返回 `layout_profile` 结果(`rurouting-agent/1` 信封、
+`tool: "layout_profile"`、含 `layout_score` 的 `profile`、manifest 以及全为 null
+的 `wrote` 路径)。
+
+该端点要求 `Content-Type: application/json`,且 `Accept` 必须允许 JSON(未提供
+`Accept` 时使用默认值)。无效 JSON 或非法参数返回 `400 Bad Request`;成功调用
+返回 `200 OK` 与结果。支持 `OPTIONS` 预检且不要求认证;只接受 `POST`(其他方法
+返回 `405 Method Not Allowed` 与 `Allow: POST, OPTIONS`)。设置
+`RURUTING_MCP_TOKEN` 后,该端点与 MCP、`/jobs` 端点一样要求
+`Authorization: Bearer <token>`。
+
+`GET /health` 声明 `capabilities.layout_feedback: true` 与
+`capabilities.layout_feedback_endpoint: "/layout-feedback"`;agent card 声明
+`capabilities.layoutFeedback: true` 与
+`endpoints.layoutFeedback: "/layout-feedback"`。
+
+### 与路由作业隔离
+
+`POST /layout-feedback` 是同步接口,独立于路由作业系统。它绝不创建 `/jobs` 条目,
+绝不出现在 `GET /jobs/<id>` 中,也绝不消耗路由准入:不计入 `max_active_jobs` 或
+`max_queue_length`,不预留共享工作线程或软内存准入预算,也不等待排队或运行中的
+路由作业。它仍受服务器 HTTP 请求限制(请求头、请求体大小、连接数、套接字超时)
+与认证约束。其 `time_budget_ms` 只选择布局评分时间范围,不是路由执行预算。布线
+使用仅接受路由作业的 `/jobs`;布局反馈与评审使用 `/layout-feedback` 或同步的
+`layout_profile`/`review` MCP 工具。
+
+## 托管路由作业与产物
+
+### 作业信封
+
+`POST /jobs` 只接受路由作业。它保留旧请求体(直接传 route 参数),也接受路由
+信封:
+
+```json
+{
+  "tool": "route",
+  "arguments": { "...": "route arguments" },
+  "artifacts": false
+}
+```
+
+`tool` 必须为 `"route"`;其他值会返回 `400 Bad Request`,错误信息会指向
+`/layout-feedback`(布局反馈)。`drc`、`inspect`、`layout_profile` 与 `review`
+不是作业工具;请使用 `/mcp` 或 stdio。`arguments` 按 route 输入 schema 校验
+(非产物路由作业允许 `job_config` 引用);`artifacts` 为布尔值(默认 false)。
+未知信封字段会被拒绝。请求体只要包含 `tool`、`arguments` 或 `artifacts` 就按
+信封处理;其他对象按旧 route 参数处理。提交成功返回 `202 Accepted` 与作业快照。
+
+`GET /jobs/<id>` 返回 `job_id`、`tool`、`status`、`cancel_requested`、
+`stop_requested`、`stop_reason`、`progress`、`elapsed_ms`、`checkpoint`、
+`last_checkpoint_ms`、`status_url`、`stop_url`、`cancel_url`、`result` 或 `error`。
+仅接受路由作业时,`tool` 为 `route`,`result` 是带 manifest 的 route 结果。服务器
+配置了产物存储时,快照还包含 `artifacts_url`。
+
+### 产物布局
+
+用 `--artifact-dir <path>` 或服务器配置 `artifact_dir` 设置托管产物根目录。未配置
+根目录却请求 `"artifacts": true` 会返回 `400 Bad Request`。路由产物作业只接受
+内联 `design_text`,拒绝服务器文件系统路径字段(`design`、`job_config`、
+`fixed_copper_map`,以及 `output`、`drc_output`、`manifest_output`、
+`profile_output`、检查点与布局输出等显式输出路径)。输出被分配并限制在
+`<artifact_dir>/<job_id>/` 内:
+
+| 工具 | 文件 |
+|------|------|
+| `route` | `route.ses`、`route.drc.json`、`manifest.json` |
+
+路由产物是唯一的作业产物:`/jobs` 只接受 `route`,因此不存在 `layout_profile`
+或 `review` 产物作业。通过 `/mcp` 或 stdio 同步调用时,`layout_profile` 与
+`review` 仍可在提供服务器本地路径时写出正常的显式输出文件。对路由产物作业,
+`manifest.artifacts` 列出 `route.ses` 与 `route.drc.json` 记录,`manifest.json`
+记录在 `wrote` 中;主结果输出与 manifest 本身永远不会被列为自己的产物。
+
+### 产物端点
+
+- `GET /jobs/<id>/artifacts` 返回该作业的 `manifest` 与 `artifacts` 列表,每项含
+  `kind`、`name`、`bytes`、`digest` 与下载 `url`;列表覆盖作业目录中的每个文件
+  (包括 `manifest.json`)。
+- `GET /jobs/<id>/artifacts/<name>` 返回产物字节:`.json` 为 JSON,`.ses` 为
+  UTF-8 文本,其他为 `application/octet-stream`。下载仅限于该作业目录顶层的
+  文件名。
+- 未知作业 id 或未配置产物存储时返回 `404`。即使服务器配置了产物根目录,未请求
+  产物的作业也没有作业目录。产物端点只暴露路由产物。
+
+## 认证与隔离
+
+- **Bearer 令牌。** 在服务器环境设置 `RURUTING_MCP_TOKEN`(绝不写入配置文件或
+  作业请求体)。设置后,`/mcp`、`/v1/mcp`、`/jobs`、每个 `/jobs/<id>...` 路径
+  (包括 stop、cancel 与产物下载)以及 `POST /layout-feedback` 都需要
+  `Authorization: Bearer <token>`。`OPTIONS` 预检仍不要求认证;`GET /health` 与
+  `GET /.well-known/agent.json` 仍是公开元数据。绑定非回环地址且未设置令牌时会
+  记录警告。
+- **网络来源。** `Origin` 头只允许回环主机,CORS 只回显通过校验的来源。
+- **请求与作业限制。** 可配置的请求头/请求体/连接/套接字限制约束所有 HTTP 请求,
+  包括 `/layout-feedback`。route 作业还受活动作业与队列上限、共享线程预算、软
+  内存准入预算以及默认/最大作业时间预算约束;裁剪与默认值会写入 `diagnostics`。
+  `layout-feedback` 与同步 MCP 工具绕过路由准入,绝不阻塞 `/jobs`;它们的
+  `time_budget_ms` 不是路由预算。route 作业的 `time_budget_ms` 覆盖准入后的执行
+  时间,不包含排队等待。完整服务器设置见[使用指南](usage.zh.md#配置)。
+- **产物隔离。** 路由产物作业只接受内联设计文本,拒绝服务器文件系统路径,并只在
+  各自作业目录内写出 `route.ses`、`route.drc.json` 与 `manifest.json`。产物下载
+  由作业 id 与顶层文件名定位,调用方无法选择该目录之外的文件。作业历史在内存中
+  按服务器上限保留;`artifact_dir` 下的文件会一直保留,直到运维删除。
+- **路径语义。** 非产物 MCP 调用与 `/layout-feedback` 在服务器主机上解析
+  `design`、`job_config` 与输出路径。无法与服务器共享文件系统的托管调用方应使用
+  带 `design_text` 的产物路由作业,或向 `/layout-feedback` 与 MCP 工具发送内联
+  `design_text`。
+- **日志。** 服务日志写入 stderr,绝不包含 Bearer 令牌或内联设计文本。
+
+## 预算、停止与取消
+
+- **`time_budget_ms` 的两种用途。** 在 `route`(及路由作业)上,它是协作式墙钟
+  路由预算,在安全边界检查;服务器按默认值与上限解析并报告结果。在
+  `layout_profile`、`/layout-feedback`、`review` 与 `inspect.layout` 上,它设置
+  布局评分时间范围(默认 900000;`inspect` 使用默认值)。在 `review` 中,请求
+  预算同时用于布局评分与 `route_plan.budget`。route 预算耗尽时返回
+  `status: "partial"` 与 `stop_reason: "time_budget"` 及最佳完整快照;partial
+  结果不运行优化器。布局反馈预算绝不调度、启动或停止路由执行。
+- **评审预算指导。** 对 `review`,传入请求预算即可判断是否达到
+  `route_plan.budget.recommended_time_budget_ms`;更低的请求可能得到带预算指导的
+  `route_with_tuning`。同一预算会反映在布局评分与 `probability_by_budget_ms` 中。
+- **优雅停止。** `POST /jobs/<id>/stop` 设置 `stop_requested`。排队中的 route
+  作业不运行即离开队列;运行中的作业在下一个安全边界停止,保留全局最佳快照,
+  运行 DRC,写出配置的输出,并以 `status: "partial"` 与
+  `stop_reason: "user_stop"` 结束。重复 stop 或对已终止作业 stop 是无操作。
+- **硬取消。** stdio 下,带匹配请求 id 的 `notifications/cancelled` 会取消 route
+  调用;HTTP 下使用 `POST /jobs/<id>/cancel`。硬取消返回 `status: "cancelled"` 与
+  最佳快照,跳过 DRC,不写输出或 manifest。排队中的作业在准入时离开队列。
+- **优先级。** 硬取消优先于优雅停止,优雅停止优先于时间预算截止。CLI 没有优雅
+  停止信号:`SIGINT` 会终止进程,最后一份有效检查点仍可用。
+- **内存预算。** `memory_budget_mb` 是确定性的准入与网格/搜索预检预算,不是操作
+  系统强制内存上限。
+- **检查点。** 长时间运行时,`checkpoint_on_best`、`checkpoint_interval_ms`、
+  `checkpoint_drc`、`checkpoint_output` 与 `checkpoint_drc_output` 会原子写入实时
+  全局最佳快照及 `.status.json` sidecar。检查点绝不会回退到布通数更低的 pass。
+  stop 与取消是 route 作业的生命周期操作;同步 MCP 工具与
+  `POST /layout-feedback` 是短只读调用,没有 job id 或停止/取消接口。
+
+## 输出路径
+
+显式路径是工具唯一会写的文件;省略路径即不写文件。`wrote` 报告已写内容,
+`manifest.artifacts` 列出带摘要的支撑文件。主输出与 manifest 本身记录在 `wrote`
+中,不列入 `manifest.artifacts`。
+
+| 工具 | 输出参数 | `wrote` 键 |
+|------|----------|------------|
+| `route` | `output`(SES)、`drc_output`、`manifest_output`;可选 `placement_report_output`、`adjusted_dsn_output`、`adjusted_pcb_output` | `session`、`drc`、`placement_report`、`adjusted_dsn`、`adjusted_pcb`、`manifest` |
+| `drc` | `output`、`manifest_output` | `output`、`manifest` |
+| `layout_profile` | `output`、`manifest_output` | `output`、`profile`(同一路径)、`manifest` |
+| `review` | `output`、`profile_output`、`manifest_output` | `output`、`profile`、`manifest` |
+| `inspect` | 无 | 没有 `wrote` 字段 |
+| `POST /layout-feedback` | 无(会被拒绝) | `output`、`profile`、`manifest` 均为 null |
+
+同一次调用中的路径必须互不相同:`review` 拒绝相等的 `output`、`profile_output` 与
+`manifest_output`;`layout_profile` 与 `drc` 拒绝 `output == manifest_output`;
+`route` 拒绝 `manifest_output` 等于其 `wrote` 中任何已写输出(SES、DRC、布局报告、
+调整后的 DSN/PCB)。冲突会在写文件前作为参数错误返回。`route` 的
+`include_session: true` 会在结果中返回 SES 文本,不依赖文件。
+
+托管路由产物作业拒绝客户端输出路径,并分配[产物布局](#产物布局)中列出的逐作业
+路径。请读取 `GET /jobs/<id>/artifacts`,不要假设文件名。非产物托管路由作业的
+`wrote` 路径相对于服务器工作目录或作业文件,因此调用方必须能访问该文件系统。
+`POST /layout-feedback` 不接受输出路径,也不写文件。
+
+## 安全默认值与限制
+
+代理层不改变路由默认值:
+
+| 设置 | 默认值 |
+|------|--------|
+| `angle_restriction` | `45_degree` |
+| `via_in_pad`、`via_touching_pad` | `false` |
+| `hole_to_hole_clearance_um`、`hole_clearance_um` | `250` |
+| `via_dfm_fixed_copper` | `warn` |
+| `optimizer_enabled` | `true` |
+| `fanout_enabled` | `false` |
+| `teardrops_enabled` | `false` |
+| `octilinear_style_enabled` | `false` |
+| `placement_enabled` | `false` |
+| 自适应网格细化 | 最多 2 层更细网格 |
+
+`layout_profile`、`/layout-feedback`、`review` 与 `inspect` 的
+`layout_score.time_budget_ms` 默认为 `900000`。缺少钻孔数据时报告
+`via_drill_unknown` 与 `via_dfm_checked: false`,不会当作钻孔检查通过。固定输入
+铜只报告、不重写。代理指导的默认做法:先 inspect 与布局反馈再布线;用
+`layout_score` 判断是否值得改进外部布局;原样传入评审选项;请求显式输出;用时间
+预算约束长时间路由;托管路由优先使用仅接受路由作业的 `/jobs` 获取进度与停止;
+如实报告 partial、未布通或 DRC 结果。
+
+限制:
+
+- **仅限 DSN 布线。** 不提供原理图采集、原理图生成、文本转 PCB、网表综合或全局
+  布局,也不推荐内部布局搜索。布局微调是针对现有布局的可选引擎研发功能,不作为
+  review 决策或下一步操作暴露,代理工作流也不需要它。`layout_score` 可能建议改进
+  外部输入布局,但代理工作流与布局反馈不改写布局、不移动器件;任何外部布局返工
+  都是调用方的动作。
+- **评分只是提示,不保证可布通。** BoardProfile 与 `layout_score` 是静态预检
+  依据,不是可布通概率保证或不可布通证书。模型刻意保持轻量,使用校准的静态吞吐
+  量,可能高估或低估;route 与 DRC 结果才是事实依据。硬门槛不检查平面拓扑、封装
+  体禁布区、热/EMI 或制造签核。交叉估算基于直线飞线相交。连通性计数来自路由器
+  连接模型,不是布线证明。
+- **不保证完成。** 即使建议改进外部布局,高细间距/逃逸风险指导后仍可能留下未
+  布通连接;`layout_score` 是估计而非承诺。按评审计划布线 `0496` 仍是 partial。
+  完整的 BGA 逃逸/fanout 与所有密集焊盘区域并不因该指导而解决;详见
+  [布线器限制](router.zh.md#限制)。
+- **路由器 DRC 不是制造签核。** 需在下游 KiCad 或制造流程中确认输出。缺少钻孔
+  数据、未检查封装体以及固定输入发现都会限制路由器 DRC 的结论范围。
+- **默认规则约束输出。** 与放宽覆盖相比,45 度规则、过孔 DFM 默认值与固定铜保留
+  可能增加线长或留下未布通连接。覆盖是调用方的选择,不是 review 默认值。
+- **传输与作业限制。** `POST /jobs` 只接受 `route`;`drc`、`inspect`、
+  `layout_profile` 与 `review` 通过 `/mcp` 或 stdio 同步调用。
+  `POST /layout-feedback` 是同步接口,独立于 `/jobs`,不提供进度、停止、取消或
+  产物端点。`/mcp` 是无状态同步接口,没有进度流;产物文件会保留在配置的根目录下,
+  直到运维删除。非产物托管路径必须在服务器主机上有效。
+
+## 代理技能示例
+
+[.agents/skills/dsn-routing-agent/SKILL.md](../.agents/skills/dsn-routing-agent/SKILL.md)
+是一份可直接适配的技能模板,适用于通过 MCP 或托管 HTTP 驱动 rurouting 的代理
+运行时。它固化了安全工作流、布局评分与外部布局决策、预算与停止/取消行为、显式
+路由产物、0496 类板指导以及禁止内部布局搜索的规则。把它当作模板:将说明加载给
+代理,指向本地或托管服务器,并保留报告要求。该技能不会启动服务器,也不会绕过
+服务器认证;按[使用指南](usage.zh.md)配置服务器。
+
+## 验证
+
+代理契约由 Rust 测试(`cargo test`)覆盖:信封与 schema 检查、BoardProfile/
+`layout_score` 行为、本地与托管 `/mcp` 一致性、仅接受路由作业的 `/jobs` 与路由
+产物、`/layout-feedback` 的隔离与认证,以及本地存在参考数据时的可选 `0496`
+参考用例。
+
+本地记录的 `0496` 检查报告高静态风险、默认 900000 ms 预算下 27% 完成评分
+(`unlikely`)并建议改进外部布局,且 `review` 返回 `route_with_tuning`;按评审计划
+布线产生 83 条连接中的 78 条,在 CPU 障碍图上耗时 595.1 s(5 条未布通、
+0 条路由器 DRC、`success: false`)。本仓库没有外部评估工具或 Python 运行脚本,
+也不维护布局基准表;布线器基准结果见[基准与性能](benchmarks.zh.md)。
+
+## 相关页面
+
+- [使用指南](usage.zh.md):安装、输入格式、命令行、MCP 服务与服务器限制。
+- [基准与性能](benchmarks.zh.md):布线器测量结果与评分边界说明。
+- [布线器架构](router.zh.md):布线算法、DRC 与限制。
+- [PCBWorld-Bench 工具](../bench/pcbworld/README.zh.md):基准运行脚本。

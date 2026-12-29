@@ -11,6 +11,12 @@
 A headless autorouter for PCB designs that speak the Specctra DSN interface.
 It reads a `.dsn` design, builds the board and rule model, routes nets with a
 deterministic grid maze router, checks clearances and writes a `.ses` session.
+The MCP server also exposes a DSN-routing agent workflow: read-only board
+profiling with a router-aligned layout completion probability, routing review
+decisions, deterministic run manifests, a separate synchronous layout-feedback
+endpoint and hosted route jobs/artifacts. The agent product is DSN routing
+only; it does not generate schematics, synthesize boards from text, run global
+placement or perform internal placement search.
 
 **PCBWorld-Bench (local, v0.2.5):** D2 128/128, D3-A
 99/99 and D3-B 10/10 Clean Pass with zero error-level KiCad DRC records on all
@@ -38,13 +44,24 @@ D3-B* 10/10, D3-C* 9/10; fixed parts never moved).
   DFM checks (via-in-pad, pad touching and hole spacing), an automatic
   pad-escape neckdown retry for trapped pads, an optional optimizer and
   optional octilinear cleanup.
-- Writes Specctra SES and JSON DRC reports, and serves `route`, `drc` and
-  `inspect` through MCP over stdio or HTTP, with bounded job configuration,
-  shared server resource limits, partial-result time budgets, graceful stop
-  with saved outputs, atomic live-best checkpoints and cooperative
-  progress/cancellation (async `/jobs` over HTTP); `drc` returns input
-  diagnostics, fixed-copper counts and effective DRC scope, and separates
-  fixed-input via DFM findings from blocking new-copper violations.
+- Writes Specctra SES and JSON DRC reports, and serves `route`, `drc`,
+  `inspect`, `layout_profile` and `review` through MCP over stdio or HTTP,
+  with bounded job configuration, shared server resource limits,
+  partial-result time budgets, graceful stop with saved outputs, atomic
+  live-best checkpoints and cooperative progress/cancellation (async route
+  `/jobs` over HTTP); `drc` returns input diagnostics, fixed-copper counts and
+  effective DRC scope, and separates fixed-input via DFM findings from blocking
+  new-copper violations.
+- DSN-routing agent workflow: read-only `rurouting-profile/1` BoardProfile
+  (`inspect.layout`, `layout_profile`) with `rurouting-layout-score/1`
+  completion-probability triage (`layout_score`), review decisions with
+  recommended route options/budget/next actions, a shared `rurouting-agent/1`
+  envelope and deterministic `rurouting-manifest/1` with input/options/content
+  digests, explicit output paths, a separate synchronous authenticated
+  `POST /layout-feedback` endpoint, and route-only hosted jobs with
+  `route.ses`/`route.drc.json`/`manifest.json` artifacts. The agent product
+  does not offer schematic generation, text-to-PCB, internal placement search
+  or layout editing; see [Agent routing](docs/agent.md).
 - GPU obstacle-map rasterization is enabled by default in the `gpu` Cargo
   feature, with automatic CPU fallback when no supported adapter is available.
 - Route policy is configurable through the CLI, MCP and `rurouting-job/1`:
@@ -54,10 +71,11 @@ D3-B* 10/10, D3-C* 9/10; fixed parts never moved).
   limits, with structured diagnostics.
 - Optional router-guided placement micro-adjustment refines the existing
   placement with bounded small moves (translations by default, rotations
-  opt-in). Locked and user-fixed components never move, large parts are
-  protected by default, the original result is kept unless a full route
-  improves, and the search writes a trial report plus adjusted DSN/PCB copies;
-  it is disabled by default and available through both the CLI and MCP.
+  opt-in). It is an engine R&D option, not part of the agent workflow. Locked
+  and user-fixed components never move, large parts are protected by default,
+  the original result is kept unless a full route improves, and the search
+  writes a trial report plus adjusted DSN/PCB copies; it is disabled by
+  default and available through both the CLI and MCP.
 
 ## Quick start
 
@@ -71,7 +89,8 @@ cargo build --release
 
 Prebuilt archives are on the
 [Releases](https://github.com/NIyueeE/rurouting/releases) page. The full CLI,
-input format and MCP reference is in [Usage](docs/usage.md).
+input format and MCP reference is in [Usage](docs/usage.md); the agent
+workflow is in [Agent routing](docs/agent.md).
 
 ## Documentation
 
@@ -79,6 +98,10 @@ input format and MCP reference is in [Usage](docs/usage.md).
 
 - [Usage](docs/usage.md): installation, input formats, CLI reference, MCP
   server and current scope.
+- [Agent routing](docs/agent.md): DSN-routing agent workflow, BoardProfile and
+  `layout_score`, layout feedback, review decisions, shared
+  `rurouting-agent/1` contract, local/hosted parity, route jobs/artifacts and
+  example skill.
 
 ### Evaluate
 

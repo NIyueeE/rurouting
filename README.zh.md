@@ -10,7 +10,10 @@
 
 一个面向 Specctra DSN 接口的无头 PCB 自动布线器。它读取 `.dsn` 设计,建立
 板级与规则模型,用确定性的网格迷宫布线器连接网络,检查间距并写出 `.ses`
-会话文件。
+会话文件。MCP 服务还提供 DSN 布线代理工作流:带路由器对齐布局完成概率的只读
+板级画像、布线评审决策、确定性运行 manifest、独立的同步布局反馈端点,以及
+托管路由作业/产物。代理产品只覆盖 DSN 布线,不生成原理图、不从文本合成板级
+设计、不执行全局布局,也不执行内部布局搜索。
 
 **PCBWorld-Bench(本地,v0.2.5):** D2 128/128、
 D3-A 99/99、D3-B 10/10 Clean Pass,全部 237 个板的 error 级 KiCad DRC 记录
@@ -35,10 +38,19 @@ Freerouting 3/10。D3-C 唯一未通过的是 `0496`(77/83 条连接,无非连�
   接触焊盘与钻孔间距)以及 completed 布线仍有未布通连接时的自动焊盘逃逸降宽
   重试。
 - 写出 Specctra SES 与 JSON DRC 报告,并通过 stdio 或 HTTP 的 MCP 服务提供
-  `route`、`drc`、`inspect` 三个工具,并支持有界作业配置、服务器共享资源
-  限制、部分结果时间预算、带输出保存的优雅停止、原子实时最佳检查点以及
-  协作式进度/取消(HTTP 使用异步 `/jobs`);`drc` 返回输入诊断、固定铜计数
-  与 DRC 有效范围,并把固定输入的过孔 DFM 发现与阻塞的新布铜违规分开报告。
+  `route`、`drc`、`inspect`、`layout_profile` 与 `review` 五个工具,支持
+  有界作业配置、服务器共享资源限制、部分结果时间预算、带输出保存的优雅
+  停止、原子实时最佳检查点以及协作式进度/取消(HTTP 使用异步路由作业 `/jobs`);
+  `drc` 返回输入诊断、固定铜计数与 DRC 有效范围,并把固定输入的过孔 DFM
+  发现与阻塞的新布铜违规分开报告。
+- DSN 布线代理工作流:只读 `rurouting-profile/1` BoardProfile
+  (`inspect.layout`、`layout_profile`)与 `rurouting-layout-score/1` 完成概率
+  分诊(`layout_score`)、带推荐路由选项/预算/下一步操作的 review 决策、共享
+  `rurouting-agent/1` 信封与含输入/选项/内容摘要的确定性
+  `rurouting-manifest/1`、显式输出路径、独立的同步认证 `POST /layout-feedback`
+  端点,以及仅接受路由作业的托管作业与 `route.ses`/`route.drc.json`/
+  `manifest.json` 产物。代理产品不提供原理图生成、文本转 PCB、内部布局搜索或
+  布局改写;见[代理布线指南](docs/agent.zh.md)。
 - GPU 障碍图栅格化默认由 `gpu` Cargo feature 启用;没有受支持的适配器时
   自动回退 CPU。
 - 路由策略可通过 CLI、MCP 与 `rurouting-job/1` 配置:轮/pass 保护条件、
@@ -46,9 +58,10 @@ Freerouting 3/10。D3-C 唯一未通过的是 `0496`(77/83 条连接,无非连�
   角度限制、过孔 DFM 与钻孔映射、GPU 适配器/后端/上限,以及服务器作业保留
   限制,并提供结构化诊断。
 - 可选的由布线结果引导的布局微调搜索:在现有布局附近做有界小范围移动
-  (默认仅平移,旋转需显式开启)。锁定与用户指定固定器件绝不移动,大器件默认
-  受保护;只有完整布线结果改善时才采用新布局;搜索输出试验报告与调整后的
-  DSN/PCB 副本。该功能默认关闭,CLI 与 MCP 均可用。
+  (默认仅平移,旋转需显式开启)。它是引擎研发选项,不属于代理工作流。锁定与
+  用户指定固定器件绝不移动,大器件默认受保护;只有完整布线结果改善时才采用
+  新布局;搜索输出试验报告与调整后的 DSN/PCB 副本。该功能默认关闭,CLI 与
+  MCP 均可用。
 
 ## 快速开始
 
@@ -61,13 +74,17 @@ cargo build --release
 ```
 
 预编译归档见 [Releases](https://github.com/NIyueeE/rurouting/releases)。
-完整 CLI、输入格式与 MCP 说明见[使用指南](docs/usage.zh.md)。
+完整 CLI、输入格式与 MCP 说明见[使用指南](docs/usage.zh.md);代理工作流见
+[代理布线指南](docs/agent.zh.md)。
 
 ## 文档
 
 ### 使用
 
 - [使用指南](docs/usage.zh.md):安装、输入格式、命令行、MCP 服务与当前范围。
+- [代理布线指南](docs/agent.zh.md):DSN 布线代理工作流、BoardProfile 与
+  `layout_score`、布局反馈、review 决策、共享 `rurouting-agent/1` 契约、
+  本地/托管一致性、路由作业/产物与示例技能。
 
 ### 评估
 

@@ -7,6 +7,7 @@
 
 #![recursion_limit = "512"]
 
+mod agent;
 mod checkpoint;
 mod cli;
 mod connectivity;
@@ -23,6 +24,7 @@ mod mcp;
 mod mcp_config;
 mod model;
 mod placement;
+mod profile;
 mod router;
 mod ses;
 mod sexpr;

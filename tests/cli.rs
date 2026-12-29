@@ -313,7 +313,15 @@ fn mcp_stdio_answers_initialize_and_tool_calls() -> Result<(), Box<dyn Error>> {
         .pointer("/result/tools")
         .and_then(serde_json::Value::as_array)
         .ok_or("missing tools")?;
-    assert_eq!(tools.len(), 3);
+    assert_eq!(tools.len(), 5);
+    for expected in ["route", "drc", "inspect", "layout_profile", "review"] {
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool.get("name").and_then(serde_json::Value::as_str) == Some(expected)),
+            "missing tool {expected}"
+        );
+    }
     assert!(
         tools
             .iter()

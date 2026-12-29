@@ -11,7 +11,8 @@ what is still open.
 - Read order: `AGENTS.md` (rules) -> this file (state) -> `README.md` for the
   landing page -> the specific page under `docs/`.
 - Durable behaviour lives in the docs, not here. Use
-  [usage](docs/usage.md), [benchmarks](docs/benchmarks.md),
+  [usage](docs/usage.md), [agent routing](docs/agent.md),
+  [benchmarks](docs/benchmarks.md),
   [performance notes](docs/performance-notes.md),
   [router architecture](docs/router.md), [checks](docs/checks.md),
   [release](docs/release.md) and [structure](docs/structure.md) as the
@@ -26,7 +27,9 @@ what is still open.
 ## Current state (2026-12-29)
 
 - Documentation is split by task. The README is the entry point; `usage` owns
-  install, inputs, CLI and MCP; `benchmarks` owns measured results and scoring;
+  install, inputs, CLI and MCP; `agent` owns the agent workflow, shared
+  contract, BoardProfile, review decisions and hosted artifacts; `benchmarks`
+  owns measured results and scoring;
   `performance-notes` owns the causal analysis; `router` owns design and
   algorithm; `checks`, `release`, `structure` and `using-this-template` cover
   development. Do not copy benchmark numbers or architecture details back
@@ -34,6 +37,24 @@ what is still open.
 - The project is licensed under GPL-3.0-only. Published releases up to and
   including `v0.1.1` remain under MIT OR Apache-2.0. Release archives and the
   GHCR image now include `LICENSE`.
+- Agent-facing DSN routing M0 (#51 + #61) is implemented (unreleased):
+  `layout_profile` and `review` MCP tools, `inspect.layout`, the shared
+  `rurouting-agent/1` envelope and deterministic `rurouting-manifest/1` on all
+  five tools, route-only `/jobs` with per-job SES/DRC artifacts
+  (`--artifact-dir`/`artifact_dir`), a separate synchronous
+  `/layout-feedback` endpoint, placement report `baseline_profile`, and
+  `docs/agent` plus an example skill. The BoardProfile includes `layout_score`,
+  a router-aligned static estimate of completing all residual connections
+  within a finite time budget; its optimization advice is triage for the agent
+  to decide whether to rework the input layout externally. Default routing
+  policy and SES geometry are unchanged. Validation: `cargo test` covers the
+  contract, local/hosted `/mcp` parity, route artifacts, layout-feedback
+  separation and the optional 0496 reference case; local checks on `0496`
+  report high risk + `route_with_tuning` and a 27% / unlikely score at the
+  default 900 s budget, while a release route with the review plan routed 78/83
+  in 595.1 s on CPU obstacle maps (5 open, 0 router DRC, `success: false`).
+  The agent product is DSN routing only; it exposes no schematic, text-to-PCB
+  or placement-search capability.
 - PCBWorld-Bench local results (current rerun, v0.2.5 codebase, GPU maps
   restored): D2 128/128, D3-A 99/99, D3-B 10/10 and D3-C
   9/10 Clean Pass. All 237 D2/D3-A/D3-B boards and nine D3-C boards have zero
@@ -177,7 +198,28 @@ what is still open.
 - The README is a landing page. Detailed material belongs in one docs page,
   with links from the entry, so readers can stop at the depth they need.
 - The CLI and MCP server are the supported interfaces. There is no GUI and no
-  REST API.
+  general-purpose REST API; the hosted HTTP surface is MCP (`/mcp`), async
+  route-only `/jobs`, `/layout-feedback` and the `/jobs/<id>/artifacts`
+  endpoints.
+- The agent product is local MCP + hosted HTTP for DSN routing only. Both
+  transports expose the same five tools and `rurouting-agent/1` contract.
+  Hosted artifact jobs are route-only: they require an explicit `artifact_dir`,
+  accept inline `design_text` only, and write SES/DRC/manifest under
+  `<artifact_dir>/<job_id>/`. `/layout-feedback` and the synchronous
+  `layout_profile`/`review` MCP tools bypass route job admission and never
+  block `/jobs`; placement search stays opt-in engine R&D.
+- `layout_score` is a router-aligned static estimate of finishing all residual
+  connections within `time_budget_ms` (default 900 s). It uses the router
+  connection model, actual planned grid/refinement, planned-grid A* work,
+  failure-pressure retry work, default policy and pressure factors; it is
+  advisory triage, not a guarantee. Its optimization advice may suggest
+  improving the input layout externally; rurouting itself never moves parts.
+  `review` still never recommends internal placement search, schematic or
+  text-to-PCB.
+- `0496` is a static-risk regression case, not a tuning target. High
+  fine-pitch/escape risk yields `route_with_tuning` with fanout/escape/repair
+  emphasis and a 900 s budget; the default router policy and 45-degree/via-DFM
+  rules are unchanged.
 - Routing uses grid A* with rip-up/reroute and the optimizer; there is no
   geometric push-and-shove and no global auto-placement. Placement movement is
   limited to the opt-in, bounded, router-judged micro-adjustment search.
@@ -222,6 +264,16 @@ home there:
 - D3-C 10-board subset is 9/10: `0496` still leaves 6 of 83 connections open
   under the default 45-degree rule (no non-connectivity DRC); it is the only
   open D3-C improvement target, not a default-policy relaxation.
+- Agent product M1/M2/M3 remain open (route-plan refinement, job lifecycle,
+  per-user auth/quotas, hosted hardening, agent evaluation/SDK, licensing
+  review); see issues #60/#61.
+- `layout_score` calibration is intentionally lightweight; revisit its A*
+  corridor factor, throughput and pressure constants only with broader route
+  evidence, not by tuning on `0496`.
+- Post-route `review` with a clean `route_result` on a high-static-risk board
+  still returns `route_with_tuning` because static risk precedence is checked
+  before route assessment; consider whether a completed clean route should
+  suppress rerouting in M1.
 
 ## Session commands
 
