@@ -15,9 +15,9 @@
 托管路由作业/产物。代理产品只覆盖 DSN 布线,不生成原理图、不从文本合成板级
 设计、不执行全局布局,也不执行内部布局搜索。
 
-**PCBWorld-Bench(本地,v0.2.5):** D2 128/128、
-D3-A 99/99、D3-B 10/10 Clean Pass,全部 237 个板的 error 级 KiCad DRC 记录
-为 0;固定 10 板 `hard.test` 子集 D3-C 为 9/10,与本地参考布局和自报的
+**PCBWorld-Bench(本地,v0.2.5 代码库;v0.3.0 未改变布线默认值与 SES 几何):**
+D2 128/128、D3-A 99/99、D3-B 10/10 Clean Pass,全部 237 个板的 error 级
+KiCad DRC 记录为 0;固定 10 板 `hard.test` 子集 D3-C 为 9/10,与本地参考布局和自报的
 TraceMaker 90% 结果持平,高于 fluxpcb 80%、论文时期的 PCBRouteAgent 4/10 与
 Freerouting 3/10。D3-C 唯一未通过的是 `0496`(77/83 条连接,无非连通性 DRC
 错误)。被困焊盘的 D3-A 板通过自动焊盘逃逸降宽回退布通,未启用盘内过孔。

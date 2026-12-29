@@ -205,7 +205,7 @@ A route result with its envelope and manifest:
     "tool": "route",
     "engine": {
       "name": "rurouting",
-      "version": "0.2.5",
+      "version": "0.3.0",
       "agent_schema": "rurouting-agent/1",
       "profile_schema": "rurouting-profile/1"
     },
