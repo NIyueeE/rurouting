@@ -4,8 +4,8 @@
 
 This page defines the DSN-routing agent product: the shared response contract,
 the read-only BoardProfile with its router-aligned `layout_score`, review
-decisions, the layout-feedback and routing workflow, and hosted route jobs and
-artifacts. Installation, input formats, CLI options and MCP transport details
+decisions, the layout-feedback and routing workflow, hosted route jobs and
+artifacts, and their MCP job lifecycle wrappers. Installation, input formats, CLI options and MCP transport details
 are in [Usage](usage.md); measured router results are in
 [Benchmarks and performance](benchmarks.md).
 
@@ -37,15 +37,18 @@ route output geometry.
 The contract is available through the local stdio MCP server and the hosted
 HTTP MCP server with tool parity. The hosted server also exposes a separate
 synchronous `POST /layout-feedback` endpoint for layout feedback and
-route-only async `/jobs` with route artifacts. The CLI keeps its existing
-route and DRC interface.
+route-only async `/jobs` with route artifacts. Both MCP transports expose the
+five routing/review tools plus six job tools (`job_submit`, `job_status`,
+`job_stop`, `job_cancel`, `job_artifacts`, `job_artifact`) that wrap the
+`/jobs` lifecycle and artifact endpoints. The CLI keeps its route/DRC
+interface and adds the read-only `rurouting profile` summary.
 
 ## Agent workflow
 
 The standard flow is `inspect -> layout feedback -> external layout decision ->
-review -> route -> drc -> review/artifacts`. Use the same design input for
-every step; compare `input.content_digest` when a caller may have changed the
-files.
+review -> route/job_submit -> drc/status -> review/artifacts`. Use the same
+design input for every step; compare `input.content_digest` when a caller may
+have changed the files.
 
 1. **Inspect.** Call `inspect` to confirm the design parses and to read
    layers, net classes, keepouts, existing copper, `component_refs`,
@@ -92,26 +95,33 @@ files.
    Fixed-input via DFM findings stay in `drc.fixed_input_violations` under the
    default `via_dfm_fixed_copper: "warn"` policy and do not block success.
    Report partial, stopped, cancelled, unrouted and DRC outcomes explicitly.
+   For long-running work, submit the same arguments through `job_submit`
+   (adding `artifacts: true` for an artifact job), poll `job_status`, and use
+   `job_stop` or `job_cancel` when the run must end early. Avoid overlapping
+   route or job calls for the same board.
 6. **Confirm.** Call `drc` when a standalone clearance check is needed. `drc`
    inspects the input board and never routes.
 7. **Summarize and deliver.** Call `review` again with `route_result` and/or
    `drc_result` to obtain `route_summary`/`drc_summary`, then return the SES,
-   DRC, profile and review files from their explicit paths; route SES/DRC
-   artifacts can also be collected from hosted route artifact endpoints. Read
-   `wrote` and `manifest.artifacts` to see what was actually written.
+   DRC, profile and review files from their explicit paths. For an artifact
+   job, use `job_status` for the result and `job_artifacts`/`job_artifact` for
+   the files; the HTTP artifact endpoints carry the same files for non-MCP
+   clients. Read `wrote` and `manifest.artifacts` to see what was actually
+   written.
    If `route_summary.assessment` is `clean`, report the clean outcome and do
    not reroute solely because high static risk keeps
    `decision: "route_with_tuning"`; M0 keeps static-risk precedence and
    exposes the outcome in `route_summary`; the limitation is recorded in issue
    #62 and no reroute-suppression change is currently planned.
 
-Do not start overlapping route calls for the same board. For hosted runs,
-prefer route-only async `/jobs` with a time budget so progress, graceful stop
-and route artifacts are available. `POST /layout-feedback` is synchronous and
-separate from `/jobs`; it never queues a job and never waits for route
-admission. If a route ends as `partial` because its budget expired, either raise
-the budget as `review` recommends or report the partial result; do not silently
-treat it as completed.
+Do not start overlapping route calls for the same board. For long runs,
+prefer MCP `job_submit`/`job_status`/`job_stop`/`job_cancel` with a time budget
+so progress, graceful stop and route artifacts are available; non-MCP HTTP
+clients can use route-only `/jobs` with the same server-side registry.
+`POST /layout-feedback` is synchronous and separate from jobs; it never queues
+a job and never waits for route admission. If a route ends as `partial`
+because its budget expired, either raise the budget as `review` recommends or
+report the partial result; do not silently treat it as completed.
 
 ## Contract
 
@@ -119,18 +129,18 @@ treat it as completed.
 
 | Identifier | Version | Scope |
 |------------|---------|-------|
-| `rurouting-agent/1` | agent envelope | every MCP tool result, `/layout-feedback` response and hosted job result |
+| `rurouting-agent/1` | agent envelope | every routing/review MCP tool result, `/layout-feedback` response and hosted job result |
 | `rurouting-profile/1` | board profile | `layout_profile.profile`, `inspect.layout`, `review.profile` |
 | `rurouting-layout-score/1` | layout score | `layout_score` nested in every BoardProfile |
-| `rurouting-manifest/1` | run manifest | `manifest` in every tool result and `manifest_output` file |
+| `rurouting-manifest/1` | run manifest | `manifest` in every routing/review tool result and `manifest_output` file |
 
 The agent layer does not change default routing policy or route output
 geometry.
 
 ### Common response fields
 
-Every MCP tool result includes the shared top-level fields below; `wrote` is
-added by the tools that write files:
+Every routing/review MCP tool result includes the shared top-level fields below;
+`wrote` is added by the tools that write files:
 
 | Field | Meaning |
 |-------|---------|
@@ -217,6 +227,26 @@ A route result with its envelope and manifest:
   "...": "existing route fields plus wrote"
 }
 ```
+
+### Job tool responses
+
+`job_submit`, `job_status`, `job_stop` and `job_cancel` return the shared job
+snapshot used by the `/jobs` HTTP endpoints: `job_id`, `tool`, `status`
+(`queued`, `running`, `completed`, `partial`, `cancelled` or `failed`),
+`cancel_requested`, `stop_requested`, `stop_reason`, `progress`, `elapsed_ms`,
+`checkpoint`, `last_checkpoint_ms`, `result`, `error`, plus relative
+`status_url`, `cancel_url`, `stop_url` and, when artifact storage is configured,
+`artifacts_url`. A finished job's `result` is the route tool result, including
+its `rurouting-agent/1` envelope and manifest. Job snapshots do not carry a
+top-level agent envelope. Job state lives in the server process and is shared
+with `/jobs`; `/mcp` remains stateless per request.
+
+`job_artifacts` returns the same listing shape as `GET /jobs/<id>/artifacts`:
+`job_id`, `artifacts_url`, `manifest` and `artifacts` entries with `kind`,
+`name`, `bytes`, `digest` and relative `url`. `job_artifact` returns one UTF-8
+text artifact as `job_id`, `kind`, `name`, `bytes`, `digest`, `content_type`,
+`encoding: "utf-8"` and `content`; non-UTF-8 artifacts are rejected and should
+be downloaded through the hosted HTTP endpoint.
 
 ### Input identity
 
@@ -395,11 +425,13 @@ local `0496` review still returns `route_with_tuning`; see
 
 ## Tools
 
-All five tools are available over stdio and `POST /mcp`. `inspect` and `drc`
-are synchronous tools; `layout_profile` and `review` are synchronous
-read-only tools and are not accepted by `/jobs`. `route` is the only `/jobs`
-tool. Every tool returns the common envelope above; `POST /layout-feedback`
-returns the `layout_profile` result as a separate synchronous endpoint.
+The five routing/review tools and six job tools are available over stdio and
+`POST /mcp`. `inspect` and `drc` are synchronous; `layout_profile` and `review`
+are synchronous read-only tools; `route` is the only `/jobs` tool type. The
+five routing/review tools return the common envelope above; the job tools
+return the shared job snapshot (see [Job tool responses](#job-tool-responses))
+and manage route-only jobs. `POST /layout-feedback` returns the
+`layout_profile` result as a separate synchronous endpoint.
 
 - `inspect`: parse a design and return layers, classes, keepouts, existing
   copper, explicit counts, sorted `component_refs`, `locked_components`,
@@ -423,11 +455,28 @@ returns the `layout_profile` result as a separate synchronous endpoint.
   [Review decisions and guidance](#review-decisions-and-guidance).
 - `route`: the existing route tool. Its fields, success rule, partial/stop/
   cancel semantics and placement R&D options are unchanged; the result adds
-  the common envelope, manifest and optional `manifest_output`.
+  the common envelope, manifest and optional `manifest_output`. For long runs,
+  `job_submit` accepts the same arguments asynchronously.
 - `drc`: the existing DRC tool. It checks an input board (or a design with
   fixed-copper mapping) without routing, adds the common envelope, manifest
   and optional `manifest_output`, and writes its full result to `output` when
   given.
+- `job_submit`: submit a route-only asynchronous job with the same route
+  arguments plus optional `artifacts` (default false). Returns the queued job
+  snapshot. With `artifacts=true`, requires server `artifact_dir`, inline
+  `design_text` and no server path/output fields, matching `/jobs` artifact
+  isolation. MCP wrapper for `POST /jobs`.
+- `job_status`: read-only lookup of a job snapshot for `job_id`; once terminal,
+  `result` is the route result with its envelope and manifest. MCP wrapper for
+  `GET /jobs/<id>`.
+- `job_stop` and `job_cancel`: request graceful stop or cooperative hard
+  cancellation and return the updated snapshot. MCP wrappers for
+  `/jobs/<id>/stop` and `/jobs/<id>/cancel`.
+- `job_artifacts`: read-only artifact listing (`manifest` plus `kind`, `name`,
+  `bytes`, `digest` and relative `url`). `job_artifact`: read one UTF-8 text
+  artifact by basename with content and digest; non-UTF-8 artifacts return an
+  error directing callers to the HTTP endpoint. MCP wrappers for
+  `GET /jobs/<id>/artifacts[/<name>]`.
 
 ## Review decisions and guidance
 
@@ -594,15 +643,19 @@ rework indicated.
 
 | Surface | Endpoint | Scope | Progress and cancellation |
 |---------|----------|-------|---------------------------|
-| Local stdio MCP | `rurouting mcp` | all five tools | `notifications/progress` and `notifications/cancelled` per request |
-| Hosted HTTP MCP | `POST /mcp` (alias `POST /v1/mcp`) | all five tools | synchronous JSON-RPC; no server-to-client notification stream |
+| Local stdio MCP | `rurouting mcp` | five routing/review tools + six job tools | `notifications/progress` and `notifications/cancelled` per request for `route`; job tools poll `job_status` |
+| Hosted HTTP MCP | `POST /mcp` (alias `POST /v1/mcp`) | five routing/review tools + six job tools | synchronous JSON-RPC; no server-to-client notification stream; job tools poll `job_status` |
+| MCP job lifecycle | `job_submit`, `job_status`, `job_stop`, `job_cancel` | route-only async jobs, shared with `/jobs` | poll `job_status`; `job_stop`/`job_cancel` return the updated snapshot |
+| MCP job artifacts | `job_artifacts`, `job_artifact` | route artifacts only | read-only; `job_artifact` returns UTF-8 text content |
 | Hosted layout feedback | `POST /layout-feedback` | synchronous `layout_profile` result with `layout_score`; not a job | synchronous; no job id, progress or cancellation |
 | Hosted route jobs | `POST /jobs` | `route` only (legacy route arguments or `tool: "route"` envelope) | `GET /jobs/<id>` progress, `POST /jobs/<id>/stop` and `/cancel` |
 | Hosted route artifacts | `GET /jobs/<id>/artifacts[/<name>]` | route artifacts only | read-only |
 
 Local and hosted MCP expose the same tools, input/output schemas and result
 shapes, including the same `rurouting-agent/1` envelope, manifest,
-BoardProfile, `layout_score` and review decisions. `layout_profile` over MCP
+BoardProfile, `layout_score` and review decisions, plus the same job snapshots
+and artifact shapes. Job state is server-process state shared with `/jobs`; the
+`/mcp` HTTP transport remains stateless. `layout_profile` over MCP
 and `POST /layout-feedback` return the same `layout_profile` result shape and
 the same profile/score for the same input; the endpoint accepts no output
 paths, so its `wrote` paths are null, while `layout_profile` can write its
@@ -613,10 +666,12 @@ per-job paths on hosted runs) and in artifact URLs.
 
 Synchronous MCP calls (`inspect`, `drc`, `layout_profile`, `review`) and
 `POST /layout-feedback` bypass route-job admission, worker and queue limits
-and never block `/jobs`. `POST /mcp` stays stateless and synchronous; use
-route-only `/jobs` when hosted route progress, graceful stop, cancellation or
-route artifacts are needed. `drc`, `inspect`, `layout_profile` and `review`
-are not `/jobs` tools.
+and never block `/jobs`. `job_submit` uses the same route admission, worker and
+queue limits as `/jobs`; `job_status`/`job_stop`/`job_cancel`/`job_artifacts`/
+`job_artifact` are read/control calls on the shared registry. Prefer the MCP
+job tools for hosted MCP clients; route-only `/jobs` remains the HTTP API for
+non-MCP clients. `drc`, `inspect`, `layout_profile` and `review` are not `/jobs`
+tools.
 
 ## Hosted layout feedback
 
@@ -656,11 +711,19 @@ threads or the soft memory admission budget, and does not wait for queued or
 running route jobs. It is still subject to the server's HTTP request limits
 (headers, body size, connections and socket timeouts) and authentication.
 Its `time_budget_ms` selects the layout-score horizon only; it is not a route
-execution budget. Use route-only `/jobs` for routing; use `/layout-feedback`
-or the synchronous `layout_profile`/`review` MCP tools for layout feedback and
-review.
+execution budget. Use MCP `job_submit` (or route-only `/jobs` for non-MCP HTTP
+clients) for routing; use `/layout-feedback` or the synchronous
+`layout_profile`/`review` MCP tools for layout feedback and review.
 
 ## Hosted route jobs and artifacts
+
+The MCP job tools wrap these endpoints and share the same server-side job
+registry, admission limits and artifact directory. For MCP clients,
+`job_submit` accepts the flat route arguments plus an optional `artifacts`
+boolean and builds the route envelope internally; `job_status`, `job_stop`,
+`job_cancel`, `job_artifacts` and `job_artifact` mirror the HTTP
+status/stop/cancel/artifact operations. `/jobs` and the artifact download
+endpoints remain available for non-MCP HTTP clients.
 
 ### Job envelope
 
@@ -691,6 +754,13 @@ returns `202 Accepted` with the job snapshot.
 `error`. For route-only jobs, `tool` is `route` and `result` is the route
 result with its manifest. When the server has artifact storage configured, the
 snapshot also carries `artifacts_url`.
+
+The MCP `job_submit`, `job_status`, `job_stop` and `job_cancel` tools return
+the same snapshot shape. `job_submit` accepts route arguments directly (rather
+than a `tool`/`arguments` envelope) plus `artifacts`; `artifacts=true` has the
+same inline-`design_text` and `artifact_dir` requirements as `/jobs`, and
+rejects server path and output fields. `job_submit` without artifacts accepts
+the normal route inputs, including `design` paths and `job_config`.
 
 ### Artifact layout
 
@@ -725,6 +795,11 @@ and the manifest itself are never listed as their own artifacts.
 - Unknown job ids or unconfigured artifact storage return `404`. A job that
   did not request artifacts has no job directory, even when the server has an
   artifact root configured. Artifact endpoints expose route artifacts only.
+- MCP `job_artifacts` returns the same listing as `GET /jobs/<id>/artifacts`.
+  MCP `job_artifact` returns one listed artifact as UTF-8 text with
+  `content_type`, `encoding` and `content`; it only accepts basenames from the
+  job directory listing. Non-UTF-8 artifacts are rejected and must be
+  downloaded through `GET /jobs/<id>/artifacts/<name>`.
 
 ## Authentication and isolation
 
@@ -733,7 +808,8 @@ and the manifest itself are never listed as their own artifacts.
   `/jobs/<id>...` path (including stop, cancel and artifact downloads) and
   `POST /layout-feedback` require `Authorization: Bearer <token>`. `OPTIONS`
   preflight stays unauthenticated; `GET /health` and
-  `GET /.well-known/agent.json` remain public metadata. Binding a non-loopback
+  `GET /.well-known/agent.json` remain public metadata. MCP job tools inherit
+  `/mcp` authentication and expose the same shared job registry. Binding a non-loopback
   address without a token logs a warning.
 - **Network origins.** `Origin` headers are restricted to loopback hosts and
   CORS echoes only a validated origin.
@@ -744,20 +820,25 @@ and the manifest itself are never listed as their own artifacts.
   and defaults are reported in `diagnostics`. `layout-feedback` and
   synchronous MCP tools bypass route admission and never block `/jobs`; their
   `time_budget_ms` is not a route budget. `time_budget_ms` on a route job
-  covers post-admission execution, not queue wait. Full server settings are in
+  covers post-admission execution, not queue wait. `job_submit` uses the same
+  admission, queue and worker limits as `/jobs`; job status/control/artifact
+  tools do not consume admission slots. Full server settings are in
   [Usage](usage.md#configuration).
 - **Artifact isolation.** Route artifact jobs take inline design text only,
   reject server filesystem paths, and write only `route.ses`,
   `route.drc.json` and `manifest.json` inside their per-job directory.
   Artifact downloads address a job id and top-level file name, so a caller
-  cannot select a file outside that directory. Job history is retained in
+  cannot select a file outside that directory. MCP `job_artifact` applies the
+  same listing restriction and returns text content only; MCP job tools share
+  the same job registry and artifact root as `/jobs`. Job history is retained in
   memory up to the server cap; files under `artifact_dir` persist until the
   operator removes them.
 - **Path semantics.** Non-artifact MCP calls and `/layout-feedback` resolve
   `design`, `job_config` and output paths on the server host. Hosted callers
   that cannot share a filesystem with the server should use artifact route
-  jobs with `design_text`, or send inline `design_text` to `/layout-feedback`
-  and the MCP tools.
+  jobs (`job_submit` with `artifacts: true`) with `design_text`, or send inline
+  `design_text` to `/layout-feedback` and the MCP tools. `job_submit` with
+  `artifacts: false` keeps normal server-path semantics.
 - **Logging.** Server logs go to stderr and never include the bearer token or
   inline design text.
 
@@ -777,15 +858,17 @@ and the manifest itself are never listed as their own artifacts.
   whether it meets `route_plan.budget.recommended_time_budget_ms`; a lower
   request can yield `route_with_tuning` with budget guidance. The same budget
   is reflected in the layout score and `probability_by_budget_ms`.
-- **Graceful stop.** `POST /jobs/<id>/stop` sets `stop_requested`. A queued
+- **Graceful stop.** MCP `job_stop` or `POST /jobs/<id>/stop` sets
+  `stop_requested`. A queued
   route job leaves the queue without running. A running job stops at the next
   safe boundary, retains the global-best snapshot, runs DRC, writes the
   configured outputs and ends with `status: "partial"` and
   `stop_reason: "user_stop"`. Repeating stop or stopping a terminal job is a
   no-op.
 - **Hard cancellation.** Over stdio, `notifications/cancelled` with a matching
-  request id cancels a route call; over HTTP, `POST /jobs/<id>/cancel` does
-  the same. Hard cancellation returns `status: "cancelled"` with the best
+  request id cancels a synchronous route call; MCP `job_cancel` or HTTP
+  `POST /jobs/<id>/cancel` cancels a job. Hard cancellation returns
+  `status: "cancelled"` with the best
   snapshot, skips DRC and writes no outputs or manifest. A queued job leaves
   the queue at admission.
 - **Priority.** Hard cancel wins over graceful stop, which wins over the
@@ -798,8 +881,9 @@ and the manifest itself are never listed as their own artifacts.
   `checkpoint_drc_output` persist the live global-best snapshot atomically
   with a `.status.json` sidecar. Checkpoints never regress to a lower-routed
   pass. Stop and cancellation are lifecycle operations on route jobs;
-  synchronous MCP tools and `POST /layout-feedback` are short read-only calls
-  with no job id or stop/cancel surface.
+  synchronous routing/review MCP tools and `POST /layout-feedback` are short
+  calls with no job id or stop/cancel surface, while `job_status`/`job_stop`/
+  `job_cancel` provide the job surface.
 
 ## Output paths
 
@@ -825,11 +909,18 @@ A violation is an argument error before files are written.
 `include_session: true` on `route` returns the SES text in the result instead
 of relying on a file.
 
+The six job tools are control-plane wrappers and take no output or manifest
+arguments. `job_submit` accepts route output arguments only when
+`artifacts=false`; artifact jobs assign server-managed paths and are read back
+with `job_artifacts`/`job_artifact`. `job_submit` does not itself write files.
+
 Hosted route artifact jobs reject client output paths and assign the per-job
 paths listed in [Artifact layout](#artifact-layout). Read
-`GET /jobs/<id>/artifacts` rather than assuming file names. For non-artifact
-hosted route jobs, `wrote` paths are relative to the server's working
-directory or job file, so the caller must share that filesystem.
+`job_artifacts` or `GET /jobs/<id>/artifacts` rather than assuming file names;
+`job_artifact` returns UTF-8 text content and the HTTP download endpoint
+remains available. For non-artifact hosted route jobs, `wrote` paths are
+relative to the server's working directory or job file, so the caller must
+share that filesystem.
 `POST /layout-feedback` accepts no output paths and writes no files.
 
 ## Safety defaults and limitations
@@ -856,8 +947,10 @@ clean hole check. Fixed input copper is reported but never rewritten. Agent
 guidance defaults are: inspect and run layout feedback before routing; use
 `layout_score` to decide whether external layout rework is worthwhile; pass
 reviewed options unchanged; request explicit outputs; bound long routes with a
-time budget; prefer route-only `/jobs` for hosted progress and stop; and report
-partial, unrouted or DRC results truthfully.
+time budget; prefer MCP job tools (`job_submit`, `job_status`, `job_stop`,
+`job_cancel`, `job_artifacts`, `job_artifact`) or, for non-MCP HTTP clients,
+route-only `/jobs` for hosted progress and stop; and report partial, unrouted or
+DRC results truthfully.
 
 Limitations:
 
@@ -893,19 +986,23 @@ Limitations:
   defaults.
 - **Transport and job limits.** `POST /jobs` accepts `route` only; `drc`,
   `inspect`, `layout_profile` and `review` are synchronous via `/mcp` or stdio.
-  `POST /layout-feedback` is synchronous, separate from `/jobs`, and provides
-  no progress, stop, cancel or artifact endpoint. `/mcp` is stateless
-  synchronous with no progress stream; artifact files persist under the
-  configured root until the operator removes them. Non-artifact hosted paths
-  must be valid on the server host.
+  The MCP job tools (`job_submit`, `job_status`, `job_stop`, `job_cancel`,
+  `job_artifacts`, `job_artifact`) wrap the same route-only job registry;
+  `job_submit` accepts route arguments plus `artifacts`, while artifact jobs
+  still require inline `design_text` and `artifact_dir`. `/mcp` remains
+  stateless per request with no progress stream, so job progress is obtained by
+  polling `job_status`; artifact files persist under the configured root until
+  the operator removes them. Non-artifact hosted paths must be valid on the
+  server host.
 
 ## Example agent skill
 
 [.agents/skills/dsn-routing-agent/SKILL.md](../.agents/skills/dsn-routing-agent/SKILL.md)
 is a ready-to-adapt skill for an agent runtime that drives rurouting over MCP
 or hosted HTTP. It encodes the safe workflow, layout-score and external layout
-decision, budget and stop/cancel behavior, explicit route artifacts, 0496-style
-guidance, and the no-internal-placement rule. Use it as a template: load the
+decision, MCP job submission/status/stop/cancel and artifact retrieval, budget
+behavior, explicit route artifacts, 0496-style guidance, and the
+no-internal-placement rule. Use it as a template: load the
 instructions into the agent, point it at the local or hosted server, and keep
 the reporting requirements. The skill does not start a server or bypass server
 authentication; configure the server as described in [Usage](usage.md).
@@ -915,8 +1012,9 @@ authentication; configure the server as described in [Usage](usage.md).
 The agent contract is covered by Rust tests (`cargo test`): envelope and schema
 checks, BoardProfile/`layout_score` behavior, local-vs-hosted `/mcp` parity,
 route-only `/jobs` and route artifacts, `/layout-feedback` separation and
-authentication, and the optional local `0496` reference case when reference
-data is present.
+authentication, MCP job submit/status/stop/cancel/artifact tools over stdio and
+hosted MCP (including artifact retrieval and isolation errors), and the
+optional local `0496` reference case when reference data is present.
 
 Recorded local checks on `0496` report high static risk, a 27% completion score
 (`unlikely`) at the default 900000 ms budget with external layout improvement

@@ -45,13 +45,14 @@ D3-B* 10/10, D3-C* 9/10; fixed parts never moved).
   pad-escape neckdown retry for trapped pads, an optional optimizer and
   optional octilinear cleanup.
 - Writes Specctra SES and JSON DRC reports, and serves `route`, `drc`,
-  `inspect`, `layout_profile` and `review` through MCP over stdio or HTTP,
-  with bounded job configuration, shared server resource limits,
-  partial-result time budgets, graceful stop with saved outputs, atomic
-  live-best checkpoints and cooperative progress/cancellation (async route
-  `/jobs` over HTTP); `drc` returns input diagnostics, fixed-copper counts and
-  effective DRC scope, and separates fixed-input via DFM findings from blocking
-  new-copper violations.
+  `inspect`, `layout_profile`, `review` and the job tools (`job_submit`,
+  `job_status`, `job_stop`, `job_cancel`, `job_artifacts`, `job_artifact`)
+  through MCP over stdio or HTTP, with bounded job configuration, shared
+  server resource limits, partial-result time budgets, graceful stop with
+  saved outputs, atomic live-best checkpoints and cooperative
+  progress/cancellation (async route `/jobs` over HTTP); `drc` returns input
+  diagnostics, fixed-copper counts and effective DRC scope, and separates
+  fixed-input via DFM findings from blocking new-copper violations.
 - DSN-routing agent workflow: read-only `rurouting-profile/1` BoardProfile
   (`inspect.layout`, `layout_profile`) with `rurouting-layout-score/1`
   completion-probability triage (`layout_score`), review decisions with
@@ -59,7 +60,8 @@ D3-B* 10/10, D3-C* 9/10; fixed parts never moved).
   envelope and deterministic `rurouting-manifest/1` with input/options/content
   digests, explicit output paths, a separate synchronous authenticated
   `POST /layout-feedback` endpoint, and route-only hosted jobs with
-  `route.ses`/`route.drc.json`/`manifest.json` artifacts, plus a read-only
+  `route.ses`/`route.drc.json`/`manifest.json` artifacts, exposed over MCP
+  through the job lifecycle and artifact tools, plus a read-only
   `rurouting profile` CLI summary of the BoardProfile and score. The agent
   product does not offer schematic generation, text-to-PCB, internal placement
   search or layout editing; see [Agent routing](docs/agent.md).
@@ -101,8 +103,8 @@ workflow is in [Agent routing](docs/agent.md).
   server and current scope.
 - [Agent routing](docs/agent.md): DSN-routing agent workflow, BoardProfile and
   `layout_score`, layout feedback, review decisions, shared
-  `rurouting-agent/1` contract, local/hosted parity, route jobs/artifacts and
-  example skill.
+  `rurouting-agent/1` contract, local/hosted parity, route jobs/artifacts,
+  MCP job lifecycle tools and example skill.
 
 ### Evaluate
 

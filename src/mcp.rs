@@ -41,14 +41,15 @@ Agent workflow (DSN routing):
 1. Call inspect first to confirm layers, net classes, keepouts, existing copper and the exact class names to skip or prioritize. inspect.layout contains the read-only BoardProfile.
 2. Call layout_profile, or the separate hosted POST /layout-feedback endpoint, for the read-only deterministic static profile and layout_score. layout_score estimates the probability that the current router policy completes all residual connections within a finite time budget; it exposes the router policy, planned-grid A* work estimate and pressure factors. layout_score.optimization advises whether improving the input layout outside rurouting is worth considering; it is advisory triage, not a routability guarantee. rurouting routes the supplied layout and never moves parts.
 3. Call review for a route decision (route_now, route_with_tuning, inspect_input or fix_layout), recommended route options and a time budget. review is DSN routing guidance only; it does not recommend placement search, schematic generation or text-to-PCB. If layout_score says completion is unlikely, the agent may rework the input layout externally and re-run layout feedback before routing.
-4. Call route with the recommended options and the same design input. A route is successful only when status is completed, routing.unrouted is empty and drc.violations is empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. Report partial, cancelled, unrouted or DRC results explicitly.
+4. Call route with the recommended options and the same design input. A route is successful only when status is completed, routing.unrouted is empty and drc.violations is empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. Report partial, cancelled, unrouted or DRC results explicitly. For long-running work, prefer job_submit with the same route arguments (plus artifacts=true for artifact jobs) and poll job_status; use job_stop or job_cancel to control it.
 5. Call drc when a separate confirmation is needed; drc does not route.
-6. Call review again with route_result and/or drc_result to summarize outcomes, then retrieve SES/DRC/profile/review artifacts from the explicit output paths or hosted artifact endpoints. If route_summary.assessment is clean, report the clean outcome and do not reroute solely because high static risk keeps decision route_with_tuning (M0 keeps static-risk precedence; see issue #62 for the recorded limitation).
+6. Call review again with route_result and/or drc_result to summarize outcomes, then retrieve SES/DRC/profile/review artifacts from the explicit output paths or, for artifact jobs, with job_artifacts and job_artifact. If route_summary.assessment is clean, report the clean outcome and do not reroute solely because high static risk keeps decision route_with_tuning (M0 keeps static-risk precedence; see issue #62 for the recorded limitation).
 
 Agent feedback and artifacts:
-- layout_profile and review share the rurouting-agent/1 envelope: schema_version, tool, reason_codes, input identity and manifest. review returns route_plan.recommended_options plus next_actions; pass those options to route unchanged and reuse the same design input.
-- All tool outputs include a deterministic manifest (run_id, input digest, options digest, artifact digests). Explicit output/profile_output/review_output/manifest_output paths are the only paths written; never rely on implicit output locations. Hosted route artifact jobs use server-managed per-job directories and returned artifact URLs.
-- POST /layout-feedback is synchronous and separate from routing: it never enters the /jobs queue and never consumes route-job admission, worker or queue limits. POST /jobs accepts route jobs only; layout/review artifact jobs are not part of /jobs.
+- The five routing/review tools share the rurouting-agent/1 envelope: schema_version, tool, reason_codes, input identity and manifest. review returns route_plan.recommended_options plus next_actions; pass those options to route unchanged and reuse the same design input.
+- job_submit, job_status, job_stop, job_cancel, job_artifacts and job_artifact wrap the route-only /jobs HTTP API and return the shared job snapshot; a finished job's result carries the route tool's rurouting-agent/1 envelope and manifest. Job state is server-process state shared with /jobs; the MCP transport remains stateless. Prefer these job tools over direct /jobs HTTP calls when using MCP.
+- The five routing/review tool outputs include a deterministic manifest (run_id, input digest, options digest, artifact digests); completed job results include the route result's manifest. Explicit output/profile_output/review_output/manifest_output paths are the only paths written; never rely on implicit output locations. Hosted route artifact jobs use server-managed per-job directories; retrieve them with job_artifacts and job_artifact. Job snapshot URL fields are relative HTTP convenience paths.
+- POST /layout-feedback is synchronous and separate from routing: it never enters the /jobs queue and never consumes route-job admission, worker or queue limits; MCP clients should use layout_profile instead. POST /jobs accepts route jobs only; layout/review artifact jobs are not part of /jobs; MCP clients should use job_submit with a route request.
 - 0496-style high fine-pitch/escape risk must be routed with fanout/escape and repair budget, not by increasing passes or moving placement. Do not expose placement search as a product workflow; it remains an opt-in engine R&D option only. External layout improvement is an agent decision, not a rurouting capability.
 
 Placement search (engine R&D, not an agent product workflow):
@@ -58,12 +59,13 @@ Placement search (engine R&D, not an agent product workflow):
 Input and paths:
 - design paths are interpreted by the server OS; use paths valid on that host and join supplemental .rules/.kicad_dru/.kicad_pro/.kicad_pcb files with '+'.
 - job_config paths are relative to the job file. Do not put credentials in job files; use RURUTING_MCP_TOKEN for server authentication.
+- job_submit accepts the same route arguments as route plus artifacts; with artifacts=true it requires inline design_text and server artifact_dir and rejects server path and output fields, matching /jobs artifact-job isolation. Without artifacts, job outputs go to explicit server-side paths.
 - DSN/.rules define design geometry and electrical rules. Route and job options control execution policy such as workers, passes, optimization, fanout and output paths.
 - Raw EasyEDA Pro DSN exports can emit fixed footprint copper as net-less keepout paths or named net-less wires/vias. Inspect diagnostics report this as fixed_copper_exported_as_keepout. Supply fixed_copper_nets (name -> net) or fixed_copper_map (JSON file) to route, drc or inspect to convert mapped width-bearing keepout paths and named net-less wire/via entries into protected, net-owned copper; unknown or unconvertible keys are reported explicitly.
 - Unknown or unsupported fields are rejected; do not pass CLI-only or unsupported FreeRouting fields.
 
 Route behavior:
-- route is synchronous and long-running; avoid starting overlapping routes for the same board. stdio clients can send notifications/cancelled (hard cancel, no output); HTTP clients can use the async /jobs contract with status, POST /jobs/<id>/stop (graceful stop, finalizes DRC/output and retains the best snapshot) and /cancel endpoints. HTTP /mcp itself is stateless synchronous JSON only.
+- route is synchronous and long-running; avoid starting overlapping routes for the same board. stdio clients can send notifications/cancelled (hard cancel, no output); HTTP clients can use the async /jobs contract with status, POST /jobs/<id>/stop (graceful stop, finalizes DRC/output and retains the best snapshot) and /cancel endpoints, or the MCP job_submit/job_status/job_stop/job_cancel/job_artifacts/job_artifact tools. HTTP /mcp itself is stateless synchronous JSON; job state is shared server-side.
 - Omit grid_pitch_um to keep adaptive grid refinement. max_threads=0 requests all available logical processors, bounded by server limits.
 - max_grid_refinements bounds automatic finer-grid levels (0 disables them); max_grid_cells_per_layer caps the grid and selects the finest feasible pitch under that cap.
 - stagnation_round_limit defaults to 2 consecutive non-improving negotiation rounds; 0 disables that early stop so negotiation_rounds and time_budget_ms bound the run.
@@ -1823,7 +1825,11 @@ fn health_value(state: &ServerState) -> Value {
         "gpu_compiled": cfg!(feature = "gpu"),
         "gpu": gpu_health_value(),
         "capabilities": {
-            "tools": ["route", "drc", "inspect", "layout_profile", "review"],
+            "tools": [
+                "route", "drc", "inspect", "layout_profile", "review",
+                "job_submit", "job_status", "job_stop", "job_cancel",
+                "job_artifacts", "job_artifact"
+            ],
             "stdio_progress": true,
             "http_progress": false,
             "async_jobs": true,
@@ -1947,6 +1953,8 @@ struct PreparedJob {
 
 enum JobSubmitError {
     BadRequest(String),
+    TooManyRequests(String),
+    Internal(String),
 }
 
 fn prepare_job_submission(
@@ -2130,8 +2138,8 @@ fn handle_job_submit(
             );
         }
     };
-    let prepared = match prepare_job_submission(&value, state) {
-        Ok(prepared) => prepared,
+    let job = match submit_job(state, &value) {
+        Ok(job) => job,
         Err(JobSubmitError::BadRequest(message)) => {
             return send_http_error(
                 stream,
@@ -2140,7 +2148,18 @@ fn handle_job_submit(
                 &cors,
             );
         }
+        Err(JobSubmitError::TooManyRequests(message)) => {
+            return send_http_error(stream, "429 Too Many Requests", &message, &cors);
+        }
+        Err(JobSubmitError::Internal(message)) => {
+            return send_http_error(stream, "500 Internal Server Error", &message, &cors);
+        }
     };
+    send_json_response(stream, "202 Accepted", &job_snapshot(state, &job), &cors)
+}
+
+fn submit_job(state: &Arc<ServerState>, body: &Value) -> Result<Arc<AsyncJob>, JobSubmitError> {
+    let prepared = prepare_job_submission(body, state)?;
     let job_id = state
         .next_job_id
         .fetch_add(1, Ordering::Relaxed)
@@ -2149,9 +2168,7 @@ fn handle_job_submit(
     if let Some(root) = prepared.artifact_root.as_deref() {
         match attach_artifact_arguments(&mut arguments, &job_id, root) {
             Ok(_) => {}
-            Err(message) => {
-                return send_http_error(stream, "500 Internal Server Error", &message, &cors);
-            }
+            Err(message) => return Err(JobSubmitError::Internal(message)),
         }
     }
     let job = Arc::new(AsyncJob::new(job_id.clone()));
@@ -2167,7 +2184,9 @@ fn handle_job_submit(
             .max_active_jobs
             .saturating_add(state.config.max_queue_length);
         if active >= capacity {
-            return send_http_error(stream, "429 Too Many Requests", "job queue is full", &cors);
+            return Err(JobSubmitError::TooManyRequests(
+                "job queue is full".to_string(),
+            ));
         }
         jobs.insert(job_id.clone(), Arc::clone(&job));
     }
@@ -2185,14 +2204,11 @@ fn handle_job_submit(
         jobs.remove(&job_id);
         RouteLogger::new(Arc::clone(&state.config), Some(&job_id))
             .terminal_error(&format!("cannot start job worker: {error}"));
-        return send_http_error(
-            stream,
-            "500 Internal Server Error",
-            &format!("cannot start job worker: {error}"),
-            &cors,
-        );
+        return Err(JobSubmitError::Internal(format!(
+            "cannot start job worker: {error}"
+        )));
     }
-    send_json_response(stream, "202 Accepted", &job_snapshot(state, &job), &cors)
+    Ok(job)
 }
 
 fn run_async_job(state: &Arc<ServerState>, job: &Arc<AsyncJob>, arguments: &Value) {
@@ -2458,6 +2474,194 @@ fn handle_job_artifact_download(
     send_http_response(stream, "200 OK", content_type, &bytes, &cors)
 }
 
+fn job_by_id(state: &ServerState, job_id: &str) -> Result<Arc<AsyncJob>, String> {
+    let jobs = match state.jobs.lock() {
+        Ok(jobs) => jobs,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    jobs.get(job_id)
+        .cloned()
+        .ok_or_else(|| "unknown job id".to_string())
+}
+
+fn job_submit_envelope(arguments: &Value) -> Result<Value, String> {
+    let object = arguments
+        .as_object()
+        .ok_or_else(|| "job_submit arguments must be an object".to_string())?;
+    let artifacts = object
+        .get("artifacts")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut route_arguments = object.clone();
+    route_arguments.remove("artifacts");
+    Ok(json!({
+        "tool": "route",
+        "arguments": Value::Object(route_arguments),
+        "artifacts": artifacts,
+    }))
+}
+
+fn run_job_submit_tool(arguments: &Value, state: &Arc<ServerState>) -> Result<Value, String> {
+    let body = job_submit_envelope(arguments)?;
+    match submit_job(state, &body) {
+        Ok(job) => Ok(job_snapshot(state, &job)),
+        Err(
+            JobSubmitError::BadRequest(message)
+            | JobSubmitError::TooManyRequests(message)
+            | JobSubmitError::Internal(message),
+        ) => Err(message),
+    }
+}
+
+fn job_id_argument(arguments: &Value) -> Result<&str, String> {
+    arguments
+        .get("job_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "arguments require a non-empty 'job_id'".to_string())
+}
+
+fn run_job_status_tool(arguments: &Value, state: &Arc<ServerState>) -> Result<Value, String> {
+    let job_id = job_id_argument(arguments)?;
+    let job = job_by_id(state, job_id)?;
+    Ok(job_snapshot(state, &job))
+}
+
+fn run_job_stop_tool(arguments: &Value, state: &Arc<ServerState>) -> Result<Value, String> {
+    let job_id = job_id_argument(arguments)?;
+    let job = job_by_id(state, job_id)?;
+    job.request_stop();
+    Ok(job_snapshot(state, &job))
+}
+
+fn run_job_cancel_tool(arguments: &Value, state: &Arc<ServerState>) -> Result<Value, String> {
+    let job_id = job_id_argument(arguments)?;
+    let job = job_by_id(state, job_id)?;
+    job.cancel.store(true, Ordering::Relaxed);
+    Ok(job_snapshot(state, &job))
+}
+
+fn artifact_content_type(name: &str) -> &'static str {
+    if has_extension(name, "json") {
+        "application/json"
+    } else if has_extension(name, "ses") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn job_artifact_index(
+    state: &ServerState,
+    job_id: &str,
+) -> Result<(PathBuf, Option<Value>, Vec<String>), String> {
+    job_by_id(state, job_id)?;
+    let Some(root) = state.config.artifact_dir.as_deref() else {
+        return Err("artifacts are not configured on this server".to_string());
+    };
+    let job_dir = root.join(job_id);
+    if !job_dir.is_dir() {
+        return Err("no artifacts were written for this job".to_string());
+    }
+    let manifest_path = job_dir.join("manifest.json");
+    let manifest = if manifest_path.is_file() {
+        let text = fs::read_to_string(&manifest_path)
+            .map_err(|error| format!("read {}: {error}", manifest_path.display()))?;
+        Some(
+            serde_json::from_str::<Value>(&text)
+                .map_err(|error| format!("parse {}: {error}", manifest_path.display()))?,
+        )
+    } else {
+        None
+    };
+    let mut names = Vec::new();
+    for entry in
+        fs::read_dir(&job_dir).map_err(|error| format!("read {}: {error}", job_dir.display()))?
+    {
+        let entry = entry.map_err(|error| format!("read artifact entry: {error}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("read artifact type: {error}"))?;
+        if file_type.is_file() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+    if names.is_empty() {
+        return Err("no artifacts were written for this job".to_string());
+    }
+    Ok((job_dir, manifest, names))
+}
+
+fn run_job_artifacts_tool(arguments: &Value, state: &Arc<ServerState>) -> Result<Value, String> {
+    let job_id = job_id_argument(arguments)?;
+    let (job_dir, manifest, names) = job_artifact_index(state, job_id)?;
+    let mut artifacts = Vec::new();
+    for name in names {
+        let path = job_dir.join(&name);
+        let record =
+            agent::artifact_record(artifact_kind_for_name(&name), &path.to_string_lossy())?;
+        artifacts.push(json!({
+            "kind": record.get("kind").cloned().unwrap_or(Value::Null),
+            "name": record.get("name").cloned().unwrap_or(Value::Null),
+            "bytes": record.get("bytes").cloned().unwrap_or(Value::Null),
+            "digest": record.get("digest").cloned().unwrap_or(Value::Null),
+            "url": format!("/jobs/{job_id}/artifacts/{name}"),
+        }));
+    }
+    Ok(json!({
+        "job_id": job_id,
+        "artifacts_url": format!("/jobs/{job_id}/artifacts"),
+        "manifest": manifest,
+        "artifacts": artifacts,
+    }))
+}
+
+fn run_job_artifact_tool(arguments: &Value, state: &Arc<ServerState>) -> Result<Value, String> {
+    let job_id = job_id_argument(arguments)?;
+    let name = arguments
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "job_artifact arguments require a non-empty 'name'".to_string())?;
+    let (job_dir, _manifest, names) = job_artifact_index(state, job_id)?;
+    if !names.iter().any(|entry| entry == name) {
+        return Err(format!("unknown artifact '{name}'"));
+    }
+    let path = job_dir.join(name);
+    let bytes = fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let record = agent::artifact_record(artifact_kind_for_name(name), &path.to_string_lossy())?;
+    let content = String::from_utf8(bytes).map_err(|_| {
+        format!("artifact '{name}' is not UTF-8 text; use the hosted HTTP artifact endpoint")
+    })?;
+    let kind = record
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "artifact record missing kind".to_string())?;
+    let record_name = record
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "artifact record missing name".to_string())?;
+    let record_bytes = record
+        .get("bytes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "artifact record missing bytes".to_string())?;
+    let digest = record
+        .get("digest")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "artifact record missing digest".to_string())?;
+    Ok(json!({
+        "job_id": job_id,
+        "kind": kind,
+        "name": record_name,
+        "bytes": record_bytes,
+        "digest": digest,
+        "content_type": artifact_content_type(name),
+        "encoding": "utf-8",
+        "content": content,
+    }))
+}
+
 fn accepts_json(accept: Option<&str>) -> bool {
     let Some(accept) = accept else {
         return true;
@@ -2553,7 +2757,11 @@ fn agent_card(state: &ServerState) -> Value {
             "layoutFeedback": true,
         },
         "agentSchema": agent::AGENT_SCHEMA_VERSION,
-        "tools": ["route", "drc", "inspect", "layout_profile", "review"],
+        "tools": [
+            "route", "drc", "inspect", "layout_profile", "review",
+            "job_submit", "job_status", "job_stop", "job_cancel",
+            "job_artifacts", "job_artifact"
+        ],
         "gpuCompiled": cfg!(feature = "gpu"),
         "limits": {
             "max_active_jobs": state.config.max_active_jobs,
@@ -2785,6 +2993,142 @@ fn error_response(id: &Value, code: i64, message: impl Into<String>) -> Value {
     })
 }
 
+fn job_id_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["job_id"],
+        "properties": {
+            "job_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Job id returned by job_submit."
+            }
+        }
+    })
+}
+
+fn job_artifact_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["job_id", "name"],
+        "properties": {
+            "job_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Job id returned by job_submit."
+            },
+            "name": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Artifact basename from job_artifacts, for example route.ses or route.drc.json."
+            }
+        }
+    })
+}
+
+fn job_submit_input_schema() -> Value {
+    let mut schema = route_input_schema();
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert(
+            "artifacts".to_string(),
+            json!({
+                "type": "boolean",
+                "description": "Write route.ses, route.drc.json and manifest.json under the server artifact_dir. Default false. Artifact jobs require inline design_text and reject server path fields, matching POST /jobs artifact isolation."
+            }),
+        );
+    }
+    schema
+}
+
+fn job_snapshot_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "job_id", "tool", "status", "cancel_requested", "stop_requested",
+            "stop_reason", "progress", "elapsed_ms", "checkpoint",
+            "last_checkpoint_ms", "result", "error", "status_url", "cancel_url",
+            "stop_url"
+        ],
+        "properties": {
+            "job_id": {"type": "string"},
+            "tool": {"type": "string"},
+            "status": {
+                "type": "string",
+                "enum": ["queued", "running", "completed", "partial", "cancelled", "failed"]
+            },
+            "cancel_requested": {"type": "boolean"},
+            "stop_requested": {"type": "boolean"},
+            "stop_reason": {"type": ["string", "null"]},
+            "progress": {"type": ["object", "null"]},
+            "elapsed_ms": {"type": "integer"},
+            "checkpoint": {"type": ["object", "null"]},
+            "last_checkpoint_ms": {"type": ["integer", "null"]},
+            "result": {"type": ["object", "null"]},
+            "error": {"type": ["string", "null"]},
+            "status_url": {"type": "string"},
+            "cancel_url": {"type": "string"},
+            "stop_url": {"type": "string"},
+            "artifacts_url": {"type": "string"}
+        }
+    })
+}
+
+fn job_artifacts_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["job_id", "artifacts_url", "manifest", "artifacts"],
+        "properties": {
+            "job_id": {"type": "string"},
+            "artifacts_url": {"type": "string"},
+            "manifest": {"type": ["object", "null"]},
+            "artifacts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "name", "bytes", "digest", "url"],
+                    "properties": {
+                        "kind": {"type": "string"},
+                        "name": {"type": "string"},
+                        "bytes": {"type": "integer"},
+                        "digest": {"type": "string"},
+                        "url": {"type": "string"}
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn job_artifact_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "job_id", "kind", "name", "bytes", "digest", "content_type",
+            "encoding", "content"
+        ],
+        "properties": {
+            "job_id": {"type": "string"},
+            "kind": {"type": "string"},
+            "name": {"type": "string"},
+            "bytes": {"type": "integer"},
+            "digest": {"type": "string"},
+            "content_type": {"type": "string"},
+            "encoding": {"type": "string", "enum": ["utf-8"]},
+            "content": {"type": "string"}
+        }
+    })
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the MCP tool table is a public contract and reads best as one flat list"
+)]
 fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -2852,6 +3196,84 @@ fn tool_definitions() -> Vec<Value> {
                 "openWorldHint": false,
             },
         }),
+        json!({
+            "name": "job_submit",
+            "title": "Submit Route Job",
+            "description": "Submit an asynchronous route job using the same arguments as route plus an optional artifacts boolean (default false). Returns the queued job snapshot with job_id; poll job_status for progress and the final result, and use job_stop or job_cancel to control it. This is the MCP wrapper for POST /jobs; /jobs remains the route-only HTTP endpoint. With artifacts=true, requires server artifact_dir and inline design_text, and rejects server path and output fields (the same isolation rule as /jobs artifact jobs); retrieve files with job_artifacts and job_artifact. Artifact jobs write route.ses, route.drc.json and manifest.json under the server-managed per-job directory. Job snapshot URL fields are relative HTTP convenience paths; MCP clients should use the job tools rather than calling endpoints directly.",
+            "inputSchema": job_submit_input_schema(),
+            "outputSchema": job_snapshot_schema(),
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": false,
+            },
+        }),
+        json!({
+            "name": "job_status",
+            "title": "Get Route Job Status",
+            "description": "Read-only status for a job submitted with job_submit or /jobs. Returns the shared job snapshot: status (queued, running, completed, partial, cancelled or failed), progress, elapsed_ms, checkpoint metadata, stop flags and reason, error, and the route result once finished (including its rurouting-agent/1 envelope and manifest). Unknown ids return an error. The MCP transport remains stateless; job state is server-process state shared with /jobs. This is the MCP wrapper for GET /jobs/<id>.",
+            "inputSchema": job_id_input_schema(),
+            "outputSchema": job_snapshot_schema(),
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            },
+        }),
+        json!({
+            "name": "job_stop",
+            "title": "Stop Route Job",
+            "description": "Request graceful stop for a route job: queued jobs leave the queue without running; running jobs stop at the next safe boundary, retain the best snapshot, run DRC, write configured outputs and finish with status partial and stop_reason user_stop. Repeating on a terminal job is a no-op. Returns the updated job snapshot. This is the MCP wrapper for POST /jobs/<id>/stop.",
+            "inputSchema": job_id_input_schema(),
+            "outputSchema": job_snapshot_schema(),
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            },
+        }),
+        json!({
+            "name": "job_cancel",
+            "title": "Cancel Route Job",
+            "description": "Request cooperative hard cancellation for a route job: queued jobs leave the queue; running jobs stop at the next safe boundary without DRC or output writes; cancel takes priority over stop. Repeating on a terminal job is a no-op. Returns the updated job snapshot. This is the MCP wrapper for POST /jobs/<id>/cancel.",
+            "inputSchema": job_id_input_schema(),
+            "outputSchema": job_snapshot_schema(),
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            },
+        }),
+        json!({
+            "name": "job_artifacts",
+            "title": "List Route Job Artifacts",
+            "description": "Read-only artifact listing for an artifact route job: returns job_id, artifacts_url, the job manifest and artifacts with kind, name, bytes, digest and a relative HTTP URL. Requires server artifact_dir and an artifact job; jobs without artifacts or unknown ids return an error. This is the MCP wrapper for GET /jobs/<id>/artifacts.",
+            "inputSchema": job_id_input_schema(),
+            "outputSchema": job_artifacts_output_schema(),
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            },
+        }),
+        json!({
+            "name": "job_artifact",
+            "title": "Get Route Job Artifact",
+            "description": "Read-only retrieval of one UTF-8 text artifact from an artifact route job by basename from job_artifacts (for example route.ses or route.drc.json): returns kind, name, bytes, digest, content_type, encoding utf-8 and content. This avoids a direct HTTP artifact download for MCP clients; non-UTF-8 artifacts return an error directing the caller to the hosted HTTP endpoint. This is the MCP wrapper for GET /jobs/<id>/artifacts/<name>.",
+            "inputSchema": job_artifact_input_schema(),
+            "outputSchema": job_artifact_output_schema(),
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            },
+        }),
     ]
 }
 
@@ -2862,6 +3284,9 @@ fn tool_input_schema(name: &str) -> Option<Value> {
         "inspect" => Some(inspect_input_schema()),
         "layout_profile" => Some(layout_profile_input_schema()),
         "review" => Some(review_input_schema()),
+        "job_submit" => Some(job_submit_input_schema()),
+        "job_status" | "job_stop" | "job_cancel" | "job_artifacts" => Some(job_id_input_schema()),
+        "job_artifact" => Some(job_artifact_input_schema()),
         _ => None,
     }
 }
@@ -4721,6 +5146,12 @@ fn call_tool(params: &Value, context: &RequestContext) -> Result<Value, RpcError
         "inspect" => run_inspect_tool(arguments),
         "layout_profile" => run_layout_profile_tool(arguments),
         "review" => run_review_tool(arguments),
+        "job_submit" => run_job_submit_tool(arguments, &context.server),
+        "job_status" => run_job_status_tool(arguments, &context.server),
+        "job_stop" => run_job_stop_tool(arguments, &context.server),
+        "job_cancel" => run_job_cancel_tool(arguments, &context.server),
+        "job_artifacts" => run_job_artifacts_tool(arguments, &context.server),
+        "job_artifact" => run_job_artifact_tool(arguments, &context.server),
         _ => return Err(RpcError::invalid_params(format!("Unknown tool: {name}"))),
     };
     Ok(tool_result(result))
@@ -7077,8 +7508,10 @@ mod tests {
         AsyncJob, JobAcquireError, JobLimiter, JobResources, JobTicket, LAYOUT_FEEDBACK_PATH,
         NotificationSink, PROTOCOL_VERSION, RequestContext, RouteLogger, ServerConfig, ServerState,
         ToolContext, cancellation_request_id, handle_http, handle_http_with_state, handle_payload,
-        handle_payload_with_context, prune_finished_jobs, route_output_schema, route_request_id,
-        run_async_job, run_route_with_prepared, stop_job_id_from_path, validate_schema,
+        handle_payload_with_context, has_extension, job_artifact_output_schema,
+        job_artifacts_output_schema, job_snapshot_schema, prune_finished_jobs, route_output_schema,
+        route_request_id, run_async_job, run_route_with_prepared, stop_job_id_from_path,
+        validate_schema,
     };
 
     fn fixture(name: &str) -> String {
@@ -7153,6 +7586,51 @@ mod tests {
             .get("result")
             .cloned()
             .ok_or_else(|| "missing result".to_string())
+    }
+
+    fn call_tool_with_context(
+        context: &RequestContext,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<Value, String> {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        });
+        let response = handle_payload_with_context(&request, context)
+            .ok_or_else(|| "no response".to_string())?;
+        if let Some(error) = response.get("error") {
+            return Err(format!("JSON-RPC error: {error}"));
+        }
+        response
+            .get("result")
+            .cloned()
+            .ok_or_else(|| "missing result".to_string())
+    }
+
+    fn wait_mcp_job(context: &RequestContext, job_id: &str) -> Result<Value, String> {
+        for _ in 0..400 {
+            let result = call_tool_with_context(context, "job_status", &json!({"job_id": job_id}))?;
+            if result.get("isError") == Some(&json!(true)) {
+                return Err(format!("job_status failed: {result}"));
+            }
+            let snapshot = result
+                .get("structuredContent")
+                .cloned()
+                .ok_or_else(|| "job_status missing structuredContent".to_string())?;
+            validate_schema(&job_snapshot_schema(), &snapshot, "job_status")?;
+            let status = snapshot
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if matches!(status, "completed" | "partial" | "cancelled" | "failed") {
+                return Ok(snapshot);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Err(format!("MCP job {job_id} did not finish"))
     }
 
     fn tool_definition(name: &str) -> Result<Value, String> {
@@ -7665,7 +8143,19 @@ mod tests {
         reason = "one test validates every published tool schema and annotation"
     )]
     fn tools_list_publishes_schemas_and_annotations() -> Result<(), String> {
-        for name in ["route", "drc", "inspect", "layout_profile", "review"] {
+        for name in [
+            "route",
+            "drc",
+            "inspect",
+            "layout_profile",
+            "review",
+            "job_submit",
+            "job_status",
+            "job_stop",
+            "job_cancel",
+            "job_artifacts",
+            "job_artifact",
+        ] {
             let tool = tool_definition(name)?;
             assert!(tool.get("title").and_then(Value::as_str).is_some());
             assert!(tool.get("description").and_then(Value::as_str).is_some());
@@ -7675,7 +8165,12 @@ mod tests {
                 .ok_or_else(|| format!("{name} missing inputSchema"))?;
             assert_eq!(input.get("type"), Some(&json!("object")));
             assert_eq!(input.get("additionalProperties"), Some(&json!(false)));
-            assert!(input.contains_key("oneOf"), "{name} missing oneOf");
+            if matches!(
+                name,
+                "route" | "drc" | "inspect" | "layout_profile" | "review"
+            ) {
+                assert!(input.contains_key("oneOf"), "{name} missing oneOf");
+            }
             assert!(
                 tool.get("outputSchema")
                     .and_then(Value::as_object)
@@ -7698,6 +8193,30 @@ mod tests {
                 );
             }
         }
+        let job_submit = tool_definition("job_submit")?;
+        assert!(
+            job_submit
+                .pointer("/inputSchema/properties/artifacts")
+                .is_some()
+        );
+        for name in ["job_submit", "job_status", "job_stop", "job_cancel"] {
+            assert!(
+                tool_definition(name)?
+                    .pointer("/outputSchema/properties/status")
+                    .is_some(),
+                "{name} output schema missing status"
+            );
+        }
+        assert!(
+            tool_definition("job_artifacts")?
+                .pointer("/outputSchema/properties/artifacts")
+                .is_some()
+        );
+        assert!(
+            tool_definition("job_artifact")?
+                .pointer("/outputSchema/properties/content")
+                .is_some()
+        );
         let inspect = tool_definition("inspect")?;
         assert_eq!(
             inspect
@@ -8301,7 +8820,19 @@ mod tests {
             .pointer("/capabilities/tools")
             .and_then(Value::as_array)
             .ok_or_else(|| "health missing tools".to_string())?;
-        for tool in ["route", "drc", "inspect", "layout_profile", "review"] {
+        for tool in [
+            "route",
+            "drc",
+            "inspect",
+            "layout_profile",
+            "review",
+            "job_submit",
+            "job_status",
+            "job_stop",
+            "job_cancel",
+            "job_artifacts",
+            "job_artifact",
+        ] {
             assert!(
                 health_tools
                     .iter()
@@ -8337,7 +8868,11 @@ mod tests {
             parsed
                 .get("tools")
                 .and_then(Value::as_array)
-                .is_some_and(|tools| tools.iter().any(|tool| tool.as_str() == Some("review")))
+                .is_some_and(|tools| {
+                    ["review", "job_submit", "job_status", "job_artifacts"]
+                        .iter()
+                        .all(|name| tools.iter().any(|tool| tool.as_str() == Some(name)))
+                })
         );
 
         let preflight = http_exchange(&http_request(
@@ -9431,8 +9966,37 @@ mod tests {
             "route_with_tuning",
             "manifest",
             "artifact",
+            "job_submit",
+            "job_status",
+            "job_stop",
+            "job_cancel",
+            "job_artifacts",
+            "job_artifact",
         ] {
             assert!(instructions.contains(term), "instructions missing '{term}'");
+        }
+        for (name, terms) in [
+            (
+                "job_submit",
+                &["asynchronous", "job_status", "artifact"][..],
+            ),
+            ("job_status", &["job_submit", "result"][..]),
+            ("job_stop", &["graceful stop"][..]),
+            ("job_cancel", &["cancellation"][..]),
+            ("job_artifacts", &["manifest"][..]),
+            ("job_artifact", &["content"][..]),
+        ] {
+            let description = tool_definition(name)?
+                .get("description")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{name} missing description"))?
+                .to_lowercase();
+            for term in terms {
+                assert!(
+                    description.contains(term),
+                    "{name} description missing '{term}'"
+                );
+            }
         }
         let route = tool_definition("route")?;
         let route_description = route
@@ -10776,6 +11340,61 @@ mod tests {
         Err(format!("job {job_id} did not finish"))
     }
 
+    fn mcp_http_call(
+        state: &Arc<ServerState>,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<Value, String> {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })
+        .to_string();
+        let request = http_request(
+            "POST",
+            "/mcp",
+            &[
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json"),
+            ],
+            &body,
+        );
+        let (head, value) = http_json(Arc::clone(state), &request)?;
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head} {value}");
+        if let Some(error) = value.get("error") {
+            return Err(format!("JSON-RPC error: {error}"));
+        }
+        value
+            .get("result")
+            .cloned()
+            .ok_or_else(|| "MCP HTTP response missing result".to_string())
+    }
+
+    fn wait_mcp_http_job(state: &Arc<ServerState>, job_id: &str) -> Result<Value, String> {
+        for _ in 0..400 {
+            let result = mcp_http_call(state, "job_status", &json!({"job_id": job_id}))?;
+            if result.get("isError") == Some(&json!(true)) {
+                return Err(format!("job_status failed: {result}"));
+            }
+            let snapshot = result
+                .get("structuredContent")
+                .cloned()
+                .ok_or_else(|| "job_status missing structuredContent".to_string())?;
+            validate_schema(&job_snapshot_schema(), &snapshot, "job_status")?;
+            let status = snapshot
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if matches!(status, "completed" | "partial" | "cancelled" | "failed") {
+                return Ok(snapshot);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Err(format!("MCP HTTP job {job_id} did not finish"))
+    }
+
     #[test]
     #[expect(
         clippy::too_many_lines,
@@ -11318,6 +11937,346 @@ mod tests {
         }
         assert!(!shared.exists(), "colliding outputs must not be written");
         let _ = fs::remove_dir_all(&directory);
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one end-to-end test covers MCP job submit/status/artifacts and isolation errors"
+    )]
+    fn mcp_job_tools_submit_status_and_artifacts() -> Result<(), String> {
+        let artifact_root = temp_dir("mcp-job-artifacts")?;
+        let state = Arc::new(ServerState::new(ServerConfig {
+            artifact_dir: Some(artifact_root.clone()),
+            max_active_jobs: 1,
+            max_queue_length: 1,
+            max_total_threads: 1,
+            ..ServerConfig::default()
+        }));
+        let context = RequestContext {
+            server: Arc::clone(&state),
+            cancel: Arc::new(AtomicBool::new(false)),
+            notifications: None,
+        };
+        let design_text =
+            fs::read_to_string(fixture("two_pin.dsn")).map_err(|error| error.to_string())?;
+
+        let result = call_tool_with_context(
+            &context,
+            "job_submit",
+            &json!({
+                "design_text": design_text,
+                "name": "two_pin",
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "artifacts": true,
+            }),
+        )?;
+        assert_eq!(result.get("isError"), Some(&json!(false)), "{result}");
+        let accepted = result
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "job_submit missing structuredContent".to_string())?;
+        validate_schema(&job_snapshot_schema(), &accepted, "job_submit")?;
+        let job_id = accepted
+            .get("job_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "job_submit missing job_id".to_string())?
+            .to_string();
+
+        let finished = wait_mcp_job(&context, &job_id)?;
+        assert_eq!(
+            finished.get("status").and_then(Value::as_str),
+            Some("completed"),
+            "{finished}"
+        );
+        let route_result = finished
+            .get("result")
+            .ok_or_else(|| "finished job missing result".to_string())?;
+        validate_schema(&route_output_schema(), route_result, "job result")?;
+        assert_eq!(
+            route_result.get("status").and_then(Value::as_str),
+            Some("completed"),
+            "{route_result}"
+        );
+
+        let listed = call_tool_with_context(&context, "job_artifacts", &json!({"job_id": job_id}))?;
+        assert_eq!(listed.get("isError"), Some(&json!(false)), "{listed}");
+        let listed = listed
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "job_artifacts missing structuredContent".to_string())?;
+        validate_schema(&job_artifacts_output_schema(), &listed, "job_artifacts")?;
+        let names: Vec<&str> = listed
+            .get("artifacts")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "job_artifacts missing artifacts".to_string())?
+            .iter()
+            .filter_map(|entry| entry.get("name").and_then(Value::as_str))
+            .collect();
+        for expected in ["route.ses", "route.drc.json", "manifest.json"] {
+            assert!(
+                names.contains(&expected),
+                "job_artifacts missing {expected}: {names:?}"
+            );
+        }
+
+        for (name, content_type) in [
+            ("route.ses", "text/plain; charset=utf-8"),
+            ("route.drc.json", "application/json"),
+        ] {
+            let fetched = call_tool_with_context(
+                &context,
+                "job_artifact",
+                &json!({"job_id": job_id, "name": name}),
+            )?;
+            assert_eq!(fetched.get("isError"), Some(&json!(false)), "{fetched}");
+            let artifact = fetched
+                .get("structuredContent")
+                .cloned()
+                .ok_or_else(|| "job_artifact missing structuredContent".to_string())?;
+            validate_schema(&job_artifact_output_schema(), &artifact, "job_artifact")?;
+            assert_eq!(artifact.get("name").and_then(Value::as_str), Some(name));
+            assert_eq!(
+                artifact.get("content_type").and_then(Value::as_str),
+                Some(content_type)
+            );
+            assert_eq!(
+                artifact.get("encoding").and_then(Value::as_str),
+                Some("utf-8")
+            );
+            assert!(
+                artifact
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.is_empty()),
+                "job_artifact content empty for {name}"
+            );
+            if has_extension(name, "json") {
+                let json_text = artifact
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let parsed: Value =
+                    serde_json::from_str(json_text).map_err(|error| error.to_string())?;
+                assert!(parsed.get("violations").is_some(), "{parsed}");
+            }
+        }
+
+        let unknown =
+            call_tool_with_context(&context, "job_status", &json!({"job_id": "no-such-job"}))?;
+        assert_eq!(unknown.get("isError"), Some(&json!(true)), "{unknown}");
+        assert!(
+            unknown
+                .pointer("/content/0/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("unknown job id")),
+            "{unknown}"
+        );
+        let missing = call_tool_with_context(
+            &context,
+            "job_artifact",
+            &json!({"job_id": job_id, "name": "missing.txt"}),
+        )?;
+        assert_eq!(missing.get("isError"), Some(&json!(true)), "{missing}");
+        assert!(
+            missing
+                .pointer("/content/0/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("unknown artifact")),
+            "{missing}"
+        );
+        let path_submit = call_tool_with_context(
+            &context,
+            "job_submit",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "artifacts": true,
+            }),
+        )?;
+        assert_eq!(
+            path_submit.get("isError"),
+            Some(&json!(true)),
+            "{path_submit}"
+        );
+        assert!(
+            path_submit
+                .pointer("/content/0/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("inline design_text")),
+            "{path_submit}"
+        );
+
+        let _ = fs::remove_dir_all(&artifact_root);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_job_stop_and_cancel_control_snapshots() -> Result<(), String> {
+        let state = ServerState::default_state();
+        let queued = Arc::new(AsyncJob::new("queued".to_string()));
+        let terminal = Arc::new(AsyncJob::new("terminal".to_string()));
+        terminal.finish(Ok(json!({"status": "completed"})));
+        {
+            let mut jobs = state
+                .jobs
+                .lock()
+                .map_err(|_| "jobs lock poisoned".to_string())?;
+            jobs.insert("queued".to_string(), Arc::clone(&queued));
+            jobs.insert("terminal".to_string(), Arc::clone(&terminal));
+        }
+        let context = RequestContext {
+            server: Arc::clone(&state),
+            cancel: Arc::new(AtomicBool::new(false)),
+            notifications: None,
+        };
+
+        let stopped = call_tool_with_context(&context, "job_stop", &json!({"job_id": "queued"}))?;
+        assert_eq!(stopped.get("isError"), Some(&json!(false)), "{stopped}");
+        let stopped = stopped
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "job_stop missing structuredContent".to_string())?;
+        validate_schema(&job_snapshot_schema(), &stopped, "job_stop")?;
+        assert_eq!(
+            stopped.get("stop_requested").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            stopped.get("stop_reason").and_then(Value::as_str),
+            Some("user_stop")
+        );
+
+        let cancelled =
+            call_tool_with_context(&context, "job_cancel", &json!({"job_id": "queued"}))?;
+        let cancelled = cancelled
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "job_cancel missing structuredContent".to_string())?;
+        validate_schema(&job_snapshot_schema(), &cancelled, "job_cancel")?;
+        assert_eq!(
+            cancelled.get("cancel_requested").and_then(Value::as_bool),
+            Some(true)
+        );
+
+        let terminal_stop =
+            call_tool_with_context(&context, "job_stop", &json!({"job_id": "terminal"}))?;
+        let terminal_stop = terminal_stop
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "terminal job_stop missing structuredContent".to_string())?;
+        assert_eq!(
+            terminal_stop.get("status").and_then(Value::as_str),
+            Some("completed")
+        );
+        assert_eq!(
+            terminal_stop.get("stop_requested").and_then(Value::as_bool),
+            Some(false)
+        );
+
+        let unknown =
+            call_tool_with_context(&context, "job_stop", &json!({"job_id": "no-such-job"}))?;
+        assert_eq!(unknown.get("isError"), Some(&json!(true)), "{unknown}");
+
+        let artifacts =
+            call_tool_with_context(&context, "job_artifacts", &json!({"job_id": "queued"}))?;
+        assert_eq!(artifacts.get("isError"), Some(&json!(true)), "{artifacts}");
+        assert!(
+            artifacts
+                .pointer("/content/0/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("artifacts are not configured")),
+            "{artifacts}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hosted_mcp_job_tools_share_route_job_lifecycle() -> Result<(), String> {
+        let artifact_root = temp_dir("mcp-http-job-artifacts")?;
+        let state = Arc::new(ServerState::new(ServerConfig {
+            artifact_dir: Some(artifact_root.clone()),
+            max_active_jobs: 1,
+            max_queue_length: 1,
+            max_total_threads: 1,
+            ..ServerConfig::default()
+        }));
+        let design_text =
+            fs::read_to_string(fixture("two_pin.dsn")).map_err(|error| error.to_string())?;
+        let result = mcp_http_call(
+            &state,
+            "job_submit",
+            &json!({
+                "design_text": design_text,
+                "name": "two_pin",
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "artifacts": true,
+            }),
+        )?;
+        assert_eq!(result.get("isError"), Some(&json!(false)), "{result}");
+        let accepted = result
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "hosted job_submit missing structuredContent".to_string())?;
+        validate_schema(&job_snapshot_schema(), &accepted, "job_submit")?;
+        let job_id = accepted
+            .get("job_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "hosted job_submit missing job_id".to_string())?
+            .to_string();
+
+        let finished = wait_mcp_http_job(&state, &job_id)?;
+        assert_eq!(
+            finished.get("status").and_then(Value::as_str),
+            Some("completed"),
+            "{finished}"
+        );
+        let route_result = finished
+            .get("result")
+            .ok_or_else(|| "hosted job missing result".to_string())?;
+        validate_schema(&route_output_schema(), route_result, "hosted job result")?;
+
+        let listed = mcp_http_call(&state, "job_artifacts", &json!({"job_id": job_id}))?;
+        assert_eq!(listed.get("isError"), Some(&json!(false)), "{listed}");
+        let listed = listed
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "hosted job_artifacts missing structuredContent".to_string())?;
+        validate_schema(&job_artifacts_output_schema(), &listed, "job_artifacts")?;
+        assert!(
+            listed
+                .get("artifacts")
+                .and_then(Value::as_array)
+                .is_some_and(|artifacts| artifacts
+                    .iter()
+                    .any(|entry| entry.get("name").and_then(Value::as_str) == Some("route.ses"))),
+            "hosted job_artifacts missing route.ses: {listed}"
+        );
+
+        let artifact = mcp_http_call(
+            &state,
+            "job_artifact",
+            &json!({"job_id": job_id, "name": "route.ses"}),
+        )?;
+        assert_eq!(artifact.get("isError"), Some(&json!(false)), "{artifact}");
+        let artifact = artifact
+            .get("structuredContent")
+            .cloned()
+            .ok_or_else(|| "hosted job_artifact missing structuredContent".to_string())?;
+        validate_schema(&job_artifact_output_schema(), &artifact, "job_artifact")?;
+        assert!(
+            artifact
+                .get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty()),
+            "hosted job_artifact returned empty content"
+        );
+
+        let _ = fs::remove_dir_all(&artifact_root);
         Ok(())
     }
 }

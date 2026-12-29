@@ -3,7 +3,8 @@
 > [English](agent.md) | 简体中文
 
 本页定义 DSN 布线代理产品:共享响应契约、带路由器对齐 `layout_score` 的只读
-BoardProfile、review 决策、布局反馈与布线工作流,以及托管路由作业与产物。
+BoardProfile、review 决策、布局反馈与布线工作流、托管路由作业与产物,以及其
+MCP job 生命周期包装工具。
 安装、输入格式、命令行与 MCP 传输细节见[使用指南](usage.zh.md);布线器测量
 结果见[基准与性能](benchmarks.zh.md)。
 
@@ -29,13 +30,16 @@ rurouting 是面向 Specctra DSN 与 KiCad JSON 的无头自动布线器。代�
 
 本地 stdio MCP 服务与托管 HTTP MCP 服务以一致的工具契约提供该接口。托管服务还
 提供独立的同步 `POST /layout-feedback` 端点用于布局反馈,以及仅接受路由作业并
-产出路由产物的异步 `/jobs`。CLI 维持现有的布线与 DRC 接口。
+产出路由产物的异步 `/jobs`。两种 MCP 传输都提供五个路由/评审工具与六个 job 工具
+(`job_submit`、`job_status`、`job_stop`、`job_cancel`、`job_artifacts`、
+`job_artifact`),后者包装 `/jobs` 生命周期与产物端点。CLI 维持现有布线与 DRC
+接口,并增加只读 `rurouting profile` 摘要。
 
 ## 代理工作流
 
-标准流程为 `inspect -> 布局反馈 -> 外部布局决策 -> review -> route -> drc ->
-review/artifacts`。每一步都使用相同的设计输入;若调用方可能改过文件,可比较
-`input.content_digest`。
+标准流程为 `inspect -> 布局反馈 -> 外部布局决策 -> review -> route/job_submit ->
+drc/status -> review/artifacts`。每一步都使用相同的设计输入;若调用方可能改过
+文件,可比较 `input.content_digest`。
 
 1. **检查。** 调用 `inspect` 确认设计可解析,并读取层、网类、禁布区、已有铜、
    `component_refs`、`locked_components`、`fixed_copper` 计数与输入
@@ -71,21 +75,26 @@ review/artifacts`。每一步都使用相同的设计输入;若调用方可能�
    布线才算成功。在默认 `via_dfm_fixed_copper: "warn"` 策略下,固定输入的过孔
    DFM 发现留在 `drc.fixed_input_violations`,不阻挡成功。必须如实报告 partial、
    stopped、cancelled、未布通与 DRC 结果。
+   长任务用 `job_submit` 提交相同参数(artifact job 加 `artifacts: true`),轮询
+   `job_status`,需要提前结束时使用 `job_stop` 或 `job_cancel`。避免对同一块板
+   重叠启动 route/job 调用。
 6. **确认。** 需要独立间距检查时调用 `drc`。`drc` 只检查输入板,不执行布线。
 7. **总结与交付。** 再次调用 `review`,传入 `route_result` 和/或 `drc_result`,获取
    `route_summary`/`drc_summary`,然后从显式路径返回 SES、DRC、profile 与 review
-   文件;路由 SES/DRC 产物也可从托管路由产物端点获取。读取 `wrote` 与
+   文件。artifact job 用 `job_status` 取结果,用 `job_artifacts`/`job_artifact`
+   取文件;非 MCP 客户端仍可使用托管 HTTP 产物端点。读取 `wrote` 与
    `manifest.artifacts` 确认实际写出的内容。
    若 `route_summary.assessment` 为 `clean`,报告 clean 结果,不要仅因高静态风险
    仍保持 `decision: "route_with_tuning"` 而重新布线;M0 保留静态风险优先级并在
    `route_summary` 中给出结果;该限制记录在 issue #62 中,当前不计划修改重跑
    抑制行为。
 
-不要对同一块板并发启动重叠的 route 调用。托管运行优先使用仅接受路由作业的
-异步 `/jobs` 与时间预算,以便获得进度、优雅停止与路由产物。`POST /layout-feedback`
-是同步接口,与 `/jobs` 分离;它绝不排队作业,也绝不等待路由准入。若 route 因预算
-耗尽以 `partial` 结束,要么按 `review` 的建议提高预算,要么如实报告 partial
-结果,不要静默当作完成。
+不要对同一块板并发启动重叠的 route 调用。长任务优先使用 MCP
+`job_submit`/`job_status`/`job_stop`/`job_cancel` 与时间预算,以便获得进度、
+优雅停止与路由产物;非 MCP HTTP 客户端可使用仅接受路由作业的 `/jobs`,两者
+共享服务端作业注册表。`POST /layout-feedback` 是同步接口,与 job 分离;它绝不
+排队作业,也绝不等待路由准入。若 route 因预算耗尽以 `partial` 结束,要么按
+`review` 的建议提高预算,要么如实报告 partial 结果,不要静默当作完成。
 
 ## 契约
 
@@ -93,16 +102,16 @@ review/artifacts`。每一步都使用相同的设计输入;若调用方可能�
 
 | 标识 | 版本 | 作用域 |
 |------|------|--------|
-| `rurouting-agent/1` | 代理信封 | 每个 MCP 工具结果、`/layout-feedback` 响应与托管作业结果 |
+| `rurouting-agent/1` | 代理信封 | 每个路由/评审 MCP 工具结果、`/layout-feedback` 响应与托管作业结果 |
 | `rurouting-profile/1` | 板级画像 | `layout_profile.profile`、`inspect.layout`、`review.profile` |
 | `rurouting-layout-score/1` | 布局评分 | 每个 BoardProfile 内嵌的 `layout_score` |
-| `rurouting-manifest/1` | 运行 manifest | 每个工具结果中的 `manifest` 与 `manifest_output` 文件 |
+| `rurouting-manifest/1` | 运行 manifest | 每个路由/评审工具结果中的 `manifest` 与 `manifest_output` 文件 |
 
 代理层不改变默认路由策略或布线输出几何。
 
 ### 公共响应字段
 
-每个 MCP 工具结果都包含以下共享顶层字段;会写文件的工具额外返回 `wrote`:
+每个路由/评审 MCP 工具结果都包含以下共享顶层字段;会写文件的工具额外返回 `wrote`:
 
 | 字段 | 含义 |
 |------|------|
@@ -185,6 +194,24 @@ BoardProfile 都包含 `layout_score`。既有的 route 与 DRC 语义(`status`�
   "...": "existing route fields plus wrote"
 }
 ```
+
+### 作业工具响应
+
+`job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回与 `/jobs` HTTP 端点
+相同的共享 job snapshot:`job_id`、`tool`、`status`(`queued`、`running`、
+`completed`、`partial`、`cancelled` 或 `failed`)、`cancel_requested`、
+`stop_requested`、`stop_reason`、`progress`、`elapsed_ms`、`checkpoint`、
+`last_checkpoint_ms`、`result`、`error`,以及相对 `status_url`、`cancel_url`、
+`stop_url`;配置了产物存储时还包括 `artifacts_url`。完成 job 的 `result` 是 route
+工具结果,包含其 `rurouting-agent/1` 信封与 manifest。job snapshot 顶层不携带
+代理信封。job 状态位于服务端进程内,与 `/jobs` 共享;`/mcp` 每次请求仍保持无状态。
+
+`job_artifacts` 返回与 `GET /jobs/<id>/artifacts` 相同的列表形状:`job_id`、
+`artifacts_url`、`manifest`,以及包含 `kind`、`name`、`bytes`、`digest` 与相对
+`url` 的 `artifacts` 条目。`job_artifact` 返回单个 UTF-8 文本产物:
+`job_id`、`kind`、`name`、`bytes`、`digest`、`content_type`、
+`encoding: "utf-8"` 与 `content`;非 UTF-8 产物会被拒绝,应通过托管 HTTP 端点
+下载。
 
 ### 输入标识
 
@@ -334,10 +361,11 @@ BoardProfile(`rurouting-profile/1`)是板级设计的确定性只读静态视图
 
 ## 工具
 
-五个工具都可通过 stdio 与 `POST /mcp` 使用。`inspect` 与 `drc` 是同步工具;
-`layout_profile` 与 `review` 是同步只读工具,不被 `/jobs` 接受。`route` 是唯一
-的 `/jobs` 工具。每个工具都返回上述公共信封;`POST /layout-feedback` 作为独立
-同步端点返回 `layout_profile` 结果。
+五个路由/评审工具与六个 job 工具都可通过 stdio 与 `POST /mcp` 使用。`inspect`
+与 `drc` 是同步工具;`layout_profile` 与 `review` 是同步只读工具;`route` 是
+唯一 `/jobs` 作业工具类型。五个路由/评审工具返回上述公共信封;job 工具返回共享
+job snapshot(见[作业工具响应](#作业工具响应))并管理仅路由作业。
+`POST /layout-feedback` 作为独立同步端点返回 `layout_profile` 结果。
 
 - `inspect`:解析设计并返回层、网类、禁布区、已有铜、显式计数、排序后的
   `component_refs`、`locked_components`、`fixed_copper` 转换计数与输入
@@ -357,9 +385,22 @@ BoardProfile(`rurouting-profile/1`)是板级设计的确定性只读静态视图
   同一预算也是请求的路由预算。详见
   [Review 决策与指导](#review-决策与指导)。
 - `route`:现有 route 工具。字段、成功规则、partial/停止/取消语义与布局研发选项
-  均不变;结果增加公共信封、manifest 与可选 `manifest_output`。
+  均不变;结果增加公共信封、manifest 与可选 `manifest_output`。长任务可用
+  `job_submit` 以相同参数异步提交。
 - `drc`:现有 DRC 工具。它检查输入板(或带固定铜映射的设计)而不布线,增加公共
   信封、manifest 与可选 `manifest_output`;提供 `output` 时写出完整结果。
+- `job_submit`:提交仅路由异步作业,参数与 route 相同并增加可选 `artifacts`
+  (默认 false)。返回排队中的 job snapshot。`artifacts=true` 时要求服务端
+  `artifact_dir`、内联 `design_text`,且不允许服务端路径/输出字段(与 `/jobs`
+  artifact job 隔离规则相同)。对应 `POST /jobs`。
+- `job_status`:按 `job_id` 只读查询 job snapshot;终止后 `result` 是带信封与
+  manifest 的 route 结果。对应 `GET /jobs/<id>`。
+- `job_stop` 与 `job_cancel`:请求优雅停止或协作式硬取消,并返回更新后的
+  snapshot。对应 `/jobs/<id>/stop` 与 `/jobs/<id>/cancel`。
+- `job_artifacts`:只读产物列表(`manifest` 与各条目的 `kind`、`name`、`bytes`、
+  `digest`、相对 `url`)。`job_artifact`:按 basename 读取单个 UTF-8 文本产物并
+  返回内容与摘要;非 UTF-8 产物返回错误并提示使用 HTTP 端点。对应
+  `GET /jobs/<id>/artifacts[/<name>]`。
 
 ## Review 决策与指导
 
@@ -511,14 +552,18 @@ true,并建议在布局可改时改进外部输入布局。
 
 | 接口面 | 端点 | 范围 | 进度与取消 |
 |--------|------|------|------------|
-| 本地 stdio MCP | `rurouting mcp` | 全部五个工具 | 每个请求支持 `notifications/progress` 与 `notifications/cancelled` |
-| 托管 HTTP MCP | `POST /mcp`(别名 `POST /v1/mcp`) | 全部五个工具 | 同步 JSON-RPC;没有服务器到客户端的通知流 |
+| 本地 stdio MCP | `rurouting mcp` | 五个路由/评审工具 + 六个 job 工具 | `route` 每个请求支持 `notifications/progress` 与 `notifications/cancelled`;job 工具轮询 `job_status` |
+| 托管 HTTP MCP | `POST /mcp`(别名 `POST /v1/mcp`) | 五个路由/评审工具 + 六个 job 工具 | 同步 JSON-RPC;没有服务器到客户端的通知流;job 工具轮询 `job_status` |
+| MCP job 生命周期 | `job_submit`、`job_status`、`job_stop`、`job_cancel` | 仅 route 异步作业,与 `/jobs` 共享 | 轮询 `job_status`;`job_stop`/`job_cancel` 返回更新后的 snapshot |
+| MCP job 产物 | `job_artifacts`、`job_artifact` | 仅路由产物 | 只读;`job_artifact` 返回 UTF-8 文本内容 |
 | 托管布局反馈 | `POST /layout-feedback` | 同步 `layout_profile` 结果与 `layout_score`;不是作业 | 同步;没有 job id、进度或取消 |
 | 托管路由作业 | `POST /jobs` | 仅 `route`(旧 route 参数或 `tool: "route"` 信封) | `GET /jobs/<id>` 进度、`POST /jobs/<id>/stop` 与 `/cancel` |
 | 托管路由产物 | `GET /jobs/<id>/artifacts[/<name>]` | 仅路由产物 | 只读 |
 
 本地与托管 MCP 暴露相同的工具、输入/输出 schema 与结果形状,包括相同的
-`rurouting-agent/1` 信封、manifest、BoardProfile、`layout_score` 与 review 决策。
+`rurouting-agent/1` 信封、manifest、BoardProfile、`layout_score`、review 决策,
+以及相同的 job snapshot 与产物形状。job 状态是与 `/jobs` 共享的服务端进程状态;
+`/mcp` HTTP 传输仍保持无状态。
 通过 MCP 调用 `layout_profile` 与 `POST /layout-feedback` 返回相同的
 `layout_profile` 结果形状;相同输入下 profile/评分一致。该端点不接受输出路径,
 因此其 `wrote` 路径为 null,而 `layout_profile` 在提供显式路径时可写出 profile
@@ -527,9 +572,11 @@ true,并建议在布局可改时改进外部输入布局。
 
 同步 MCP 调用(`inspect`、`drc`、`layout_profile`、`review`)与
 `POST /layout-feedback` 绕过路由作业准入、工作者与队列限制,绝不会阻塞 `/jobs`。
-`POST /mcp` 保持无状态同步;需要托管路由进度、优雅停止、取消或路由产物时使用
-仅接受路由作业的 `/jobs`。`drc`、`inspect`、`layout_profile` 与 `review` 不是
-`/jobs` 工具。
+`job_submit` 与 `/jobs` 使用相同的路由准入、工作者与队列限制;
+`job_status`/`job_stop`/`job_cancel`/`job_artifacts`/`job_artifact` 是对共享
+注册表的只读/控制调用。托管 MCP 客户端优先使用 MCP job 工具;仅接受路由作业的
+`/jobs` 仍是面向非 MCP 客户端的 HTTP API。`drc`、`inspect`、`layout_profile`
+与 `review` 不是 `/jobs` 工具。
 
 ## 托管布局反馈
 
@@ -563,10 +610,16 @@ true,并建议在布局可改时改进外部输入布局。
 `max_queue_length`,不预留共享工作线程或软内存准入预算,也不等待排队或运行中的
 路由作业。它仍受服务器 HTTP 请求限制(请求头、请求体大小、连接数、套接字超时)
 与认证约束。其 `time_budget_ms` 只选择布局评分时间范围,不是路由执行预算。布线
-使用仅接受路由作业的 `/jobs`;布局反馈与评审使用 `/layout-feedback` 或同步的
+使用 MCP `job_submit`(非 MCP 客户端使用仅接受路由作业的 `/jobs`);布局反馈与评审使用 `/layout-feedback` 或同步的
 `layout_profile`/`review` MCP 工具。
 
 ## 托管路由作业与产物
+
+MCP job 工具包装这些端点,并与 `/jobs` 共享同一服务端作业注册表、准入限制与产物
+目录。对 MCP 客户端,`job_submit` 接受扁平 route 参数与可选 `artifacts` 布尔值,
+内部构造 route 信封;`job_status`、`job_stop`、`job_cancel`、`job_artifacts` 与
+`job_artifact` 对应 HTTP 的状态/停止/取消/产物操作。`/jobs` 与产物下载端点仍面向
+非 MCP HTTP 客户端。
 
 ### 作业信封
 
@@ -593,6 +646,12 @@ true,并建议在布局可改时改进外部输入布局。
 `last_checkpoint_ms`、`status_url`、`stop_url`、`cancel_url`、`result` 或 `error`。
 仅接受路由作业时,`tool` 为 `route`,`result` 是带 manifest 的 route 结果。服务器
 配置了产物存储时,快照还包含 `artifacts_url`。
+
+MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照形状。
+`job_submit` 直接接受 route 参数(而非 `tool`/`arguments` 信封)并增加 `artifacts`;
+`artifacts=true` 与 `/jobs` 具有相同的内联 `design_text` 与 `artifact_dir` 要求,
+并拒绝服务端路径与输出字段。不带 artifacts 的 `job_submit` 接受普通 route 输入,
+包括 `design` 路径与 `job_config`。
 
 ### 产物布局
 
@@ -623,6 +682,10 @@ true,并建议在布局可改时改进外部输入布局。
   文件名。
 - 未知作业 id 或未配置产物存储时返回 `404`。即使服务器配置了产物根目录,未请求
   产物的作业也没有作业目录。产物端点只暴露路由产物。
+- MCP `job_artifacts` 返回与 `GET /jobs/<id>/artifacts` 相同的列表。MCP
+  `job_artifact` 返回作业目录列表中某个 basename 对应的 UTF-8 文本产物,包含
+  `content_type`、`encoding` 与 `content`;非 UTF-8 产物会被拒绝,必须通过
+  `GET /jobs/<id>/artifacts/<name>` 下载。
 
 ## 认证与隔离
 
@@ -630,23 +693,27 @@ true,并建议在布局可改时改进外部输入布局。
   作业请求体)。设置后,`/mcp`、`/v1/mcp`、`/jobs`、每个 `/jobs/<id>...` 路径
   (包括 stop、cancel 与产物下载)以及 `POST /layout-feedback` 都需要
   `Authorization: Bearer <token>`。`OPTIONS` 预检仍不要求认证;`GET /health` 与
-  `GET /.well-known/agent.json` 仍是公开元数据。绑定非回环地址且未设置令牌时会
-  记录警告。
+  `GET /.well-known/agent.json` 仍是公开元数据。MCP job 工具继承 `/mcp` 认证,
+  并暴露同一共享作业注册表。绑定非回环地址且未设置令牌时会记录警告。
 - **网络来源。** `Origin` 头只允许回环主机,CORS 只回显通过校验的来源。
 - **请求与作业限制。** 可配置的请求头/请求体/连接/套接字限制约束所有 HTTP 请求,
   包括 `/layout-feedback`。route 作业还受活动作业与队列上限、共享线程预算、软
   内存准入预算以及默认/最大作业时间预算约束;裁剪与默认值会写入 `diagnostics`。
   `layout-feedback` 与同步 MCP 工具绕过路由准入,绝不阻塞 `/jobs`;它们的
   `time_budget_ms` 不是路由预算。route 作业的 `time_budget_ms` 覆盖准入后的执行
-  时间,不包含排队等待。完整服务器设置见[使用指南](usage.zh.md#配置)。
+  时间,不包含排队等待。`job_submit` 与 `/jobs` 使用相同的准入、队列与工作者
+  限制;job 状态/控制/产物工具不占用准入槽。完整服务器设置见[使用指南](usage.zh.md#配置)。
 - **产物隔离。** 路由产物作业只接受内联设计文本,拒绝服务器文件系统路径,并只在
   各自作业目录内写出 `route.ses`、`route.drc.json` 与 `manifest.json`。产物下载
-  由作业 id 与顶层文件名定位,调用方无法选择该目录之外的文件。作业历史在内存中
-  按服务器上限保留;`artifact_dir` 下的文件会一直保留,直到运维删除。
+  由作业 id 与顶层文件名定位,调用方无法选择该目录之外的文件。MCP
+  `job_artifact` 应用相同的列表限制且只返回文本内容;MCP job 工具与 `/jobs` 共享
+  同一作业注册表与产物根目录。作业历史在内存中按服务器上限保留;`artifact_dir`
+  下的文件会一直保留,直到运维删除。
 - **路径语义。** 非产物 MCP 调用与 `/layout-feedback` 在服务器主机上解析
   `design`、`job_config` 与输出路径。无法与服务器共享文件系统的托管调用方应使用
   带 `design_text` 的产物路由作业,或向 `/layout-feedback` 与 MCP 工具发送内联
-  `design_text`。
+  `design_text`。带 `artifacts: true` 的 `job_submit` 要求内联 `design_text`;
+  `artifacts: false` 时保持普通服务端路径语义。
 - **日志。** 服务日志写入 stderr,绝不包含 Bearer 令牌或内联设计文本。
 
 ## 预算、停止与取消
@@ -661,12 +728,12 @@ true,并建议在布局可改时改进外部输入布局。
 - **评审预算指导。** 对 `review`,传入请求预算即可判断是否达到
   `route_plan.budget.recommended_time_budget_ms`;更低的请求可能得到带预算指导的
   `route_with_tuning`。同一预算会反映在布局评分与 `probability_by_budget_ms` 中。
-- **优雅停止。** `POST /jobs/<id>/stop` 设置 `stop_requested`。排队中的 route
+- **优雅停止。** MCP `job_stop` 或 `POST /jobs/<id>/stop` 设置 `stop_requested`。排队中的 route
   作业不运行即离开队列;运行中的作业在下一个安全边界停止,保留全局最佳快照,
   运行 DRC,写出配置的输出,并以 `status: "partial"` 与
   `stop_reason: "user_stop"` 结束。重复 stop 或对已终止作业 stop 是无操作。
-- **硬取消。** stdio 下,带匹配请求 id 的 `notifications/cancelled` 会取消 route
-  调用;HTTP 下使用 `POST /jobs/<id>/cancel`。硬取消返回 `status: "cancelled"` 与
+- **硬取消。** stdio 下,带匹配请求 id 的 `notifications/cancelled` 会取消同步
+  route 调用;MCP `job_cancel` 或 HTTP `POST /jobs/<id>/cancel` 取消作业。硬取消返回 `status: "cancelled"` 与
   最佳快照,跳过 DRC,不写输出或 manifest。排队中的作业在准入时离开队列。
 - **优先级。** 硬取消优先于优雅停止,优雅停止优先于时间预算截止。CLI 没有优雅
   停止信号:`SIGINT` 会终止进程,最后一份有效检查点仍可用。
@@ -675,8 +742,9 @@ true,并建议在布局可改时改进外部输入布局。
 - **检查点。** 长时间运行时,`checkpoint_on_best`、`checkpoint_interval_ms`、
   `checkpoint_drc`、`checkpoint_output` 与 `checkpoint_drc_output` 会原子写入实时
   全局最佳快照及 `.status.json` sidecar。检查点绝不会回退到布通数更低的 pass。
-  stop 与取消是 route 作业的生命周期操作;同步 MCP 工具与
-  `POST /layout-feedback` 是短只读调用,没有 job id 或停止/取消接口。
+  stop 与取消是 route 作业的生命周期操作;同步路由/评审 MCP 工具与
+  `POST /layout-feedback` 是短调用,没有 job id 或停止/取消接口;`job_status`/
+  `job_stop`/`job_cancel` 提供作业接口。
 
 ## 输出路径
 
@@ -699,8 +767,13 @@ true,并建议在布局可改时改进外部输入布局。
 调整后的 DSN/PCB)。冲突会在写文件前作为参数错误返回。`route` 的
 `include_session: true` 会在结果中返回 SES 文本,不依赖文件。
 
+六个 job 工具是控制面包装,不接受输出或 manifest 参数。`job_submit` 仅在
+`artifacts=false` 时接受 route 输出参数;artifact job 分配服务端管理的路径,并用
+`job_artifacts`/`job_artifact` 读回。`job_submit` 本身不写文件。
+
 托管路由产物作业拒绝客户端输出路径,并分配[产物布局](#产物布局)中列出的逐作业
-路径。请读取 `GET /jobs/<id>/artifacts`,不要假设文件名。非产物托管路由作业的
+路径。请读取 `job_artifacts` 或 `GET /jobs/<id>/artifacts`,不要假设文件名;
+`job_artifact` 返回 UTF-8 文本内容,HTTP 下载端点仍可用。非产物托管路由作业的
 `wrote` 路径相对于服务器工作目录或作业文件,因此调用方必须能访问该文件系统。
 `POST /layout-feedback` 不接受输出路径,也不写文件。
 
@@ -726,8 +799,8 @@ true,并建议在布局可改时改进外部输入布局。
 `via_drill_unknown` 与 `via_dfm_checked: false`,不会当作钻孔检查通过。固定输入
 铜只报告、不重写。代理指导的默认做法:先 inspect 与布局反馈再布线;用
 `layout_score` 判断是否值得改进外部布局;原样传入评审选项;请求显式输出;用时间
-预算约束长时间路由;托管路由优先使用仅接受路由作业的 `/jobs` 获取进度与停止;
-如实报告 partial、未布通或 DRC 结果。
+预算约束长时间路由;托管路由优先使用 MCP job 工具(非 MCP HTTP 客户端使用仅
+接受路由作业的 `/jobs`)获取进度与停止;如实报告 partial、未布通或 DRC 结果。
 
 限制:
 
@@ -750,17 +823,21 @@ true,并建议在布局可改时改进外部输入布局。
 - **默认规则约束输出。** 与放宽覆盖相比,45 度规则、过孔 DFM 默认值与固定铜保留
   可能增加线长或留下未布通连接。覆盖是调用方的选择,不是 review 默认值。
 - **传输与作业限制。** `POST /jobs` 只接受 `route`;`drc`、`inspect`、
-  `layout_profile` 与 `review` 通过 `/mcp` 或 stdio 同步调用。
-  `POST /layout-feedback` 是同步接口,独立于 `/jobs`,不提供进度、停止、取消或
-  产物端点。`/mcp` 是无状态同步接口,没有进度流;产物文件会保留在配置的根目录下,
-  直到运维删除。非产物托管路径必须在服务器主机上有效。
+  `layout_profile` 与 `review` 通过 `/mcp` 或 stdio 同步调用。MCP job 工具
+  (`job_submit`、`job_status`、`job_stop`、`job_cancel`、`job_artifacts`、
+  `job_artifact`)包装同一仅路由作业注册表;`job_submit` 接受 route 参数与
+  `artifacts`,artifact job 仍要求内联 `design_text` 与 `artifact_dir`。`/mcp`
+  每次请求仍无状态且没有进度流,因此 job 进度通过轮询 `job_status` 获取;产物
+  文件会保留在配置的根目录下,直到运维删除。非产物托管路径必须在服务器主机上
+  有效。
 
 ## 代理技能示例
 
 [.agents/skills/dsn-routing-agent/SKILL.md](../.agents/skills/dsn-routing-agent/SKILL.md)
 是一份可直接适配的技能模板,适用于通过 MCP 或托管 HTTP 驱动 rurouting 的代理
 运行时。它固化了安全工作流、布局评分与外部布局决策、预算与停止/取消行为、显式
-路由产物、0496 类板指导以及禁止内部布局搜索的规则。把它当作模板:将说明加载给
+路由产物、MCP job 提交/状态/停止/取消与产物读取、0496 类板指导以及禁止内部
+布局搜索的规则。把它当作模板:将说明加载给
 代理,指向本地或托管服务器,并保留报告要求。该技能不会启动服务器,也不会绕过
 服务器认证;按[使用指南](usage.zh.md)配置服务器。
 
@@ -768,8 +845,9 @@ true,并建议在布局可改时改进外部输入布局。
 
 代理契约由 Rust 测试(`cargo test`)覆盖:信封与 schema 检查、BoardProfile/
 `layout_score` 行为、本地与托管 `/mcp` 一致性、仅接受路由作业的 `/jobs` 与路由
-产物、`/layout-feedback` 的隔离与认证,以及本地存在参考数据时的可选 `0496`
-参考用例。
+产物、`/layout-feedback` 的隔离与认证、stdio 与托管 MCP 上的 job 提交/状态/
+停止/取消/产物工具(含产物读取与隔离错误),以及本地存在参考数据时的可选
+`0496` 参考用例。
 
 本地记录的 `0496` 检查报告高静态风险、默认 900000 ms 预算下 27% 完成评分
 (`unlikely`)并建议改进外部布局,且 `review` 返回 `route_with_tuning`;按评审计划

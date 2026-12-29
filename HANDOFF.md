@@ -42,17 +42,22 @@ what is still open.
   via #63 (unreleased; docs follow-up #64):
   `layout_profile` and `review` MCP tools, `inspect.layout`, the shared
   `rurouting-agent/1` envelope and deterministic `rurouting-manifest/1` on all
-  five tools, route-only `/jobs` with per-job SES/DRC artifacts
+  five routing/review tools, route-only `/jobs` with per-job SES/DRC artifacts
   (`--artifact-dir`/`artifact_dir`), a separate synchronous
   `/layout-feedback` endpoint, read-only `rurouting profile` CLI summary,
   placement report `baseline_profile` plus per-trial `static_delta`, and
-  `docs/agent` plus an example skill. The BoardProfile includes `layout_score`,
+  `docs/agent` plus an example skill. The route-only job lifecycle and
+  artifacts are also wrapped as six MCP tools (`job_submit`, `job_status`,
+  `job_stop`, `job_cancel`, `job_artifacts`, `job_artifact`); they return the
+  shared job snapshot, share the server-side registry/limits with `/jobs`, and
+  keep the MCP transport stateless. The BoardProfile includes `layout_score`,
   a router-aligned static estimate of completing all residual connections
   within a finite time budget; its optimization advice is triage for the agent
   to decide whether to rework the input layout externally. Default routing
   policy and SES geometry are unchanged. Validation: `cargo test` covers the
   contract, local/hosted `/mcp` parity, route artifacts, layout-feedback
-  separation and the optional 0496 reference case; local checks on `0496`
+  separation, MCP job submit/status/stop/cancel/artifact tools over stdio and
+  hosted MCP, and the optional 0496 reference case; local checks on `0496`
   report high risk + `route_with_tuning` and a 27% / unlikely score at the
   default 900 s budget, while a release route with the review plan routed 78/83
   in 595.1 s on CPU obstacle maps (5 open, 0 router DRC, `success: false`).
@@ -209,7 +214,11 @@ what is still open.
   route-only `/jobs`, `/layout-feedback` and the `/jobs/<id>/artifacts`
   endpoints.
 - The agent product is local MCP + hosted HTTP for DSN routing only. Both
-  transports expose the same five tools and `rurouting-agent/1` contract.
+  transports expose the same five routing/review tools and six job tools. The
+  routing/review tools carry the `rurouting-agent/1` contract; the job tools
+  wrap the shared `/jobs` lifecycle and return its job snapshot, whose finished
+  `result` carries the route envelope/manifest. MCP job state is server-process
+  state shared with `/jobs`; `/mcp` remains stateless per request.
   Hosted artifact jobs are route-only: they require an explicit `artifact_dir`,
   accept inline `design_text` only, and write SES/DRC/manifest under
   `<artifact_dir>/<job_id>/`. `/layout-feedback` and the synchronous
