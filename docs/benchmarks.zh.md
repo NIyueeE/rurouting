@@ -100,7 +100,8 @@ D3-C* 按位号前缀或封装关键字固定机械、接口与模块器件,并�
 零固定/零可移动板列表见
 [bench/pcbworld](../bench/pcbworld/README.zh.md#d-布局搜索验证)。
 
-基线行使用 D* DSN/PCB 且关闭布局搜索;搜索行使用相同路由器默认值加
+基线 D2*/D3-A*/D3-B* 行使用 D* DSN/PCB 且关闭布局搜索;D3-C* 基线复用默认
+D3-C 运行,因为新增锁定不改变布线或 KiCad DRC。搜索行使用相同路由器默认值加
 `--placement`(搜索默认值:`radius_um=200`、`step_um=100`、
 `max_candidates=8`、`max_rounds=2`、仅平移、`max_movable_pins=40`、
 `evaluation=quick`)。两者都使用 stock KiCad 9.0.8 与论文时期 reward。

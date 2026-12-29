@@ -121,8 +121,10 @@ movable part and act as controls; one D3-A* board has no fixed part.
 Reproduction, exact rules and the zero-component lists are in
 [bench/pcbworld](../bench/pcbworld/README.md#d-placement-search-validation).
 
-Baseline rows run the D* DSN/PCB with placement search disabled; search rows
-use the same router defaults plus `--placement` (search defaults:
+Baseline D2*/D3-A*/D3-B* rows run the D* DSN/PCB with placement search
+disabled; the D3-C* baseline reuses the default D3-C run because the added
+locks do not change routing or KiCad DRC. Search rows use the same router
+defaults plus `--placement` (search defaults:
 `radius_um=200`, `step_um=100`, `max_candidates=8`, `max_rounds=2`,
 translations only, `max_movable_pins=40`, `evaluation=quick`). Both use stock
 KiCad 9.0.8 and the paper-era reward. D3-C* heavy boards were split across
