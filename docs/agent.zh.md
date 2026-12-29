@@ -172,7 +172,7 @@ BoardProfile 都包含 `layout_score`。既有的 route 与 DRC 语义(`status`�
     "tool": "route",
     "engine": {
       "name": "rurouting",
-      "version": "0.2.5",
+      "version": "0.3.0",
       "agent_schema": "rurouting-agent/1",
       "profile_schema": "rurouting-profile/1"
     },

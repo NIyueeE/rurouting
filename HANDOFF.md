@@ -20,8 +20,8 @@ what is still open.
 - Local loop: `just setup` once, then `just check` before a commit or push.
   `just verify`, `just build-release` and `just deps` are the CI and release
   gates.
-- Current release: `v0.2.5`; the M0 agent workflow is on `main` under
-  `[Unreleased]`. Releases are tag-driven.
+- Current release: `v0.3.0`; it includes the M0 agent workflow (#63, docs
+  #64) and the MCP job tools (#66). Releases are tag-driven.
 - Remote: `https://github.com/NIyueeE/rurouting`; pushes to `main` run CI;
   releases are tag-driven.
 
@@ -39,7 +39,7 @@ what is still open.
   including `v0.1.1` remain under MIT OR Apache-2.0. Release archives and the
   GHCR image now include `LICENSE`.
 - Agent-facing DSN routing M0 (#51 + #61) is implemented and merged to main
-  via #63 (unreleased; docs follow-up #64):
+  via #63 and is part of `v0.3.0` (docs follow-up #64; MCP job tools #66):
   `layout_profile` and `review` MCP tools, `inspect.layout`, the shared
   `rurouting-agent/1` envelope and deterministic `rurouting-manifest/1` on all
   five routing/review tools, route-only `/jobs` with per-job SES/DRC artifacts
@@ -67,8 +67,9 @@ what is still open.
   byte-identical to the main baseline.
   The agent product is DSN routing only; it exposes no schematic, text-to-PCB
   or placement-search capability.
-- PCBWorld-Bench local results (current rerun, v0.2.5 codebase, GPU maps
-  restored): D2 128/128, D3-A 99/99, D3-B 10/10 and D3-C
+- PCBWorld-Bench local results (latest rerun on the v0.2.5 codebase; v0.3.0
+  does not change routing defaults or SES geometry; GPU maps restored):
+  D2 128/128, D3-A 99/99, D3-B 10/10 and D3-C
   9/10 Clean Pass. All 237 D2/D3-A/D3-B boards and nine D3-C boards have zero
   error-level KiCad DRC records. The only D3-C failure is `0496` (77/83; six
   unrouted under the 45-degree rule; no non-connectivity DRC; the pad-escape
