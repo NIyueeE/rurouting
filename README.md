@@ -49,6 +49,12 @@ D3-C per-board breakdown, consolidated protocol-aware comparison and caveats.
   and teardrop geometry, angle restriction, via DFM and drill mapping,
   octilinear cleanup, GPU adapter/backend/limits, and server job-retention
   limits, with structured diagnostics.
+- Optional router-guided placement micro-adjustment refines the existing
+  placement with bounded small moves (translations by default, rotations
+  opt-in). Locked and user-fixed components never move, large parts are
+  protected by default, the original result is kept unless a full route
+  improves, and the search writes a trial report plus adjusted DSN/PCB copies;
+  it is disabled by default and available through both the CLI and MCP.
 
 ## Quick start
 

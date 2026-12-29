@@ -29,6 +29,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `route`, `fixed_copper` conversion counts and a compact `effective_options`
   object with DRC scope, drill coverage and `via_dfm_checked`; `output` writes
   exactly the returned JSON. `inspect` also returns `fixed_copper`.
+- Opt-in router-guided placement micro-adjustment through
+  `--router.placement.*` and MCP `placement_*` route options. The search
+  refines only the existing placement: locked DSN placements, KiCad-locked
+  footprints and `fixed_components` never move, automatic mode protects parts
+  above `max_movable_pins` (default 40), moves are bounded by `radius_um` and
+  translations only unless rotations are requested, and the original routing
+  is kept unless the final full route strictly improves the lexicographic
+  objective (unrouted connections, router DRC, Euclidean wirelength plus 2 mm
+  per via, displacement). It writes a trial report and adjusted DSN/PCB
+  copies, supports `quick`/`full` candidate evaluation with a search time
+  budget, and cannot be combined with checkpointing. `inspect` now returns
+  `component_refs` and
+  `locked_components` to help choose fixed or movable lists.
 
 ### Changed
 

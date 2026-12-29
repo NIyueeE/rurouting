@@ -7,6 +7,11 @@ use std::process::ExitCode;
 use crate::drc;
 use crate::engine::{self, DEFAULT_COPPER_TO_EDGE_UM, RouteConfig};
 use crate::mcp;
+use crate::placement::{
+    self, DEFAULT_PLACEMENT_MAX_CANDIDATES, DEFAULT_PLACEMENT_MAX_MOVABLE_PINS,
+    DEFAULT_PLACEMENT_MAX_ROUNDS, DEFAULT_PLACEMENT_RADIUS_UM, DEFAULT_PLACEMENT_STEP_UM,
+    PlacementConfig, PlacementEvaluation,
+};
 use crate::router;
 use crate::ses;
 
@@ -84,6 +89,20 @@ struct Cli {
     checkpoint_drc: Option<bool>,
     checkpoint_output: Option<PathBuf>,
     checkpoint_drc_output: Option<PathBuf>,
+    placement: Option<bool>,
+    placement_fixed_components: Vec<String>,
+    placement_movable_components: Vec<String>,
+    placement_max_movable_pins: Option<usize>,
+    placement_radius_um: Option<f64>,
+    placement_step_um: Option<f64>,
+    placement_rotations: Vec<f64>,
+    placement_max_candidates: Option<usize>,
+    placement_max_rounds: Option<u32>,
+    placement_evaluation: Option<String>,
+    placement_time_budget_ms: Option<u64>,
+    placement_report: Option<PathBuf>,
+    adjusted_dsn: Option<PathBuf>,
+    adjusted_pcb: Option<PathBuf>,
     help: bool,
     version: bool,
 }
@@ -172,6 +191,16 @@ pub fn run(args: &[String]) -> ExitCode {
         board.pads.len(),
         board.traces.len()
     );
+    let placement_evaluation = match cli.placement_evaluation.as_deref() {
+        Some(value) => match PlacementEvaluation::parse(value) {
+            Ok(evaluation) => evaluation,
+            Err(error) => {
+                eprintln!("rurouting: {error}");
+                return ExitCode::from(2);
+            }
+        },
+        None => PlacementEvaluation::default(),
+    };
     let config = RouteConfig {
         max_passes: cli.max_passes.unwrap_or(10),
         max_ripups: cli.max_ripups.unwrap_or(200),
@@ -261,11 +290,45 @@ pub fn run(args: &[String]) -> ExitCode {
             .checkpoint_drc_output
             .as_ref()
             .map(|path| path.display().to_string()),
+        placement: PlacementConfig {
+            enabled: cli.placement.unwrap_or(false),
+            fixed_components: cli.placement_fixed_components.clone(),
+            movable_components: cli.placement_movable_components.clone(),
+            max_movable_pins: cli
+                .placement_max_movable_pins
+                .unwrap_or(DEFAULT_PLACEMENT_MAX_MOVABLE_PINS),
+            radius_um: cli
+                .placement_radius_um
+                .unwrap_or(DEFAULT_PLACEMENT_RADIUS_UM),
+            step_um: cli.placement_step_um.unwrap_or(DEFAULT_PLACEMENT_STEP_UM),
+            rotations_deg: cli.placement_rotations.clone(),
+            max_candidates: cli
+                .placement_max_candidates
+                .unwrap_or(DEFAULT_PLACEMENT_MAX_CANDIDATES),
+            max_rounds: cli
+                .placement_max_rounds
+                .unwrap_or(DEFAULT_PLACEMENT_MAX_ROUNDS),
+            evaluation: placement_evaluation,
+            time_budget_ms: cli.placement_time_budget_ms.unwrap_or(0),
+        },
     };
     if let Err(error) = config.validate() {
         eprintln!("rurouting: {error}");
         return ExitCode::from(2);
     }
+    let placement_outputs_requested =
+        cli.placement_report.is_some() || cli.adjusted_dsn.is_some() || cli.adjusted_pcb.is_some();
+    if !config.placement.enabled && placement_outputs_requested {
+        eprintln!(
+            "rurouting: --placement_report/--adjusted_dsn/--adjusted_pcb require --router.placement.enabled true"
+        );
+        return ExitCode::from(2);
+    }
+    if config.placement.enabled && !cli.routing_enabled.unwrap_or(true) {
+        eprintln!("rurouting: placement search requires routing to be enabled");
+        return ExitCode::from(2);
+    }
+    let placement_options = config.placement.to_options(&board);
     let router_options = config.to_router_options(&board);
     let copper_to_edge = router_options.map.copper_to_edge;
     let fixed_non_compliant =
@@ -347,14 +410,19 @@ pub fn run(args: &[String]) -> ExitCode {
             }
         }) as router::RouteSnapshotSink
     });
+    let original_board = board.clone();
     let routing_started = std::time::Instant::now();
-    let routing = if cli.routing_enabled.unwrap_or(true)
-        && (cli.output.is_some() || checkpoint_writer.is_some())
+    let outcome = if cli.routing_enabled.unwrap_or(true)
+        && (cli.output.is_some()
+            || checkpoint_writer.is_some()
+            || config.placement.enabled
+            || placement_outputs_requested)
     {
         let control = router::RouteControl::unlimited().with_snapshot_sink(checkpoint_sink);
-        Some(router::route_board_with_control(
+        Some(placement::search_and_route(
             &board,
             &router_options,
+            &placement_options,
             &control,
         ))
     } else {
@@ -362,6 +430,15 @@ pub fn run(args: &[String]) -> ExitCode {
     };
     let routing_elapsed_ms =
         u64::try_from(routing_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (board, routing, placement_report, placement_diagnostics) = match outcome {
+        Some(outcome) => (
+            outcome.board,
+            Some(outcome.routing),
+            outcome.report,
+            outcome.diagnostics,
+        ),
+        None => (board, None, None, Vec::new()),
+    };
     let empty_traces = Vec::new();
     let empty_vias = Vec::new();
     let traces = routing
@@ -475,6 +552,54 @@ pub fn run(args: &[String]) -> ExitCode {
             exit_code = ExitCode::from(1);
         }
     }
+    if let Some(report) = &placement_report {
+        println!("{}", report.summary());
+    }
+    for diagnostic in &placement_diagnostics {
+        if diagnostic.code == "placement_summary" {
+            continue;
+        }
+        if diagnostic.severity == "info" {
+            println!("placement: {}", diagnostic.message);
+        } else {
+            eprintln!("warning: {}", diagnostic.message);
+        }
+    }
+    if let Some(report_path) = cli.placement_report.as_deref() {
+        let Some(report) = &placement_report else {
+            eprintln!("rurouting: placement report is unavailable");
+            return ExitCode::from(1);
+        };
+        if let Err(error) =
+            crate::checkpoint::write_bytes_atomic(report_path, report.to_json().as_bytes())
+        {
+            eprintln!("rurouting: cannot write {}: {error}", report_path.display());
+            return ExitCode::from(1);
+        }
+        println!("placement report: {}", report_path.display());
+    }
+    if let Some(path) = cli.adjusted_dsn.as_deref() {
+        let Some(source) = design_file_with_extension(&cli.design_files, "dsn") else {
+            eprintln!("rurouting: --adjusted_dsn requires a .dsn design input");
+            return ExitCode::from(2);
+        };
+        if let Err(error) = placement::write_adjusted_dsn(&original_board, &board, source, path) {
+            eprintln!("rurouting: cannot write {}: {error}", path.display());
+            return ExitCode::from(1);
+        }
+        println!("adjusted dsn: {}", path.display());
+    }
+    if let Some(path) = cli.adjusted_pcb.as_deref() {
+        let Some(source) = design_file_with_extension(&cli.design_files, "kicad_pcb") else {
+            eprintln!("rurouting: --adjusted_pcb requires a .kicad_pcb design input");
+            return ExitCode::from(2);
+        };
+        if let Err(error) = placement::write_adjusted_pcb(&original_board, &board, source, path) {
+            eprintln!("rurouting: cannot write {}: {error}", path.display());
+            return ExitCode::from(1);
+        }
+        println!("adjusted pcb: {}", path.display());
+    }
     let mut final_report = None;
     if let Some(output) = cli.output.as_deref() {
         let ses_text = ses::write_ses(&board, traces, vias, &session_name);
@@ -575,7 +700,11 @@ pub fn run(args: &[String]) -> ExitCode {
             eprintln!("checkpoint: {error}");
         }
     }
-    if cli.output.is_none() && cli.drc.is_none() && checkpoint_writer.is_none() {
+    if cli.output.is_none()
+        && cli.drc.is_none()
+        && checkpoint_writer.is_none()
+        && !config.placement.enabled
+    {
         println!("no output requested; parsed the design only");
     }
     exit_code
@@ -882,6 +1011,60 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.checkpoint_drc_output =
                         Some(PathBuf::from(take_value(args, &mut index, inline, name)?));
                 }
+                "router.placement.enabled" => {
+                    cli.placement = Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.placement.fixed_components" => {
+                    cli.placement_fixed_components =
+                        split_list(&take_value(args, &mut index, inline, name)?);
+                }
+                "router.placement.movable_components" => {
+                    cli.placement_movable_components =
+                        split_list(&take_value(args, &mut index, inline, name)?);
+                }
+                "router.placement.max_movable_pins" => {
+                    cli.placement_max_movable_pins =
+                        Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.placement.radius_um" => {
+                    cli.placement_radius_um =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.placement.step_um" => {
+                    cli.placement_step_um =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.placement.rotations" => {
+                    cli.placement_rotations =
+                        parse_f64_list(&take_value(args, &mut index, inline, name)?)?;
+                }
+                "router.placement.max_candidates" => {
+                    cli.placement_max_candidates =
+                        Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.placement.max_rounds" => {
+                    cli.placement_max_rounds =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.placement.evaluation" => {
+                    cli.placement_evaluation = Some(take_value(args, &mut index, inline, name)?);
+                }
+                "router.placement.time_budget_ms" => {
+                    cli.placement_time_budget_ms =
+                        Some(parse_u64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "placement_report" => {
+                    cli.placement_report =
+                        Some(PathBuf::from(take_value(args, &mut index, inline, name)?));
+                }
+                "adjusted_dsn" => {
+                    cli.adjusted_dsn =
+                        Some(PathBuf::from(take_value(args, &mut index, inline, name)?));
+                }
+                "adjusted_pcb" => {
+                    cli.adjusted_pcb =
+                        Some(PathBuf::from(take_value(args, &mut index, inline, name)?));
+                }
                 "gui.enabled" => {
                     if parse_bool(&take_value(args, &mut index, inline, name)?)? {
                         return Err(
@@ -975,12 +1158,30 @@ fn split_design_list(value: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+fn design_file_with_extension<'a>(files: &'a [PathBuf], extension: &str) -> Option<&'a PathBuf> {
+    files.iter().find(|path| {
+        path.extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+    })
+}
+
 fn split_list(value: &str) -> Vec<String> {
     value
         .split(',')
         .map(str::trim)
         .filter(|part| !part.is_empty())
         .map(str::to_string)
+        .collect()
+}
+
+fn parse_f64_list(value: &str) -> Result<Vec<f64>, String> {
+    split_list(value)
+        .iter()
+        .map(|part| {
+            part.parse::<f64>()
+                .map_err(|_| format!("invalid number '{part}'"))
+        })
         .collect()
 }
 
@@ -1127,6 +1328,22 @@ OPTIONS:
   --checkpoint_drc <true|false>             run checkpoint DRC (default false)
   --checkpoint_output <file>                checkpoint SES path (default -do output)
   --checkpoint_drc_output <file>            checkpoint DRC path (default -drc output)
+  --router.placement.enabled <true|false>   router-guided placement micro-adjustment (default false)
+  --router.placement.fixed_components <a,b> extra immovable component references (locked parts always stay fixed)
+  --router.placement.movable_components <a,b>
+                                            optional movable allowlist (default automatic: non-fixed parts up to max_movable_pins pins)
+  --router.placement.max_movable_pins <n>   automatic move pin guard; 0 = unlimited (default 40)
+  --router.placement.radius_um <um>         maximum displacement from original position (default 200)
+  --router.placement.step_um <um>           candidate translation step (default 100)
+  --router.placement.rotations <deg,deg>    rotation offsets in degrees; empty = translations only
+  --router.placement.max_candidates <n>     route-evaluated candidate moves per round (default 8)
+  --router.placement.max_rounds <n>         greedy search rounds (default 2)
+  --router.placement.evaluation <quick|full>
+                                            candidate route evaluation mode (default quick)
+  --router.placement.time_budget_ms <n>     candidate search budget; 0 = no extra limit (default 0)
+  --placement_report <file>                 write the placement search JSON report
+  --adjusted_dsn <file>                     write a DSN copy with accepted placement moves
+  --adjusted_pcb <file>                     write a KiCad PCB copy with accepted placement moves
   --router.autorouter.priority_net_classes <a,b>
                                             net classes routed first
   --router.gpu.enabled <true|false>         GPU obstacle-map rasterization when built with the gpu feature (default true with the feature; CPU fallback)

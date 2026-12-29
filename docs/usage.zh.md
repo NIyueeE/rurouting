@@ -251,6 +251,31 @@ rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
   (默认 false)。
 - `--checkpoint_output <file>`:实时最佳 SES 路径;默认使用 `-do` 输出。
 - `--checkpoint_drc_output <file>`:实时最佳 DRC 路径;默认使用 `-drc` 输出。
+- `--router.placement.enabled <true|false>`:在最终布线前启用由布线结果引导的
+  布局微调搜索(默认 false)。
+- `--router.placement.fixed_components <a,b>`:额外不可移动的元件位号;DSN 与
+  KiCad 已锁定的摆放始终固定。
+- `--router.placement.movable_components <a,b>`:可选的可移动允许列表;列入
+  其中的大器件即使超过 `max_movable_pins` 也可移动。留空时,所有未固定且
+  引脚数不超过 `max_movable_pins` 的元件都可移动。
+- `--router.placement.max_movable_pins <n>`:自动模式的引脚数保护;更大器件
+  保持原位,除非列入 `movable_components`(默认 40;0 表示关闭保护)。
+- `--router.placement.radius_um <um>`:元件距原始位置的最大位移(默认 200;
+  不得小于 `step_um`)。
+- `--router.placement.step_um <um>`:候选平移步长(默认 100)。
+- `--router.placement.rotations <deg,deg>`:可选的相对原始朝向旋转偏移角度;
+  留空表示只做平移(默认)。
+- `--router.placement.max_candidates <n>`:每轮贪心搜索中实际布线的候选数
+  (默认 8)。
+- `--router.placement.max_rounds <n>`:贪心轮数;每轮最多接受一个元件的移动
+  (默认 2)。
+- `--router.placement.evaluation <quick|full>`:候选评估方式(默认 `quick`;
+  `full` 直接把完整候选布线作为最终结果)。
+- `--router.placement.time_budget_ms <n>`:候选搜索阶段的时间预算;0 表示
+  不额外限制(默认 0)。
+- `--placement_report <file>`:写出布局搜索 JSON 报告;需要先启用布局搜索。
+- `--adjusted_dsn <file>` / `--adjusted_pcb <file>`:写出应用已接受移动后的
+  DSN / KiCad PCB 副本;保留原始布局时直接复制输入文件。
 - `--router.gpu.enabled <true|false>`:在带 `gpu` feature 的构建中尝试 GPU
   障碍图栅格化(默认构建默认 true;不可用时回退 CPU)。
 - `--router.gpu.adapter <name>`:选择名称包含该文本的适配器,或 `auto`
@@ -279,6 +304,61 @@ sidecar 记录状态、轮次、pass、已布通/连接数、已用时间、`upd
 违规数。CLI 每次写入打印一行有界的 `checkpoint:` 日志。CLI 没有优雅停止
 信号:`SIGINT` 仍按原方式终止进程,但最后一份有效检查点保持可用。优雅停止
 属于异步 HTTP 作业操作。
+
+### 布局微调搜索
+
+`--router.placement.enabled true` 会在最终布线前,以真实布线结果评估小范围
+移动,对**现有**布局做微调。它不是全局布局器,并从机制上保留宏观布局规划:
+
+- DSN 锁定摆放(`(lock_type position)`)、从补充 `.kicad_pcb` 导入的 KiCad
+  `(locked yes)` 封装,以及 `fixed_components` 中的位号绝不移动;
+- 自动模式下,引脚数超过 `max_movable_pins` 的器件保持原位,除非明确列入
+  `movable_components`;
+- 每个被移动元件都保持在原位 `radius_um` 范围内;未设置 `rotations` 时只做
+  平移,且从不翻面;
+- 每轮最多接受一个元件的移动,因此默认运行最多移动 `max_rounds`(2)个元件;
+- 只有最终完整布线的字典序目标严格改善时才采用新布局:未布通连接、路由器
+  DRC 违规、综合布线代价(欧氏线长加上每个过孔 2 mm),最后是位移量;否则
+  保留原始布局与布线结果。
+
+候选平移在 `step_um` 网格上、半径范围内生成,并按网络半周长线长变化排序
+(接触基线未布通网络的元件优先尝试)。每个候选先合法化再布线:焊盘必须位于
+板内并满足铜到板边间距,且与其它焊盘、keepout、固定走线和固定过孔保持间距;
+不同元件的同网焊盘也不得重叠。已有走线或过孔的网络所属元件会被跳过,因为
+布局搜索不移动固定铜。封装 keepout 视为固定障碍;焊盘会重叠封装 keepout
+的元件无法通过合法化门槛,因此这类器件通常保持原位。
+
+`evaluation=quick`(默认)用有界探测布线评估候选(1 轮协商、不做细网格、
+顺序重试与优化器,最多 4 个 pass),再以完整参数重布选中的布局;若完整结果
+没有严格改善则回退原结果。`evaluation=full` 对每个候选都用完整参数布线,
+并复用被接受候选的结果;其探测会计入 DRC,而 quick 探测比较未布通数量、
+加权代价与位移。最终完整布线始终与基线在未布通数量、路由器 DRC、加权代价
+与位移上比较。候选搜索阶段受 `time_budget_ms` 限制(0 表示不额外限制;MCP 服务端
+作业预算仍然生效)。布局搜索不能与检查点同时启用。
+
+示例:
+
+```bash
+rurouting -de board.dsn+board.kicad_pro+board.kicad_pcb \
+  -do board.ses -drc board.drc.json \
+  --router.placement.enabled true \
+  --router.placement.fixed_components J1,U1 \
+  --router.placement.movable_components R1,R2,C1 \
+  --router.placement.max_movable_pins 40 \
+  --router.placement.radius_um 200 --router.placement.step_um 100 \
+  --placement_report board.placement.json \
+  --adjusted_dsn board.adjusted.dsn \
+  --adjusted_pcb board.adjusted.kicad_pcb
+```
+
+报告记录固定/锁定/配置/可移动/跳过元件、有效布局选项、基线与最终指标、
+被移动元件(`from`/`to` 为 KiCad 毫米与旋转角度)、每次试验的代理变化与
+探测指标、`selected_placement`、`fallback_to_baseline`、位移与耗时字段。
+`wirelength_mm` 为欧氏布线线长,`via_penalty_um` 记录目标中每过孔 2 mm 的
+代价。
+`--adjusted_dsn` 与 `--adjusted_pcb` 只改写发生移动的摆放;保留原始布局时
+直接复制输入文件。调整后的 PCB 带有被接受的封装位置与旋转,可直接用 KiCad
+打开,也可供按调整后基板转换 SES 的评分脚本使用。
 
 ## MCP 服务
 
@@ -356,9 +436,11 @@ CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误�
 `route` 接受现有内联参数,或指向有大小上限的 `rurouting-job/1` JSON 文件
 (最大 1 MiB)的 `job_config`。两种形式互斥。作业文件复用 route 参数名,
 并增加 `design`、`output`、`drc_output`、`include_session`、
-`checkpoint_output`、`checkpoint_drc_output`、`time_budget_ms` 与
-`memory_budget_mb`;相对路径(包括 `fixed_copper_map`)从作业文件所在目录
-解析,`fixed_copper_nets` 与 `via_dfm_fixed_copper` 使用 route 参数名,
+`checkpoint_output`、`checkpoint_drc_output`、`placement_report_output`、
+`adjusted_dsn_output`、`adjusted_pcb_output`、`time_budget_ms` 与
+`memory_budget_mb`;相对路径(包括 `fixed_copper_map` 与布局输出路径)从
+作业文件所在目录解析,`fixed_copper_nets` 与 `via_dfm_fixed_copper` 使用
+route 参数名,
 未知字段和不支持的 schema 版本会被拒绝,凭据不应写入该文件。
 
 ```json
@@ -406,14 +488,27 @@ CLI 参数覆盖文件值。文件与 CLI 值都严格校验:未知键、错误�
   "checkpoint_drc": false,
   "checkpoint_output": "board.live.ses",
   "checkpoint_drc_output": "board.live.drc.json",
+  "placement_enabled": false,
+  "placement_fixed_components": ["J1", "U1"],
+  "placement_movable_components": [],
+  "placement_max_movable_pins": 40,
+  "placement_radius_um": 200,
+  "placement_step_um": 100,
+  "placement_rotations": [],
+  "placement_max_candidates": 8,
+  "placement_max_rounds": 2,
+  "placement_evaluation": "quick",
+  "placement_time_budget_ms": 0,
+  "placement_report_output": "board.placement.json",
   "ignore_net_classes": ["SKIP"]
 }
 ```
 
 CLI 一节列出的所有路由选项(包括成本模型、优化器、自适应网格/细化、fanout、
-泪滴、octilinear、检查点与 GPU 策略字段,以及角度与过孔 DFM 字段)都以相同
-名称在作业文件中接受;
-示例只展示代表性的一部分。
+泪滴、octilinear、检查点、布局搜索与 GPU 策略字段,以及角度与过孔 DFM
+字段)都以相同名称在作业文件中接受;示例只展示代表性的一部分。
+`adjusted_dsn_output` 与 `adjusted_pcb_output` 分别要求基于文件的 `design`
+含 `.dsn` 与补充 `.kicad_pcb`。
 
 ### 执行生命周期
 
@@ -491,6 +586,21 @@ padstack 通常只有铜形状而没有钻孔数据,因此 DSN 输入可按 pads
 sidecar,其中记录最终结果的 round/pass。`GET /jobs/<id>` 报告
 `stop_requested`、`stop_reason`、`checkpoint` 与 `last_checkpoint_ms`。
 
+`route` 通过 `placement_enabled`、`placement_fixed_components`、
+`placement_movable_components`、`placement_max_movable_pins`、
+`placement_radius_um`、`placement_step_um`、`placement_rotations`、
+`placement_max_candidates`、`placement_max_rounds`、`placement_evaluation`
+与 `placement_time_budget_ms` 暴露布局微调搜索,并可选用
+`placement_report_output`、`adjusted_dsn_output` 与 `adjusted_pcb_output`
+写出报告或调整后的设计。规则与宏观布局保护承诺与 CLI 相同;布局输出要求
+基于文件的 `design` 且 `placement_enabled=true`,检查点不能与布局搜索同时
+启用。启用后,结果包含与 `--placement_report` 字段相同的 `placement` 对象,
+`wrote` 报告布局输出路径,诊断包含 `placement_summary` 及跳过/回退说明;
+`inspect` 返回 `component_refs` 与 `locked_components` 以帮助选择固定或
+可移动列表。相关布局诊断还包括 `placement_large_components_fixed`、
+`placement_skipped_components`、`placement_search_stopped` 与
+`placement_search_time_budget`。
+
 `routing.rounds` 为每个协商轮报告一个对象,包含 `round`、`passes`、
 `end_routed`、`best_routed`、`stopped_by` 与 `elapsed_ms`。在时间预算或
 停止中断 pass 并返回之前,会先更新保留的 `best_routed`,因此它不会低于
@@ -531,8 +641,9 @@ partial 快照还会报告 `optimizer_skipped_partial`、`octilinear_cleanup`(�
 `retained_jobs`/`max_retained_jobs`、日志设置、配置大小限制以及
 `graceful_stop`/`checkpoints` 能力。
 
-`inspect` 返回板级摘要、`fixed_copper` 转换计数与输入 `diagnostics`。
-`drc` 返回 `violations`、`fixed_input_violations`、与 `inspect`/`route`
+`inspect` 返回板级摘要、排序后的 `component_refs` 与 `locked_components`
+(DSN `(lock_type position)` 或 KiCad `(locked yes)`)、`fixed_copper`
+转换计数与输入 `diagnostics`。`drc` 返回 `violations`、`fixed_input_violations`、与 `inspect`/`route`
 相同形状的 `diagnostics`、`fixed_copper` 以及紧凑的 `effective_options`
 (`copper_to_edge_um`、`via_in_pad`、`via_touching_pad`、
 `hole_to_hole_clearance_um`、`hole_clearance_um`、`via_dfm_fixed_copper`、
@@ -605,7 +716,7 @@ HTTP 传输是无状态的:不发放 `Mcp-Session-Id`,不提供 SSE 流,对 MCP 
   `stop_reason`、未布通连接、DRC 报告、已写路径、
   `requested_options`、
   `effective_options`(最终自适应网格间距、工作线程数、应用标记、检查点
-  路径与回退信息)、`fixed_copper` 转换计数以及
+  路径与回退信息)、`fixed_copper` 转换计数、可选的 `placement` 搜索报告以及
   `diagnostics`。
 - `drc`:对已有设计运行间距检查,可按需把报告写到 `output`,并返回包含
   `violations`、`fixed_input_violations`、`diagnostics`、`fixed_copper` 与
@@ -613,7 +724,8 @@ HTTP 传输是无状态的:不发放 `Mcp-Session-Id`,不提供 SSE 流,对 MCP 
 - `inspect`:解析设计并返回层、网络、网类、平面与计数。新增显式计数字段
   `placements`、`footprint_images`、`physical_pads`、`pad_layer_shapes`、
   `via_definitions` 与 `placed_vias`;旧字段 `components`、`pads`、`vias`
-  保留以兼容。`fixed_copper` 报告固定铜映射转换计数;`diagnostics` 报告
+  保留以兼容。`component_refs` 与 `locked_components` 可帮助选择布局固定/
+  可移动列表。`fixed_copper` 报告固定铜映射转换计数;`diagnostics` 报告
   重复板框归一化、固定铜导出等非致命输入偏差。
 
 MCP 层遵循 MCP 2025-06-18 的
@@ -626,10 +738,11 @@ MCP 层遵循 MCP 2025-06-18 的
 
 布线器读取上表中的输入格式,构建带间距的网格,并用确定性 A*、协商拆线、
 可配置的细网格细化(默认两层)、可选优化器、默认 45 度角度规则、过孔 DFM
-约束与可选 octilinear 清理进行布线。它写出 SES 与
-DRC JSON,并通过 CLI 与 MCP 服务暴露同一引擎。默认构建启用 GPU 栅格化且只
-覆盖障碍图;CPU 是回退路径。
+约束与可选 octilinear 清理进行布线。它还可选地对现有布局做有界、由布线
+结果引导的微调(默认关闭,不是全局布局器)。它写出 SES 与 DRC JSON,并通过
+CLI 与 MCP 服务暴露同一引擎。默认构建启用 GPU 栅格化且只覆盖障碍图;CPU 是
+回退路径。
 
-尚未实现:native GUI、REST API、几何推挤式 shove、初始 `.ses` 输入、完整的
-`KiCad` 热焊盘/反焊盘/铜皮拓扑,以及完整的 BGA 逃逸布线。算法层面的详细限制
-见[布线器限制](router.zh.md#限制)。
+尚未实现:native GUI、REST API、几何推挤式 shove、全局自动布局、翻面或器件
+交换、初始 `.ses` 输入、完整的 `KiCad` 热焊盘/反焊盘/铜皮拓扑,以及
+完整的 BGA 逃逸布线。算法层面的详细限制见[布线器限制](router.zh.md#限制)。

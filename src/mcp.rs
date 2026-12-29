@@ -23,9 +23,10 @@ use crate::drc;
 use crate::engine::{self, RouteConfig, RoutingMemoryEstimate, estimate_routing_memory_breakdown};
 use crate::mcp_config::{LogLevel, ServerConfig, parse_mcp_arguments};
 use crate::model::{Board, Diagnostic, FixedCopperSummary};
+use crate::placement::{self, PlacementEvaluation};
 use crate::router::{
     RoundStats, RouteControl, RoutePhase, RouteProgress, RouteSnapshot, RouteSnapshotSink,
-    RouteStatus, route_board_with_control,
+    RouteStatus,
 };
 use crate::ses;
 
@@ -38,6 +39,10 @@ Workflow:
 2. Call drc when input validation is needed; drc does not route.
 3. Call route only after the input is understood. A route is successful only when status is completed, routing.unrouted is empty and drc.violations is empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. Report partial, cancelled, unrouted or DRC results explicitly.
 4. Use inspect or drc again after routing when a separate confirmation is needed.
+
+Placement search:
+- Placement micro-adjustment is opt-in through placement_enabled=true. It refines the existing placement by small moves inside placement_radius_um, keeps DSN/KiCad-locked parts and placement_fixed_components immovable, and judges candidates by routing them. Use placement_movable_components to restrict the movable set; inspect returns component_refs and locked_components to help choose lists.
+- The route result includes a placement report (selected placement, moved components, trial log, baseline/final metrics and fallback flag); placement_report_output, adjusted_dsn_output and adjusted_pcb_output optionally write the report and adjusted design copies. Placement search cannot be combined with checkpointing.
 
 Input and paths:
 - design paths are interpreted by the server OS; use paths valid on that host and join supplemental .rules/.kicad_dru/.kicad_pro/.kicad_pcb files with '+'.
@@ -2338,7 +2343,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "route",
             "title": "Route PCB",
-            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Routing, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint and GPU policy options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names.",
+            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Optional router-guided placement micro-adjustment (placement_enabled=true) nudges movable components within placement_radius_um while keeping DSN/KiCad-locked and placement_fixed_components immovable; candidates are judged by real routing, the result includes a placement report and moved components, and placement_report_output/adjusted_dsn_output/adjusted_pcb_output write the report and adjusted design copies. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Routing, placement, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint and GPU policy options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names.",
             "inputSchema": route_input_schema(),
             "outputSchema": route_output_schema(),
             "annotations": {
@@ -2364,7 +2369,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "inspect",
             "title": "Inspect PCB",
-            "description": "Read-only preflight: parse a design and return layers, classes, keepouts, existing copper and unambiguous counts (placements, footprint_images, physical_pads, pad_layer_shapes, via_definitions, placed_vias), plus fixed_copper conversion counts and diagnostics such as fixed copper exported as keepouts. Accepts fixed_copper_nets or fixed_copper_map to normalize named fixed copper before inspecting. Use the route schema for cost/optimizer/grid/fanout/teardrop/GPU policy knobs.",
+            "description": "Read-only preflight: parse a design and return layers, classes, keepouts, existing copper, component_refs, locked_components and unambiguous counts (placements, footprint_images, physical_pads, pad_layer_shapes, via_definitions, placed_vias), plus fixed_copper conversion counts and diagnostics such as fixed copper exported as keepouts. Use component_refs and locked_components to choose placement_fixed_components or placement_movable_components for the route tool. Accepts fixed_copper_nets or fixed_copper_map to normalize named fixed copper before inspecting. Use the route schema for cost/optimizer/grid/fanout/teardrop/GPU policy knobs.",
             "inputSchema": inspect_input_schema(),
             "outputSchema": inspect_output_schema(),
             "annotations": {
@@ -2448,6 +2453,85 @@ fn output_options_schema() -> Value {
         "include_session": {
             "type": "boolean",
             "description": "Include generated SES text in the structured result (default false)."
+        },
+    })
+}
+
+fn placement_output_options_schema() -> Value {
+    json!({
+        "placement_report_output": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional output path for the placement search JSON report; requires placement_enabled=true."
+        },
+        "adjusted_dsn_output": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional path for a DSN copy with accepted placement moves; requires placement_enabled=true and a file-based .dsn input."
+        },
+        "adjusted_pcb_output": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional path for a KiCad PCB copy with accepted placement moves; requires placement_enabled=true and a supplemental .kicad_pcb input."
+        },
+    })
+}
+
+fn placement_options_schema() -> Value {
+    json!({
+        "placement_enabled": {
+            "type": "boolean",
+            "description": "Enable router-guided placement micro-adjustment search (default false so routing defaults are unchanged)."
+        },
+        "placement_fixed_components": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "description": "Additional immovable component references. DSN/KiCad-locked placements are always fixed and need not be listed."
+        },
+        "placement_movable_components": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "description": "Optional allowlist of movable component references; empty means every non-fixed component with routed pads and at most placement_max_movable_pins pins. Listing a large component here allows moving it."
+        },
+        "placement_max_movable_pins": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Automatic-move pin-count guard: components with more pins stay in place unless named in placement_movable_components; 0 disables the guard (default 40). This protects large macro parts during micro-adjustment."
+        },
+        "placement_radius_um": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Maximum displacement of a moved component from its original position in micrometres (default 200); must be at least placement_step_um."
+        },
+        "placement_step_um": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Translation step between candidate positions in micrometres (default 100)."
+        },
+        "placement_rotations": {
+            "type": "array",
+            "items": {"type": "number"},
+            "description": "Optional rotation offsets in degrees relative to each component's original rotation (for example [90, 180, 270]); empty means translations only."
+        },
+        "placement_max_candidates": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Maximum route-evaluated candidate moves per greedy round (default 8)."
+        },
+        "placement_max_rounds": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Maximum greedy placement search rounds (default 2)."
+        },
+        "placement_evaluation": {
+            "type": "string",
+            "enum": ["quick", "full"],
+            "description": "Candidate routing mode: quick uses a bounded probe route and re-routes the selected placement with full options; full evaluates every candidate with full options (default quick)."
+        },
+        "placement_time_budget_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Wall-clock budget for the candidate search stage in milliseconds; 0 disables the search-specific budget (default 0). The enclosing job time budget still applies."
         },
     })
 }
@@ -2800,7 +2884,9 @@ fn route_input_schema() -> Value {
         design_input_schema(),
         fixed_copper_input_schema(),
         output_options_schema(),
+        placement_output_options_schema(),
         routing_options_schema(),
+        placement_options_schema(),
         class_options_schema(),
     ]);
     if let Some(object) = properties.as_object_mut() {
@@ -3133,7 +3219,14 @@ fn route_output_schema() -> Value {
                 "properties": {
                     "session": {"type": ["string", "null"]},
                     "drc": {"type": ["string", "null"]},
+                    "placement_report": {"type": ["string", "null"]},
+                    "adjusted_dsn": {"type": ["string", "null"]},
+                    "adjusted_pcb": {"type": ["string", "null"]},
                 },
+            },
+            "placement": {
+                "type": "object",
+                "description": "Placement search report: fixed/movable sets, options, baseline/final metrics, moved components, trial log and fallback flag. Present when placement search is enabled.",
             },
             "requested_options": {"type": "object"},
             "effective_options": {"type": "object"},
@@ -3151,7 +3244,8 @@ fn inspect_output_schema() -> Value {
             "name", "resolution", "layers", "nets", "classes", "pads", "vias",
             "planes", "keepouts", "existing_traces", "existing_vias", "components",
             "placements", "footprint_images", "physical_pads", "pad_layer_shapes",
-            "via_definitions", "placed_vias", "diagnostics", "fixed_copper"
+            "via_definitions", "placed_vias", "component_refs", "locked_components",
+            "diagnostics", "fixed_copper"
         ],
         "properties": {
             "name": {"type": "string"},
@@ -3229,6 +3323,16 @@ fn inspect_output_schema() -> Value {
             "pad_layer_shapes": {"type": "integer"},
             "via_definitions": {"type": "integer"},
             "placed_vias": {"type": "integer"},
+            "component_refs": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Sorted component references, useful for placement_fixed_components or placement_movable_components.",
+            },
+            "locked_components": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Component references whose DSN placement is locked or whose KiCad footprint is locked; placement search never moves these.",
+            },
             "diagnostics": diagnostics_schema(),
             "fixed_copper": fixed_copper_summary_schema(),
         },
@@ -3650,6 +3754,41 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_string_list(args, "ignore_net_classes")? {
         config.ignore_net_classes = value;
     }
+    if let Some(value) = arg_bool(args, "placement_enabled")? {
+        config.placement.enabled = value;
+    }
+    if let Some(value) = arg_string_list(args, "placement_fixed_components")? {
+        config.placement.fixed_components = value;
+    }
+    if let Some(value) = arg_string_list(args, "placement_movable_components")? {
+        config.placement.movable_components = value;
+    }
+    if let Some(value) = arg_u32(args, "placement_max_movable_pins")? {
+        config.placement.max_movable_pins =
+            usize::try_from(value).map_err(|_| "placement_max_movable_pins too large")?;
+    }
+    if let Some(value) = arg_f64(args, "placement_radius_um")? {
+        config.placement.radius_um = value;
+    }
+    if let Some(value) = arg_f64(args, "placement_step_um")? {
+        config.placement.step_um = value;
+    }
+    if let Some(value) = arg_f64_list(args, "placement_rotations")? {
+        config.placement.rotations_deg = value;
+    }
+    if let Some(value) = arg_u32(args, "placement_max_candidates")? {
+        config.placement.max_candidates =
+            usize::try_from(value).map_err(|_| "placement_max_candidates too large")?;
+    }
+    if let Some(value) = arg_u32(args, "placement_max_rounds")? {
+        config.placement.max_rounds = value;
+    }
+    if let Some(value) = arg_str(args, "placement_evaluation") {
+        config.placement.evaluation = PlacementEvaluation::parse(value)?;
+    }
+    if let Some(value) = arg_u64(args, "placement_time_budget_ms")? {
+        config.placement.time_budget_ms = value;
+    }
     config.validate()?;
     Ok(config)
 }
@@ -3711,6 +3850,9 @@ fn load_job_config(path: &str) -> Result<Value, String> {
                 | "drc_output"
                 | "checkpoint_output"
                 | "checkpoint_drc_output"
+                | "placement_report_output"
+                | "adjusted_dsn_output"
+                | "adjusted_pcb_output"
                 | "fixed_copper_map"
         ) {
             let path_value = value
@@ -3779,7 +3921,9 @@ fn job_file_schema() -> Value {
     let properties = merge_properties(&[
         job_fields,
         fixed_copper_input_schema(),
+        placement_output_options_schema(),
         routing_options_schema(),
+        placement_options_schema(),
         class_options_schema(),
     ]);
     json!({
@@ -3842,6 +3986,17 @@ fn requested_options_json(
         "max_steps": config.max_steps,
         "priority_net_classes": config.priority_net_classes,
         "ignore_net_classes": config.ignore_net_classes,
+        "placement_enabled": config.placement.enabled,
+        "placement_fixed_components": config.placement.fixed_components,
+        "placement_movable_components": config.placement.movable_components,
+        "placement_max_movable_pins": config.placement.max_movable_pins,
+        "placement_radius_um": config.placement.radius_um,
+        "placement_step_um": config.placement.step_um,
+        "placement_rotations": config.placement.rotations_deg,
+        "placement_max_candidates": config.placement.max_candidates,
+        "placement_max_rounds": config.placement.max_rounds,
+        "placement_evaluation": config.placement.evaluation.as_str(),
+        "placement_time_budget_ms": config.placement.time_budget_ms,
         "gpu_enabled": config.gpu,
         "gpu_adapter": config.gpu_adapter,
         "gpu_backend": config.gpu_backend,
@@ -3952,6 +4107,17 @@ fn effective_options_json(
         "max_steps": config.max_steps,
         "priority_net_classes": config.priority_net_classes,
         "ignore_net_classes": config.ignore_net_classes,
+        "placement_enabled": config.placement.enabled,
+        "placement_fixed_components": config.placement.fixed_components,
+        "placement_movable_components": config.placement.movable_components,
+        "placement_max_movable_pins": config.placement.max_movable_pins,
+        "placement_radius_um": config.placement.radius_um,
+        "placement_step_um": config.placement.step_um,
+        "placement_rotations": config.placement.rotations_deg,
+        "placement_max_candidates": config.placement.max_candidates,
+        "placement_max_rounds": config.placement.max_rounds,
+        "placement_evaluation": config.placement.evaluation.as_str(),
+        "placement_time_budget_ms": config.placement.time_budget_ms,
         "gpu_enabled": config.gpu,
         "gpu_adapter": config.gpu_adapter,
         "gpu_backend": config.gpu_backend,
@@ -4061,6 +4227,47 @@ fn run_route_with_prepared_inner(
     let include_session = arg_bool(args, "include_session")?.unwrap_or(false);
     let output = arg_str(args, "output");
     let drc_output = arg_str(args, "drc_output");
+    let placement_report_output = arg_str(args, "placement_report_output");
+    let adjusted_dsn_output = arg_str(args, "adjusted_dsn_output");
+    let adjusted_pcb_output = arg_str(args, "adjusted_pcb_output");
+    let placement_outputs_requested = placement_report_output.is_some()
+        || adjusted_dsn_output.is_some()
+        || adjusted_pcb_output.is_some();
+    if placement_outputs_requested && !config.placement.enabled {
+        return Err(
+            "placement_report_output, adjusted_dsn_output and adjusted_pcb_output require placement_enabled=true"
+                .to_string(),
+        );
+    }
+    let design_paths: Option<Vec<PathBuf>> = arg_str(args, "design").map(|path| {
+        path.split('+')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    });
+    if placement_outputs_requested && design_paths.is_none() {
+        return Err(
+            "placement output paths require a file-based 'design' input (not design_text)"
+                .to_string(),
+        );
+    }
+    if adjusted_dsn_output.is_some()
+        && design_paths
+            .as_deref()
+            .and_then(|paths| design_path_with_extension(paths, "dsn"))
+            .is_none()
+    {
+        return Err("adjusted_dsn_output requires a .dsn input in 'design'".to_string());
+    }
+    if adjusted_pcb_output.is_some()
+        && design_paths
+            .as_deref()
+            .and_then(|paths| design_path_with_extension(paths, "kicad_pcb"))
+            .is_none()
+    {
+        return Err("adjusted_pcb_output requires a .kicad_pcb input in 'design'".to_string());
+    }
     if arg_f64(args, "copper_to_edge_um")?.is_none()
         && let Some(value) = copper_override
     {
@@ -4196,6 +4403,7 @@ fn run_route_with_prepared_inner(
         context.server.config.log_level.as_str()
     ));
     let options = effective_config.to_router_options(&board);
+    let placement_options = effective_config.placement.to_options(&board);
     let fixed_non_compliant =
         crate::router::non_compliant_fixed_trace_count(&board, options.angle_restriction);
     if fixed_non_compliant > 0
@@ -4339,7 +4547,12 @@ fn run_route_with_prepared_inner(
     .with_round_progress(Arc::new(move |round: RoundStats| {
         round_logger.round(&round);
     }));
-    let routing = route_board_with_control(&board, &options, &control);
+    let original_board = board.clone();
+    let outcome = placement::search_and_route(&board, &options, &placement_options, &control);
+    diagnostics.extend(outcome.diagnostics);
+    let placement_report = outcome.report;
+    let board = outcome.board;
+    let routing = outcome.routing;
     let (status, stop_reason) = match routing.status {
         RouteStatus::Completed => ("completed", None),
         RouteStatus::TimeBudgetExceeded => ("partial", Some("time_budget")),
@@ -4566,6 +4779,9 @@ fn run_route_with_prepared_inner(
     } else {
         None
     };
+    let mut wrote_placement_report: Option<&str> = None;
+    let mut wrote_adjusted_dsn: Option<&str> = None;
+    let mut wrote_adjusted_pcb: Option<&str> = None;
     if write_outputs {
         if let Some(path) = final_output {
             control.report(RoutePhase::Output, None, None, None, None, None, None);
@@ -4576,6 +4792,32 @@ fn run_route_with_prepared_inner(
         if let Some(path) = final_drc_output {
             checkpoint::write_bytes_atomic(Path::new(path), report.to_json().as_bytes())
                 .map_err(|error| format!("cannot write {path}: {error}"))?;
+        }
+        if let Some(path) = placement_report_output {
+            let Some(placement_report) = &placement_report else {
+                return Err("placement report is unavailable".to_string());
+            };
+            checkpoint::write_bytes_atomic(Path::new(path), placement_report.to_json().as_bytes())
+                .map_err(|error| format!("cannot write {path}: {error}"))?;
+            wrote_placement_report = Some(path);
+        }
+        if let Some(path) = adjusted_dsn_output {
+            let source = design_paths
+                .as_deref()
+                .and_then(|paths| design_path_with_extension(paths, "dsn"))
+                .ok_or_else(|| "adjusted_dsn_output requires a .dsn input".to_string())?;
+            placement::write_adjusted_dsn(&original_board, &board, source, Path::new(path))
+                .map_err(|error| format!("cannot write {path}: {error}"))?;
+            wrote_adjusted_dsn = Some(path);
+        }
+        if let Some(path) = adjusted_pcb_output {
+            let source = design_paths
+                .as_deref()
+                .and_then(|paths| design_path_with_extension(paths, "kicad_pcb"))
+                .ok_or_else(|| "adjusted_pcb_output requires a .kicad_pcb input".to_string())?;
+            placement::write_adjusted_pcb(&original_board, &board, source, Path::new(path))
+                .map_err(|error| format!("cannot write {path}: {error}"))?;
+            wrote_adjusted_pcb = Some(path);
         }
     }
     let mut checkpoint_status = None;
@@ -4701,6 +4943,9 @@ fn run_route_with_prepared_inner(
         "wrote": {
             "session": if write_outputs { final_output } else { None },
             "drc": if write_outputs { final_drc_output } else { None },
+            "placement_report": wrote_placement_report,
+            "adjusted_dsn": wrote_adjusted_dsn,
+            "adjusted_pcb": wrote_adjusted_pcb,
         },
         "requested_options": requested_options_json(
             &requested_config,
@@ -4721,6 +4966,9 @@ fn run_route_with_prepared_inner(
     });
     if include_session && let Some(text) = ses_text {
         summary["session"] = json!(text);
+    }
+    if let Some(placement_report) = &placement_report {
+        summary["placement"] = placement_report.value().clone();
     }
     drop(permit);
     Ok(summary)
@@ -4857,6 +5105,10 @@ fn run_drc_tool(args: &Value) -> Result<Value, String> {
     Ok(result)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the preflight summary gathers all board counts and placement lists in one response"
+)]
 fn run_inspect_tool(args: &Value) -> Result<Value, String> {
     let fixed_copper_nets = fixed_copper_map_from_args(args)?;
     let LoadedToolDesign {
@@ -4918,6 +5170,23 @@ fn run_inspect_tool(args: &Value) -> Result<Value, String> {
         .map(|pad| &pad.pin)
         .collect::<std::collections::HashSet<_>>()
         .len();
+    let mut component_refs: Vec<String> = board
+        .components
+        .iter()
+        .flat_map(|component| component.places.iter())
+        .map(|place| place.reference.clone())
+        .collect();
+    component_refs.sort();
+    component_refs.dedup();
+    let mut locked_components: Vec<String> = board
+        .components
+        .iter()
+        .flat_map(|component| component.places.iter())
+        .filter(|place| place.fixed)
+        .map(|place| place.reference.clone())
+        .collect();
+    locked_components.sort();
+    locked_components.dedup();
     Ok(json!({
         "name": board.name,
         "resolution": {
@@ -4940,6 +5209,8 @@ fn run_inspect_tool(args: &Value) -> Result<Value, String> {
         "pad_layer_shapes": board.pads.len(),
         "via_definitions": board.vias.len(),
         "placed_vias": board.placed_vias.len(),
+        "component_refs": component_refs,
+        "locked_components": locked_components,
         "fixed_copper": engine::fixed_copper_json(&fixed_copper),
         "diagnostics": diagnostics_json(&diagnostics),
     }))
@@ -4989,6 +5260,14 @@ fn load_design(
         });
     }
     Err("tool requires 'design' (file path) or 'design_text'".to_string())
+}
+
+fn design_path_with_extension<'a>(paths: &'a [PathBuf], extension: &str) -> Option<&'a PathBuf> {
+    paths.iter().find(|path| {
+        path.extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+    })
 }
 
 fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -5127,6 +5406,23 @@ fn arg_string_list(args: &Value, key: &str) -> Result<Option<Vec<String>>, Strin
             Ok(Some(result))
         }
         Some(_) => Err(format!("'{key}' must be an array of strings")),
+    }
+}
+
+fn arg_f64_list(args: &Value, key: &str) -> Result<Option<Vec<f64>>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut result = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(number) = item.as_f64() else {
+                    return Err(format!("'{key}' must contain only numbers"));
+                };
+                result.push(number);
+            }
+            Ok(Some(result))
+        }
+        Some(_) => Err(format!("'{key}' must be an array of numbers")),
     }
 }
 
@@ -8539,5 +8835,83 @@ mod tests {
             "params": {"requestId": {"bad": true}},
         });
         assert!(cancellation_request_id(&invalid).is_none());
+    }
+
+    #[test]
+    fn route_placement_search_reports_moves_and_writes_adjusted_files() -> Result<(), String> {
+        let directory =
+            std::env::temp_dir().join(format!("rurouting-mcp-placement-{}", std::process::id()));
+        fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        let report_path = directory.join("placement.json");
+        let adjusted_path = directory.join("adjusted.dsn");
+        let result = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "placement_enabled": true,
+                "placement_fixed_components": ["U2"],
+                "placement_max_rounds": 1,
+                "placement_max_candidates": 4,
+                "placement_report_output": report_path.to_string_lossy(),
+                "adjusted_dsn_output": adjusted_path.to_string_lossy(),
+            }),
+        )?;
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        assert_eq!(
+            structured.get("status").and_then(Value::as_str),
+            Some("completed")
+        );
+        let placement = structured
+            .get("placement")
+            .ok_or_else(|| "missing placement report".to_string())?;
+        assert_eq!(placement.get("fixed_components"), Some(&json!(["U2"])));
+        assert_eq!(
+            placement.get("selected_placement").and_then(Value::as_str),
+            Some("adjusted")
+        );
+        let moved = placement
+            .get("moved_components")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing moved_components".to_string())?;
+        assert_eq!(moved.len(), 1);
+        assert_eq!(
+            moved[0].get("reference").and_then(Value::as_str),
+            Some("U1")
+        );
+        assert_eq!(
+            structured
+                .pointer("/wrote/placement_report")
+                .and_then(Value::as_str),
+            Some(report_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            structured
+                .pointer("/wrote/adjusted_dsn")
+                .and_then(Value::as_str),
+            Some(adjusted_path.to_string_lossy().as_ref())
+        );
+        assert!(report_path.is_file());
+        let adjusted = fs::read_to_string(&adjusted_path).map_err(|error| error.to_string())?;
+        assert!(!adjusted.contains("(place U1 3000 "));
+        assert!(adjusted.contains("(place U2 17000 -10000 front 0)"));
+        let inspect = call_tool_result("inspect", &json!({"design": fixture("two_pin.dsn")}))?;
+        let inspect_structured = inspect
+            .get("structuredContent")
+            .ok_or_else(|| "missing inspect structuredContent".to_string())?;
+        assert_eq!(
+            inspect_structured.get("component_refs"),
+            Some(&json!(["U1", "U2"]))
+        );
+        assert_eq!(
+            inspect_structured.get("locked_components"),
+            Some(&json!([]))
+        );
+        let _ = fs::remove_dir_all(&directory);
+        Ok(())
     }
 }
