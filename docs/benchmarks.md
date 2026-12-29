@@ -105,6 +105,56 @@ paper-era methods on this subset. The 10-board subset's mean wirelength
 (1122.0 mm) and via count (77.7) are not comparable with the 292-board full
 D3-C split.
 
+### D* placement-search validation
+
+The D* splits pin key immovable parts so the opt-in placement
+micro-adjustment can be validated without changing the macro placement plan.
+`bench/pcbworld/prepare_d_star.py` copies the base splits and adds only
+placement locks (DSN `(lock_type position)` and KiCad `(locked yes)`):
+D2* fixes one deterministic anchor per net because its synthetic boards
+contain only single-pad `SamplePad` footprints; D3-A*/D3-B*/D3-C* fix
+mechanical, interface and module parts by reference prefix or footprint
+keyword and every part with at least 40 pins. Counts are D2* 128 boards /
+654 fixed / 1096 movable, D3-A* 99 / 400 / 438, D3-B* 10 / 92 / 109 and
+D3-C* 10 / 128 / 385. Fifteen D3-A* boards and one D3-B* board have no
+movable part and act as controls; one D3-A* board has no fixed part.
+Reproduction, exact rules and the zero-component lists are in
+[bench/pcbworld](../bench/pcbworld/README.md#d-placement-search-validation).
+
+Baseline rows run the D* DSN/PCB with placement search disabled; search rows
+use the same router defaults plus `--placement` (search defaults:
+`radius_um=200`, `step_um=100`, `max_candidates=8`, `max_rounds=2`,
+translations only, `max_movable_pins=40`, `evaluation=quick`). Both use stock
+KiCad 9.0.8 and the paper-era reward. D3-C* heavy boards were split across
+three concurrent harness invocations with identical settings and merged for
+wall-clock time.
+
+| Split | Boards | Fixed | Baseline CP | Search CP | Mean WL baseline → search | Mean vias baseline → search | Fallbacks | Moved boards | Mean time baseline → search |
+|-------|-------:|------:|------------:|----------:|---------------------------:|----------------------------:|----------:|-------------:|----------------------------:|
+| D2* | 128 | 654 | 128/128 | 128/128 | 342.029 → 341.440 mm | 3.766 → 3.695 | 1 | 127 | 1.419 → 6.663 s |
+| D3-A* | 99 | 400 | 99/99 | 99/99 | 121.914 → 121.319 mm | 2.889 → 2.717 | 7 | 72 | 1.055 → 3.713 s |
+| D3-B* | 10 | 92 | 10/10 | 10/10 | 435.123 → 434.411 mm | 16.400 → 16.400 | 1 | 8 | 3.000 → 44.977 s |
+| D3-C* | 10 | 128 | 9/10 | 9/10 | 1122.047 → 1116.655 mm | 77.700 → 77.700 | 4 | 6 | 124.831 → 664.499 s |
+
+All four splits kept their Clean Pass counts, sum of error-level KiCad DRC
+records (0 on D2*/D3-A*/D3-B*, 6 on D3-C* all from 0496's six open
+connections), and split potential/routability unchanged. Across the 247
+boards, fixed/locked components were never moved, every displacement was at
+most 200 µm, all accepted moves were translations (no rotation or side
+change), and at most two components moved per board; no validation constraint
+or fixed-set violation was found. The search moved 127 D2* boards (254
+components; 127 improved KiCad wirelength, one fallback), 72 D3-A* boards
+(two boards traded 0.58/2.54 mm more wirelength for two fewer vias each, and
+one traded 6.08 mm less wirelength for one extra via; the weighted objective
+still improved), 8 D3-B* boards, and 6 D3-C* boards (12 components; 0400
+improved wirelength by 31.7 mm and traded two vias, 0626 improved by 15.4 mm,
+and 0599 removed two vias while shortening wirelength). The D3-C* fallbacks
+include 0496: its fixed QFN-64 and LCD are not moved, and the search kept the
+original 77/83 result rather than regressing it. Placement search is disabled
+by default, so the default D3-C 9/10 result above is unchanged. Its wall-time
+overhead is material on dense boards (D3-C* mean 664.5 s versus 124.8 s);
+`max_candidates`, `max_rounds` and `time_budget_ms` bound that search cost.
+
 ## Published PCBWorld-Bench results
 
 The table below is the PCBWorld paper's main **Table 3** (`@5` protocol:
@@ -518,6 +568,16 @@ build the Engine. The local setup followed the official scripts:
   DRC trial for all ten boards, so the stock per-type DRC caps did not affect
   the guide widths. This 10-board subset is distinct from PCBWorld's full
   292-board D3-C split (2-8 layers).
+
+- **D\* placement-search splits**: `bench/pcbworld/prepare_d_star.py` derives
+  D2*, D3-A*, D3-B* and D3-C* as byte-preserving copies of the base data with
+  key mechanical/interface/module components (and D3 parts with at least 40
+  pins) locked in both DSN and KiCad PCB files; D2* fixes one deterministic
+  anchor per net because its synthetic boards contain only single-pad
+  footprints. The generated copies and manifests stay under the git-ignored
+  `reference/pcbworld_data_d_star/`. Exact rules, zero-component boards and
+  reproduction commands are in
+  [bench/pcbworld](../bench/pcbworld/README.md#d-placement-search-validation).
 
 Because the data roots are large and generated from external repositories,
 they are intentionally kept out of Git.

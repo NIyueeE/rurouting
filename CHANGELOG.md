@@ -42,6 +42,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   budget, and cannot be combined with checkpointing. `inspect` now returns
   `component_refs` and
   `locked_components` to help choose fixed or movable lists.
+- Added `bench/pcbworld/prepare_d_star.py` to derive the D2*, D3-A*, D3-B*
+  and D3-C* validation splits with key mechanical/interface components fixed
+  (plus one anchor per net for synthetic D2), and extended `run.py` with
+  `--placement`, `--router-arg` and placement metrics. The harness scores the
+  router's adjusted `.kicad_pcb` when it writes one, so placement adjustments
+  are validated with stock KiCad DRC and the paper reward.
+- Recorded D* placement-search validation on the 247 derived boards: D2*
+  128/128, D3-A* 99/99, D3-B* 10/10 and D3-C* 9/10 Clean Pass with unchanged
+  split potentials; mean KiCad wirelength fell from 342.029 to 341.440 mm
+  (D2*), 121.914 to 121.319 mm (D3-A*), 435.123 to 434.411 mm (D3-B*) and
+  1122.047 to 1116.655 mm (D3-C*). Fixed/locked components never moved and at
+  most two components moved per board. D3-C* 0496 kept its original 77/83
+  fallback result and no split gained DRC or connectivity regressions.
 
 ### Changed
 

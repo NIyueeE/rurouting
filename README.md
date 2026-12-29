@@ -22,6 +22,9 @@ errors). The trapped-pad D3-A board is routed by the automatic pad-escape
 neckdown fallback without enabling via-in-pad. See
 [Benchmarks and performance](docs/benchmarks.md) for the four-split results,
 D3-C per-board breakdown, consolidated protocol-aware comparison and caveats.
+Placement-search validation on the derived D2*/D3-A*/D3-B*/D3-C* sets with
+key components fixed is recorded there as well (D2* 128/128, D3-A* 99/99,
+D3-B* 10/10, D3-C* 9/10; fixed parts never moved).
 
 ## Features
 
