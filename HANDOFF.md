@@ -36,31 +36,34 @@ what is still open.
   including `v0.1.1` remain under MIT OR Apache-2.0. Release archives and the
   GHCR image now include `LICENSE`.
 - PCBWorld-Bench local results (current rerun, unreleased main after
-  #40-#43): D2 128/128, D3-A 99/99, D3-B 10/10 and D3-C 7/10 Clean Pass. The
-  237 D2/D3-A/D3-B boards have zero error-level KiCad DRC records; D3-C has
-  three non-clean boards: `0473` (2 unrouted under the 45-degree rule + 1
-  clearance; pad-escape neckdown left 65 reduced-width traces), `0496` (11
-  unrouted under the 45-degree rule), and `0571` (all connections routed but
-  two 0.5 mm pad-local clearance errors; the `.kicad_pcb` reader does not
-  import per-pad clearances). `0599` passes after the pad-escape neckdown
-  retry left 5 reduced-width traces. Five D3-C boards used the same-grid
-  sequential retry; refinement was accepted on `0473` and `0496`. Mean D3-C
-  potential gain is 156.16, mean wirelength 1188.5 mm, mean vias 91.6 and mean
-  time 115.3 s. D2/D3-A/D3-B results and geometry match v0.2.4. The harness
-  and scoring caveats are in [benchmarks](docs/benchmarks.md) and
+  #40-#43, GPU maps restored): D2 128/128, D3-A 99/99, D3-B 10/10 and D3-C
+  9/10 Clean Pass. All 237 D2/D3-A/D3-B boards and nine D3-C boards have zero
+  error-level KiCad DRC records. The only D3-C failure is `0496` (77/83; six
+  unrouted under the 45-degree rule; no non-connectivity DRC; the pad-escape
+  neckdown retry ran but did not improve it). `0473` now passes all 92
+  connections after local pad/footprint clearance import and the neckdown
+  retry (193 reduced-width traces); `0571` passes all 162 connections with
+  zero DRC errors after per-pin local clearances and the round-rect via
+  margin; `0599` passes after neckdown left 5 reduced-width traces. Mean D3-C
+  potential gain is 158.38, mean wirelength 1122.0 mm, mean vias 77.7 and mean
+  time 124.8 s. D2/D3-A/D3-B remain 100% Clean Pass; the dense-component
+  ordering and clearance import moved their mean wirelength/vias slightly
+  (342.0/121.9/435.1 mm; 3.77/2.89/16.4 vias). The harness and scoring
+  caveats are in [benchmarks](docs/benchmarks.md) and
   [bench/pcbworld](bench/pcbworld/README.md).
 - The formerly trapped-pad D3-A board `0024_memsarray_mems_modules` is routed
   by the automatic pad-escape neckdown fallback; no `via_in_pad` opt-in is
   needed.
-- The router has deterministic grid A*, negotiated rip-up with four rounds by
-  default, configurable round/pass and rip-up guards, best-pass retention,
-  up to two finer-grid levels by default (`max_grid_refinements`), sequential
-  retry for speculative conflicts, an optimizer, optional octilinear cleanup,
-  fanout and teardrops. Cost-model, optimizer, adaptive-grid/refinement,
-  fanout/teardrop, octilinear, GPU adapter/backend/limit and server
-  job-retention policies are configurable. It is a single Rust binary with an
-  MCP server and GPU map rasterization enabled in the default build and
-  runtime, with CPU fallback.
+- The router has deterministic grid A*, dense-component-first connection
+  ordering, negotiated rip-up with four rounds by default, strict local
+  rip-up repair for failed connections, configurable round/pass and rip-up
+  guards, best-pass retention, up to two finer-grid levels by default
+  (`max_grid_refinements`), sequential retry for speculative conflicts, an
+  optimizer, optional octilinear cleanup, fanout and teardrops. Cost-model,
+  optimizer, adaptive-grid/refinement, fanout/teardrop, octilinear, GPU
+  adapter/backend/limit and server job-retention policies are configurable.
+  It is a single Rust binary with an MCP server and GPU map rasterization
+  enabled in the default build and runtime, with CPU fallback.
 - Issue #6 is fixed: duplicate DSN boundaries are normalized, `wire_keepout`
   is parsed, `(type protect)` survives SES output, and per-class `use_via`
   selects the via padstack.
@@ -115,10 +118,11 @@ what is still open.
 - D3-C (the 10 hard.test boards from `d3.json`) was prepared locally under
   `reference/pcbworld_data_d3c/` with the official PCBench prep chain and the
   prebuilt KiCad 9.0.8 AppImage; `make_guide` hit no DRC truncation
-  (`truncated: false` for all trials). The local D3-C run (7/10 Clean Pass,
-  `0599` passing after neckdown), its per-board failure breakdown, the
-  `--dataset d3c` harness membership check and the consolidated
-  PCBWorld-protocol comparison are included in the unreleased main (PR #45).
+  (`truncated: false` for all trials). The local D3-C run (9/10 Clean Pass,
+  only `0496` failing; `0473`, `0571` and `0599` fixed under the same
+  defaults), its per-board breakdown, the `--dataset d3c` harness membership
+  check and the consolidated PCBWorld-protocol comparison are included in the
+  unreleased main (PR #45).
   PCBWorld v5
   actually publishes full 292-board D3-C results (Tables 4/30); the 10-board
   `hard.test` subset is a separate, non-comparable evaluation set. The
@@ -192,11 +196,9 @@ home there:
 - GPU work beyond base map rasterization, and wider validation on Windows DX12.
 - More ways to spend a large search budget only on the last few open
   connections.
-- D3-C 10-board subset is 7/10: `0473` and `0496` still leave connections open
-  under the default 45-degree rule, and `0571` fails two pad-local 0.5 mm
-  clearances because the `.kicad_pcb` reader does not import per-pad local
-  clearances. The 10-board failures are an open improvement target, not a
-  default-policy relaxation.
+- D3-C 10-board subset is 9/10: `0496` still leaves 6 of 83 connections open
+  under the default 45-degree rule (no non-connectivity DRC); it is the only
+  open D3-C improvement target, not a default-policy relaxation.
 
 ## Session commands
 

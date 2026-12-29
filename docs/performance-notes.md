@@ -10,7 +10,7 @@ second results table.
 
 The local run uses the same defaults for all 247 boards across four splits. It
 reaches 100% Clean Pass on D2, D3-A and D3-B with zero error-level KiCad DRC
-records, and 7/10 on the fixed 10-board D3-C `hard.test` subset. The main
+records, and 9/10 on the fixed 10-board D3-C `hard.test` subset. The main
 comparison is:
 
 | Split | Best published CP | Best published Pot. (non-reference) | Local CP | Local Pot. |
@@ -18,7 +18,7 @@ comparison is:
 | D2 | 1.00 | 16.24 | 1.00 | 17.25 |
 | D3-A | 0.94 | 22.71 | 1.00 | 23.73 |
 | D3-B | 0.78 | 61.06 | 1.00 | 66.05 |
-| D3-C (10-board subset) | 0.40 | 141.80 | 0.70 | 156.16 |
+| D3-C (10-board subset) | 0.40 | 141.80 | 0.90 | 158.38 |
 
 The local row is the current rerun (unreleased main after issues #40-#42;
 `Cargo.toml` is still 0.2.4); it used GPU obstacle maps on the container's
@@ -32,14 +32,17 @@ PCBWorld's full 292-board D3-C split. The local potential uses the paper-era
 `drc_dense_promoted` reward and the independent scorer in
 `bench/pcbworld/score.py`.
 
-D3-C is the remaining gap: `0496_kitspace_f-91w` left 11 of 83 connections
-unrouted under the 45-degree rule, `0473_data-manager_data-manager` left 2 of
-92 unrouted plus one 0.199 mm clearance against a 0.200 mm rule (and the
-pad-escape retry left 65 reduced-width traces), and
-`0571_Brushless_ESC_Brushless_ESC` routed all 162 connections but KiCad
-reported two 0.500 mm pad-clearance violations. `0599` passed in 349.7 s after
-the pad-escape neckdown retry left five reduced-width traces. No default was
-relaxed for these results; the per-board breakdown is in
+D3-C is now down to one comparison gap: `0496_kitspace_f-91w` left 6 of 83
+connections unrouted under the 45-degree rule (Rout. 0.928) with no
+non-unconnected DRC error. The two earlier failures now pass under the same
+defaults: `0473_data-manager_data-manager` routes all 92 connections in 309.2 s
+with local pad/footprint clearances and the pad-escape neckdown retry (193
+reduced-width traces, zero DRC errors), and
+`0571_Brushless_ESC_Brushless_ESC` routes all 162 connections in 21.7 s with
+zero DRC errors after per-pin local clearances and the round-rect via margin.
+`0599` passed in 315.6 s after the pad-escape neckdown retry left five
+reduced-width traces. No default was relaxed for these results; the per-board
+breakdown is in
 [Benchmarks and performance](benchmarks.md#d3-c-10-board-subset-results).
 
 ## Why completion comes first
@@ -120,12 +123,12 @@ names.
 
 ## What the new defaults change
 
-The default 45-degree rule changes the geometry of every new trace. Mean
-wirelength rose from 325.0 to 341.5 mm on D2, from 117.0 to 122.8 mm on D3-A
-and from 418.0 to 437.8 mm on D3-B; mean via counts moved from 3.70 to 3.80 on
-D2 and from 3.11 to 2.89 on D3-A, and stayed at 17.7 on D3-B. The paper-era
-reward has no wirelength or via term, so potential and routability are
-unchanged, and the automatic pad-escape retry below keeps Clean Pass at 100%.
+The default 45-degree rule and the dense-component routing order change the
+geometry of new traces. Relative to the v0.2.3 record (325.0/117.0/418.0 mm;
+3.70/3.11/17.7 vias), the current means are 342.0/121.9/435.1 mm and
+3.77/2.89/16.4 vias on D2/D3-A/D3-B. The paper-era reward has no wirelength or
+via term, so potential and routability are unchanged, and the automatic
+pad-escape retry below keeps Clean Pass at 100%.
 
 The strict via DFM defaults would leave one D3-A board unroutable without a
 pad escape. In `0024_memsarray_mems_modules`, the MIC1 signal pads are enclosed

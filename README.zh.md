@@ -14,10 +14,11 @@
 
 **PCBWorld-Bench(本地,issue #40-#42 之后的未发布 main):** D2 128/128、
 D3-A 99/99、D3-B 10/10 Clean Pass,全部 237 个板的 error 级 KiCad DRC 记录
-为 0;固定 10 板 `hard.test` 子集 D3-C 为 7/10(高于论文时期的 PCBRouteAgent
-4/10 与 Freerouting 3/10;低于自报的 TraceMaker 90% 与 fluxpcb 80%)。
-被困焊盘的 D3-A 板通过自动焊盘逃逸降宽回退布通,未启用盘内过孔。四个 split
-结果、D3-C 逐板拆分、带协议标注的汇总对照与边界说明见
+为 0;固定 10 板 `hard.test` 子集 D3-C 为 9/10,与本地参考布局和自报的
+TraceMaker 90% 结果持平,高于 fluxpcb 80%、论文时期的 PCBRouteAgent 4/10 与
+Freerouting 3/10。D3-C 唯一未通过的是 `0496`(77/83 条连接,无非连通性 DRC
+错误)。被困焊盘的 D3-A 板通过自动焊盘逃逸降宽回退布通,未启用盘内过孔。
+四个 split 结果、D3-C 逐板拆分、带协议标注的汇总对照与边界说明见
 [基准与性能](docs/benchmarks.zh.md)。
 
 ## 特性

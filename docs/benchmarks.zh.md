@@ -33,18 +33,20 @@ Clean Pass 表示所有连接布通且无 error 级 DRC 违规。Routability 为
 
 | Split | 板数 | Clean Pass | Unconn. | DRV | Routability | Pot. | 平均线长 | 平均过孔 | 平均时间 |
 |-------|------|------------|---------|-----|-------------|------|----------|----------|----------|
-| D2,合成 | 128 | 128/128 (100%) | 0 | 0 | 1.000 | 17.25 | 341.5 mm | 3.80 | 1.37 s |
-| D3-A,真实 | 99 | 99/99 (100%) | 0 | 0 | 1.000 | 23.73 | 122.8 mm | 2.89 | 1.55 s |
-| D3-B,真实 | 10 | 10/10 (100%) | 0 | 0 | 1.000 | 66.05 | 437.8 mm | 17.7 | 4.51 s |
-| D3-C,真实(10 板子集) | 10 | 7/10 (70%) | 13 | 3 | 0.985 | 156.16 | 1188.5 mm | 91.6 | 115.3 s |
+| D2,合成 | 128 | 128/128 (100%) | 0 | 0 | 1.000 | 17.25 | 342.0 mm | 3.77 | 1.34 s |
+| D3-A,真实 | 99 | 99/99 (100%) | 0 | 0 | 1.000 | 23.73 | 121.9 mm | 2.89 | 1.00 s |
+| D3-B,真实 | 10 | 10/10 (100%) | 0 | 0 | 1.000 | 66.05 | 435.1 mm | 16.4 | 2.93 s |
+| D3-C,真实(10 板子集) | 10 | 9/10 (90%) | 6 | 0 | 0.993 | 158.38 | 1122.0 mm | 77.7 | 124.8 s |
 
 `Unconn.` 是仍未布通的必需连接数;`DRV` 统计不含缺失连接记录的 error 级
 KiCad DRC 记录(评分器的合并字段 `drc_errors` 同时计入缺失连接,因此 D3-C
-的 `drc_errors` 为 16)。全部 237 个 D2/D3-A/D3-B 板都布通所有连接且 error
-级 KiCad DRC 记录为 0;D3-C 有 3 个非 Clean 的板,逐板拆分见下。本次重跑使用
+的 `drc_errors` 为 6)。全部 237 个 D2/D3-A/D3-B 板都布通所有连接且 error
+级 KiCad DRC 记录为 0;D3-C 有 1 个非 Clean 的板,逐板拆分见下。本次重跑使用
 issue #40-#42 之后的当前 main(`Cargo.toml` 版本仍为 0.2.4,本次记录没有
-发版):D2/D3-A/D3-B 保持 v0.2.4 的结果与几何,墙钟时间差异至多约 0.1 s,
-D3-C 是新增数据。原先被困焊盘的 D3-A 板 `0024_memsarray_mems_modules` 由
+发版):D2/D3-A/D3-B 仍为 100% Clean Pass,split potential 与 routability 不变;
+密集元件布线顺序、本地间距导入与过孔几何余量使其平均线长/过孔/时间略有
+变化(见上表),D3-C 是新增数据。原先被困焊盘的 D3-A 板
+`0024_memsarray_mems_modules` 由
 自动焊盘逃逸降宽回退解决,默认严格过孔规则不变,不需要显式启用
 `via_in_pad`。复现工具与精确命令见
 [`bench/pcbworld/README.zh.md`](../bench/pcbworld/README.zh.md)。
@@ -53,46 +55,37 @@ D3-C 是新增数据。原先被困焊盘的 D3-A 板 `0024_memsarray_mems_modul
 
 | 板 | CP | Pot. | Rout. | Unconn. | DRV | 线长 (mm) | 过孔 | 时间 (s) | 备注 |
 |----|----|-----:|------:|--------:|----:|----------:|-----:|---------:|------|
-| 0400_laptimer58_Chickadee | yes | 109.38 | 1.000 | 0 | 0 | 643.4 | 75 | 33.7 | retry;refinement 未接受;4 rounds |
-| 0423_induction-hob_temperature-sender | yes | 118.29 | 1.000 | 0 | 0 | 489.7 | 54 | 1.9 | 1 round |
-| 0448_uedaino_uedaino | yes | 131.44 | 1.000 | 0 | 0 | 1386.2 | 118 | 77.3 | retry;refinement 未接受;4 rounds |
-| 0473_data-manager_data-manager | no | 119.14 | 0.978 | 2 | 1 | 1313.1 | 111 | 304.7 | retry, refinement 接受, 4 rounds;焊盘逃逸降宽留下 65 条降宽走线;45 度规则下 2 条未布通 + 1 处间距(0.199 vs 0.200 mm) |
-| 0496_kitspace_f-91w | no | 97.90 | 0.867 | 11 | 0 | 566.0 | 72 | 327.7 | retry, 2 次 refinement 接受, 4 rounds;45 度规则下 11 条未布通 |
-| 0520_RGBMatrixPanelCPLD-PhotonBackpack_RGBMatrixPanel_CPLD_negative | yes | 118.68 | 1.000 | 0 | 0 | 1011.7 | 71 | 26.9 | retry;refinement 未接受;4 rounds |
-| 0546_ozinverter_ozinverterkicad | yes | 190.04 | 1.000 | 0 | 0 | 1843.3 | 22 | 0.9 | 1 round |
-| 0571_Brushless_ESC_Brushless_ESC | no | 209.77 | 1.000 | 0 | 2 | 1123.4 | 136 | 20.3 | 3 rounds;全部连接布通;2 处焊盘间距违规(实际 0.405、0.251 mm,要求 0.500 mm) |
-| 0599_RGBMatrixPanelCPLD-PhotonBackpack_RGBMatrixPanel_CPLD | yes | 184.20 | 1.000 | 0 | 0 | 1617.1 | 129 | 349.7 | 3 rounds;焊盘逃逸降宽留下 5 条降宽走线 |
-| 0626_TOBS_HybridChargeController | yes | 282.72 | 1.000 | 0 | 0 | 1890.7 | 128 | 10.3 | 2 rounds |
+| 0400_laptimer58_Chickadee | yes | 109.38 | 1.000 | 0 | 0 | 664.7 | 71 | 5.1 | 1 round, 2 passes |
+| 0423_induction-hob_temperature-sender | yes | 118.29 | 1.000 | 0 | 0 | 518.6 | 50 | 1.5 | 1 round, 1 pass |
+| 0448_uedaino_uedaino | yes | 131.44 | 1.000 | 0 | 0 | 1318.7 | 83 | 2.2 | 1 round, 2 passes |
+| 0473_data-manager_data-manager | yes | 129.73 | 1.000 | 0 | 0 | 986.7 | 81 | 309.2 | retry, refinement 接受, 3 rounds;焊盘逃逸降宽留下 193 条降宽走线 |
+| 0496_kitspace_f-91w | no | 106.03 | 0.928 | 6 | 0 | 561.4 | 79 | 571.4 | retry, 2 次 refinement 中接受 1 次, 4 rounds;45 度规则下 6 条未布通;降宽重试未改善 |
+| 0520_RGBMatrixPanelCPLD-PhotonBackpack_RGBMatrixPanel_CPLD_negative | yes | 118.68 | 1.000 | 0 | 0 | 987.7 | 55 | 3.2 | 1 round, 1 pass |
+| 0546_ozinverter_ozinverterkicad | yes | 190.04 | 1.000 | 0 | 0 | 1852.8 | 11 | 5.6 | retry;refinement 未接受;3 rounds |
+| 0571_Brushless_ESC_Brushless_ESC | yes | 213.24 | 1.000 | 0 | 0 | 1028.7 | 126 | 21.7 | 3 rounds;全部连接布通 |
+| 0599_RGBMatrixPanelCPLD-PhotonBackpack_RGBMatrixPanel_CPLD | yes | 184.20 | 1.000 | 0 | 0 | 1421.3 | 102 | 315.6 | 1 round, 2 passes;焊盘逃逸降宽留下 5 条降宽走线 |
+| 0626_TOBS_HybridChargeController | yes | 282.72 | 1.000 | 0 | 0 | 1879.8 | 119 | 12.8 | 2 rounds |
 
 备注:`retry` = 使用了同网格顺序重试;`refinement` = 自动细网格细化尝试
 (仅标注处被接受);`neckdown N` = completed 布线后仍有未布通连接,自动焊盘
 逃逸重试把受影响网类按 90% 宽度重布后仍有 N 条走线保持降宽;`rounds` = 使用
-的协商轮数。5 个板(0400、0448、0473、0496、0520)使用了顺序重试;细化在这
-5 个板上都被尝试,仅在 0473(1 层)与 0496(2 层)被接受;另外 5 个板(0423、
-0546、0571、0599、0626)两者都未使用。只有 0473 与 0599 在焊盘逃逸降宽重试
-后仍报告降宽走线。所有板都使用了 GPU
-障碍图(`gpu:` 行报告每板 1-40 张图);CPU 回退运行的墙钟时间会不同。
+的协商轮数。3 个板(0473、0496、0546)使用了顺序重试;细化在这 3 个板上都被
+尝试,0473(1 层)与 0496(2 层之一)被接受,0546 跳过了唯一的一层;其余 7 个板
+两者都未使用。焊盘逃逸降宽回退改善了 0473(193 条降宽走线)与 0599(5 条
+降宽走线);在 0496 上它运行了但没有超过 77/83 的结果。所有板都使用了 GPU
+障碍图(`gpu:` 行报告每板 1-26 张图);CPU 回退运行的墙钟时间会不同。
 
-D3-C 的 3 个失败板:
+D3-C 唯一未通过的是:
 
-- **0496_kitspace_f-91w**:83 条连接中有 11 条未布通(Rout. 0.867);经过
-  4 轮、116 个 pass、1 次顺序重试与 2 次接受的网格细化后仍失败;没有非
-  unconnected 的 DRC 错误;该板 61 nets、163 pads,耗时 327.7 s。
-- **0473_data-manager_data-manager**:92 条连接中有 2 条未布通
-  (Rout. 0.978),另有 1 处 0.1987 mm 间距违反 0.200 mm 规则;焊盘逃逸
-  重试留下 65 条降宽走线。路由器报告了 45 度规则下仍有未布通连接
-  (`angle_restriction_unrouted`)。
-- **0571_Brushless_ESC_Brushless_ESC**:全部 162 条连接布通,但 KiCad 报告
-  2 处焊盘间距违规(实际 0.405 与 0.251 mm,要求 0.500 mm)。相关封装焊盘在
-  guide `.kicad_pcb` 中带有 pad 局部的 `(clearance 0.5)`;`.kicad_pcb` 读取器
-  不导入逐焊盘局部间距,因此路由器使用了 0.2 mm 网类间距。这是 KiCad DRC 的
-  真实发现而非缺失连接,因此不是 Clean Pass。
+- **0496_kitspace_f-91w**:83 条连接中有 6 条未布通(Rout. 0.928);经过
+  4 轮、1 次顺序重试与 2 次网格细化尝试(接受 1 次)后仍失败;没有非
+  unconnected 的 DRC 错误;该板 61 nets、163 pads,耗时 571.4 s。
 
 作为背景,PCBRouteAgent(Opus 5.5)在该子集通过 4/10,Freerouting 3/10,
 被评测的 RL/PCBWorld-Haiku 基线 0/10,参考布局 9/10;自报的 PCBWorld 后续
-工作见下一张表。因此 rurouting 的 7/10 本地结果高于论文时期方法,但低于
-TraceMaker 的 90% 与 fluxpcb 的 80% 自报结果。该 10 板子集的平均线长
-(1188.5 mm)与过孔数(91.6)不能与完整 292 板 D3-C split 比较。
+工作见下一张表。因此 rurouting 的 9/10 本地结果与本地参考布局及 TraceMaker
+的 90% 自报结果持平,高于 fluxpcb 的 80% 自报结果与论文时期方法。该 10 板
+子集的平均线长(1122.0 mm)与过孔数(77.7)不能与完整 292 板 D3-C split 比较。
 
 ## 已发表的 PCBWorld-Bench 结果
 
@@ -179,7 +172,7 @@ stock KiCad 9.0.8 AppImage,不是 PCBWorld Engine。
 | ProtoFlow Studio（Claude Opus 5.5） | 自报厂商报告/页面 | 每次上限 30 分钟；D3-A 每板 1 次，D3-B 每板 3 次 | not reported | 1.000 | 1.000 | not reported |
 | TraceMaker | 自报 GitHub 基准记录 | 每板 120 秒、1 次；KiCad 10.0.6 裁判，CPU-only | not reported | 0.980 | 1.000 | 0.900 |
 | fluxpcb | 自报 GitHub 研究 | 每格 900 秒、每板 3 次；Freerouting 2.5.0 + 规则修复，KiCad DRC | not reported | 1.000 | 1.000 | 0.800 |
-| **rurouting** | 本仓库，本地 | 默认配置：20 线程、GPU 障碍图、45 度规则、严格过孔 DFM、焊盘逃逸降宽；stock KiCad 9.0.8 裁判 | **1.000** | **1.000** | **1.000** | **0.700** |
+| **rurouting** | 本仓库，本地 | 默认配置：20 线程、GPU 障碍图、45 度规则、严格过孔 DFM、焊盘逃逸降宽；stock KiCad 9.0.8 裁判 | **1.000** | **1.000** | **1.000** | **0.900** |
 
 `*` PCBRouteAgent 的 D3-B 结果包含对未评分模型响应失败的重试以及最多五次
 带保护的角度修复（angle repair）；论文明确指出它不是严格的首次尝试 `@1`
@@ -246,7 +239,7 @@ PCBRouteAgent 的 Table 4 是另一个公开的 D3-C（10 板）逐指标对比�
 | PCBWorld (PPO terminal) | 0.000 | 56.20 | 0.412 | 69.50 | 1072.0 | 1.50 |
 | PCBRouteAgent (Haiku 5.5) | 0.100 | 135.99 | 0.915 | 9.80 | 1352.4 | 17.30 |
 | PCBRouteAgent (Opus 5.5) | 0.400 | 141.80 | 0.949 | 6.30 | 1410.5 | 21.30 |
-| **rurouting（本地）** | **0.700** | **156.16** | **0.985** | **0.30** | **1188.5** | **91.6** |
+| **rurouting（本地）** | **0.900** | **158.38** | **0.993** | **0.00** | **1122.0** | **77.7** |
 
 rurouting 的 DRV 均值是不含缺失连接的 error 级 DRC 记录平均值(10 个板共
 3 条);未布通连接在逐板表中单独计为 `Unconn.`。注意该 10 板子集上
@@ -320,10 +313,12 @@ GPU 栅格化),SES 输出逐字节一致。小板的一次性 GPU 设备与 pipe
 大板上更快。A* 与 DRC 仍在 CPU 上执行。
 
 当前重跑(issue #40-#42 之后的未发布 main)结果为 D2 128/128、D3-A 99/99、
-D3-B 10/10 与 D3-C 7/10 Clean Pass。D2/D3-A/D3-B 保持 v0.2.4 的几何与均值;
-平均墙钟时间为 1.37 s(D2)、1.55 s(D3-A)、4.51 s(D3-B)与 115.3 s(D3-C),
-所有板都使用 GPU 障碍图。D3-C 是固定的 10 板子集,不是完整 292 板 split;
-逐板结果与三个失败见上方 D3-C 一节。
+D3-B 10/10 与 D3-C 9/10 Clean Pass。D2/D3-A/D3-B 仍为 100% Clean Pass 且
+error 级 DRC 记录为 0;密集元件排序、本地间距导入与过孔几何余量使其平均
+线长和过孔数略有变化(342.0/121.9/435.1 mm,3.77/2.89/16.4 个),split
+potential 与 routability 不变。平均墙钟时间为 1.34 s(D2)、1.00 s(D3-A)、
+2.93 s(D3-B)与 124.8 s(D3-C),所有板都使用 GPU 障碍图。D3-C 是固定的 10 板
+子集,不是完整 292 板 split;逐板结果与唯一失败见上方 D3-C 一节。
 
 `v0.2.4` 代码库的完整 237 板重跑结果为 D2 128/128、D3-A 99/99、D3-B 10/10
 Clean Pass、0 条 error 级 DRC 记录。该轮在 NVIDIA GeForce RTX 2060(Vulkan)上

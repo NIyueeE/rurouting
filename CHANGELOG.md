@@ -48,6 +48,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   closest to its pins. Each trial routes the failed connection first, restores
   the ripped connections, and is committed only when every connection
   succeeds, instead of ripping unrelated copper and deferring the repair.
+- Recorded D3-C results for the fixed 10-board `hard.test` subset (9/10 Clean
+  Pass) and added a protocol-aware consolidated PCBWorld comparison covering
+  PCBWorld `@5`/`@1` and full 292-board D3-C results, PCBRouteAgent, Koppar,
+  DeepPCB, ProtoFlow, TraceMaker and fluxpcb, plus a separate list of
+  non-PCBWorld benchmarks. D2/D3-A/D3-B remain at 100% Clean Pass with
+  unchanged split potentials and routability; their mean wirelength, via and
+  time values reflect the new ordering and clearance import.
 - DRC JSON reports now contain `violations` and `fixed_input_violations`;
   CLI and MCP `drc` results add diagnostics, fixed-copper counts and DRC
   effective options. Only blocking `violations` make route success or CLI

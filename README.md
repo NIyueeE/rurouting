@@ -14,10 +14,12 @@ deterministic grid maze router, checks clearances and writes a `.ses` session.
 
 **PCBWorld-Bench (local, unreleased main after #40-#42):** D2 128/128, D3-A
 99/99 and D3-B 10/10 Clean Pass with zero error-level KiCad DRC records on all
-237 boards, plus D3-C 7/10 on the fixed 10-board `hard.test` subset (above the
-paper-era PCBRouteAgent 4/10 and Freerouting 3/10; below the self-reported
-TraceMaker 90% and fluxpcb 80%). The trapped-pad D3-A board is routed by the
-automatic pad-escape neckdown fallback without enabling via-in-pad. See
+237 boards, plus D3-C 9/10 on the fixed 10-board `hard.test` subset, matching
+the local reference layouts and the self-reported TraceMaker 90% result and
+above fluxpcb 80%, the paper-era PCBRouteAgent 4/10 and Freerouting 3/10. The
+only D3-C failure is `0496` (77/83 connections, no non-connectivity DRC
+errors). The trapped-pad D3-A board is routed by the automatic pad-escape
+neckdown fallback without enabling via-in-pad. See
 [Benchmarks and performance](docs/benchmarks.md) for the four-split results,
 D3-C per-board breakdown, consolidated protocol-aware comparison and caveats.
 
