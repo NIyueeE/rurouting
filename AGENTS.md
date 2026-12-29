@@ -3,9 +3,9 @@
 This file governs AI coding agents (and, equally, human contributors) working
 in this repository. Read it fully before making any change; when resuming an
 interrupted session, treat it as a fresh entry and redo the §1 self-check.
-HANDOFF.md records the current working state (decisions, open threads) — read
-it right after this file. If this file contradicts the actual code, the code
-wins — and §3 requires fixing the docs in the same change.
+HANDOFF.md records the current working state (decisions, open and deferred
+threads) — read it right after this file. If this file contradicts the actual
+code, the code wins — and §3 requires fixing the docs in the same change.
 
 ## 1. Entering the repository: routine self-check (every time)
 
@@ -302,7 +302,7 @@ code-level.**
 | Lint levels and waiver rules | docs/lint-policy.md |
 | Release mechanics, test builds | docs/release.md |
 | What every file in this repo is for | docs/structure.md |
-| Current working state, decisions, open threads | HANDOFF.md |
+| Current working state, decisions, open and deferred threads | HANDOFF.md |
 
 Every page under `docs/` has a `*.zh.md` counterpart, and the README pair is
 mirrored; repository meta files (`AGENTS.md`, `HANDOFF.md`, `CONTRIBUTING.md`,
