@@ -30,6 +30,13 @@ For installation, input formats, the CLI and the MCP server, see
 6. `src/drc.rs` checks clearances with a sweep line over each layer.
 7. `src/ses.rs` writes the routed session.
 
+`src/intent.rs` parses the optional `routing-intent.json` sidecar (schema
+`easyeda-routing-intent/1`): `pourNets` are deferred to a copper pour and
+`fixedObstacleNets` are fixed physical obstacles with no connection target.
+Both are removed from automatic routing targets and `unrouted` results, while
+their pads stay in every obstacle map and in real DRC. The sentinel net
+`__ROUTING_NO_NET_OBSTACLES__` is always treated as a fixed obstacle.
+
 Coordinates are exact integers: a DSN coordinate is multiplied by the file
 resolution, so a `(resolution um 10)` coordinate `100` becomes `1000` board
 units. `src/geom.rs` uses integer arithmetic for point, segment, polygon and
@@ -43,6 +50,12 @@ net's pads, existing traces, existing vias and planes removes connections that
 already exist. For a net with a plane, components not touching the plane are
 routed to the plane; layers whose `(type ...)` is not `signal` are only used
 for via landings, not for horizontal traces.
+
+`routing-intent.json` (`pourNets`, `fixedObstacleNets`) and
+`ignore_net_classes` both remove nets from this connection list, so those nets
+never appear in `routing.unrouted` or failed-connection results. They are not
+removed from the obstacle maps: their copper still blocks foreign traces and
+still participates in DRC.
 
 For every net class, `src/grid.rs` rasterizes board edges, keepouts, pads,
 existing traces, existing vias and the outline into a map. A cell stores `0`
@@ -416,6 +429,12 @@ findings against ignored copper remain blocking. The result is a JSON
 document with the layer, nets, item types,
 position and required clearance, plus diagnostics, fixed-copper counts and
 the DRC effective options when returned by the CLI or MCP tool.
+
+Routing-intent physical nets (`pourNets`, `fixedObstacleNets`, and always
+`__ROUTING_NO_NET_OBSTACLES__`) override that ignored-class scoping: their
+fixed-input findings stay in real blocking `violations` even when their class
+is also listed in `ignore_net_classes`. Ignored classes without an intent role
+still move to `ignored_class_violations`.
 
 Pad-pair clearance honors a class-local typed rule such as
 `(clearance 0.2 (type smd_smd))` for same-class SMD-SMD pads; different net

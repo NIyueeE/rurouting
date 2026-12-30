@@ -47,7 +47,11 @@ drc/status -> review/artifacts`。每一步都使用相同的设计输入;若调
    `layout_score`,因此不需要其他预算或输出文件时,只调用 inspect 可能已经足够。
    返回的网类名可用于 `ignore_net_classes`(以及 `route` 的
    `priority_net_classes`)。把 `ignore_net_classes` 传给 `inspect` 会让其剩余
-   连接、硬门槛与布局评分只统计可布线网类。
+   连接、硬门槛与布局评分只统计可布线网类。`routing-intent.json`(或内联
+   `routing_intent` 对象)声明的 `pourNets` 与 `fixedObstacleNets` 会从剩余连接、
+   `routing.unrouted` 与自动布线目标中排除,但焊盘仍留在障碍图与真实 DRC 中。
+   `inspect.layout.connectivity` 报告 `pour_deferred_nets`、
+   `fixed_obstacle_nets`、`do_not_route_nets` 与完整 `routing_intent` 对象。
 2. **布局反馈。** 调用 `layout_profile`(本地 stdio 或托管 `/mcp`),或托管同步
    `POST /layout-feedback` 端点。传入设计与可选的 `time_budget_ms`(默认
    900000),读取 `profile.layout_score`:`probability`/`percent`、`band`、
@@ -58,6 +62,10 @@ drc/status -> review/artifacts`。每一步都使用相同的设计输入;若调
    - `blocked`(硬门槛失败):不要布线。修复输入或布局后重新运行布局反馈。
      `review` 也会拒绝布线:布局/物理类硬门槛失败返回 `fix_layout`,输入/网表
      完整性失败返回 `inspect_input`。
+     布线意图中的 pour/固定障碍网络会有意将其固定输入几何留在真实 DRC 中,因此
+     即使所属网类同时列入 `ignore_net_classes`,这些发现仍会阻塞硬门槛;在调用方
+     修改规则/封装或接受固定输入发现之前,`fix_layout` 是预期结果。布线意图的
+     连接排除仍然生效。
    - `unlikely` 且 `optimization.priority: recommended`,或 `possible` 且
      `consider`:与调用方决定是否值得改进外部输入布局。代理工作流不会移动器件、
      改写布局,也不会给未提供的布局布线。若调用方能改进布局,就在外部修改后
@@ -76,7 +84,10 @@ drc/status -> review/artifacts`。每一步都使用相同的设计输入;若调
    布线才算成功。在默认 `via_dfm_fixed_copper: "warn"` 策略下,固定输入的过孔
    DFM 发现留在 `drc.fixed_input_violations`,不阻挡成功。涉及被忽略网类的
    固定输入 DRC 发现保留在 `drc.ignored_class_violations` 且不阻挡;新铜对
-   被忽略铜的发现仍留在 `drc.violations`。必须如实报告 partial、
+   被忽略铜的发现仍留在 `drc.violations`。布线意图声明的网络(`pourNets`、
+   `fixedObstacleNets` 以及始终生效的 `__ROUTING_NO_NET_OBSTACLES__`)是例外:
+   即使所属网类被忽略,其固定输入发现仍留在真实阻塞的 `drc.violations` 中;它们
+   不出现在 `routing.unrouted` 中,也不是失败连接。必须如实报告 partial、
    stopped、cancelled、未布通与 DRC 结果。
    长任务用 `job_submit` 提交相同参数(artifact job 加 `artifacts: true`),轮询
    `job_status`,需要提前结束时使用 `job_stop` 或 `job_cancel`。避免对同一块板
@@ -274,7 +285,7 @@ BoardProfile(`rurouting-profile/1`)是板级设计的确定性只读静态视图
 |------|----------|
 | `design` | `name`、`layers`、`signal_layers`、`nets`、`components`、`placements`、`physical_pads`、`connections`、`existing_traces`、`existing_vias`、`planes`、`keepouts`、`outline_present`、`board_area_mm2` |
 | `hard_gate` | `ok`、`reasons`(`code`、`severity`、`message`)、`checked`、`not_checked` |
-| `connectivity` | `connections`、`pin_connections`、`plane_connections`、`nets_with_connections`、`dangling_pins`、`nets_with_dangling_pins`、`existing_copper_nets`、`ignored_classes`、`note` |
+| `connectivity` | `connections`、`pin_connections`、`plane_connections`、`nets_with_connections`、`dangling_pins`、`nets_with_dangling_pins`、`existing_copper_nets`、`ignored_classes`、`pour_deferred_nets`、`fixed_obstacle_nets`、`do_not_route_nets`、`routing_intent`、`note` |
 | `airwire` | `unit`(mm)、`connections_measured`、`connections_without_airwire`、HPWL 总计/p50/p95/max、`mst_total_mm`、`by_class`、`longest` |
 | `density` | `pin_pads`、每 100 mm2 的引脚与连接数、10 mm 窗口内的峰值引脚数及中心、单器件最大引脚数、最小引脚间距、最小焊盘到板边距离、`largest_components` |
 | `escape` | `risk`、`fine_pitch_components`、`fine_pitch_component_count`、`high_risk_component_count` |
@@ -511,6 +522,10 @@ warning 仍保留在 `hard_gate.reasons`、`reason_codes` 与 `issues` 中,但�
 使用 `ignore_net_classes` 时,涉及被忽略网类的固定输入发现会进入
 `ignored_class_violations`,并以非阻塞的 `hard_gate_ignored_class_drc` warning
 报告,而不是 error。
+布线意图的物理网络(`pourNets`、`fixedObstacleNets`、
+`__ROUTING_NO_NET_OBSTACLES__`)即使所属网类同时被忽略,仍计入真实
+`hard_gate_fixed_input_drc` error;它们仍不出现在剩余连接与
+`routing.unrouted` 中。
 
 Review 决策只提供 DSN 布线指导。其中不包含内部布局搜索、原理图、文本转 PCB 或
 全局布局字段或建议,`next_actions` 也绝不指向布局工作流。外部布局改进建议只

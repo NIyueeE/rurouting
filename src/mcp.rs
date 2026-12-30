@@ -23,6 +23,7 @@ use crate::agent;
 use crate::checkpoint::{self, CheckpointConfig, CheckpointStatus, CheckpointWriter};
 use crate::drc;
 use crate::engine::{self, RouteConfig, RoutingMemoryEstimate, estimate_routing_memory_breakdown};
+use crate::intent::RoutingIntent;
 use crate::mcp_config::{LogLevel, ServerConfig, parse_mcp_arguments};
 use crate::model::{Board, Diagnostic, FixedCopperSummary};
 use crate::placement::{self, PlacementEvaluation};
@@ -3142,7 +3143,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "route",
             "title": "Route PCB",
-            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Optional router-guided placement micro-adjustment (placement_enabled=true) nudges movable components within placement_radius_um while keeping DSN/KiCad-locked and placement_fixed_components immovable; candidates are judged by real routing, the result includes a placement report and moved components, and placement_report_output/adjusted_dsn_output/adjusted_pcb_output write the report and adjusted design copies. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Routing, placement, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint and GPU policy options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names.",
+            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Optional router-guided placement micro-adjustment (placement_enabled=true) nudges movable components within placement_radius_um while keeping DSN/KiCad-locked and placement_fixed_components immovable; candidates are judged by real routing, the result includes a placement report and moved components, and placement_report_output/adjusted_dsn_output/adjusted_pcb_output write the report and adjusted design copies. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. A supplied routing-intent.json (easyeda-routing-intent/1) or inline routing_intent declares pourNets and fixedObstacleNets: those nets are excluded from routing targets, routing.unrouted and failed connections, but their copper remains a physical obstacle in the map and real DRC (even when their class is also in ignore_net_classes); __ROUTING_NO_NET_OBSTACLES__ is always a fixed no-connect obstacle. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Routing, placement, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint and GPU policy options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names.",
             "inputSchema": route_input_schema(),
             "outputSchema": route_output_schema(),
             "annotations": {
@@ -3155,7 +3156,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "drc",
             "title": "Run DRC",
-            "description": "Run design-rule checking on an existing Specctra DSN or KiCad JSON design without routing; writes files only when output is supplied. Checks clearances, board edges and configured via DFM rules (via-in-pad, pad touching, hole-to-hole and hole-to-copper). Returns violations (blocking new-copper findings), fixed_input_violations (fixed-input via DFM findings under via_dfm_fixed_copper), input diagnostics in the inspect/route shape, fixed_copper conversion counts and DRC effective_options including via_dfm_checked; output writes the same JSON result. DSN drill data can be mapped with via_drills_um or default_via_drill_um, and KiCad project net classes supply via_drill. fixed_copper_nets or fixed_copper_map is accepted for named fixed copper.",
+            "description": "Run design-rule checking on an existing Specctra DSN or KiCad JSON design without routing; writes files only when output is supplied. Checks clearances, board edges and configured via DFM rules (via-in-pad, pad touching, hole-to-hole and hole-to-copper). Returns violations (blocking findings, including fixed-input geometry of routing-intent physical nets), fixed_input_violations (fixed-input via DFM findings under via_dfm_fixed_copper), ignored_class_violations (other ignored classes), input diagnostics, fixed_copper counts and effective_options including routing_intent and via_dfm_checked. Nets declared pour-deferred or fixed-obstacle by routing-intent.json/routing_intent stay in real violations even when their class is listed in ignore_net_classes; __ROUTING_NO_NET_OBSTACLES__ is always such a fixed obstacle. DSN drill data can be mapped with via_drills_um or default_via_drill_um, and KiCad project net classes supply via_drill. fixed_copper_nets or fixed_copper_map is accepted for named fixed copper.",
             "inputSchema": drc_input_schema(),
             "outputSchema": drc_tool_output_schema(),
             "annotations": {
@@ -3168,7 +3169,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "inspect",
             "title": "Inspect PCB",
-            "description": "Read-only preflight: parse a design and return layers, classes, keepouts, existing copper, component_refs, locked_components and unambiguous counts (placements, footprint_images, physical_pads, pad_layer_shapes, via_definitions, placed_vias), plus fixed_copper conversion counts and diagnostics such as fixed copper exported as keepouts. Also returns layout: the read-only rurouting-profile/1 BoardProfile for static risk review (hard gate, residual router connections, airwire, density/escape, approximate crossings). Use component_refs and locked_components to choose placement_fixed_components or placement_movable_components for the route tool. Accepts fixed_copper_nets or fixed_copper_map to normalize named fixed copper before inspecting. Use the route schema for cost/optimizer/grid/fanout/teardrop/GPU policy knobs.",
+            "description": "Read-only preflight: parse a design and return layers, classes, keepouts, existing copper, component_refs, locked_components and unambiguous counts (placements, footprint_images, physical_pads, pad_layer_shapes, via_definitions, placed_vias), plus fixed_copper conversion counts and diagnostics such as fixed copper exported as keepouts. Also returns layout: the read-only rurouting-profile/1 BoardProfile for static risk review (hard gate, residual router connections, airwire, density/escape, approximate crossings); its connectivity reports pour_deferred_nets, fixed_obstacle_nets, do_not_route_nets and the routing_intent object, and excludes those nets from residual connections. A sibling routing-intent.json, a design '+' sidecar or inline routing_intent declares easyeda-routing-intent/1 roles; use component_refs and locked_components to choose placement_fixed_components or placement_movable_components for the route tool. Accepts fixed_copper_nets or fixed_copper_map to normalize named fixed copper before inspecting. Use the route schema for cost/optimizer/grid/fanout/teardrop/GPU policy knobs.",
             "inputSchema": inspect_input_schema(),
             "outputSchema": inspect_output_schema(),
             "annotations": {
@@ -3181,7 +3182,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "layout_profile",
             "title": "Profile PCB Layout",
-            "description": "Read-only static layout review (rurouting-profile/1): parses a DSN/KiCad design and returns a deterministic BoardProfile with hard-gate checks, residual router connection counts, airwire HPWL/MST, local pin density, fine-pitch/escape risk, an approximate straight-line foreign-crossing indicator, localized issues and layout_score. layout_score estimates the probability that the current router policy completes all residual connections within a finite time budget, using the router connection model, planned-grid A* work, failure-pressure retries and layout pressure factors; its optimization advice may suggest improving the input layout externally, while rurouting itself never routes or moves parts and never claims exact routability or infeasibility. Optional output and manifest_output write the full tool result and its manifest; otherwise no file is written. Use review for a route decision and recommended options.",
+            "description": "Read-only static layout review (rurouting-profile/1): parses a DSN/KiCad design and returns a deterministic BoardProfile with hard-gate checks, residual router connection counts, airwire HPWL/MST, local pin density, fine-pitch/escape risk, an approximate straight-line foreign-crossing indicator, localized issues and layout_score. Routing intent (easyeda-routing-intent/1, from a routing-intent.json sidecar or inline routing_intent) removes pourNets and fixedObstacleNets from residual connections but keeps their fixed-input DRC in the hard gate; connectivity echoes the roles. layout_score estimates the probability that the current router policy completes all residual connections within a finite time budget, using the router connection model, planned-grid A* work, failure-pressure retries and layout pressure factors; its optimization advice may suggest improving the input layout externally, while rurouting itself never routes or moves parts and never claims exact routability or infeasibility. Optional output and manifest_output write the full tool result and its manifest; otherwise no file is written. Use review for a route decision and recommended options.",
             "inputSchema": layout_profile_input_schema(),
             "outputSchema": layout_profile_output_schema(),
             "annotations": {
@@ -3194,7 +3195,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "review",
             "title": "Review Routing Plan",
-            "description": "Read-only DSN routing review: computes the BoardProfile (including layout_score and its external-layout optimization advice), optionally runs DRC, and returns decision (route_now, route_with_tuning, inspect_input or fix_layout), a route_plan with recommended route options/budget/stages, localized issues, next_actions and optional drc_summary/route_summary from supplied route_result or drc_result. It gives routing guidance only: no placement search, schematic generation, text-to-PCB or global placement. 0496-style high fine-pitch/escape risk is route_with_tuning with fanout/escape/repair emphasis. Deterministic rurouting-agent/1 envelope with reason_codes, input identity and manifest; optional output, profile_output and manifest_output write artifacts explicitly.",
+            "description": "Read-only DSN routing review: computes the BoardProfile (including layout_score and its external-layout optimization advice), optionally runs DRC, and returns decision (route_now, route_with_tuning, inspect_input or fix_layout), a route_plan with recommended route options/budget/stages, localized issues, next_actions and optional drc_summary/route_summary from supplied route_result or drc_result. Routing intent (easyeda-routing-intent/1) removes pour-deferred and fixed-obstacle nets from residual connections and unrouted results, while their copper and fixed-input DRC remain real (hard-gate violations even when the class is in ignore_net_classes). It gives routing guidance only: no placement search, schematic generation, text-to-PCB or global placement. 0496-style high fine-pitch/escape risk is route_with_tuning with fanout/escape/repair emphasis. Deterministic rurouting-agent/1 envelope with reason_codes, input identity and manifest; optional output, profile_output and manifest_output write artifacts explicitly.",
             "inputSchema": review_input_schema(),
             "outputSchema": review_output_schema(),
             "annotations": {
@@ -3304,7 +3305,7 @@ fn design_input_schema() -> Value {
         "design": {
             "type": "string",
             "minLength": 1,
-            "description": "Path to the input Specctra DSN or KiCad JSON board; '+' joins supplemental .rules/.kicad_dru/.kicad_pro/.kicad_pcb files."
+            "description": "Path to the input Specctra DSN or KiCad JSON board; '+' joins supplemental .rules/.kicad_dru/.kicad_pro/.kicad_pcb files and an optional routing-intent.json sidecar. A sibling routing-intent.json next to the design is discovered automatically."
         },
         "design_text": {
             "type": "string",
@@ -3315,6 +3316,10 @@ fn design_input_schema() -> Value {
             "type": "string",
             "minLength": 1,
             "description": "Design name used for inline design_text input."
+        },
+        "routing_intent": {
+            "type": "object",
+            "description": "Inline easyeda-routing-intent/1 object (pourNets and fixedObstacleNets). Declared nets are excluded from routing targets and unrouted/failed connections while their copper remains an obstacle in real DRC; this cannot be combined with a routing-intent.json sidecar."
         },
     })
 }
@@ -4579,7 +4584,9 @@ fn profile_schema() -> Value {
                     "connections", "pin_connections", "plane_connections",
                     "nets_with_connections", "dangling_pins",
                     "nets_with_dangling_pins", "existing_copper_nets",
-                    "ignored_classes", "note"
+                    "ignored_classes", "pour_deferred_nets",
+                    "fixed_obstacle_nets", "do_not_route_nets",
+                    "routing_intent", "note"
                 ],
                 "properties": {
                     "connections": {"type": "integer"},
@@ -4590,6 +4597,10 @@ fn profile_schema() -> Value {
                     "nets_with_dangling_pins": {"type": "array", "items": {"type": "string"}},
                     "existing_copper_nets": {"type": "integer"},
                     "ignored_classes": {"type": "array", "items": {"type": "string"}},
+                    "pour_deferred_nets": {"type": "array", "items": {"type": "string"}},
+                    "fixed_obstacle_nets": {"type": "array", "items": {"type": "string"}},
+                    "do_not_route_nets": {"type": "array", "items": {"type": "string"}},
+                    "routing_intent": {"type": "object"},
                     "note": {"type": "string"},
                 },
             },
@@ -5664,6 +5675,10 @@ fn job_file_schema() -> Value {
             "minLength": 1,
             "description": "Optional manifest output path relative to the job file."
         },
+        "routing_intent": {
+            "type": "object",
+            "description": "Optional inline easyeda-routing-intent/1 object. Declared nets are excluded from routing targets and unrouted/failed connections while their copper remains an obstacle in real DRC; it cannot be combined with a routing-intent.json file."
+        },
     });
     let properties = merge_properties(&[
         job_fields,
@@ -5733,6 +5748,7 @@ fn requested_options_json(
         "max_steps": config.max_steps,
         "priority_net_classes": config.priority_net_classes,
         "ignore_net_classes": config.ignore_net_classes,
+        "routing_intent": config.routing_intent.to_json(),
         "placement_enabled": config.placement.enabled,
         "placement_fixed_components": config.placement.fixed_components,
         "placement_movable_components": config.placement.movable_components,
@@ -5854,6 +5870,7 @@ fn effective_options_json(
         "max_steps": config.max_steps,
         "priority_net_classes": config.priority_net_classes,
         "ignore_net_classes": config.ignore_net_classes,
+        "routing_intent": config.routing_intent.to_json(),
         "placement_enabled": config.placement.enabled,
         "placement_fixed_components": config.placement.fixed_components,
         "placement_movable_components": config.placement.movable_components,
@@ -6017,7 +6034,7 @@ fn run_route_with_prepared_inner(
     logger: &Arc<RouteLogger>,
 ) -> Result<Value, String> {
     let mut config = config_from_args(args)?;
-    let requested_config = config.clone();
+    let mut requested_config = config.clone();
     let requested_time_budget_ms = arg_u64(args, "time_budget_ms")?;
     let requested_memory_budget_mb = arg_u64(args, "memory_budget_mb")?
         .map(|value| {
@@ -6030,7 +6047,10 @@ fn run_route_with_prepared_inner(
         copper_to_edge_um: copper_override,
         mut diagnostics,
         fixed_copper,
+        routing_intent,
     } = load_design(args, &config.fixed_copper_nets)?;
+    config.routing_intent = routing_intent;
+    requested_config.routing_intent = config.routing_intent.clone();
     let include_session = arg_bool(args, "include_session")?.unwrap_or(false);
     let output = arg_str(args, "output");
     let drc_output = arg_str(args, "drc_output");
@@ -6335,6 +6355,7 @@ fn run_route_with_prepared_inner(
                     job_id: context.job_id.clone(),
                     dfm: options.dfm.clone(),
                     ignore_net_classes: effective_config.ignore_net_classes.clone(),
+                    routing_intent: effective_config.routing_intent.clone(),
                 },
             ))
         });
@@ -6605,7 +6626,11 @@ fn run_route_with_prepared_inner(
         control.report(RoutePhase::Drc, None, None, None, None, None, None);
         check_routed_board(&board, &routing, &options)
     };
-    report.scope_ignored_classes(&board, &options.ignore_net_classes);
+    report.scope_ignored_classes_with_intent(
+        &board,
+        &options.ignore_net_classes,
+        &options.routing_intent,
+    );
     if let Some(diagnostic) = engine::fixed_input_dfm_diagnostic(&report, &effective_config) {
         diagnostics.push(diagnostic);
     }
@@ -6920,8 +6945,10 @@ fn run_drc_tool(args: &Value) -> Result<Value, String> {
         copper_to_edge_um: copper_override,
         mut diagnostics,
         fixed_copper,
+        routing_intent,
         ..
     } = load_design(args, &config.fixed_copper_nets)?;
+    config.routing_intent = routing_intent;
     if arg_f64(args, "copper_to_edge_um")?.is_none()
         && let Some(value) = copper_override
     {
@@ -6931,7 +6958,11 @@ fn run_drc_tool(args: &Value) -> Result<Value, String> {
     let options = config.to_router_options(&board);
     let mut report =
         drc::check_board_with_options(&board, &[], &[], options.map.copper_to_edge, &options.dfm);
-    report.scope_ignored_classes(&board, &config.ignore_net_classes);
+    report.scope_ignored_classes_with_intent(
+        &board,
+        &config.ignore_net_classes,
+        &config.routing_intent,
+    );
     engine::append_drc_diagnostics(&board, &config, &report, &mut diagnostics);
     let mut result = serde_json::from_str::<Value>(&report.to_json())
         .map_err(|error| format!("serialize DRC report: {error}"))?;
@@ -6974,9 +7005,11 @@ fn run_inspect_tool(args: &Value) -> Result<Value, String> {
         copper_to_edge_um: copper_override,
         diagnostics,
         fixed_copper,
+        routing_intent,
         ..
     } = load_design(args, &fixed_copper_nets)?;
     let mut profile_config = profile_config_from_args(args)?;
+    profile_config.routing_intent = routing_intent;
     if let Some(value) = copper_override {
         profile_config.copper_to_edge_um = value;
     }
@@ -7131,9 +7164,11 @@ fn run_layout_profile_tool(args: &Value) -> Result<Value, String> {
         board,
         copper_to_edge_um: copper_override,
         fixed_copper,
+        routing_intent,
         ..
     } = load_design(args, &fixed_copper_nets)?;
     let mut config = profile_config_from_args(args)?;
+    config.routing_intent = routing_intent;
     if arg_f64(args, "copper_to_edge_um")?.is_none()
         && let Some(value) = copper_override
     {
@@ -7177,7 +7212,11 @@ fn computed_drc_summary(board: &Board, config: &RouteConfig) -> Value {
     let options = config.to_router_options(board);
     let mut report =
         drc::check_board_with_options(board, &[], &[], options.map.copper_to_edge, &options.dfm);
-    report.scope_ignored_classes(board, &config.ignore_net_classes);
+    report.scope_ignored_classes_with_intent(
+        board,
+        &config.ignore_net_classes,
+        &config.routing_intent,
+    );
     let (resolved, total) = options.dfm.drill_coverage(board);
     json!({
         "included": true,
@@ -7196,9 +7235,11 @@ fn run_review_tool(args: &Value) -> Result<Value, String> {
         board,
         copper_to_edge_um: copper_override,
         fixed_copper,
+        routing_intent,
         ..
     } = load_design(args, &fixed_copper_nets)?;
     let mut config = profile_config_from_args(args)?;
+    config.routing_intent = routing_intent;
     if arg_f64(args, "copper_to_edge_um")?.is_none()
         && let Some(value) = copper_override
     {
@@ -7261,12 +7302,24 @@ struct LoadedToolDesign {
     copper_to_edge_um: Option<f64>,
     diagnostics: Vec<Diagnostic>,
     fixed_copper: FixedCopperSummary,
+    routing_intent: RoutingIntent,
+}
+
+fn inline_routing_intent(args: &Value) -> Result<Option<RoutingIntent>, String> {
+    let Some(value) = args.get("routing_intent") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    RoutingIntent::parse_value(value, "routing_intent argument").map(Some)
 }
 
 fn load_design(
     args: &Value,
     fixed_copper_nets: &BTreeMap<String, String>,
 ) -> Result<LoadedToolDesign, String> {
+    let inline_intent = inline_routing_intent(args)?;
     if let Some(path) = arg_str(args, "design") {
         let paths: Vec<PathBuf> = path
             .split('+')
@@ -7278,24 +7331,45 @@ fn load_design(
             return Err("'design' must contain at least one path".to_string());
         }
         let loaded = engine::load_design_with_fixed_copper(&paths, fixed_copper_nets)?;
+        let mut diagnostics = loaded.diagnostics;
+        let mut routing_intent = loaded.routing_intent;
+        if let Some(inline) = inline_intent {
+            if routing_intent.is_declared() {
+                return Err(
+                    "routing intent is supplied both inline and by routing-intent.json; provide one"
+                        .to_string(),
+                );
+            }
+            diagnostics.retain(|diagnostic| !diagnostic.code.starts_with("routing_intent"));
+            routing_intent = inline;
+            diagnostics.push(routing_intent.loaded_diagnostic("routing_intent argument"));
+            diagnostics.extend(routing_intent.diagnostics_for_board(&loaded.board));
+        }
         return Ok(LoadedToolDesign {
             board: loaded.board,
             session_name: loaded.session_name,
             copper_to_edge_um: loaded.copper_to_edge_um,
-            diagnostics: loaded.diagnostics,
+            diagnostics,
             fixed_copper: loaded.fixed_copper,
+            routing_intent,
         });
     }
     if let Some(text) = arg_str(args, "design_text") {
         let name = arg_str(args, "name").unwrap_or("design");
-        let (board, diagnostics, fixed_copper) =
+        let (board, mut diagnostics, fixed_copper) =
             engine::parse_board_text_with_fixed_copper(text, name, fixed_copper_nets)?;
+        let routing_intent = inline_intent.unwrap_or_default();
+        if routing_intent.is_declared() {
+            diagnostics.push(routing_intent.loaded_diagnostic("routing_intent argument"));
+        }
+        diagnostics.extend(routing_intent.diagnostics_for_board(&board));
         return Ok(LoadedToolDesign {
             board,
             session_name: name.to_string(),
             copper_to_edge_um: None,
             diagnostics,
             fixed_copper,
+            routing_intent,
         });
     }
     Err("tool requires 'design' (file path) or 'design_text'".to_string())
@@ -8618,6 +8692,50 @@ mod tests {
         let tool = tool_definition("drc")?;
         let output_schema = tool.get("outputSchema").ok_or("drc missing outputSchema")?;
         validate_schema(output_schema, structured, "drc")?;
+        Ok(())
+    }
+
+    #[test]
+    fn inspect_accepts_inline_routing_intent() -> Result<(), String> {
+        let inspect = call_tool_result(
+            "inspect",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "routing_intent": {
+                    "schema": "easyeda-routing-intent/1",
+                    "pourNets": [{"net": "SIG", "routerAction": "do-not-route"}],
+                    "fixedObstacleNets": []
+                }
+            }),
+        )?;
+        assert_eq!(inspect.get("isError"), Some(&json!(false)));
+        let structured = inspect
+            .get("structuredContent")
+            .ok_or("inspect missing structuredContent")?;
+        assert_eq!(
+            structured
+                .pointer("/layout/connectivity/connections")
+                .and_then(Value::as_u64),
+            Some(0),
+            "inline pour net must not be a connection target"
+        );
+        assert_eq!(
+            structured
+                .pointer("/layout/connectivity/pour_deferred_nets/0")
+                .and_then(Value::as_str),
+            Some("SIG")
+        );
+        assert_eq!(
+            structured
+                .pointer("/layout/connectivity/routing_intent/schema")
+                .and_then(Value::as_str),
+            Some("easyeda-routing-intent/1")
+        );
+        let tool = tool_definition("inspect")?;
+        let output_schema = tool
+            .get("outputSchema")
+            .ok_or("inspect missing outputSchema")?;
+        validate_schema(output_schema, structured, "inspect")?;
         Ok(())
     }
 

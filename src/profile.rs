@@ -238,7 +238,7 @@ impl BoardFacts {
         let physical_pins = physical_pin_points(board);
         let components = component_infos(&physical_pins, units_per_um);
         let outline = analyze_outline(board, units_per_um);
-        let connections = connection_summaries(board, &options.ignore_net_classes);
+        let connections = connection_summaries(board, options);
         let integrity = analyze_integrity(board, &physical_pins);
         let measured = measured_connections(board, &connections);
         Self {
@@ -854,6 +854,9 @@ fn connectivity_json(board: &Board, options: &RouterOptions, facts: &BoardFacts)
     let mut ignored_classes = options.ignore_net_classes.clone();
     ignored_classes.sort();
     ignored_classes.dedup();
+    let pour_deferred_nets = options.routing_intent.pour_net_names();
+    let fixed_obstacle_nets = options.routing_intent.fixed_obstacle_net_names(board);
+    let do_not_route_nets = options.routing_intent.do_not_route_net_names(board);
     json!({
         "connections": facts.connections.len(),
         "pin_connections": pin_connections,
@@ -863,6 +866,10 @@ fn connectivity_json(board: &Board, options: &RouterOptions, facts: &BoardFacts)
         "nets_with_dangling_pins": facts.integrity.dangling_nets,
         "existing_copper_nets": existing_copper_nets.len(),
         "ignored_classes": ignored_classes,
+        "pour_deferred_nets": pour_deferred_nets,
+        "fixed_obstacle_nets": fixed_obstacle_nets,
+        "do_not_route_nets": do_not_route_nets,
+        "routing_intent": options.routing_intent.to_json(),
         "note": CONNECTIVITY_NOTE,
     })
 }
@@ -1423,7 +1430,11 @@ fn hard_gate_json(
 
     let mut report =
         drc::check_board_with_options(board, &[], &[], options.map.copper_to_edge, &options.dfm);
-    report.scope_ignored_classes(board, &options.ignore_net_classes);
+    report.scope_ignored_classes_with_intent(
+        board,
+        &options.ignore_net_classes,
+        &options.routing_intent,
+    );
     if !report.violations.is_empty() {
         let first = &report.violations[0];
         let message = format!(
@@ -2168,6 +2179,7 @@ mod tests {
     };
     use crate::engine::RouteConfig;
     use crate::geom::{Point, Shape};
+    use crate::intent::{IntentNet, RoutingIntent};
     use crate::model::{
         Board, ClearanceMatrix, ComponentPlacement, Layer, Net, NetClass, Pad, PinKey, Place,
         Plane, Resolution, Trace, Unit,
@@ -3147,6 +3159,96 @@ mod tests {
                 .and_then(Value::as_u64),
             Some(1)
         );
+    }
+
+    #[test]
+    fn routing_intent_pour_net_stays_in_real_drc_and_out_of_connections() {
+        let mut board = blank_board();
+        board.pads = vec![
+            smd_pad(Some(0), "U1", "1", 8_000, 10_000, 500),
+            smd_pad(Some(0), "U2", "1", 12_000, 10_000, 500),
+            smd_pad(Some(1), "U3", "1", 8_900, 10_000, 500),
+            smd_pad(Some(1), "U4", "1", 15_000, 10_000, 500),
+        ];
+        board.nets = vec![
+            Net {
+                name: "SIG".to_string(),
+                class: 0,
+                pins: vec![pin("U1", "1"), pin("U2", "1")],
+                fromto: Vec::new(),
+            },
+            Net {
+                name: "GND".to_string(),
+                class: 1,
+                pins: vec![pin("U3", "1"), pin("U4", "1")],
+                fromto: Vec::new(),
+            },
+        ];
+        board.classes[0].nets = vec![0];
+        board.classes.push(NetClass {
+            name: "SKIP".to_string(),
+            width: 200,
+            clearance: 500,
+            nets: vec![1],
+            explicit_clearance: true,
+            use_via: None,
+            via_drill: None,
+        });
+        for (reference, x) in [("U1", 8_000), ("U2", 12_000), ("U3", 8_900), ("U4", 15_000)] {
+            add_placement(&mut board, reference, x, 10_000);
+        }
+        let config = RouteConfig {
+            ignore_net_classes: vec!["SKIP".to_string()],
+            routing_intent: RoutingIntent {
+                schema: Some("easyeda-routing-intent/1".to_string()),
+                pour_nets: vec![IntentNet {
+                    net: "GND".to_string(),
+                    router_action: "do-not-route".to_string(),
+                    connection: None,
+                    unrouted_status: None,
+                    drc: None,
+                }],
+                fixed_obstacle_nets: Vec::new(),
+            },
+            ..RouteConfig::default()
+        };
+        let profile = build_board_profile(&board, &config, None);
+        assert_eq!(
+            profile
+                .pointer("/connectivity/connections")
+                .and_then(Value::as_u64),
+            Some(1),
+            "the pour-deferred net must not be a routing connection target"
+        );
+        assert!(has_string(
+            profile
+                .pointer("/connectivity/pour_deferred_nets")
+                .unwrap_or(&Value::Null),
+            "GND"
+        ));
+        assert!(has_string(
+            profile
+                .pointer("/connectivity/do_not_route_nets")
+                .unwrap_or(&Value::Null),
+            "GND"
+        ));
+        assert_eq!(
+            profile
+                .pointer("/connectivity/routing_intent/schema")
+                .and_then(Value::as_str),
+            Some("easyeda-routing-intent/1")
+        );
+        // The ignored class no longer hides GND's real fixed-input DRC.
+        assert_eq!(
+            profile.pointer("/hard_gate/ok").and_then(Value::as_bool),
+            Some(false),
+            "pour-deferred copper must stay in real DRC"
+        );
+        assert!(has_hard_gate_reason(
+            &profile,
+            "hard_gate_fixed_input_drc",
+            "error"
+        ));
     }
 
     #[test]

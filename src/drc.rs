@@ -4,6 +4,7 @@ use std::fmt::Write;
 
 use crate::dfm::{DfmOptions, FixedInputDfmPolicy};
 use crate::geom::{BBox, Shape};
+use crate::intent::RoutingIntent;
 use crate::model::{Board, ClearanceItem, Trace, Via, ViaDef};
 
 /// One clearance violation.
@@ -59,7 +60,27 @@ impl DrcReport {
     /// Moves fixed-input findings that involve an ignored net class out of
     /// the blocking arrays. New-copper findings always stay blocking, even
     /// when the other side belongs to an ignored class.
-    pub fn scope_ignored_classes(&mut self, board: &Board, ignore_classes: &[String]) {
+    ///
+    /// Nets declared physical by routing intent (pour-deferred or
+    /// fixed-obstacle) stay in the real DRC arrays even when their class is
+    /// also ignored. Their copper remains an obstacle, so hiding it from DRC
+    /// would make the report lie.
+    pub fn scope_ignored_classes_with_intent(
+        &mut self,
+        board: &Board,
+        ignore_classes: &[String],
+        intent: &RoutingIntent,
+    ) {
+        let keep_real = intent.physical_net_names();
+        self.scope_ignored_classes_keeping(board, ignore_classes, &keep_real);
+    }
+
+    fn scope_ignored_classes_keeping(
+        &mut self,
+        board: &Board,
+        ignore_classes: &[String],
+        keep_real: &[String],
+    ) {
         if ignore_classes.is_empty() {
             return;
         }
@@ -76,10 +97,14 @@ impl DrcReport {
                     .any(|ignored| ignored.eq_ignore_ascii_case(&class.name))
             })
         };
+        let physical =
+            |name: Option<&str>| name.is_some_and(|name| keep_real.iter().any(|keep| keep == name));
         let mut keep = Vec::with_capacity(self.violations.len());
         for violation in self.violations.drain(..) {
             if violation.fixed_input
                 && (ignored(violation.net.as_deref()) || ignored(violation.net2.as_deref()))
+                && !physical(violation.net.as_deref())
+                && !physical(violation.net2.as_deref())
             {
                 self.ignored_class_violations.push(violation);
             } else {
@@ -89,7 +114,10 @@ impl DrcReport {
         self.violations = keep;
         let mut keep = Vec::with_capacity(self.fixed_input_violations.len());
         for violation in self.fixed_input_violations.drain(..) {
-            if ignored(violation.net.as_deref()) || ignored(violation.net2.as_deref()) {
+            if (ignored(violation.net.as_deref()) || ignored(violation.net2.as_deref()))
+                && !physical(violation.net.as_deref())
+                && !physical(violation.net2.as_deref())
+            {
                 self.ignored_class_violations.push(violation);
             } else {
                 keep.push(violation);
@@ -778,6 +806,7 @@ fn escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use crate::geom::{Point, Shape};
+    use crate::intent::{IntentNet, NO_CONNECT_OBSTACLE_NET, RoutingIntent};
     use crate::model::{Board, Layer, Net, NetClass, Pad, PinKey, Resolution, Trace, Unit};
 
     use super::check_board_with_options;
@@ -889,7 +918,11 @@ mod tests {
         let mut report =
             check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
         assert!(!report.is_clean());
-        report.scope_ignored_classes(&board, &["SKIP".to_string()]);
+        report.scope_ignored_classes_with_intent(
+            &board,
+            &["SKIP".to_string()],
+            &RoutingIntent::default(),
+        );
         assert!(report.is_clean(), "{}", report.to_json());
         assert_eq!(report.ignored_class_violations.len(), 1);
         assert!(report.ignored_class_violations[0].fixed_input);
@@ -906,10 +939,87 @@ mod tests {
         };
         let mut report =
             check_board_with_options(&board, &[trace], &[], 0, &crate::dfm::DfmOptions::default());
-        report.scope_ignored_classes(&board, &["SKIP".to_string()]);
+        report.scope_ignored_classes_with_intent(
+            &board,
+            &["SKIP".to_string()],
+            &RoutingIntent::default(),
+        );
         assert_eq!(report.ignored_class_violations.len(), 1);
         assert_eq!(report.violations.len(), 1);
         assert!(!report.violations[0].fixed_input);
+    }
+
+    #[test]
+    fn intent_physical_nets_stay_in_real_drc_when_class_ignored() {
+        let mut board = board_with_two_pads();
+        board.nets[1].class = 1;
+        board.classes[0].nets = vec![0];
+        board.classes.push(NetClass {
+            name: "SKIP".to_string(),
+            width: 100,
+            clearance: 300,
+            nets: vec![1],
+            explicit_clearance: true,
+            use_via: None,
+            via_drill: None,
+        });
+        let intent = RoutingIntent {
+            schema: Some("easyeda-routing-intent/1".to_string()),
+            pour_nets: vec![IntentNet {
+                net: "B".to_string(),
+                router_action: "do-not-route".to_string(),
+                connection: None,
+                unrouted_status: None,
+                drc: None,
+            }],
+            fixed_obstacle_nets: Vec::new(),
+        };
+
+        // Without intent, an ignored class hides fixed-input findings.
+        let mut ignored =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
+        ignored.scope_ignored_classes_with_intent(
+            &board,
+            &["SKIP".to_string()],
+            &RoutingIntent::default(),
+        );
+        assert!(ignored.is_clean(), "{}", ignored.to_json());
+        assert_eq!(ignored.ignored_class_violations.len(), 1);
+
+        // A pour-deferred intent net stays in real DRC even though its class
+        // is ignored; its copper remains a physical obstacle.
+        let mut real =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
+        real.scope_ignored_classes_with_intent(&board, &["SKIP".to_string()], &intent);
+        assert_eq!(real.violations.len(), 1);
+        assert!(real.violations[0].fixed_input);
+        assert!(real.ignored_class_violations.is_empty());
+    }
+
+    #[test]
+    fn sentinel_no_connect_net_stays_in_real_drc_without_an_intent_file() {
+        let mut board = board_with_two_pads();
+        board.nets[1].name = NO_CONNECT_OBSTACLE_NET.to_string();
+        board.nets[1].class = 1;
+        board.classes[0].nets = vec![0];
+        board.classes.push(NetClass {
+            name: "SKIP".to_string(),
+            width: 100,
+            clearance: 300,
+            nets: vec![1],
+            explicit_clearance: true,
+            use_via: None,
+            via_drill: None,
+        });
+        let mut report =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
+        report.scope_ignored_classes_with_intent(
+            &board,
+            &["SKIP".to_string()],
+            &RoutingIntent::default(),
+        );
+        assert_eq!(report.violations.len(), 1);
+        assert!(report.ignored_class_violations.is_empty());
     }
 
     #[test]

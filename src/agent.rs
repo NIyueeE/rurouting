@@ -1337,6 +1337,22 @@ fn insert_input_route_options(options: &mut Map<String, Value>, args: &Value) {
             Value::String(path.to_string()),
         );
     }
+    for key in [
+        "routing_intent",
+        "via_drills_um",
+        "default_via_drill_um",
+        "via_dfm_fixed_copper",
+        "via_in_pad",
+        "via_touching_pad",
+        "hole_to_hole_clearance_um",
+        "hole_clearance_um",
+    ] {
+        if let Some(value) = args.get(key)
+            && !value.is_null()
+        {
+            options.insert(key.to_string(), value.clone());
+        }
+    }
 }
 
 fn route_recommended_options(
@@ -2818,6 +2834,41 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(actual_keys, expected_keys);
+        Ok(())
+    }
+
+    #[test]
+    fn review_recommended_options_carry_routing_intent_and_via_dfm() -> Result<(), String> {
+        let profile = review_profile("low", true, &[], &[], &[]);
+        let intent = json!({
+            "schema": "easyeda-routing-intent/1",
+            "pourNets": [{"net": "GND"}],
+            "fixedObstacleNets": []
+        });
+        let args = json!({
+            "design_text": "(pcb 0496-like)",
+            "include_drc": false,
+            "routing_intent": intent,
+            "via_drills_um": {"via0": 400.0},
+            "via_dfm_fixed_copper": "warn"
+        });
+        let body = build_review_body(&args, &profile, None)?;
+        assert_eq!(
+            body.pointer("/route_plan/recommended_options/routing_intent"),
+            Some(&intent),
+            "inline routing intent must survive into the reviewed route options"
+        );
+        assert_eq!(
+            body.pointer("/route_plan/recommended_options/via_drills_um"),
+            Some(&json!({"via0": 400.0}))
+        );
+        assert_eq!(
+            text(
+                &body,
+                "/route_plan/recommended_options/via_dfm_fixed_copper"
+            )?,
+            "warn"
+        );
         Ok(())
     }
 

@@ -186,10 +186,17 @@ pub fn run(args: &[String]) -> ExitCode {
             } else {
                 eprintln!("warning: {}", diagnostic.message);
             }
+        } else if diagnostic.code.starts_with("routing_intent") {
+            if diagnostic.severity == "info" {
+                println!("routing intent: {}", diagnostic.message);
+            } else {
+                eprintln!("warning: {}", diagnostic.message);
+            }
         }
     }
     let board = loaded.board;
     let session_name = loaded.session_name;
+    let routing_intent = loaded.routing_intent.clone();
     println!(
         "board: {} ({} layers, {} nets, {} pads, {} existing traces)",
         board.name,
@@ -228,6 +235,7 @@ pub fn run(args: &[String]) -> ExitCode {
         optimizer_passes: cli.optimizer_passes.unwrap_or(2),
         optimizer_improvement_threshold: cli.optimizer_threshold_pct.unwrap_or(2.5),
         ignore_net_classes: cli.ignore_classes.clone(),
+        routing_intent,
         max_threads: cli.max_threads.unwrap_or(0),
         fanout: cli.fanout.unwrap_or(false),
         fanout_min_pins: cli.fanout_min_pins.unwrap_or(12),
@@ -416,6 +424,7 @@ pub fn run(args: &[String]) -> ExitCode {
                     job_id: None,
                     dfm: router_options.dfm.clone(),
                     ignore_net_classes: config.ignore_net_classes.clone(),
+                    routing_intent: config.routing_intent.clone(),
                 },
             ))
         });
@@ -647,7 +656,11 @@ pub fn run(args: &[String]) -> ExitCode {
             copper_to_edge,
             &router_options.dfm,
         );
-        report.scope_ignored_classes(&board, &router_options.ignore_net_classes);
+        report.scope_ignored_classes_with_intent(
+            &board,
+            &router_options.ignore_net_classes,
+            &router_options.routing_intent,
+        );
         let mut report_diagnostics = loaded.diagnostics.clone();
         engine::append_drc_diagnostics(&board, &config, &report, &mut report_diagnostics);
         for diagnostic in &report_diagnostics {

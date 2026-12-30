@@ -16,6 +16,7 @@
 | `src/model.rs` | 板、网络、网类、焊盘、过孔与禁布区模型 |
 | `src/connectivity.rs` | 对已有焊盘、走线、过孔和平面的并查集分析 |
 | `src/engine.rs` | 共享的布线/DRC 流水线与布线配置 |
+| `src/intent.rs` | `routing-intent.json` 侧车解析与角色:pour-deferred 网络与无连接固定物理障碍,以及内置 `__ROUTING_NO_NET_OBSTACLES__` 处理 |
 | `src/profile.rs` | 只读、确定性的 `rurouting-profile/1` BoardProfile:硬门、布线器连接模型连通性、飞线、密度/逃逸、近似交叉、风险问题,以及与布线逻辑对齐的静态完成概率(`layout_score`) |
 | `src/agent.rs` | 共享的 `rurouting-agent/1` 信封、输入/选项摘要、运行 manifest 与 artifact 记录,以及 review 决策与布线计划构造 |
 | `src/checkpoint.rs` | 实时最佳快照检查点:原子写出 SES/DRC、JSON sidecar 与间隔节流 |

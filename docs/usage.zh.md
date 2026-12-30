@@ -54,12 +54,17 @@ rurouting profile -de tests/fixtures/two_pin.dsn
 | `.kicad_dru` | 补充:`KiCad` 间距与爬电规则 |
 | `.kicad_pro` | 最小走线/连接宽度、铜到板边间距(包括显式零值)与网类 `via_drill` |
 | `.kicad_pcb` | setup 走线下限、铜皮间距下限、铜层 `gr_text` keepout 与逐封装/焊盘局部间距 |
+| `routing-intent.json` | 补充:`easyeda-routing-intent/1` 侧车文件,声明 pour-deferred 网络与固定物理障碍 |
 
 补充文件用 `+` 接在主输入之后:
 
 ```text
 -de board.dsn+board.rules+board.kicad_dru+board.kicad_pro+board.kicad_pcb
 ```
+
+`routing-intent.json`(或 `*.routing-intent.json`)按文件名识别为意图侧车文件,
+不是主输入板;可用 `+` 附加,或放在主设计同目录,相邻的
+`routing-intent.json` 会被自动发现。
 
 当前不接受初始 `.ses` 会话作为输入。`.json` 读取器期望 Freerouting 的
 `KiCad` JSON 模式,不是把 `.kicad_pcb` 改名为 `.json`。
@@ -139,6 +144,59 @@ Specctra `.rules` 更新宽度、带类型的间距、网类和过孔焊盘栈�
 间距。补充 `.kicad_dru` 翻译 `NetName` 与 `NetClass` 间距规则;其他条件项
 按保守方式处理。
 
+### 布线意图
+
+`routing-intent.json`(模式 `easyeda-routing-intent/1`)声明有意不布线、但仍作为
+物理铜存在的网络。主 `.dsn`/`.json` 同目录的 `routing-intent.json` 会自动加载;
+也可以在 `design` 中用 `+` 附加。MCP 工具还接受同名内联对象
+`routing_intent`;同时提供内联与文件/相邻意图会被拒绝。格式如下:
+
+```json
+{
+  "schema": "easyeda-routing-intent/1",
+  "pourNets": [
+    {
+      "net": "GND",
+      "routerAction": "do-not-route",
+      "connection": "top-and-bottom-copper-pour-with-stitching-vias",
+      "unroutedStatus": "deferred-intentional-pour"
+    }
+  ],
+  "fixedObstacleNets": [
+    {
+      "net": "__ROUTING_NO_NET_OBSTACLES__",
+      "routerAction": "do-not-route",
+      "connection": "none",
+      "drc": "physical-copper-remains-visible"
+    }
+  ]
+}
+```
+
+- `pourNets` 是 pour-deferred 网络:不创建路由连接,不出现在
+  `routing.unrouted` 或失败结果中,也不是自动布线目标;其焊盘仍留在障碍图并参与
+  真实 DRC。
+- `fixedObstacleNets` 是无连接目标的固定物理障碍:不创建连接、不报告为失败,
+  但其几何 DRC 仍会报告。网络名 `__ROUTING_NO_NET_OBSTACLES__` 无论是否出现在
+  文件中,都按名称自动视为这种障碍。
+- `routerAction` 必须是 `do-not-route`;`connection`、`unroutedStatus` 与 `drc`
+  作为元数据回显。声明不存在的网络会产生 `routing_intent_net_unknown`;重复角色
+  会被拒绝。
+- `ignore_net_classes` 与布线意图相互独立:被忽略网类仍会把其网络移出路由目标,
+  涉及它的固定输入发现会移入 `ignored_class_violations`。但 `pourNets` 或
+  `fixedObstacleNets`(以及 `__ROUTING_NO_NET_OBSTACLES__`)中的网络即使所属网类
+  同时被忽略,其固定输入发现仍留在真实阻塞的 `violations` 中;新铜对被忽略铜的
+  发现仍会阻塞。
+- `inspect`、`layout_profile` 与 `review` 在 `layout.connectivity` 中报告角色
+  (`pour_deferred_nets`、`fixed_obstacle_nets`、`do_not_route_nets`、
+  `routing_intent`);`route` 与 `drc` 在
+  `requested_options.routing_intent` / `effective_options.routing_intent` 中回显
+  意图。`routing_intent_loaded` 与 `routing_intent_builtin_no_connect` 诊断记录
+  来源与自动哨兵规则。
+- 过孔 DFM 不变:`via_drills_um`、`default_via_drill_um` 与
+  `via_dfm_fixed_copper` 仍生效,包括 `warn`/`error`/`ignore` 下的固定输入过孔
+  发现。
+
 ## 命令行
 
 ```text
@@ -203,7 +261,8 @@ rurouting profile -de <design.dsn> [options]
 - `-inc`、`--router.autorouter.ignore_net_classes <a,b>`:跳过这些网类的
   网络。涉及被忽略网类的固定输入 DRC 发现会报告到
   `ignored_class_violations`,不再阻塞路由硬门槛;新铜对被忽略铜的发现仍会
-  阻塞。
+  阻塞。被布线意图声明为物理网络的网络即使网类列在这里,其固定输入发现仍留在
+  真实 `violations` 中。
 - `--router.grid_pitch_um <um>`:覆盖自适应网格间距,同时禁用自动细网格
   重试;多线程尝试后仍有未布通连接时仍会进行同网格顺序重试。
 - `--router.max_grid_cells_per_layer <n>`:每层网格单元上限,超过后自动变粗
@@ -543,7 +602,9 @@ CLI 一节列出的所有路由选项(包括成本模型、优化器、自适应
 泪滴、octilinear、检查点、布局搜索与 GPU 策略字段,以及角度与过孔 DFM
 字段)都以相同名称在作业文件中接受;示例只展示代表性的一部分。
 `adjusted_dsn_output` 与 `adjusted_pcb_output` 分别要求基于文件的 `design`
-含 `.dsn` 与补充 `.kicad_pcb`。
+含 `.dsn` 与补充 `.kicad_pcb`。`routing-intent.json` 可以出现在 `design`
+字符串中或设计同目录;作业文件也接受 `routing_intent` 对象,但不能与文件/相邻
+意图同时使用。
 
 ### 执行生命周期
 
@@ -690,7 +751,8 @@ BoardProfile,包含默认 900000 ms 预算下的 `layout_score`)。`drc` 返回
 (`copper_to_edge_um`、`via_in_pad`、`via_touching_pad`、
 `hole_to_hole_clearance_um`、`hole_clearance_um`、`via_dfm_fixed_copper`、
 `fixed_copper_nets`、`via_drills_um`、`default_via_drill_um`、
-`ignore_net_classes`、`via_drills_resolved`、`via_drills_total` 与
+`ignore_net_classes`、`routing_intent`、`via_drills_resolved`、`via_drills_total`
+与
 `via_dfm_checked`)。提供
 `output` 时,工具写出的 JSON 与返回值完全一致。`drc` 同样接受
 `fixed_copper_nets`/`fixed_copper_map` 与 `via_dfm_fixed_copper`,让仅调用
@@ -701,6 +763,13 @@ DRC 发现会移入 `ignored_class_violations` 且不再阻塞;新铜对被忽�
 发现仍留在 `violations`。`inspect.layout` 使用同一组被忽略网类计算剩余连接
 与硬门槛。`review` 计算或接收该字段时,`drc_summary.ignored_class_violations`
 报告其数量。
+
+`route`、`drc`、`inspect`、`layout_profile`、`review` 与作业配置接受内联
+`routing_intent` 对象(模式与 `routing-intent.json` 相同)。
+`inspect.layout.connectivity` 增加 `pour_deferred_nets`、
+`fixed_obstacle_nets`、`do_not_route_nets` 与完整的 `routing_intent` 对象;这些
+网络不出现在剩余连接、`routing.unrouted` 或失败结果中,但其固定输入几何即使在
+所属网类同时列入 `ignore_net_classes` 时仍留在真实 DRC 中。
 
 五个路由/评审 MCP 工具携带共享的 `rurouting-agent/1` 字段(`schema_version`、
 `tool`、`reason_codes`、`input` 与 `manifest`);既有 route/DRC 字段不变。
@@ -866,7 +935,9 @@ MCP 层遵循 MCP 2025-06-18 的
 
 布线器读取上表中的输入格式,构建带间距的网格,并用确定性 A*、协商拆线、
 可配置的细网格细化(默认两层)、可选优化器、默认 45 度角度规则、过孔 DFM
-约束与可选 octilinear 清理进行布线。它还可选地对现有布局做有界、由布线
+约束与可选 octilinear 清理进行布线。它只布自动目标:`routing-intent.json`
+可声明 pour-deferred 网络与固定物理障碍,它们留在障碍图与真实 DRC 中,但不被
+布线,也不报告为未布通。它还可选地对现有布局做有界、由布线
 结果引导的微调(默认关闭,不是全局布局器)。它写出 SES 与 DRC JSON,并通过
 CLI 与 MCP 服务暴露同一引擎。MCP 服务还提供只读 DSN 布线代理工作流
 (`inspect.layout`、`layout_profile`、`review`)、共享的 `rurouting-agent/1`

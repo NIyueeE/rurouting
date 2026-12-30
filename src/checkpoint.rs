@@ -45,6 +45,8 @@ pub struct CheckpointConfig {
     pub dfm: DfmOptions,
     /// Net classes whose fixed-input DRC findings are reported separately.
     pub ignore_net_classes: Vec<String>,
+    /// Routing intent whose physical nets stay in real checkpoint DRC.
+    pub routing_intent: crate::intent::RoutingIntent,
 }
 
 impl CheckpointConfig {
@@ -274,7 +276,11 @@ impl CheckpointWriter {
                     self.copper_to_edge,
                     &self.config.dfm,
                 );
-                report.scope_ignored_classes(&self.board, &self.config.ignore_net_classes);
+                report.scope_ignored_classes_with_intent(
+                    &self.board,
+                    &self.config.ignore_net_classes,
+                    &self.config.routing_intent,
+                );
                 report
             }))
         } else {
@@ -494,6 +500,7 @@ mod tests {
                 job_id: None,
                 dfm: DfmOptions::default(),
                 ignore_net_classes: Vec::new(),
+                routing_intent: crate::intent::RoutingIntent::default(),
             },
         );
         assert!(writer.write_best(&snapshot(1, 1, 1)).is_some());
@@ -539,6 +546,7 @@ mod tests {
                 job_id: Some("job-1".to_string()),
                 dfm: DfmOptions::default(),
                 ignore_net_classes: Vec::new(),
+                routing_intent: crate::intent::RoutingIntent::default(),
             },
         );
         assert!(

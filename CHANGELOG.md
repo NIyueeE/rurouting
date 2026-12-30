@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Routing intent for nets that are deliberately not routed:
+  `routing-intent.json` (schema `easyeda-routing-intent/1`) or an inline MCP
+  `routing_intent` object declares `pourNets` (closed later by top/bottom
+  copper pour and stitching vias) and `fixedObstacleNets` (fixed physical
+  obstacles with no connection target). Both are removed from automatic
+  routing targets, `routing.unrouted`, failed connections and
+  `layout.connectivity.connections`, but their copper remains a physical
+  obstacle and participates in real blocking DRC even when a class is also
+  listed in `ignore_net_classes`. `__ROUTING_NO_NET_OBSTACLES__` is always a
+  fixed no-connect obstacle. A sibling `routing-intent.json` next to the design
+  is discovered automatically; `design` can also join it with `+`, and job
+  files accept inline `routing_intent`. `inspect.layout.connectivity`,
+  `route`/`drc` requested/effective options and `routing_intent_*` diagnostics
+  report the roles; `review.route_plan.recommended_options` preserves inline
+  intent and `via_drills_um`/`via_dfm_fixed_copper` inputs, and fixed-input via
+  DFM checks remain enabled.
+
 ### Fixed
 
 - Keep fine-pitch pad escape corridors open in the CPU and GPU obstacle maps:

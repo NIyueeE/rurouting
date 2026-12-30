@@ -58,7 +58,13 @@ have changed the files.
    budget or output file is needed. Use the returned class names for
    `ignore_net_classes` (and `priority_net_classes` on `route`). Passing
    `ignore_net_classes` to `inspect` scopes its residual connections, hard gate
-   and layout score to the routed classes.
+   and layout score to the routed classes. `routing-intent.json` (or the
+   inline `routing_intent` object) declares `pourNets` and
+   `fixedObstacleNets`: those nets are excluded from residual connections,
+   `routing.unrouted` and automatic routing targets, but their pads stay in the
+   obstacle map and real DRC. `inspect.layout.connectivity` reports
+   `pour_deferred_nets`, `fixed_obstacle_nets`, `do_not_route_nets` and the
+   full `routing_intent` object.
 2. **Layout feedback.** Call `layout_profile` (local stdio or hosted `/mcp`) or
    the hosted synchronous `POST /layout-feedback` endpoint. Pass the design and
    an optional `time_budget_ms` (default 900000) and read
@@ -72,6 +78,12 @@ have changed the files.
      re-run layout feedback. `review` also refuses to route and returns
      `fix_layout` for layout/physical hard-gate failures (or `inspect_input`
      for input/netlist integrity failures).
+     A routing-intent pour or fixed-obstacle net intentionally keeps its
+     fixed-input geometry in real DRC, so those findings still block the hard
+     gate even when the class is also listed in `ignore_net_classes`; the
+     `fix_layout` decision is therefore expected until the caller changes the
+     rules/footprint or accepts the fixed-input findings. The routing-intent
+     connection exclusion itself still takes effect.
    - `unlikely` with `optimization.priority: recommended`, or `possible` with
      `consider`: decide with the caller whether improving the input layout
      externally is worthwhile. The agent workflow does not move parts, rework
@@ -98,7 +110,12 @@ have changed the files.
    default `via_dfm_fixed_copper: "warn"` policy and do not block success.
    Fixed-input DRC findings that involve an ignored net class stay visible in
    `drc.ignored_class_violations` and do not block; new-copper findings against
-   ignored copper remain in `drc.violations`.
+   ignored copper remain in `drc.violations`. Nets declared by routing intent
+   (`pourNets`, `fixedObstacleNets`, and always
+   `__ROUTING_NO_NET_OBSTACLES__`) are the exception: their fixed-input
+   findings stay in real blocking `drc.violations` even when their class is
+   ignored. They are not in `routing.unrouted` and are not failed
+   connections.
    Report partial, stopped, cancelled, unrouted and DRC outcomes explicitly.
    For long-running work, submit the same arguments through `job_submit`
    (adding `artifacts: true` for an artifact job), poll `job_status`, and use
@@ -320,7 +337,7 @@ writing files.
 |---------|------------|
 | `design` | `name`, `layers`, `signal_layers`, `nets`, `components`, `placements`, `physical_pads`, `connections`, `existing_traces`, `existing_vias`, `planes`, `keepouts`, `outline_present`, `board_area_mm2` |
 | `hard_gate` | `ok`, `reasons` (`code`, `severity`, `message`), `checked`, `not_checked` |
-| `connectivity` | `connections`, `pin_connections`, `plane_connections`, `nets_with_connections`, `dangling_pins`, `nets_with_dangling_pins`, `existing_copper_nets`, `ignored_classes`, `note` |
+| `connectivity` | `connections`, `pin_connections`, `plane_connections`, `nets_with_connections`, `dangling_pins`, `nets_with_dangling_pins`, `existing_copper_nets`, `ignored_classes`, `pour_deferred_nets`, `fixed_obstacle_nets`, `do_not_route_nets`, `routing_intent`, `note` |
 | `airwire` | `unit` (mm), `connections_measured`, `connections_without_airwire`, HPWL totals/p50/p95/max, `mst_total_mm`, `by_class`, `longest` |
 | `density` | `pin_pads`, pins and connections per 100 mm2, peak pins in a 10 mm window and its center, max pins per component, minimum pin pitch, minimum pad-to-edge distance, `largest_components` |
 | `escape` | `risk`, `fine_pitch_components`, `fine_pitch_component_count`, `high_risk_component_count` |
@@ -593,6 +610,10 @@ as `hard_gate_dfm_coverage` remain in `hard_gate.reasons`, `reason_codes` and
 turn it into `inspect_input`). With `ignore_net_classes`, fixed-input findings
 that involve an ignored class are reported as `ignored_class_violations` and a
 non-blocking `hard_gate_ignored_class_drc` warning instead of an error.
+Routing-intent physical nets (`pourNets`, `fixedObstacleNets`,
+`__ROUTING_NO_NET_OBSTACLES__`) stay in real `hard_gate_fixed_input_drc` error
+counts even when their class is also ignored; they are still absent from
+residual connections and `routing.unrouted`.
 
 Review decisions are DSN routing guidance only. They contain no internal
 placement search, schematic, text-to-PCB or global placement fields or

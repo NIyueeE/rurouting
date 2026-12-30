@@ -1024,3 +1024,105 @@ fn placement_outputs_require_enabled_search() -> Result<(), Box<dyn Error>> {
     assert!(!report_path.exists());
     Ok(())
 }
+
+#[test]
+fn routing_intent_excludes_pour_and_fixed_nets_but_keeps_real_drc() -> Result<(), Box<dyn Error>> {
+    let board = fixture("routing_intent/board.dsn");
+    let drc_path = temp_path("routing-intent", "json");
+    let output = Command::new(binary())
+        .arg("-de")
+        .arg(&board)
+        .arg("-drc")
+        .arg(&drc_path)
+        .arg("-inc")
+        .arg("SKIP")
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "real fixed-input DRC must make the CLI exit non-zero: {stderr}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("pourNets=[GND]"),
+        "routing intent diagnostic missing: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&drc_path)?)?;
+    let violations = report
+        .get("violations")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing violations")?;
+    assert_eq!(
+        violations.len(),
+        3,
+        "GND and the fixed obstacle must stay in real DRC: {}",
+        serde_json::to_string(&report)?
+    );
+    assert_eq!(
+        report
+            .get("ignored_class_violations")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len),
+        Some(0),
+        "intent physical nets must not be hidden as ignored: {}",
+        serde_json::to_string(&report)?
+    );
+    let nets: Vec<&str> = violations
+        .iter()
+        .flat_map(|violation| {
+            [
+                violation.get("net").and_then(serde_json::Value::as_str),
+                violation.get("net2").and_then(serde_json::Value::as_str),
+            ]
+        })
+        .flatten()
+        .collect();
+    assert!(nets.contains(&"GND"));
+    assert!(nets.contains(&"__ROUTING_NO_NET_OBSTACLES__"));
+
+    let profile = Command::new(binary())
+        .arg("profile")
+        .arg("-de")
+        .arg(&board)
+        .arg("-inc")
+        .arg("SKIP")
+        .output()?;
+    assert!(
+        profile.status.success(),
+        "profile failed: {}",
+        String::from_utf8_lossy(&profile.stderr)
+    );
+    let stdout = String::from_utf8(profile.stdout)?;
+    assert!(
+        stdout.contains("connections: 1 "),
+        "pour/fixed nets must not be connection targets: {stdout}"
+    );
+
+    let ses_path = temp_path("routing-intent", "ses");
+    let routed = Command::new(binary())
+        .arg("-de")
+        .arg(&board)
+        .arg("-do")
+        .arg(&ses_path)
+        .arg("-drc")
+        .arg(&drc_path)
+        .arg("-inc")
+        .arg("SKIP")
+        .output()?;
+    assert_eq!(
+        routed.status.code(),
+        Some(1),
+        "routed board with real fixed DRC must exit non-zero: {}",
+        String::from_utf8_lossy(&routed.stderr)
+    );
+    let ses = std::fs::read_to_string(&ses_path)?;
+    assert!(ses.contains("(net SIG"), "SIG should still route: {ses}");
+    assert!(
+        !ses.contains("(net GND") && !ses.contains("(net __ROUTING_NO_NET_OBSTACLES__"),
+        "pour-deferred and fixed-obstacle nets must not be routed: {ses}"
+    );
+    let _ = std::fs::remove_file(&ses_path);
+    let _ = std::fs::remove_file(&drc_path);
+    Ok(())
+}

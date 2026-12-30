@@ -1,0 +1,50 @@
+(pcb routing_intent
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu
+      (type signal)
+      (property (index 0))
+    )
+    (boundary
+      (path pcb 0  0 0  30000 0  30000 -30000  0 -30000  0 0)
+    )
+    (rule
+      (width 250)
+      (clearance 200)
+    )
+  )
+  (placement
+    (component Pad800
+      (place U1 5000 -10000 front 0)
+      (place U2 15000 -10000 front 0)
+      (place U3 5000 -11000 front 0)
+      (place U4 15000 -11000 front 0)
+      (place U5 10000 -20000 front 0)
+      (place U6 15000 -12000 front 0)
+    )
+  )
+  (library
+    (image Pad800
+      (pin Pad800 1 0 0)
+    )
+    (padstack Pad800
+      (shape (circle F.Cu 800))
+      (attach off)
+    )
+  )
+  (network
+    (net SIG (pins U1-1 U2-1))
+    (net GND (pins U3-1 U4-1))
+    (net __ROUTING_NO_NET_OBSTACLES__ (pins U5-1 U6-1))
+    (class default SIG
+      (rule (width 250) (clearance 200))
+    )
+    (class SKIP GND
+      (rule (width 200) (clearance 300))
+    )
+    (class OBS __ROUTING_NO_NET_OBSTACLES__
+      (rule (width 250) (clearance 200))
+    )
+  )
+)

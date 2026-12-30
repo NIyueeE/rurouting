@@ -98,6 +98,35 @@ what is still open.
   `0496` 571 -> 762 s) with unchanged reward/potential. Tests: 197 + 17 and
   188 + 17 (`--no-default-features`); clippy and docs gate pass.
 
+- Routing-intent follow-up for the downstream `schema2pcb` semantics:
+  `routing-intent.json` (schema `easyeda-routing-intent/1`; the actual file
+  declares `pourNets: [GND]` and `fixedObstacleNets:
+  [__ROUTING_NO_NET_OBSTACLES__]`) can be joined with `+`, discovered as a
+  sibling of the primary design, or passed inline as MCP `routing_intent`/job
+  `routing_intent`. Declared nets and the always-on
+  `__ROUTING_NO_NET_OBSTACLES__` sentinel create no connections and are
+  excluded from `routing.unrouted`, failed connections and automatic routing
+  targets, but their copper remains in the obstacle maps and real DRC.
+  Intent-declared physical nets override `ignore_net_classes` DRC scoping:
+  with `ignore_net_classes=["SKIP","SKIP_2"]` and the actual intent, the v3
+  DSN reports **1641 real `violations` + 0 `ignored_class_violations`**
+  (302 routable-net findings, 1327 GND/no-net pad-pad findings and 12 edge
+  findings); without intent the same input reports 302 blocking + 1339
+  ignored. `inspect`/`layout_profile`/`review` expose the roles in
+  `layout.connectivity` (`pour_deferred_nets`, `fixed_obstacle_nets`,
+  `do_not_route_nets`, `routing_intent`); `route`/`drc` echo the intent in
+  requested/effective options. `review.route_plan.recommended_options` now
+  preserves inline `routing_intent` and `via_drills_um`/
+  `default_via_drill_um`/`via_dfm_fixed_copper`/via/hole DFM inputs.
+  Validation on the v3 DSN with the actual intent, `via_drills_um` and
+  `via_dfm_fixed_copper=warn`: 300 s release route is `partial/time_budget`,
+  146/738 routed, 592 unrouted (GND and the sentinel absent), DRC 1641 with
+  **0 new** copper findings, `via_dfm_checked=true`; `review` is `fix_layout`
+  with the 1641 real fixed-input findings (intentional because the pour and
+  fixed-obstacle copper stays in real DRC). Tests: 207 + 18 and 198 + 18
+  (`--no-default-features`); clippy and docs gate pass. Docs updated in
+  `usage`, `agent`, `router`, `structure` and `CHANGELOG`.
+
 - Documentation is split by task. The README is the entry point; `usage` owns
   install, inputs, CLI and MCP; `agent` owns the agent workflow, shared
   contract, BoardProfile, review decisions and hosted artifacts; `benchmarks`

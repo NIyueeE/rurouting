@@ -21,6 +21,7 @@ use crate::grid::{
     build_grid, build_grid_with_reason, build_mapset, build_mapset_parallel, net_value,
     pitch_fits_cell_limit, value_net,
 };
+use crate::intent::RoutingIntent;
 use crate::model::{Board, ClearanceItem, PinKey, Trace, Via};
 use radix_heap::RadixHeapMap;
 use rayon::ThreadPool;
@@ -450,6 +451,10 @@ pub struct RouterOptions {
     pub optimizer_improvement_threshold_pct: f64,
     /// Net class names that should not be routed.
     pub ignore_net_classes: Vec<String>,
+    /// Nets declared pour-deferred or fixed physical obstacles by routing
+    /// intent; they are not routing targets but stay in the obstacle map and
+    /// real DRC.
+    pub routing_intent: RoutingIntent,
     /// Worker threads for speculative route searches; 0 uses all available.
     pub max_threads: usize,
     /// Pre-place fanout vias for pads of high-pin-count components.
@@ -545,6 +550,7 @@ impl Default for RouterOptions {
             optimizer_passes: 2,
             optimizer_improvement_threshold_pct: 2.5,
             ignore_net_classes: Vec::new(),
+            routing_intent: RoutingIntent::default(),
             max_threads: 0,
             fanout: false,
             fanout_min_pins: 12,
@@ -1387,7 +1393,7 @@ fn route_board_once(
     control: &RouteControl,
 ) -> RoutingResult {
     let pin_pads = board.pin_pads();
-    let connections = build_connections(board, &pin_pads, &options.ignore_net_classes);
+    let connections = build_connections(board, &pin_pads, options);
     if let Some(stop) = control.check_stop() {
         return stopped_before_maps(board, options, &connections, stop);
     }
@@ -3175,8 +3181,10 @@ struct RouteCopper {
 fn build_connections(
     board: &Board,
     pin_pads: &HashMap<PinKey, Vec<usize>>,
-    ignore_classes: &[String],
+    options: &RouterOptions,
 ) -> Vec<Connection> {
+    let ignore_classes = &options.ignore_net_classes;
+    let routing_intent = &options.routing_intent;
     let mut result = Vec::new();
     for (net_index, net) in board.nets.iter().enumerate() {
         let class_name = board
@@ -3187,6 +3195,9 @@ fn build_connections(
             .iter()
             .any(|name| name.eq_ignore_ascii_case(class_name))
         {
+            continue;
+        }
+        if routing_intent.is_do_not_route(net.name.as_str()) {
             continue;
         }
         let mut pins: Vec<PinKey> = net
@@ -3369,14 +3380,16 @@ pub(crate) struct ConnectionSummary {
 /// Returns the residual connections of `board` using the same connection model
 /// as routing: existing copper and planes are honored, `fromto` pairs are
 /// preserved and multi-pin nets use a minimum spanning tree over copper
-/// groups. `ignore_classes` matches net class names case-insensitively.
+/// groups. `options.ignore_net_classes` matches net class names
+/// case-insensitively, and `options.routing_intent` removes pour-deferred and
+/// fixed-obstacle nets from the targets.
 #[must_use]
 pub(crate) fn connection_summaries(
     board: &Board,
-    ignore_classes: &[String],
+    options: &RouterOptions,
 ) -> Vec<ConnectionSummary> {
     let pin_pads = board.pin_pads();
-    build_connections(board, &pin_pads, ignore_classes)
+    build_connections(board, &pin_pads, options)
         .into_iter()
         .map(|connection| {
             let from_center = pin_center(board, &pin_pads, &connection.from);
@@ -4986,6 +4999,7 @@ fn i64_from_f64(value: f64) -> i64 {
 mod tests {
     use crate::dfm::DfmOptions;
     use crate::geom::{Point, Shape};
+    use crate::intent::{IntentNet, NO_CONNECT_OBSTACLE_NET, RoutingIntent};
     use crate::model::{
         Board, Keepout, Layer, Net, NetClass, Pad, PinKey, Plane, Resolution, Trace, Unit, ViaDef,
     };
@@ -6241,7 +6255,7 @@ mod tests {
         options.max_threads = 1;
         options.negotiation_rounds = 1;
         let pin_pads = board.pin_pads();
-        let connections = super::build_connections(&board, &pin_pads, &[]);
+        let connections = super::build_connections(&board, &pin_pads, &options);
         assert_eq!(connections.len(), 1_000);
         let via_links = super::build_via_links(&board);
         let planes_by_net = super::plane_indices_by_net(&board);
@@ -6280,6 +6294,36 @@ mod tests {
             outcome.best_routed,
             outcome.end_routed
         );
+    }
+
+    #[test]
+    fn routing_intent_excludes_pour_and_no_connect_nets_from_targets() {
+        let mut board = many_net_board(3);
+        board.nets[0].name = "GND".to_string();
+        board.nets[1].name = NO_CONNECT_OBSTACLE_NET.to_string();
+        board.nets[2].name = "SIG".to_string();
+        let intent = RoutingIntent {
+            schema: Some("easyeda-routing-intent/1".to_string()),
+            pour_nets: vec![IntentNet {
+                net: "GND".to_string(),
+                router_action: "do-not-route".to_string(),
+                connection: None,
+                unrouted_status: None,
+                drc: None,
+            }],
+            fixed_obstacle_nets: Vec::new(),
+        };
+        let options = RouterOptions {
+            routing_intent: intent,
+            ..RouterOptions::default()
+        };
+        let pin_pads = board.pin_pads();
+        let connections = super::build_connections(&board, &pin_pads, &options);
+        assert_eq!(connections.len(), 1);
+        assert_eq!(connections[0].net, 2);
+        let summaries = super::connection_summaries(&board, &options);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].net, 2);
     }
 
     #[test]

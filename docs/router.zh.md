@@ -26,6 +26,12 @@
 6. `src/drc.rs` 在每一层上用扫描线检查间距。
 7. `src/ses.rs` 写出布线后的会话文件。
 
+`src/intent.rs` 解析可选的 `routing-intent.json` 侧车文件(模式
+`easyeda-routing-intent/1`):`pourNets` 是延迟到铺铜的网络,
+`fixedObstacleNets` 是无连接目标的固定物理障碍。两者都从自动布线目标与
+`unrouted` 结果中移除,但焊盘仍留在每张障碍图与真实 DRC 中。哨兵网络
+`__ROUTING_NO_NET_OBSTACLES__` 始终按固定障碍处理。
+
 坐标使用精确整数:DSN 坐标乘以文件 resolution,例如
 `(resolution um 10)` 下的坐标 `100` 变成 `1000` 个板级单位。
 `src/geom.rs` 用整数运算处理点、线段、多边形和形状距离。
@@ -36,6 +42,11 @@
 每个网络的并查集会合并焊盘、已有走线、已有过孔和平面,从而跳过已经连通的
 连接。对于带平面的网络,未接触平面的连通分量会被布线到平面;`(type ...)`
 不是 `signal` 的层只用于过孔落点,不做水平走线。
+
+`routing-intent.json`(`pourNets`、`fixedObstacleNets`)与
+`ignore_net_classes` 都会把这些网络从连接列表中移除,因此它们不会出现在
+`routing.unrouted` 或失败连接结果中;但它们不会被移出障碍图:其铜仍阻挡异网
+走线并参与 DRC。
 
 `src/grid.rs` 为每个网类栅格化板边、禁布区、焊盘、已有走线、已有过孔和
 板框。单元存 `0`(空闲)、`1 + net`(已知网络的铜)或硬障碍标记。板边间距
@@ -308,6 +319,11 @@ GPU 障碍图。CLI 输出新增
 `ignored_class_violations`,新铜对被忽略铜的发现仍会阻塞。结果是 JSON 文档,
 包含层、网络、项类型、位置和所需间距;通过 CLI 或 MCP 工具返回时还包含
 诊断、固定铜计数与 DRC 有效选项。
+
+布线意图的物理网络(`pourNets`、`fixedObstacleNets` 以及始终生效的
+`__ROUTING_NO_NET_OBSTACLES__`)会覆盖上述被忽略网类作用域:即使所属网类也在
+`ignore_net_classes` 中,其固定输入发现仍留在真实阻塞的 `violations` 中。没有
+意图角色的被忽略网类仍移入 `ignored_class_violations`。
 
 焊盘对间距会采用网类局部的带类型规则,例如同网类 SMD-SMD 焊盘上的
 `(clearance 0.2 (type smd_smd))`;不同网类保持 class-to-class 间距。正间距是

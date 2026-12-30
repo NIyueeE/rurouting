@@ -16,6 +16,7 @@ scaffold and kept its lint policy and release pipeline.
 | `src/model.rs` | board, net, net-class, pad, via and keepout model |
 | `src/connectivity.rs` | union-find over existing pads, traces, vias and planes |
 | `src/engine.rs` | shared route/DRC pipeline and route configuration |
+| `src/intent.rs` | `routing-intent.json` sidecar parser and roles: pour-deferred nets and fixed no-connect physical obstacles, with built-in `__ROUTING_NO_NET_OBSTACLES__` handling |
 | `src/profile.rs` | read-only deterministic `rurouting-profile/1` BoardProfile: hard gate, router-model connectivity, airwire, density/escape, approximate crossings, risk issues and a router-aligned static completion probability (`layout_score`) |
 | `src/agent.rs` | shared `rurouting-agent/1` envelope, input/options digests, run manifest and artifact records, review decision and route-plan builder |
 | `src/checkpoint.rs` | live-best snapshot checkpoints: atomic SES/DRC writes, JSON sidecar and interval throttling |
