@@ -525,6 +525,25 @@ that still need a home there:
   channel/layer planning), validated on a broad board set rather than tuned
   on `0496`. No default 45-degree, via or DFM rule was changed; via-in-pad
   was only run with explicit flags for diagnosis.
+- `0496` structural follow-up (2026-12-30): the remaining gap is routing
+  capacity, not a recoverable placement or DFM-policy issue. Additional
+  full-route experiments on `0496` all cap at 79/83: neckdown at 170 um or
+  152.4 um (the board's project minimum track width) is 77/83; enabling both
+  `--via_in_pad` and `--via_touching_pad` is 76-77/83; relocating the bottom
+  passives to the bottom corners is 73-76/83; shifting them down 0.7-0.9 mm
+  is 75-77/83; relocating the VCC wire pad P8 and shifting the bottom
+  passives down 1.0-1.5 mm on unlocked D3-C peaks at 79/83; combining the
+  experimental window/LNS/bundle repair with the best right-cluster
+  placement is 76/83. The binding constraints are the QFN-64 0.5 mm pitch
+  with 0.46 mm minimum vias (via-in-pad cannot fit), the 0.1524 mm minimum
+  clearance, and the two-layer board; the last four connections shift
+  between configurations and never all close. D3-C* therefore stays 9/10.
+  Making `0496` pass would need either a design-rule change (smaller vias or
+  clearance, explicit approval) or a research-grade dense-bus/QFN-escape
+  router (planned via field plus bus lane/layer assignment), not a parameter
+  or micro-placement change. Decision: keep D3-C* at 9/10 honestly rather
+  than overfit `0496`; treat a structural router project as a separate,
+  broadly validated effort.
 - `layout_score` calibration is intentionally lightweight; revisit its A*
   corridor factor, throughput and pressure constants only with broader route
   evidence, not by tuning on `0496`.
