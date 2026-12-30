@@ -544,6 +544,29 @@ that still need a home there:
   or micro-placement change. Decision: keep D3-C* at 9/10 honestly rather
   than overfit `0496`; treat a structural router project as a separate,
   broadly validated effort.
+- Benchmark netlist finding (2026-12-30): the shipped `processed_v9.kicad_pcb`
+  and the `final.json` `solution` are routed for a different netlist than
+  `processed_v9_guide_v3_unrouted`. `guide_v3` remaps the LCD bus to a
+  monotonic sequence around U1 (`/LCD_SEG1`..`/LCD_SEG9` -> U1-33..U1-25,
+  `/LCD_SEG10`..`/LCD_SEG13` -> U1-16..U1-13, `/LCD_SEG14`..`/LCD_SEG18` ->
+  U1-5..U1-1, `/LCD_SEG19`..`/LCD_SEG24` -> U1-64..U1-57, `/LCD_COM1`..3 ->
+  U1-12..U1-10; U2 pins unchanged), while the shipped solution connects
+  `/LCD_COM2` to U1-43. The original routing is therefore not a valid
+  reference or solution for `guide_v3` and must not be used as one; `0496` is
+  a remapped dense-bus task. Its lower via count (68 vias vs our 94) is a
+  structural hint, not a target.
+- Structural router exploration (2026-12-30, uncommitted, reverted):
+  conflict-directed negotiation history (soft-path cells plus blocking-route
+  cells instead of the straight bounding band) gives 75/83 (conflict cells
+  only) or 76/83 (both) at four rounds versus 77/83 for the current band
+  history; with eight rounds and no stagnation limit it reaches 78/83. Using
+  the 460:300 via instead of 600:400 for the `Default_v2` VCC/GND class gives
+  78/83 (control) and 79/83 (right cluster +500) under the new history, but
+  75/83 and 78/83 under the old band history, so that effect is mostly
+  search-path noise. Next structural steps for the dense-bus/QFN-escape
+  project: bus-group ordering and lane/layer assignment for the remapped LCD
+  bus, Pathfinder-style overuse negotiation, and a planned escape via field,
+  each validated on all 247 base boards before committing.
 - `layout_score` calibration is intentionally lightweight; revisit its A*
   corridor factor, throughput and pressure constants only with broader route
   evidence, not by tuning on `0496`.
