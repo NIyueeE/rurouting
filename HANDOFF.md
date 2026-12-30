@@ -43,8 +43,10 @@ what is still open.
   `partial`: 158/1157 routed (999 unrouted), DRC 1735 with **0 new**
   violations (all 12 edge findings remain fixed-pad input findings; the two
   J1-p5 GND connections are now left unrouted rather than crossing the edge
-  band). Grid construction still took 196 s of the 300 s budget. Full
-  247-board D* profile/review regression against `ecb671a` passed with 0
+  band). The first routing pass took 196 s of the 300 s budget; the grid/map
+  build itself is a few seconds (a `max_steps=1` probe over all 738
+  connections plus DRC finished in 5.8 s). Full 247-board D* profile/review
+  regression against `ecb671a` passed with 0
   errors and 0 nondeterminism: only `0045` changed
   (`fix_layout` -> `route_with_tuning`, 97% `likely`); the other 246 boards
   kept identical decisions, scores, DRC counts and budgets. PCBWorld/KiCad
@@ -54,6 +56,19 @@ what is still open.
   (wirelength 49.058 -> 49.145 mm, 32 -> 33 tracks, same 19/19 routed,
   6 vias, 0 DRC); the long D3-C* SES files are identical apart from the host
   version string. See Open and deferred threads.
+
+- The downstream-optimised `schema2pcb` DSN received afterwards (146 moved
+  parts; `SKIP` for GND and `SKIP_2` for the 183 netless pads) has 1662
+  fixed-input findings after the fixes (the 1738 reported by the pre-fix
+  binary drops by the same 76 typed-clearance/exact-boundary false positives).
+  With `ignore_net_classes=["SKIP","SKIP_2"]` it has 738 connections and
+  routes 129/738 in 300 s (`partial`, 0 new DRC); without ignore it reports
+  1338 connections and 179/1338, of which 50 are SKIP-class connections.
+  581/609 unrouted connections have at least one endpoint whose pin cells
+  have no reachable neighbour in the obstacle map (U1 108/108, JK12 26/26,
+  JK14 18/18, JK15 15/15); the sequential retry, finer-grid refinement and
+  neckdown stages currently do not run on a time-budget `partial` route.
+  See Open and deferred threads.
 
 - Documentation is split by task. The README is the entry point; `usage` owns
   install, inputs, CLI and MCP; `agent` owns the agent workflow, shared
@@ -318,12 +333,30 @@ that still need a home there:
   output. `0045` now passes the hard gate; KiCad may still apply a net-class
   floor above a class-local `smd_smd` exception to fixed pads, so benchmark
   DRC remains the ground truth for any changed result.
-- The supplied `schema2pcb` board still has genuine fixed-input DRC (1735
-  after false positives were removed), 183 netless pads and several
-  edge-constrained pads; it remains only partially routable (158/1157 in
-  300 s). Its obstacle-map build still consumes about 196 s before routing;
-  progress/cancellation during grid construction and the remaining input
-  defects are open.
+- The supplied `schema2pcb` board still has genuine fixed-input DRC (1735 on
+  the first DSN, 1662 on the downstream-optimised one), netless pads and
+  several edge-constrained pads; it remains only partially routable
+  (158/1157 and 129/738 in 300 s). Routing passes are the cost, not map
+  build: the downstream DSN's first pass took 121.9 s and its second 122.3 s
+  (the 1338-connection default took 216.2 s for pass 1), while a
+  `max_steps=1` probe over 738 connections plus DRC took 5.8 s.
+- The downstream DSN exposed two router limits that the earlier count hid:
+  overlapping pad-clearance halos of different nets become `HARD_BLOCK`, so
+  636/1055 routable pad shapes (1055 = all non-SKIP pads) have no reachable
+  pin cell and most connections can never start; and the automatic
+  same-grid retry, finer-grid refinement and pad-escape neckdown only run
+  after a `Completed` route, so a `time_budget` stop skips them. The first
+  pass also keeps the progress snapshot at `phase=grid` with a frozen
+  `elapsed_ms` until the pass ends. Fixes are pending design review; the
+  previous "grid construction 196 s" note was a misread of that snapshot.
+- The downstream placement move fixed 421 fixed-input violations but
+  introduced 348 (all gap >= 0.2032 mm, class-floor driven: 270 GND, 67
+  routable-signal, 11 no-net). The 67 new routable-signal findings are all
+  cross-class class floors (PWR_4-SIG 26, PWR_3-SIG 26, ...), so an
+  external optimiser must model the larger class clearance, not just the
+  global/smd_smd value. `ignore_net_classes` also does not remove ignored
+  classes from fixed-input DRC/hard gate (1354/1662 findings involve
+  SKIP/SKIP_2), and `inspect`/`drc` do not accept the option.
 
 ### Deferred and closed backlog
 
