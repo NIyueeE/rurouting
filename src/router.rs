@@ -2544,6 +2544,32 @@ struct Connection {
     net: usize,
     from: PinKey,
     to: ConnectionTarget,
+    layer_bias: LayerBias,
+}
+
+/// Preferred layer for a dense-component bus connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LayerBias {
+    /// No preference.
+    #[default]
+    None,
+    /// The connection wraps around the dense component: prefer the opposite
+    /// signal layer as a trunk.
+    PreferBack,
+    /// The connection stays in the local fan-out: keep it on the pad layer.
+    PreferFront,
+}
+
+type DenseBusPair = (String, String);
+type DenseBusGroup = Vec<(usize, f64, f64)>;
+
+struct BusPairFrame {
+    facing_a: HashSet<String>,
+    facing_b: HashSet<String>,
+    perp_x: f64,
+    perp_y: f64,
+    origin_x: f64,
+    origin_y: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -3414,6 +3440,7 @@ fn build_connections(
         }
         result.extend(mst_connections(board, net_index, pin_pads, &analysis, pins));
     }
+    assign_bus_layer_biases(board, &mut result);
     result
 }
 
@@ -3712,6 +3739,7 @@ fn plane_connections(
                 net: net_index,
                 from,
                 to: ConnectionTarget::Plane,
+                layer_bias: LayerBias::None,
             });
         }
     }
@@ -3738,6 +3766,7 @@ fn fromto_connections(
                 net: net_index,
                 from: from.clone(),
                 to: ConnectionTarget::Pin(to.clone()),
+                layer_bias: LayerBias::None,
             });
         }
     }
@@ -3801,6 +3830,7 @@ fn mst_connections(
             net: net_index,
             from: representatives[to_index].clone(),
             to: ConnectionTarget::Pin(representatives[from_index].clone()),
+            layer_bias: LayerBias::None,
         });
     }
     result
@@ -4258,6 +4288,291 @@ fn interpolate(delta: i64, length: i64, distance: i64) -> i64 {
     i64::try_from(value).unwrap_or(0)
 }
 
+/// Assigns layer biases to dense-component bus connections.
+///
+/// Two dense components (at least eight pins each) that face each other fan
+/// out through a narrow channel. Connections whose endpoints are on the facing
+/// rows but whose order is reversed cross each other; a two-colouring of that
+/// crossing graph splits them between the pad layer and the opposite layer,
+/// the way a bus is routed in parallel lanes. When such a crossing dense bus
+/// is present, wrap-around connections and long links from dense components
+/// are pushed onto the opposite layer as trunks. Boards without a crossing
+/// dense bus are left unchanged.
+#[expect(
+    clippy::too_many_lines,
+    reason = "bus detection, crossing colouring and bias assignment stay in one ordered pass"
+)]
+fn assign_bus_layer_biases(board: &Board, connections: &mut [Connection]) {
+    let units_per_um = board.resolution.units_per_micrometer();
+    let wrap_min_um = 6000.0_f64;
+    let wrap_min = i64_from_f64(wrap_min_um * units_per_um);
+    let wrap_min_sq = i128::from(wrap_min) * i128::from(wrap_min);
+    let tolerance = i64_from_f64(1200.0 * units_per_um);
+    let min_pins = 8_usize;
+
+    let mut component_pins: HashMap<&str, HashMap<&str, Point>> = HashMap::new();
+    for pad in &board.pads {
+        component_pins
+            .entry(pad.pin.component.as_str())
+            .or_default()
+            .entry(pad.pin.pin.as_str())
+            .or_insert_with(|| pad.shape.report_center());
+    }
+    let dense = |component: &str| {
+        component_pins
+            .get(component)
+            .is_some_and(|pins| pins.len() >= min_pins)
+    };
+    let pin_center = |component: &str, pin: &str| -> Option<Point> {
+        component_pins
+            .get(component)
+            .and_then(|pins| pins.get(pin))
+            .copied()
+    };
+
+    let build_frame = |a: &str, b: &str| -> Option<BusPairFrame> {
+        let pins_a = component_pins.get(a)?;
+        let pins_b = component_pins.get(b)?;
+        let centroid = |pins: &HashMap<&str, Point>| -> (f64, f64) {
+            let count = f64_from_i64(i64::try_from(pins.len()).unwrap_or(0)).max(1.0);
+            let mut x = 0.0_f64;
+            let mut y = 0.0_f64;
+            for point in pins.values() {
+                x += f64_from_i64(point.x);
+                y += f64_from_i64(point.y);
+            }
+            (x / count, y / count)
+        };
+        let pa = centroid(pins_a);
+        let pb = centroid(pins_b);
+        let dx = pb.0 - pa.0;
+        let dy = pb.1 - pa.1;
+        let length = (dx * dx + dy * dy).sqrt();
+        if length <= 0.0 {
+            return None;
+        }
+        let (ux, uy) = (dx / length, dy / length);
+        let (px, py) = (-uy, ux);
+        let facing = |pins: &HashMap<&str, Point>, dir_x: f64, dir_y: f64, origin: (f64, f64)| {
+            let mut best = f64::NEG_INFINITY;
+            let mut projections: Vec<(String, f64)> = Vec::with_capacity(pins.len());
+            for (name, point) in pins {
+                let projection = (f64_from_i64(point.x) - origin.0) * dir_x
+                    + (f64_from_i64(point.y) - origin.1) * dir_y;
+                if projection > best {
+                    best = projection;
+                }
+                projections.push(((*name).to_string(), projection));
+            }
+            let tolerance = f64_from_i64(tolerance);
+            projections
+                .into_iter()
+                .filter(|(_, projection)| best - *projection <= tolerance)
+                .map(|(name, _)| name)
+                .collect::<HashSet<String>>()
+        };
+        Some(BusPairFrame {
+            facing_a: facing(pins_a, ux, uy, pa),
+            facing_b: facing(pins_b, -ux, -uy, pb),
+            perp_x: px,
+            perp_y: py,
+            origin_x: pa.0,
+            origin_y: pa.1,
+        })
+    };
+
+    let mut frames: HashMap<DenseBusPair, BusPairFrame> = HashMap::new();
+    let mut local_groups: HashMap<DenseBusPair, DenseBusGroup> = HashMap::new();
+    for (index, connection) in connections.iter().enumerate() {
+        let from = connection.from.clone();
+        let ConnectionTarget::Pin(to_pin) = &connection.to else {
+            continue;
+        };
+        let to_pin = to_pin.clone();
+        if from.component == to_pin.component
+            || !dense(from.component.as_str())
+            || !dense(to_pin.component.as_str())
+        {
+            continue;
+        }
+        let (Some(from_center), Some(to_center)) = (
+            pin_center(&from.component, &from.pin),
+            pin_center(&to_pin.component, &to_pin.pin),
+        ) else {
+            continue;
+        };
+        let (a, b, from_is_a) = if from.component <= to_pin.component {
+            (from.component.clone(), to_pin.component.clone(), true)
+        } else {
+            (to_pin.component.clone(), from.component.clone(), false)
+        };
+        let frame_key = (a.clone(), b.clone());
+        if !frames.contains_key(&frame_key) {
+            let Some(frame) = build_frame(&a, &b) else {
+                continue;
+            };
+            frames.insert(frame_key.clone(), frame);
+        }
+        let Some(frame) = frames.get(&frame_key) else {
+            continue;
+        };
+        let local = if from_is_a {
+            frame.facing_a.contains(&from.pin) && frame.facing_b.contains(&to_pin.pin)
+        } else {
+            frame.facing_b.contains(&from.pin) && frame.facing_a.contains(&to_pin.pin)
+        };
+        if local {
+            let (source_pin, target_pin) = if from_is_a {
+                (&from_center, &to_center)
+            } else {
+                (&to_center, &from_center)
+            };
+            let s = (f64_from_i64(source_pin.x) - frame.origin_x) * frame.perp_x
+                + (f64_from_i64(source_pin.y) - frame.origin_y) * frame.perp_y;
+            let t = (f64_from_i64(target_pin.x) - frame.origin_x) * frame.perp_x
+                + (f64_from_i64(target_pin.y) - frame.origin_y) * frame.perp_y;
+            local_groups
+                .entry(frame_key)
+                .or_default()
+                .push((index, s, t));
+        }
+    }
+
+    let mut has_crossing = false;
+    for group in local_groups.values() {
+        for (first, &(_, first_s, first_t)) in group.iter().enumerate() {
+            for &(_, second_s, second_t) in group.iter().skip(first + 1) {
+                if (first_s - second_s) * (first_t - second_t) < 0.0 {
+                    has_crossing = true;
+                }
+            }
+        }
+    }
+    if !has_crossing {
+        return;
+    }
+
+    let mut assigned: Vec<Option<LayerBias>> = vec![None; connections.len()];
+    for mut group in local_groups.into_values() {
+        group.sort_by(|first, second| {
+            first
+                .1
+                .total_cmp(&second.1)
+                .then_with(|| first.2.total_cmp(&second.2))
+                .then_with(|| first.0.cmp(&second.0))
+        });
+        let mut colored: Vec<(bool, f64, f64)> = Vec::with_capacity(group.len());
+        for (index, s, t) in group {
+            let mut conflicts_front = 0_usize;
+            let mut conflicts_back = 0_usize;
+            for &(prefer_back, other_s, other_t) in &colored {
+                if (s - other_s) * (t - other_t) < 0.0 {
+                    if prefer_back {
+                        conflicts_back += 1;
+                    } else {
+                        conflicts_front += 1;
+                    }
+                }
+            }
+            let prefer_back = if conflicts_front == 0 {
+                false
+            } else if conflicts_back == 0 {
+                true
+            } else {
+                conflicts_front > conflicts_back
+            };
+            assigned[index] = Some(if prefer_back {
+                LayerBias::PreferBack
+            } else {
+                LayerBias::PreferFront
+            });
+            colored.push((prefer_back, s, t));
+        }
+    }
+
+    for (index, connection) in connections.iter_mut().enumerate() {
+        if let Some(bias) = assigned[index] {
+            connection.layer_bias = bias;
+            continue;
+        }
+        let from = connection.from.clone();
+        let ConnectionTarget::Pin(to_pin) = &connection.to else {
+            continue;
+        };
+        let to_pin = to_pin.clone();
+        if from.component == to_pin.component {
+            continue;
+        }
+        let from_dense = dense(from.component.as_str());
+        let to_dense = dense(to_pin.component.as_str());
+        if from_dense && to_dense {
+            connection.layer_bias = LayerBias::PreferBack;
+            continue;
+        }
+        if !from_dense && !to_dense {
+            continue;
+        }
+        let (Some(from_center), Some(to_center)) = (
+            pin_center(&from.component, &from.pin),
+            pin_center(&to_pin.component, &to_pin.pin),
+        ) else {
+            continue;
+        };
+        if from_center.distance_sq(to_center) >= wrap_min_sq {
+            connection.layer_bias = LayerBias::PreferBack;
+        }
+    }
+}
+
+/// Applies the connection's layer bias to the search's per-layer step cost.
+fn apply_bus_layer_penalty(env: &RouteEnv<'_>, connection: &Connection, searcher: &mut Searcher) {
+    searcher.layer_penalty.fill(0);
+    if connection.layer_bias == LayerBias::None {
+        return;
+    }
+    let cells = env.maps.grid.cells();
+    let mut pad_layers: Vec<usize> = Vec::new();
+    let pins: [Option<&PinKey>; 2] = [
+        Some(&connection.from),
+        match &connection.to {
+            ConnectionTarget::Pin(pin) => Some(pin),
+            ConnectionTarget::Plane => None,
+        },
+    ];
+    for pin in pins.into_iter().flatten() {
+        if let Some(states) = env.pin_states.get(pin) {
+            for state in states {
+                let layer = state / cells;
+                if !pad_layers.contains(&layer) {
+                    pad_layers.push(layer);
+                }
+            }
+        }
+    }
+    match connection.layer_bias {
+        LayerBias::None => {}
+        LayerBias::PreferBack => {
+            let penalty = 2_u32;
+            for layer in pad_layers {
+                if let Some(slot) = searcher.layer_penalty.get_mut(layer) {
+                    *slot = penalty;
+                }
+            }
+        }
+        LayerBias::PreferFront => {
+            let penalty = 1_u32;
+            for (layer, entry) in env.board.layers.iter().enumerate() {
+                if entry.signal
+                    && !pad_layers.contains(&layer)
+                    && let Some(slot) = searcher.layer_penalty.get_mut(layer)
+                {
+                    *slot = penalty;
+                }
+            }
+        }
+    }
+}
+
 fn route_connection(
     env: &RouteEnv<'_>,
     searcher: &mut Searcher,
@@ -4267,6 +4582,7 @@ fn route_connection(
     searcher.via_cost = env.via_cost;
     searcher.foreign_penalty = env.foreign_penalty;
     searcher.reachability_budget = env.reachability_budget;
+    apply_bus_layer_penalty(env, connection, searcher);
     let board = env.board;
     let net = board.nets.get(connection.net)?;
     let map = env.maps.for_class(net.class);
@@ -4357,6 +4673,7 @@ fn soft_path(
     searcher.via_cost = env.via_cost;
     searcher.foreign_penalty = env.foreign_penalty;
     searcher.reachability_budget = env.reachability_budget;
+    apply_bus_layer_penalty(env, connection, searcher);
     let board = env.board;
     let net = board.nets.get(connection.net)?;
     let map = env.maps.for_class(net.class);
@@ -4926,6 +5243,7 @@ struct Searcher {
     foreign_penalty: u32,
     reachability_budget: usize,
     angle_restriction: AngleRestriction,
+    layer_penalty: Vec<u32>,
     control: Option<RouteControl>,
 }
 
@@ -4947,6 +5265,7 @@ impl Searcher {
             foreign_penalty: 200,
             reachability_budget: 2048,
             angle_restriction: AngleRestriction::FortyFiveDegree,
+            layer_penalty: vec![0; layers.max(1)],
             control: None,
         }
     }
@@ -5142,8 +5461,10 @@ impl Searcher {
                     } else {
                         0
                     };
+                    let layer_extra = self.layer_penalty.get(layer).copied().unwrap_or(0);
                     let next_g = g_cost
                         .saturating_add(step_cost)
+                        .saturating_add(layer_extra)
                         .saturating_add(extra)
                         .saturating_add(history_cost);
                     let next_state = layer_base + next_cell;
@@ -5467,12 +5788,12 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        AngleRestriction, Connection, ConnectionTarget, RoundGuardCounters, RoundStats,
+        AngleRestriction, Connection, ConnectionTarget, LayerBias, RoundGuardCounters, RoundStats,
         RoundStopReason, RouteControl, RouteCopper, RoutePhase, RouteProgress, RouteSnapshot,
-        RouteStatus, RouterOptions, adopt_best_pass, connection_priority, create_teardrops,
-        fanout_offsets, non_compliant_fixed_trace_count, octilinear, round_guard_reason,
-        round_state_seen, route_board, route_board_with_control, route_exceeds_detour_threshold,
-        route_state_hash,
+        RouteStatus, RouterOptions, adopt_best_pass, assign_bus_layer_biases, connection_priority,
+        create_teardrops, fanout_offsets, non_compliant_fixed_trace_count, octilinear,
+        round_guard_reason, round_state_seen, route_board, route_board_with_control,
+        route_exceeds_detour_threshold, route_state_hash,
     };
 
     fn two_pin_board() -> Board {
@@ -7699,6 +8020,7 @@ mod tests {
                 component: "B".to_string(),
                 pin: "1".to_string(),
             }),
+            layer_bias: LayerBias::None,
         };
         let priority = RouterOptions {
             priority_net_classes: vec!["power".to_string()],
@@ -7874,5 +8196,149 @@ mod tests {
             0,
             "expensive vias should make the detour preferable"
         );
+    }
+    fn bus_test_board() -> Board {
+        let mut pads = Vec::new();
+        let mut push = |component: &str, pin: &str, x: i64, y: i64| {
+            pads.push(smd_pad(
+                0,
+                PinKey {
+                    component: component.to_string(),
+                    pin: pin.to_string(),
+                },
+                rect_shape(x, y, x + 3_000, y + 3_000),
+            ));
+        };
+        for index in 0..8 {
+            push(
+                "A",
+                &(index + 1).to_string(),
+                10_000 + index * 5_000,
+                10_000,
+            );
+            push(
+                "B",
+                &(index + 1).to_string(),
+                10_000 + index * 5_000,
+                40_000,
+            );
+        }
+        push("B", "9", 10_000, 60_000);
+        for index in 0..2 {
+            push(
+                "C",
+                &(index + 1).to_string(),
+                10_000 + index * 5_000,
+                100_000,
+            );
+            push(
+                "D",
+                &(index + 1).to_string(),
+                10_000 + index * 5_000,
+                180_000,
+            );
+        }
+        Board {
+            name: "bus-layers".to_string(),
+            resolution: Resolution {
+                unit: Unit::Um,
+                value: 10,
+            },
+            layers: vec![
+                Layer {
+                    name: "F.Cu".to_string(),
+                    signal: true,
+                },
+                Layer {
+                    name: "B.Cu".to_string(),
+                    signal: true,
+                },
+            ],
+            outlines: vec![vec![
+                Point::new(0, 0),
+                Point::new(200_000, 0),
+                Point::new(200_000, 200_000),
+                Point::new(0, 200_000),
+            ]],
+            pads,
+            nets: Vec::new(),
+            classes: Vec::new(),
+            clearance_matrix: crate::model::ClearanceMatrix::default(),
+            vias: Vec::new(),
+            keepouts: Vec::new(),
+            planes: Vec::new(),
+            traces: Vec::new(),
+            placed_vias: Vec::new(),
+            components: Vec::new(),
+            default_width: 1_524,
+            default_clearance: 1_524,
+            pad_local_clearances: std::collections::HashMap::new(),
+        }
+    }
+
+    fn bus_connection(from: (&str, &str), to: (&str, &str)) -> Connection {
+        Connection {
+            net: 0,
+            from: PinKey {
+                component: from.0.to_string(),
+                pin: from.1.to_string(),
+            },
+            to: ConnectionTarget::Pin(PinKey {
+                component: to.0.to_string(),
+                pin: to.1.to_string(),
+            }),
+            layer_bias: LayerBias::None,
+        }
+    }
+
+    #[test]
+    fn crossing_dense_bus_splits_connections_between_layers() {
+        let board = bus_test_board();
+        let mut connections = vec![
+            bus_connection(("A", "1"), ("B", "2")),
+            bus_connection(("A", "2"), ("B", "1")),
+            bus_connection(("A", "3"), ("B", "3")),
+            bus_connection(("A", "4"), ("B", "9")),
+            bus_connection(("C", "1"), ("D", "1")),
+        ];
+        assign_bus_layer_biases(&board, &mut connections);
+        assert_ne!(
+            connections[0].layer_bias, connections[1].layer_bias,
+            "crossing connections must use opposite layers"
+        );
+        for connection in &connections[..2] {
+            assert_ne!(connection.layer_bias, LayerBias::None);
+        }
+        assert_eq!(connections[2].layer_bias, LayerBias::PreferFront);
+        assert!(
+            connections
+                .iter()
+                .take(4)
+                .filter(|connection| connection.layer_bias == LayerBias::PreferBack)
+                .count()
+                >= 1,
+            "the bus must keep a back-layer trunk"
+        );
+        assert_eq!(connections[3].layer_bias, LayerBias::PreferBack);
+        assert_eq!(connections[4].layer_bias, LayerBias::None);
+    }
+
+    #[test]
+    fn dense_bus_without_crossing_keeps_layer_defaults() {
+        let board = bus_test_board();
+        let mut connections = vec![
+            bus_connection(("A", "1"), ("B", "2")),
+            bus_connection(("A", "3"), ("B", "3")),
+            bus_connection(("A", "4"), ("B", "9")),
+            bus_connection(("C", "1"), ("D", "1")),
+        ];
+        assign_bus_layer_biases(&board, &mut connections);
+        for connection in &connections {
+            assert_eq!(
+                connection.layer_bias,
+                LayerBias::None,
+                "a board without a crossing dense bus keeps the default layers"
+            );
+        }
     }
 }

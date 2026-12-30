@@ -198,6 +198,18 @@ reports `"stagnation"` with the rounds used and best routed count.
 `--router.autorouter.priority_net_classes` lists net class names, matched
 case-insensitively, that are routed before other classes in every round.
 
+Before the first round, the router also plans layers for dense-component
+buses. Two components with at least eight pins that face each other form a
+bus: the connections between their facing rows are ordered along the row, and
+two of them cross when they reverse that order. When at least one crossing
+exists, the crossing graph is two-coloured so one colour stays on the pad
+layer while the other, the bus's wrap-around connections and long links from
+dense components (6 mm or more) prefer the opposite signal layer as a trunk.
+The search adds 2 to each pad-layer step of a back-preferred connection and 1
+to each back-layer step of a front-preferred connection; via costs still
+apply, so short local links stay on the pad layer. Boards without a crossing
+dense bus keep the default layer behaviour.
+
 The step-cost model uses 10 for an orthogonal step and 14 for a diagonal step.
 A via adds `via_cost` (default 80), crossing a foreign net in a soft search
 adds `foreign_net_penalty` (default 200), and a failed connection deposits

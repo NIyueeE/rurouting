@@ -211,6 +211,33 @@ run. A D* D3-A spot check (`current_dstar_d3a`) gave the same 121.852 mm and
 2.899 vias as the base run; the D* placement-search runs were not repeated
 because placement search is disabled by default and unchanged.
 
+### Dense-bus layer assignment
+
+The automatic layer planner for dense-component buses (see
+[Router algorithm](router.md#routing-algorithm)) was validated with the same
+harness and a full 247-board base-split rerun into the
+`rurouting_results_buslayers_*` result directories. The D2/D3-A/D3-B run again
+overlapped the D3-C run on CPU rasterization, so wall times are indicative
+only. 243 of 247 boards are field-identical to the fix-branch run above, and
+Clean Pass, unconnected and DRV counts are unchanged on every split except
+`0496`:
+
+| Split | Boards | Clean Pass | Unconn. | DRV | Routability | Pot. | Mean WL | Mean vias | Mean time |
+|-------|-------:|------------|--------:|----:|-------------|------|---------|-----------|-----------|
+| D2, synthetic | 128 | 128/128 (100%) | 0 | 0 | 1.000 | 17.25 | 342.029 mm | 3.766 | 1.18 s |
+| D3-A, real | 99 | 99/99 (100%) | 0 | 0 | 1.000 | 23.73 | 121.623 mm | 2.919 | 0.88 s |
+| D3-B, real | 10 | 10/10 (100%) | 0 | 0 | 1.000 | 66.05 | 430.600 mm | 16.5 | 3.34 s |
+| D3-C, real (10-board subset) | 10 | 9/10 (90%) | 4 | 0 | 0.995 | 158.74 | 1183.671 mm | 84.0 | 76.7 s |
+
+D2 and D3-B change no field. Three D3-A boards change wirelength/via counts
+with Clean Pass unchanged: `0033` routes 9/9 in 81.100 mm with 2 vias instead
+of 103.782 mm with 0 vias, `0048` moves from 77.647 to 77.664 mm with the same
+8 vias, and `0049` moves from 74.497 to 74.501 mm with the same 7 vias. Only
+D3-C `0496` changes: 79/83 instead of 77/83, with unconnected and error-level
+DRC records falling from 6 to 4, at 686.4 mm and 102 vias instead of 640.5 mm
+and 94 vias. The D* placement-search runs were not repeated because placement
+search is disabled by default and unchanged.
+
 ## Published PCBWorld-Bench results
 
 The table below is the PCBWorld paper's main **Table 3** (`@5` protocol:

@@ -104,6 +104,30 @@ its whole budget on a state cycle. Reverse reachability pruning shortens
 searches that cannot reach their target, without changing the set of legal
 paths.
 
+## Dense buses need layer planning
+
+A dense component pair can fan out through a channel that is only a couple of
+grid rows tall. On `0496`, the 27-pin LCD connector row and the QFN-64 top
+pads face each other across roughly 2 mm, and most of the connector bus has
+to cross that gap or wrap around the QFN to reach its pins. Routing each
+connection greedily on the pad layer fills the gap and can strand short
+connections that only need a straight local link.
+
+The router now detects such a bus before the first round: when two components
+with at least eight pins each have crossing connections between their facing
+rows, the crossing graph is two-coloured. One colour stays on the pad layer;
+the other colour, the bus's wrap-around connections and long links from dense
+components (6 mm or more) prefer the opposite signal layer as a trunk. The
+A* cost carries a small per-step penalty for the non-preferred layer, so via
+costs still keep short local links on the pad layer. Boards without a crossing
+dense bus keep their previous layers: in the 247-board regression D2 and D3-B
+are field-identical, three D3-A boards change wirelength/vias with Clean Pass
+unchanged, and `0496` rises from 77/83 to 79/83.
+
+`0496` still leaves four connections open. The remaining gap is search quality
+rather than a physical limit: the `0496` netlist is routable under the default
+45-degree and via rules.
+
 ## Fine pitch is a resolution problem
 
 Multi-pin SMD packages can leave a corridor between pads that is narrower than
