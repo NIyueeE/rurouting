@@ -475,6 +475,9 @@ pub struct RouterOptions {
     pub priority_net_classes: Vec<String>,
     /// Maximum automatic finer-grid refinement levels.
     pub max_grid_refinements: u32,
+    /// Optional target width for the pad-escape neckdown retry, in board
+    /// units. `None` keeps the automatic 90% class-width neckdown.
+    pub pad_escape_width: Option<i64>,
     /// Step cost added for a via, in the same unit as orthogonal steps.
     pub via_cost: u32,
     /// Extra step cost for crossing a foreign net in a soft search.
@@ -560,6 +563,7 @@ impl Default for RouterOptions {
             negotiation_rounds: 4,
             stagnation_round_limit: 2,
             max_grid_refinements: DEFAULT_GRID_REFINEMENTS,
+            pad_escape_width: None,
             via_cost: 80,
             foreign_net_penalty: 200,
             history_step: 10,
@@ -762,6 +766,31 @@ pub struct PinEscapeExample {
     pub reason: &'static str,
 }
 
+/// Pin-escape preflight at a configured pad-escape width.
+///
+/// The preflight reruns the passable-pin filter after reducing every net
+/// class wider than the escape width to that width. It shows how many
+/// connections a local pad-escape rule could start without changing the
+/// nominal class widths.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinEscapePadEscape {
+    /// Pad-escape width in micrometres.
+    pub width_um: f64,
+    /// Connections considered.
+    pub connections: usize,
+    /// Connections startable at the escape width.
+    pub reachable_connections: usize,
+    /// Connections with at least one endpoint still without a passable cell.
+    pub unreachable_connections: usize,
+    /// Distinct pins still without a passable cell at the escape width.
+    pub unreachable_pins: usize,
+    /// Nominal unreachable connections that become startable at the escape
+    /// width.
+    pub recoverable_connections: usize,
+    /// Per-class counts at the escape width.
+    pub by_class: Vec<PinEscapeClass>,
+}
+
 /// Result of the pin-escape preflight that uses the same obstacle maps and
 /// passable-pin filter as routing.
 ///
@@ -798,6 +827,10 @@ pub struct PinEscapeSummary {
     pub top_components: Vec<PinEscapeComponent>,
     /// First few unreachable connections, for quick inspection.
     pub examples: Vec<PinEscapeExample>,
+    /// Sorted `component-pin` references of distinct unreachable pins.
+    pub unreachable_pin_refs: Vec<String>,
+    /// Optional preflight at a configured pad-escape width.
+    pub pad_escape: Option<PinEscapePadEscape>,
 }
 
 impl PinEscapeSummary {
@@ -832,7 +865,22 @@ impl PinEscapeSummary {
                 "to": entry.to,
                 "reason": entry.reason,
             })).collect::<Vec<_>>(),
-            "note": "Passable pin cells use the same obstacle maps and passable_pin_states filter as routing. A connection with no passable source or target cell cannot be started at the current class width/clearance and grid; finer-grid refinement and pad-escape neckdown may still recover some of them, so use a route result's summary to see what remains unreachable under the configured fallback stages.",
+            "unreachable_pin_refs": self.unreachable_pin_refs,
+            "pad_escape": self.pad_escape.as_ref().map(|preview| json!({
+                "width_um": preview.width_um,
+                "connections": preview.connections,
+                "reachable_connections": preview.reachable_connections,
+                "unreachable_connections": preview.unreachable_connections,
+                "unreachable_pins": preview.unreachable_pins,
+                "recoverable_connections": preview.recoverable_connections,
+                "by_class": preview.by_class.iter().map(|entry| json!({
+                    "class": entry.class,
+                    "connections": entry.connections,
+                    "reachable": entry.reachable,
+                    "unreachable": entry.unreachable,
+                })).collect::<Vec<_>>(),
+            })),
+            "note": "Passable pin cells use the same obstacle maps and passable_pin_states filter as routing. A connection with no passable source or target cell cannot be started at the current class width/clearance and grid; finer-grid refinement and pad-escape neckdown may still recover some of them, so use a route result's summary to see what remains unreachable under the configured fallback stages. A configured pad_escape preview reruns the filter at that reduced class width.",
         })
     }
 }
@@ -1124,17 +1172,32 @@ fn apply_neckdown_fallback(
         .min()
         .unwrap_or(recovery_board.default_width)
         .max(1);
+    let configured_width = options.pad_escape_width.filter(|width| *width > 0);
+    if let Some(width) = configured_width {
+        // Trace creation floors widths at `default_width`. Lower that floor
+        // for the recovery attempt so an explicit escape width below the
+        // board default can actually be routed.
+        recovery_board.default_width = recovery_board.default_width.min(width).max(1);
+    }
     let mut reduced = false;
     for (index, class) in recovery_board.classes.iter_mut().enumerate() {
         if !classes.contains(&index) {
             continue;
         }
-        let target = class
-            .width
-            .saturating_mul(9)
-            .saturating_div(10)
-            .max(floor)
-            .max(1);
+        // Without an explicit escape width, keep the historical 90% reduction
+        // floored by the narrowest class. A configured width is an absolute
+        // pad-escape target and may go below that floor.
+        let target = configured_width.map_or_else(
+            || {
+                class
+                    .width
+                    .saturating_mul(9)
+                    .saturating_div(10)
+                    .max(floor)
+                    .max(1)
+            },
+            |width| class.width.min(width).max(1),
+        );
         if target < class.width {
             class.width = target;
             reduced = true;
@@ -3398,12 +3461,79 @@ pub(crate) fn pin_escape_summary(board: &Board, options: &RouterOptions) -> PinE
         connections: connections.len(),
         ..PinEscapeSummary::default()
     };
+    let escape_width_um = options
+        .pad_escape_width
+        .filter(|width| *width > 0)
+        .map(|width| {
+            if units_per_um.is_finite() && units_per_um > 0.0 {
+                f64_from_i64(width) / units_per_um
+            } else {
+                0.0
+            }
+        });
     if connections.is_empty() {
+        if let Some(width_um) = escape_width_um {
+            summary.pad_escape = Some(PinEscapePadEscape {
+                width_um,
+                connections: 0,
+                reachable_connections: 0,
+                unreachable_connections: 0,
+                unreachable_pins: 0,
+                recoverable_connections: 0,
+                by_class: Vec::new(),
+            });
+        }
         return summary;
     }
     let maps = build_maps(board, &options.map, None, &options.dfm);
     let pin_states = build_pin_states(board, &pin_pads, grid, &connections);
     fill_pin_escape_summary(&mut summary, board, &connections, &pin_states, &maps, &grid);
+    if let (Some(escape_width), Some(width_um)) = (options.pad_escape_width, escape_width_um)
+        && escape_width > 0
+    {
+        let mut escape_board = board.clone();
+        escape_board.default_width = escape_board.default_width.min(escape_width).max(1);
+        let mut changed = false;
+        for class in &mut escape_board.classes {
+            let target = class.width.min(escape_width).max(1);
+            if target < class.width {
+                class.width = target;
+                changed = true;
+            }
+        }
+        let preview = if changed {
+            let escape_maps = build_maps(&escape_board, &options.map, None, &options.dfm);
+            let mut preview = PinEscapeSummary {
+                grid_pitch_um,
+                grid_width: grid.width,
+                grid_height: grid.height,
+                connections: connections.len(),
+                ..PinEscapeSummary::default()
+            };
+            fill_pin_escape_summary(
+                &mut preview,
+                &escape_board,
+                &connections,
+                &pin_states,
+                &escape_maps,
+                &grid,
+            );
+            preview
+        } else {
+            summary.clone()
+        };
+        summary.pad_escape = Some(PinEscapePadEscape {
+            width_um,
+            connections: preview.connections,
+            reachable_connections: preview.reachable_connections,
+            unreachable_connections: preview.unreachable_connections,
+            unreachable_pins: preview.unreachable_pins,
+            recoverable_connections: summary
+                .unreachable_connections
+                .saturating_sub(preview.unreachable_connections),
+            by_class: preview.by_class,
+        });
+    }
     summary
 }
 
@@ -3551,6 +3681,11 @@ fn fill_pin_escape_summary(
     summary.unreachable_targets = unreachable_targets;
     summary.unreachable_both = unreachable_both;
     summary.unreachable_pins = unreachable_pins.len();
+    summary.unreachable_pin_refs = unreachable_pins
+        .iter()
+        .map(|pin| format!("{}-{}", pin.component, pin.pin))
+        .collect();
+    summary.unreachable_pin_refs.sort();
     summary.by_class = by_class.into_values().collect();
     summary.top_components = top_components;
     summary.examples = examples;
@@ -7047,6 +7182,37 @@ mod tests {
     }
 
     #[test]
+    fn configured_pad_escape_width_caps_the_neckdown_trace() {
+        let board = neckdown_board();
+        let mut options = RouterOptions::default();
+        options.map.gpu = false;
+        options.map.pitch = Some(90);
+        options.max_threads = 1;
+        options.negotiation_rounds = 4;
+        options.pad_escape_width = Some(1_000);
+        let result = route_board(&board, &options);
+        assert_eq!(result.stats.unrouted, 0, "unrouted: {:?}", result.unrouted);
+        assert_eq!(result.stats.routed, 1);
+        assert!(
+            result
+                .traces
+                .iter()
+                .filter(|trace| trace.net == 0)
+                .any(|trace| trace.width <= 1_000),
+            "expected a trace at the configured escape width: {:?}",
+            result.traces
+        );
+        let report = crate::drc::check_board_with_options(
+            &board,
+            &result.traces,
+            &result.vias,
+            0,
+            &options.dfm,
+        );
+        assert!(report.is_clean(), "violations: {:?}", report.violations);
+    }
+
+    #[test]
     #[expect(
         clippy::too_many_lines,
         reason = "one fixture builds the edge geometry, options and assertions for the trapped wide trace"
@@ -7186,6 +7352,17 @@ mod tests {
             summary.examples.first().map(|entry| entry.reason),
             Some("source_no_passable_pin_cell")
         );
+        assert_eq!(summary.unreachable_pin_refs, vec!["R1-1".to_string()]);
+        let mut escape_options = options.clone();
+        escape_options.pad_escape_width = Some(2_540);
+        let escape_summary = super::pin_escape_summary(&board, &escape_options);
+        let Some(preview) = escape_summary.pad_escape.as_ref() else {
+            panic!("configured pad-escape width must add a preview");
+        };
+        assert_eq!(preview.width_um, 254.0);
+        assert_eq!(preview.reachable_connections, 1);
+        assert_eq!(preview.unreachable_connections, 0);
+        assert_eq!(preview.recoverable_connections, 1);
         assert_eq!(
             result
                 .pin_escape

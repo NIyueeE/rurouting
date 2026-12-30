@@ -45,6 +45,10 @@ pub struct Violation {
     /// True when moving components could fix a cross-footprint pad-pair
     /// finding; `None` for findings that placement cannot address.
     pub placement_fixable: Option<bool>,
+    /// Net class of the first item's net, when it has one.
+    pub class: Option<String>,
+    /// Net class of the second item's net, when it has one.
+    pub class2: Option<String>,
 }
 
 /// Result of a DRC run.
@@ -207,7 +211,7 @@ fn write_violation_array(output: &mut String, violations: &[Violation]) {
         };
         let _ = writeln!(
             output,
-            "    {{\"type\": \"{}\", \"layer\": \"{}\", \"net\": {}, \"net2\": {}, \"item\": \"{}\", \"item2\": \"{}\", \"x\": {}, \"y\": {}, \"required\": {}, \"fixed_input\": {}, \"component\": {}, \"pin\": {}, \"component2\": {}, \"pin2\": {}, \"same_footprint\": {}, \"placement_fixable\": {}}}{comma}",
+            "    {{\"type\": \"{}\", \"layer\": \"{}\", \"net\": {}, \"net2\": {}, \"item\": \"{}\", \"item2\": \"{}\", \"x\": {}, \"y\": {}, \"required\": {}, \"fixed_input\": {}, \"component\": {}, \"pin\": {}, \"component2\": {}, \"pin2\": {}, \"same_footprint\": {}, \"placement_fixable\": {}, \"class\": {}, \"class2\": {}}}{comma}",
             violation.kind,
             escape(&violation.layer),
             json_string(violation.net.as_deref()),
@@ -223,7 +227,9 @@ fn write_violation_array(output: &mut String, violations: &[Violation]) {
             json_string(violation.component2.as_deref()),
             json_string(violation.pin2.as_deref()),
             json_bool(violation.same_footprint),
-            json_bool(violation.placement_fixable)
+            json_bool(violation.placement_fixable),
+            json_string(violation.class.as_deref()),
+            json_string(violation.class2.as_deref())
         );
     }
 }
@@ -415,6 +421,8 @@ fn check_via_pad_rules(
                         y: via.center.y,
                         required: 0,
                         fixed_input,
+                        class: net_class_name(board, Some(via.net)),
+                        class2: net_class_name(board, Some(via.net)),
                         ..Violation::default()
                     },
                 );
@@ -435,6 +443,8 @@ fn check_via_pad_rules(
                         y: via.center.y,
                         required: 0,
                         fixed_input,
+                        class: net_class_name(board, Some(via.net)),
+                        class2: net_class_name(board, Some(via.net)),
                         ..Violation::default()
                     },
                 );
@@ -471,6 +481,8 @@ fn check_via_hole_spacing(
                         .saturating_add(second_radius)
                         .saturating_add(dfm.hole_to_hole_clearance.max(0)),
                     fixed_input: first_fixed && second_fixed,
+                    class: net_class_name(board, Some(first.net)),
+                    class2: net_class_name(board, Some(second.net)),
                     ..Violation::default()
                 },
             );
@@ -542,6 +554,8 @@ fn check_hole_against_pads(
                 y: via.center.y,
                 required: dfm.hole_clearance,
                 fixed_input: via_fixed,
+                class: net_class_name(board, Some(via.net)),
+                class2: net_class_name(board, pad.net),
                 ..Violation::default()
             },
         );
@@ -597,6 +611,8 @@ fn check_hole_against_traces(
                 y: via.center.y,
                 required: dfm.hole_clearance,
                 fixed_input: via_fixed && trace_fixed,
+                class: net_class_name(board, Some(via.net)),
+                class2: net_class_name(board, Some(trace.net)),
                 ..Violation::default()
             },
         );
@@ -641,6 +657,8 @@ fn check_hole_against_vias(
                 y: via.center.y,
                 required: dfm.hole_clearance,
                 fixed_input: via_fixed && other_fixed,
+                class: net_class_name(board, Some(via.net)),
+                class2: net_class_name(board, Some(other.net)),
                 ..Violation::default()
             },
         );
@@ -816,6 +834,8 @@ fn check_layer(
                     pin2,
                     same_footprint,
                     placement_fixable,
+                    class: net_class_name(board, first.net),
+                    class2: net_class_name(board, second.net),
                 });
             }
         }
@@ -858,6 +878,8 @@ fn check_outline(board: &Board, items: &[Item], copper_to_edge: i64, report: &mu
                         pin2: None,
                         same_footprint: None,
                         placement_fixable: None,
+                        class: net_class_name(board, item.net),
+                        class2: None,
                     });
                 }
             }
@@ -867,6 +889,11 @@ fn check_outline(board: &Board, items: &[Item], copper_to_edge: i64, report: &mu
 
 fn net_name(board: &Board, net: usize) -> Option<String> {
     board.nets.get(net).map(|entry| entry.name.clone())
+}
+
+fn net_class_name(board: &Board, net: Option<usize>) -> Option<String> {
+    let net = net.and_then(|index| board.nets.get(index))?;
+    board.classes.get(net.class).map(|class| class.name.clone())
 }
 
 fn pad_identity(board: &Board, pad: Option<usize>) -> (Option<String>, Option<String>) {
@@ -1032,6 +1059,8 @@ mod tests {
         assert_eq!(violation.pin2.as_deref(), Some("1"));
         assert_eq!(violation.same_footprint, Some(false));
         assert_eq!(violation.placement_fixable, Some(true));
+        assert_eq!(violation.class.as_deref(), Some("default"));
+        assert_eq!(violation.class2.as_deref(), Some("default"));
         assert_eq!(report.new_copper_violations(), 0);
         assert_eq!(report.fixed_input_clearance_violations(), 1);
         assert_eq!(report.same_footprint_violations(), 0);
@@ -1048,6 +1077,8 @@ mod tests {
             "\"pin2\": \"1\"",
             "\"same_footprint\": false",
             "\"placement_fixable\": true",
+            "\"class\": \"default\"",
+            "\"class2\": \"default\"",
             "\"fixed_input\": true",
         ] {
             assert!(json.contains(expected), "missing {expected:?}: {json}");

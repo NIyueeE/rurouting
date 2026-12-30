@@ -121,7 +121,14 @@ have changed the files.
    route. At that grid more negotiation time cannot start them; if they remain
    after the configured refinement and pad-escape neckdown, fix the layout,
    footprint or class rules instead. A preflight profile may list them at the
-   planned grid before routing; the route result reports what remains. Keep
+   planned grid before routing; the route result reports what remains.
+   Ordinary fine-pitch or pad-escape limits belong to the router's controlled
+   pad-escape rule: `route`/`review` accept `pad_escape_width_um` for an
+   absolute local neckdown width, and profiles report a
+   `pin_escape.pad_escape` preview at that width. Do not send same-footprint
+   pad overlap, same-component class-floor or ordinary fine-pitch escape
+   findings to an external placement optimizer; only `placement_fixable`
+   cross-component pad pairs are placement candidates. Keep
    unreachable connections distinct from routable
    connections the router merely left unrouted, and check
    `drc.new_copper_violations` separately from
@@ -353,7 +360,7 @@ writing files.
 | `design` | `name`, `layers`, `signal_layers`, `nets`, `components`, `placements`, `physical_pads`, `connections`, `existing_traces`, `existing_vias`, `planes`, `keepouts`, `outline_present`, `board_area_mm2` |
 | `hard_gate` | `ok`, `reasons` (`code`, `severity`, `message`), `checked`, `not_checked` |
 | `connectivity` | `connections`, `pin_connections`, `plane_connections`, `nets_with_connections`, `dangling_pins`, `nets_with_dangling_pins`, `existing_copper_nets`, `ignored_classes`, `pour_deferred_nets`, `fixed_obstacle_nets`, `do_not_route_nets`, `routing_intent`, `note` |
-| `pin_escape` | `grid_pitch_um`, `grid_width`, `grid_height`, `connections`, `reachable_connections`, `unreachable_connections`, `unreachable_sources`, `unreachable_targets`, `unreachable_both`, `unreachable_pins`, `by_class`, `top_components`, `examples`, `note` |
+| `pin_escape` | `grid_pitch_um`, `grid_width`, `grid_height`, `connections`, `reachable_connections`, `unreachable_connections`, `unreachable_sources`, `unreachable_targets`, `unreachable_both`, `unreachable_pins`, `unreachable_pin_refs`, `pad_escape` (or `null`), `by_class`, `top_components`, `examples`, `note` |
 | `airwire` | `unit` (mm), `connections_measured`, `connections_without_airwire`, HPWL totals/p50/p95/max, `mst_total_mm`, `by_class`, `longest` |
 | `density` | `pin_pads`, pins and connections per 100 mm2, peak pins in a 10 mm window and its center, max pins per component, minimum pin pitch, minimum pad-to-edge distance, `largest_components` |
 | `escape` | `risk`, `fine_pitch_components`, `fine_pitch_component_count`, `high_risk_component_count` |
@@ -387,24 +394,31 @@ checks rather than a separate `connectivity.via_feasibility` field.
 `pin_escape` is the routing preflight: it builds the same obstacle maps and
 passable-pin filter the router uses and counts connections that have no
 passable source or target pin cell at the selected class width/clearance and
-grid pitch. `by_class` and `top_components` localize the problem, `examples`
+grid pitch. `unreachable_pin_refs` lists the distinct unreachable pins;
+`by_class` and `top_components` localize the problem, `examples`
 name the affected nets and pins, and a `pin_escape_unreachable` warning issue
 appears when any connection is unreachable. Unreachable connections are not a
 router budget problem at the planned grid: more negotiation time cannot start
 them, while finer-grid refinement or pad-escape neckdown may still recover
-some. A route result's `pin_escape` reports what remains unreachable on its
-final grid.
+some. When `pad_escape_width_um` is set, `pad_escape` reruns the filter at that
+reduced width and reports `width_um`, reachable/unreachable counts,
+`unreachable_pins`, `recoverable_connections` and `by_class`. A route result's
+`pin_escape` reports what remains unreachable on its final grid and effective
+width.
 
 The `hard_gate_fixed_input_drc` message and `drc` report classify pad-pair
 findings. Each blocking violation carries `fixed_input`, `component`/`pin`
 (and `component2`/`pin2` when two pads are involved), and `same_footprint` /
-`placement_fixable` flags. Reports and summaries also expose
+`placement_fixable` flags, plus `class`/`class2` net-class names. Reports and summaries also expose
 `new_copper_violations`, `fixed_input_clearance_violations`,
 `same_footprint_violations` and `placement_fixable_violations` counts.
 Same-footprint findings are mostly differential-pair/footprint geometry;
 cross-footprint placement-fixable findings can be resolved by the layout
 owner. A warning issue `fixed_input_drc_intra_footprint` calls out the
-same-footprint share.
+same-footprint share. The hard-gate and issue messages also account for the
+remaining "other" findings (for example board-edge clearance) that are neither
+intra-footprint nor placement-fixable, so the placement counts reconcile with
+the total.
 
 Deterministic ordering applies to every array, keyed by stable values.
 Issues are localized where possible with `component`, `net` and
@@ -419,7 +433,10 @@ every BoardProfile: `inspect.layout`, `layout_profile.profile`,
 `review.profile` and the `POST /layout-feedback` response. `layout_profile`,
 `review` and `/layout-feedback` accept `time_budget_ms`; `inspect` always uses
 the default 900000 ms. In `review`, the requested `time_budget_ms` feeds both
-the layout score and `route_plan.budget`.
+the layout score and `route_plan.budget`. The estimate models the default 90%
+pad-escape neckdown; a configured `pad_escape_width_um` changes route results
+and the `pin_escape.pad_escape` preflight but is not modeled in the completion
+probability.
 
 | Field | Meaning |
 |-------|---------|
@@ -674,7 +691,7 @@ outside rurouting, and the review does not move parts.
 | Field | Meaning |
 |-------|---------|
 | `route` | Whether routing is recommended now. |
-| `recommended_options` | Route-arguments object to pass to `route` unchanged; covers budget, pass/rip-up guards, negotiation, grid refinement, fanout, optimizer and angle/via DFM fields as needed. |
+| `recommended_options` | For `route_now`/`route_with_tuning`: route-arguments object to pass to `route` unchanged; covers budget, pass/rip-up guards, negotiation, grid refinement, pad-escape width, fanout, optimizer and angle/via DFM fields as needed. Input `pad_escape_width_um`, via-DFM and intent fields are preserved. Empty for non-routing decisions. |
 | `budget` | `recommended_time_budget_ms`, `requested_time_budget_ms`, `max_threads` and `memory_budget_mb`. |
 | `stages` | Ordered stages the review recommends. `route_with_tuning` uses `inspect`, `drc`, `route`, `automatic_pad_escape_neckdown`, `drc`, `review`; other decisions use shorter stage lists such as `inspect`, `drc`, `route`, `drc`, `review` for `route_now`, or `inspect`, `fix_input`, `review` for `inspect_input`. |
 | `rationale` | `code`/`message` entries explaining the decision from the profile. |

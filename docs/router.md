@@ -97,7 +97,10 @@ time, so they are reported separately from routable connections the router
 left unrouted. Finer-grid refinement and the pad-escape neckdown may still
 make some pin cells passable; a profile summary is computed at the planned
 grid, while a route result's summary is computed on the grid that produced
-the returned route.
+the returned route. The summary lists distinct `unreachable_pin_refs`; when
+`pad_escape_width_um` is configured, the profile also reruns the passable-pin
+filter at that reduced class width and reports `pad_escape` counts and
+`recoverable_connections`.
 
 The A* search uses eight grid directions by default
 (`angle_restriction: 45_degree`), a via transition for every layer reachable
@@ -303,12 +306,15 @@ grid pitch disables these finer-grid retries; the same-grid sequential retry
 still runs when a multithreaded attempt leaves connections unrouted.
 
 If a completed route, including its refinement levels, still leaves
-connections unrouted, the router makes one automatic pad-escape retry. It
-reroutes the board with the widths of the affected net classes reduced to 90%
-(floored by the narrowest class width in the board), then widens each trace
-segment back to the nominal class width wherever the grid cell remains legal at
-that width. Only segments that cannot use the nominal width, such as trapped
-SMD pad escapes or other locally tight spots, keep the reduced escape width.
+connections unrouted, the router makes one automatic pad-escape retry. By
+default it reroutes the board with the widths of the affected net classes
+reduced to 90% (floored by the narrowest class width in the board);
+`pad_escape_width_um` sets an absolute escape width instead and may go below
+the narrowest class and board default widths for controlled local escapes. It
+then widens each trace segment back to the nominal class width wherever the
+grid cell remains legal at that width. Only segments that cannot use the
+nominal width, such as trapped SMD pad escapes or other locally tight spots,
+keep the reduced escape width, so the reduction stays local to the escape.
 The retry uses the current angle restriction, via DFM and grid-refinement
 options; it skips fanout, teardrops, octilinear style cleanup and the
 optimizer, and keeps raw grid points so every segment can be checked cell by
@@ -442,13 +448,17 @@ shape. Fixed-input findings that involve a net class listed in
 findings against ignored copper remain blocking. The result is a JSON
 document with the layer, nets, item types,
 position and required clearance, pad `component`/`pin` references and
-`same_footprint`/`placement_fixable` classification flags for pad pairs, plus
+`same_footprint`/`placement_fixable` classification flags for pad pairs,
+`class`/`class2` net-class names, plus
 diagnostics, fixed-copper counts and the DRC effective options when returned
 by the CLI or MCP tool. Blocking violations split into
 `new_copper_violations` and `fixed_input_clearance_violations`; fixed-input
 pad-pair findings further split into `same_footprint_violations` and
 `placement_fixable_violations`, so a route that adds no new copper DRC is not
-conflated with the fixed input's own placement defects.
+conflated with the fixed input's own placement defects. The hard-gate and
+profile issue messages also report remaining "other" findings (for example
+board-edge clearance) so the intra-footprint and placement-fixable counts
+reconcile with the total.
 
 Routing-intent physical nets (`pourNets`, `fixedObstacleNets`, and always
 `__ROUTING_NO_NET_OBSTACLES__`) override that ignored-class scoping: their

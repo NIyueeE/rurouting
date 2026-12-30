@@ -17,7 +17,7 @@ scaffold and kept its lint policy and release pipeline.
 | `src/connectivity.rs` | union-find over existing pads, traces, vias and planes |
 | `src/engine.rs` | shared route/DRC pipeline and route configuration |
 | `src/intent.rs` | `routing-intent.json` sidecar parser and roles: pour-deferred nets and fixed no-connect physical obstacles, with built-in `__ROUTING_NO_NET_OBSTACLES__` handling |
-| `src/profile.rs` | read-only deterministic `rurouting-profile/1` BoardProfile: hard gate, router-model connectivity, pin-escape preflight, airwire, density/escape, approximate crossings, risk issues and a router-aligned static completion probability (`layout_score`) |
+| `src/profile.rs` | read-only deterministic `rurouting-profile/1` BoardProfile: hard gate, router-model connectivity, pin-escape preflight (including an optional pad-escape preview), airwire, density/escape, approximate crossings, risk issues and a router-aligned static completion probability (`layout_score`) |
 | `src/agent.rs` | shared `rurouting-agent/1` envelope, input/options digests, run manifest and artifact records, review decision and route-plan builder |
 | `src/checkpoint.rs` | live-best snapshot checkpoints: atomic SES/DRC writes, JSON sidecar and interval throttling |
 | `src/dfm.rs` | shared via DFM policy: resolved drill data, same-net SMD pad rules and hole spacing |
@@ -27,9 +27,9 @@ scaffold and kept its lint policy and release pipeline.
 | `src/grid.rs` | adaptive routing grid, corridor rasterization and per-class obstacle maps |
 | `src/gpu.rs` | `wgpu` adapter selection, tile/job encoding, dispatch and CPU fallback for obstacle maps |
 | `src/gpu.wgsl` | exact 64-bit WGSL compute kernels for GPU obstacle rasterization |
-| `src/router.rs` | angle-restricted radix-heap A* router with reachability pruning, pin-escape preflight, cycle/stagnation stops, graceful stop, pass-level global-best snapshot callbacks, adaptive grid refinement, via transitions and DFM, rip-up/reroute, optimizer, optional octilinear style cleanup on serialized snapshots and rayon worker pool |
+| `src/router.rs` | angle-restricted radix-heap A* router with reachability pruning, pin-escape preflight, configurable pad-escape neckdown, cycle/stagnation stops, graceful stop, pass-level global-best snapshot callbacks, adaptive grid refinement, via transitions and DFM, rip-up/reroute, optimizer, optional octilinear style cleanup on serialized snapshots and rayon worker pool |
 | `src/placement.rs` | opt-in router-guided placement micro-adjustment: fixed/movable resolution, bounded candidate moves, legality checks, probe/full route evaluation, no-regression fallback, trial report with baseline profile and per-trial static deltas, and DSN/KiCad placement patching |
-| `src/drc.rs` | clearance and configured via-DFM checking with JSON report, pad `component`/`pin` references and new-copper/fixed-input plus same-footprint/placement-fixable classification |
+| `src/drc.rs` | clearance and configured via-DFM checking with JSON report, pad `component`/`pin` references, net-class attribution, and new-copper/fixed-input plus same-footprint/placement-fixable classification |
 | `src/ses.rs` | Specctra SES writer with preserved placement locks |
 | `src/mcp.rs` | MCP 2025-06-18 server: stdio and stateless Streamable HTTP, JSON Schema tool contracts, `route`/`drc`/`inspect`/`layout_profile`/`review` plus `job_submit`/`job_status`/`job_stop`/`job_cancel`/`job_artifacts`/`job_artifact` wrappers for the route-only `/jobs` lifecycle and artifacts, separate synchronous `/layout-feedback` endpoint, `/jobs` admission/progress/cancellation/graceful stop, checkpoints and route artifact endpoints |
 | `src/mcp_config.rs` | MCP server start-up configuration: strict `rurouting-server/1` parsing, CLI overrides, validation, limits and the optional hosted `artifact_dir` |

@@ -179,6 +179,45 @@ what is still open.
   (v3 release: ~1.8 s vs ~0.04 s before; D2 `00000` review ~0.03 s vs
   ~0.004 s).
 
+- Downstream v4 `schema2pcb` follow-up (`input.dsn` sha256 `c480df59`; same
+  intent `795def2f`): GND moved from PWR to SKIP (width 0.2032, clearance
+  0.508 = routing.ground) and every class's `smd_smd` typed rule became 0.2.
+  With `ignore_net_classes=["SKIP","SKIP_2"]`, `via_drills_um` and
+  `via_dfm_fixed_copper=warn`, fixed-input DRC drops from 1641 to 723: 516
+  intra-footprint (117 two-pin), 205 cross-component placement-fixable and
+  2 edge findings. Class-to-class pairs still use the larger class clearance,
+  so GND/PWR_4 pairs (9V/VIN) require 1.524 while GND/SIG, GND/no-net and GND
+  edge use 0.508; DRC entries now carry `class`/`class2`, and hard-gate and
+  issue messages account for the 2 `other` edge findings. `placement_fixable`
+  remains exactly the cross-component pad pairs; same-footprint and edge
+  findings are not placement candidates, matching the downstream placer
+  policy (same-footprint pad overlap, same-component class-floor and ordinary
+  fine-pitch escape must be solved by footprint/class rules or a controlled
+  pad-escape rule, not placement).
+  Pin escape nominal is 445/738 unreachable (293 reachable), dominated by
+  intra-footprint DRC components (U1 115, JK12 33, ...); PWR classes are
+  nearly all unroutable at their per-ampere widths under the coarse grid.
+  New `pad_escape_width_um` sets an absolute local neckdown width (unset keeps
+  the 90% class-width rule; a set value may go below the narrowest class and
+  board default widths). Profiles report `pin_escape.pad_escape` and
+  `pin_escape.unreachable_pin_refs`: at 100 um the preview is 425 reachable,
+  313 unreachable, recoverable 132 (PWR 56/71, PWR_2 22/51, PWR_3 50/106,
+  PWR_4 2/31, SIG 295/479). A controlled v4 route (max_passes=1,
+  negotiation_rounds=1, max_ripups=0, max_steps=20000, no
+  optimizer/sequential/refinement, 180 s budget) completed 350/738 with
+  `pad_escape_width_um=100` vs 249/738 with the default 90% under identical
+  options; both had 0 new copper DRC and 723 fixed-input DRC, and the
+  configured run reported `escape_width_neckdown` on 465 traces. A full 300 s
+  v4 default route on the final code was `partial/time_budget` at 267/738
+  with 0 new copper DRC because the budget ends before fallback stages. The
+  default automatic neckdown remains 90% (the stronger width is opt-in); making a
+  stronger escape width automatic or review-recommended is a routing-policy
+  decision left open. Full 247-board D* `review` against `0c32739`: 0
+  mismatches, 0 nondeterminism. Tests: 213 + 18 and 204 + 18
+  (`--no-default-features`); clippy, docs gate and `just check` pass. Docs
+  updated in `usage`, `agent`, `router`, `structure`, `CHANGELOG` and the DSN
+  routing skill.
+
 - Documentation is split by task. The README is the entry point; `usage` owns
   install, inputs, CLI and MCP; `agent` owns the agent workflow, shared
   contract, BoardProfile, review decisions and hosted artifacts; `benchmarks`

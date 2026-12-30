@@ -53,6 +53,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into `route_fixed_input_drc`/`route_new_copper_drc` and
   `drc_fixed_input_clearance_violations`/`drc_new_copper_violations` while
   retaining the existing codes for callers without the new counts.
+- Configurable pad-escape neckdown and finer pin/DRC attribution for the
+  downstream `schema2pcb` rule set: `route`, the CLI, MCP and job configs
+  accept `pad_escape_width_um` for an absolute local pad-escape width
+  (unset keeps the default 90% class-width neckdown). The configured width
+  may go below the narrowest class width and the board default width, and
+  only segments that cannot widen keep it. `inspect`, `layout_profile` and
+  `review` accept the option and report `pin_escape.pad_escape` (width,
+  reachable/unreachable counts, unreachable pins, recoverable connections and
+  per-class counts) alongside the new `pin_escape.unreachable_pin_refs`;
+  `review.route_plan.recommended_options` preserves the option when a route
+  is recommended. DRC findings
+  add `class`/`class2` net-class names, and hard-gate/profile messages account
+  for `other` findings such as board-edge clearance so intra-footprint and
+  placement-fixable counts reconcile with the total. `placement_fixable`
+  stays limited to cross-component pad pairs; same-footprint and edge
+  findings are not placement candidates. Default routing policy is unchanged
+  unless the option is set.
 
 ### Fixed
 

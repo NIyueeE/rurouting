@@ -76,6 +76,27 @@ fn profile_command_prints_short_summary() -> Result<(), Box<dyn Error>> {
         !stdout.contains("\"schema_version\""),
         "profile command must print a short summary, not JSON: {stdout}"
     );
+    let escape_output = Command::new(binary())
+        .arg("profile")
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("--router.autorouter.pad_escape_width_um")
+        .arg("100")
+        .output()?;
+    assert!(
+        escape_output.status.success(),
+        "pad escape width option failed: {}",
+        String::from_utf8_lossy(&escape_output.stderr)
+    );
+    let escape_stdout = String::from_utf8(escape_output.stdout)?;
+    assert!(
+        escape_stdout.contains("pin escape: 0 unreachable of 1 connection(s) (1 reachable)"),
+        "profile summary should still report nominal pin escape: {escape_stdout}"
+    );
+    assert!(
+        escape_stdout.contains("pad escape (100.000 um):"),
+        "profile summary should report the configured pad-escape preview: {escape_stdout}"
+    );
     Ok(())
 }
 

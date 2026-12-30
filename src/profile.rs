@@ -1447,12 +1447,24 @@ fn hard_gate_json(
         let same_footprint = report.same_footprint_violations();
         let placement_fixable = report.placement_fixable_violations();
         let two_terminal = two_terminal_component_violations(board, &report);
+        let other = report
+            .violations
+            .len()
+            .saturating_sub(same_footprint)
+            .saturating_sub(placement_fixable);
+        let breakdown = if other > 0 {
+            format!(
+                "{same_footprint} are within one footprint ({two_terminal} on two-pin components), {placement_fixable} are cross-footprint placement-fixable and {other} other finding(s) are not placement-fixable"
+            )
+        } else {
+            format!(
+                "{same_footprint} are within one footprint ({two_terminal} on two-pin components) and {placement_fixable} are cross-footprint placement-fixable"
+            )
+        };
         let message = format!(
-            "{} fixed-input DRC violation(s) with empty routed copper; {} are within one footprint ({} on two-pin components) and {} are cross-footprint placement-fixable; first: {}",
+            "{} fixed-input DRC violation(s) with empty routed copper; {}; first: {}",
             report.violations.len(),
-            same_footprint,
-            two_terminal,
-            placement_fixable,
+            breakdown,
             violation_summary(first, units_per_um)
         );
         reasons.push(HardGateReason {
@@ -1476,13 +1488,24 @@ fn hard_gate_json(
                 component: None,
                 net: None,
                 location: None,
-                message: format!(
-                    "{} of {} fixed-input DRC finding(s) are within one footprint ({} on two-pin components); moving components cannot fix them. Only {} cross-footprint finding(s) are placement-fixable.",
-                    same_footprint,
-                    report.violations.len(),
-                    two_terminal,
-                    placement_fixable,
-                ),
+                message: if other > 0 {
+                    format!(
+                        "{} of {} fixed-input DRC finding(s) are within one footprint ({} on two-pin components); moving components cannot fix them. {} cross-footprint finding(s) are placement-fixable and {} other (for example board-edge) finding(s) are not placement-fixable.",
+                        same_footprint,
+                        report.violations.len(),
+                        two_terminal,
+                        placement_fixable,
+                        other,
+                    )
+                } else {
+                    format!(
+                        "{} of {} fixed-input DRC finding(s) are within one footprint ({} on two-pin components); moving components cannot fix them. Only {} cross-footprint finding(s) are placement-fixable.",
+                        same_footprint,
+                        report.violations.len(),
+                        two_terminal,
+                        placement_fixable,
+                    )
+                },
                 action: "Fix footprint/class rules for intra-footprint findings or accept them; restrict placement optimization to cross-footprint findings.",
             });
         }
@@ -3214,6 +3237,66 @@ mod tests {
             Some("default")
         );
         assert!(!has_issue(&profile, "pin_escape_unreachable", None));
+        assert_eq!(
+            profile
+                .pointer("/pin_escape/unreachable_pin_refs")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+        assert!(
+            profile
+                .pointer("/pin_escape/pad_escape")
+                .is_some_and(Value::is_null)
+        );
+        let escape = build_board_profile(
+            &board,
+            &RouteConfig {
+                pad_escape_width_um: Some(100.0),
+                ..RouteConfig::default()
+            },
+            None,
+        );
+        assert_eq!(
+            escape
+                .pointer("/pin_escape/pad_escape/width_um")
+                .and_then(Value::as_f64),
+            Some(100.0)
+        );
+        assert_eq!(
+            escape
+                .pointer("/pin_escape/pad_escape/recoverable_connections")
+                .and_then(Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            escape
+                .pointer("/pin_escape/pad_escape/reachable_connections")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn profile_accounts_for_edge_findings_in_placement_breakdown() {
+        let mut board = clean_two_pin_board();
+        board.pads[0].shape = Shape::Circle {
+            center: Point::new(200, 10_000),
+            radius: 500,
+        };
+        let profile = build_board_profile(&board, &RouteConfig::default(), None);
+        let message = profile
+            .pointer("/hard_gate/reasons/0/message")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            message.contains("1 other finding(s) are not placement-fixable"),
+            "edge findings must be accounted for: {message}"
+        );
+        assert!(
+            !has_issue(&profile, "fixed_input_drc_intra_footprint", None),
+            "an edge-only finding has no intra-footprint share"
+        );
     }
 
     #[test]

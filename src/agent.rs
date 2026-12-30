@@ -1480,6 +1480,7 @@ fn insert_input_route_options(options: &mut Map<String, Value>, args: &Value) {
         "via_touching_pad",
         "hole_to_hole_clearance_um",
         "hole_clearance_um",
+        "pad_escape_width_um",
     ] {
         if let Some(value) = args.get(key)
             && !value.is_null()
@@ -3087,7 +3088,8 @@ mod tests {
             "include_drc": false,
             "routing_intent": intent,
             "via_drills_um": {"via0": 400.0},
-            "via_dfm_fixed_copper": "warn"
+            "via_dfm_fixed_copper": "warn",
+            "pad_escape_width_um": 100.0
         });
         let body = build_review_body(&args, &profile, None)?;
         assert_eq!(
@@ -3105,6 +3107,11 @@ mod tests {
                 "/route_plan/recommended_options/via_dfm_fixed_copper"
             )?,
             "warn"
+        );
+        assert_eq!(
+            body.pointer("/route_plan/recommended_options/pad_escape_width_um"),
+            Some(&json!(100.0)),
+            "a supplied pad-escape width must survive into reviewed route options"
         );
         Ok(())
     }

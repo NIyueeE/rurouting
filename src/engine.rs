@@ -47,6 +47,10 @@ pub struct RouteConfig {
     pub max_grid_cells_per_layer: usize,
     /// Maximum automatic finer-grid refinement levels.
     pub max_grid_refinements: u32,
+    /// Optional pad-escape neckdown width in micrometres. `None` keeps the
+    /// automatic 90% class-width neckdown; a set value is an absolute target
+    /// that may go below the narrowest class width.
+    pub pad_escape_width_um: Option<f64>,
     /// Step cost added for a via.
     pub via_cost: u32,
     /// Extra step cost for crossing a foreign net in a soft search.
@@ -183,6 +187,7 @@ impl Default for RouteConfig {
             grid_pitch_um: None,
             max_grid_cells_per_layer: DEFAULT_MAX_CELLS_PER_LAYER,
             max_grid_refinements: 2,
+            pad_escape_width_um: None,
             via_cost: 80,
             foreign_net_penalty: 200,
             history_step: 10,
@@ -265,6 +270,11 @@ impl RouteConfig {
         }
         if self.max_grid_cells_per_layer == 0 {
             return Err("max_grid_cells_per_layer must be at least 1".to_string());
+        }
+        if let Some(width) = self.pad_escape_width_um
+            && (!width.is_finite() || width <= 0.0)
+        {
+            return Err("pad_escape_width_um must be a finite positive number".to_string());
         }
         for (name, value) in [
             (
@@ -423,6 +433,9 @@ impl RouteConfig {
         let pitch = self
             .grid_pitch_um
             .map(|value| round_to_i64(value * units_per_micrometer).max(1));
+        let pad_escape_width = self
+            .pad_escape_width_um
+            .map(|value| round_to_i64(value * units_per_micrometer).max(1));
         let copper_to_edge = round_to_i64(self.copper_to_edge_um * units_per_micrometer).max(0);
         RouterOptions {
             max_passes: self.max_passes,
@@ -465,6 +478,7 @@ impl RouteConfig {
             negotiation_rounds: self.negotiation_rounds,
             stagnation_round_limit: self.stagnation_round_limit,
             max_grid_refinements: self.max_grid_refinements,
+            pad_escape_width,
             via_cost: self.via_cost,
             foreign_net_penalty: self.foreign_net_penalty,
             history_step: self.history_step,

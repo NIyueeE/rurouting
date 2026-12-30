@@ -208,7 +208,8 @@ rurouting profile -de <design.dsn> [options]
   可再加可选 `.rules`、`.kicad_dru`、`.kicad_pro` 与 `.kicad_pcb` 文件。
 - `rurouting profile -de <design> [options]`:把 BoardProfile 与 `layout_score`
   的简短摘要(硬门槛、风险维度、连接、引脚逃逸、飞线与完成评分)打印到
-  stdout。它接受与 `route` 相同的输入、补充文件与路由策略选项,但绝不布线,
+  stdout;设置 `pad_escape_width_um` 时还会打印 `pad escape` 预览行。它接受与
+  `route` 相同的输入、补充文件与路由策略选项,但绝不布线,
   也不写路由、DRC 或布局输出;评分使用默认 900000 ms 预算。
 - `-do <file>`:写出 Specctra SES。
 - `-drc <file>`:写出 JSON 间距报告。同时给出 `-do` 时报告包含新布的铜;
@@ -269,6 +270,9 @@ rurouting profile -de <design.dsn> [options]
   (默认 4000000)。
 - `--router.autorouter.max_grid_refinements <n>`:自适应间距以下最多自动
   尝试的细网格层数;0 表示关闭(默认 2)。
+- `--router.autorouter.pad_escape_width_um <um>`:自动焊盘逃逸降宽重试使用的
+  绝对宽度。不设置时保持网类宽度 90% 的降宽;设置后可以低于最窄网类宽度与
+  板默认线宽。画像会用它生成 `pin_escape.pad_escape` 预检。
 - `--router.adaptive_grid_pitch_divisor <n>`:最小间距除以该值得到自适应
   间距(默认 4)。
 - `--router.adaptive_grid_pitch_min_um <um>`:自适应间距下界(默认 25)。
@@ -650,9 +654,11 @@ partial、优雅停止与检查点)都遵守该规则;`90_degree` 把搜索限�
 `effective_options.octilinear_applied` 反映清理是否执行。
 
 当 `completed` 的布线仍留下未布通连接时,布线器会再做一次自动的焊盘逃逸
-降宽重试。它把受影响网类的宽度降低 10%(不低于最窄网类宽度)后重布,再把每个
-在标称网类宽度下仍然合法的线段恢复为标称宽度;只有焊盘逃逸或其他局部不可
-避免的线段保留降宽宽度。重试沿用当前角度、过孔 DFM 与网格细化选项,不启用
+降宽重试。默认把受影响网类的宽度降低 10%(不低于最窄网类宽度)后重布;
+`pad_escape_width_um` 则指定绝对逃逸宽度,可用于受控的局部逃逸,且允许
+低于最窄网类宽度与板默认线宽。重试后会把每个在标称网类宽度下仍然合法的
+线段恢复为标称宽度;只有焊盘逃逸或其他局部不可避免的线段保留降宽宽度,
+因此降宽只留在逃逸处,不会成为全板宽度策略。重试沿用当前角度、过孔 DFM 与网格细化选项,不启用
 盘内过孔;它跳过 fanout、teardrop 与 octilinear 清理,并对 `any_angle`
 保留原始网格点。它只从 `completed` 布线开始;重试期间发生 stop、取消或时间
 预算耗尽会让最终状态如实反映。CLI 输出
@@ -755,27 +761,39 @@ partial 快照还会报告 `optimizer_skipped_partial`、`octilinear_cleanup`(�
 BoardProfile,包含默认 900000 ms 预算下的 `layout_score`)。`layout` 包含
 `pin_escape`:它使用与布线报告相同的障碍图与可通行引脚过滤,报告
 `connections`、`reachable_connections`、`unreachable_connections`、
-源/目标/两端计数、`unreachable_pins`、按网类与头部组件的计数以及少量示例;
+源/目标/两端计数、`unreachable_pins`、排序后的 `unreachable_pin_refs`、
+按网类与头部组件的计数以及少量示例;
 不可达连接指在所规划网类线宽/间距与网格下,其源或目标引脚没有可通行单元。
 `pin_escape_unreachable` 警告问题报告计数与受影响组件,并说明在该网格下
 更多协商时间也无法启动这些连接;细网格细化或焊盘逃逸降宽仍可能恢复其中一部分。
+配置 `pad_escape_width_um` 时,`pin_escape.pad_escape` 报告该宽度下的预检:
+`width_um`、连接数、可达/不可达数、`unreachable_pins`、
+`recoverable_connections`(在逃逸宽度下变为可启动的标称不可达连接)与
+`by_class`;否则为 `null`。路由结果的 `pin_escape` 反映返回路由的网格与
+实际宽度,因此可能在降宽重试后更低。
 `drc` 返回
 `violations`、`fixed_input_violations`、`ignored_class_violations`、
 `new_copper_violations`、`fixed_input_clearance_violations`、
 `same_footprint_violations` 与 `placement_fixable_violations`;每个阻塞
 违规携带 `fixed_input`、焊盘 `component`/`pin` 引用,焊盘对发现还带
-`same_footprint`/`placement_fixable` 标记,并与
+`same_footprint`/`placement_fixable` 标记,以及两个对象的 `class`/`class2`
+网类名,并与
 `inspect`/`route`
 相同形状的 `diagnostics`、`fixed_copper` 以及紧凑的 `effective_options`
 (`copper_to_edge_um`、`via_in_pad`、`via_touching_pad`、
 `hole_to_hole_clearance_um`、`hole_clearance_um`、`via_dfm_fixed_copper`、
 `fixed_copper_nets`、`via_drills_um`、`default_via_drill_um`、
-`ignore_net_classes`、`routing_intent`、`via_drills_resolved`、`via_drills_total`
+`ignore_net_classes`、`routing_intent`、`pad_escape_width_um`、
+`via_drills_resolved`、`via_drills_total`
 与
 `via_dfm_checked`)。提供
 `output` 时,工具写出的 JSON 与返回值完全一致。`drc` 同样接受
 `fixed_copper_nets`/`fixed_copper_map` 与 `via_dfm_fixed_copper`,让仅调用
 DRC 的集成方看到与 `inspect`/`route` 相同的输入诊断、固定铜转换与钻孔覆盖。
+
+硬门槛与画像问题消息会为每条固定输入发现分类计数:同封装占比(含两引脚
+器件子集)、跨封装可摆放修复项,以及其余无法由摆放解决的 "other" 发现
+(例如板边间距)。
 
 `inspect` 与 `drc` 也接受 `ignore_net_classes`。涉及被忽略网类的固定输入
 DRC 发现会移入 `ignored_class_violations` 且不再阻塞;新铜对被忽略铜的
@@ -917,6 +935,11 @@ HTTP 传输是无状态的:不发放 `Mcp-Session-Id`,不提供 SSE 流,对 MCP 
   `via_dfm_fixed_copper`);生成 BoardProfile 的工具会把这些参数应用到固定输入
   DRC/DFM 硬门槛。因此无需 `.kicad_pro` 补充文件,提供 `via_drills_um` 或
   `default_via_drill_um` 即可消除 `hard_gate_dfm_coverage` 警告。
+  `inspect`、`layout_profile` 与 `review` 也接受 `pad_escape_width_um` 以生成
+  `pin_escape.pad_escape` 预检;提供该参数时
+  且 review 建议布线时,`review.route_plan.recommended_options` 会保留它。
+  `route` 用同一参数控制
+  实际降宽重试并在 requested/effective options 中回显。
 - `inspect`:解析设计并返回层、网络、网类、平面与计数。新增显式计数字段
   `placements`、`footprint_images`、`physical_pads`、`pad_layer_shapes`、
   `via_definitions` 与 `placed_vias`;旧字段 `components`、`pads`、`vias`

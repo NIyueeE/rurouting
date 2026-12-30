@@ -102,6 +102,11 @@ subset.
    configured refinement and pad-escape neckdown, report them as
    layout/footprint/class-rule problems instead of rerunning. A preflight
    profile may list them at the planned grid before fallback stages run.
+   For ordinary fine-pitch or pad-escape limits, prefer the router's local
+   controlled escape rule (`pad_escape_width_um`) over external placement.
+   Only `placement_fixable` findings between two different components are
+   placement candidates; same-footprint findings, same-component class-floor
+   findings and board-edge findings are not.
    Check `drc.new_copper_violations` and
    `drc.fixed_input_clearance_violations` separately: routing with no new
    copper violations can still leave fixed-input DRC for the layout owner. For long runs,
@@ -207,7 +212,9 @@ Include in the final report:
   unrouted, reachable/unreachable connections, DRC `violations`,
   `fixed_input_violations`, `new_copper_violations` and
   `fixed_input_clearance_violations` (plus the same-footprint/placement-fixable
-  split when present), and whether `via_dfm_checked` was true;
+  split and net-class attribution when present), the pin-escape unreachable
+  count (and `pad_escape` preview when a pad-escape width was configured), and
+  whether `via_dfm_checked` was true;
 - artifact paths, artifact names/content used, or URLs with manifest digests;
 - any limitation that affects the claim: the profile and `layout_score` are
   static advisory estimates, not a routability guarantee or infeasibility

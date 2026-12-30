@@ -236,7 +236,8 @@ rurouting profile -de <design.dsn> [options]
   plus optional `.rules`, `.kicad_dru`, `.kicad_pro` and `.kicad_pcb` files.
 - `rurouting profile -de <design> [options]`: read-only short summary of the
   BoardProfile and `layout_score` (hard gate, risk dimensions, connections,
-  pin escape, airwire and completion score) printed to stdout. It accepts the
+  pin escape, airwire and completion score) printed to stdout; with
+  `pad_escape_width_um` it also prints a `pad escape` preview line. It accepts the
   same input,
   supplement and routing-policy options as `route`, but never routes and
   writes no route, DRC or placement outputs; the score uses the default
@@ -306,6 +307,10 @@ rurouting profile -de <design.dsn> [options]
   the pitch is coarsened (default 4000000).
 - `--router.autorouter.max_grid_refinements <n>`: maximum automatic finer-grid
   levels below the adaptive pitch; 0 disables them (default 2).
+- `--router.autorouter.pad_escape_width_um <um>`: absolute width used by the
+  automatic pad-escape neckdown retry. Unset keeps the 90% class-width
+  reduction; a set value may go below the narrowest class width and the board
+  default width. Profiles use it for the `pin_escape.pad_escape` preview.
 - `--router.adaptive_grid_pitch_divisor <n>`: divisor applied to the minimum
   clearance for the adaptive pitch (default 4).
 - `--router.adaptive_grid_pitch_min_um <um>`: lower adaptive pitch bound
@@ -762,11 +767,15 @@ and `effective_options.optimizer_applied: false`, while
 `effective_options.octilinear_applied` reflects whether cleanup ran.
 
 When a completed route still leaves connections unrouted, the router makes one
-automatic pad-escape retry. It reroutes with the widths of the affected net
-classes reduced by 10% (never below the narrowest class width), then widens
-every trace segment back to the nominal class width wherever that width remains
-legal. Only pad-escape or other locally unavoidable segments keep the reduced
-width. The retry uses the current angle, via-DFM and grid-refinement options
+automatic pad-escape retry. By default it reroutes with the widths of the
+affected net classes reduced by 10% (never below the narrowest class width);
+`pad_escape_width_um` sets an absolute escape width instead, which may go
+below the narrowest class width and the board default width for controlled
+local escapes. It then widens every trace segment back to the nominal class
+width wherever that width remains legal. Only pad-escape or other locally
+unavoidable segments keep the reduced width, so a reduced trace stays local
+to the escape instead of becoming a board-wide width policy. The retry uses
+the current angle, via-DFM and grid-refinement options
 without enabling via-in-pad; it skips fanout, teardrops and octilinear style
 cleanup, and keeps raw grid points for `any_angle`. It starts only from a
 completed route, and a stop, cancel or time budget during the retry sets the
@@ -888,29 +897,43 @@ read-only `rurouting-profile/1` BoardProfile, including `layout_score` at the
 default 900000 ms budget). `layout` includes `pin_escape`: the same obstacle
 maps and passable-pin filter as routing report `connections`,
 `reachable_connections`, `unreachable_connections`, source/target/both
-counts, `unreachable_pins`, per-class and top-component counts and a few
-examples; an unreachable connection has no passable pin cell for its source
+counts, `unreachable_pins`, sorted `unreachable_pin_refs`, per-class and
+top-component counts and a few examples; an unreachable connection has no
+passable pin cell for its source
 or pin target at the planned class width/clearance and grid. A
 `pin_escape_unreachable` warning issue reports the counts and affected
 components and that more negotiation time at that grid cannot start those
 connections; finer-grid refinement or pad-escape neckdown may still recover
-some of them. `drc` returns
+some of them. When `pad_escape_width_um` is configured,
+`pin_escape.pad_escape` reports a preflight at that width: `width_um`,
+connections, reachable and unreachable counts, `unreachable_pins`,
+`recoverable_connections` (nominal unreachable connections that become
+startable) and `by_class`; otherwise it is `null`. A route result's
+`pin_escape` reflects the grid and effective width of the returned route, so
+it can be lower after the neckdown retry. `drc` returns
 `violations`, `fixed_input_violations`, `ignored_class_violations`,
 `new_copper_violations`, `fixed_input_clearance_violations`,
 `same_footprint_violations` and `placement_fixable_violations`; each
 blocking violation carries `fixed_input`, pad `component`/`pin` references and
 `same_footprint`/`placement_fixable` flags when it is a pad-pair finding,
+plus `class`/`class2` net-class names for the two items,
 the same `diagnostics` shape as `inspect`/`route`, `fixed_copper` and a compact
 `effective_options` object (`copper_to_edge_um`, `via_in_pad`,
 `via_touching_pad`, `hole_to_hole_clearance_um`, `hole_clearance_um`,
 `via_dfm_fixed_copper`, `fixed_copper_nets`, `via_drills_um`,
 `default_via_drill_um`, `ignore_net_classes`, `routing_intent`,
+`pad_escape_width_um`,
 `via_drills_resolved`,
 `via_drills_total` and
 `via_dfm_checked`). If `output` is supplied, the tool writes exactly the JSON
 it returns. `drc` accepts `fixed_copper_nets` or `fixed_copper_map` and
 `via_dfm_fixed_copper` so DRC-only callers see the same input diagnostics,
 fixed-copper conversion and drill coverage as `inspect` and `route`.
+
+The hard-gate and profile issue messages account for every fixed-input finding:
+the intra-footprint share (with the two-pin-component subset), cross-footprint
+placement-fixable findings, and any remaining "other" findings such as
+board-edge clearance that placement cannot address.
 
 `inspect` and `drc` accept `ignore_net_classes` as well. Fixed-input DRC
 findings that involve an ignored net class move to `ignored_class_violations`
@@ -948,6 +971,12 @@ mapping options (`via_in_pad`, `via_touching_pad`, `hole_to_hole_clearance_um`,
 fixed-input DRC/DFM gate. Supplying `via_drills_um` or `default_via_drill_um`
 can therefore clear a `hard_gate_dfm_coverage` warning on a DSN without a
 `.kicad_pro` supplement.
+
+`inspect`, `layout_profile` and `review` also accept `pad_escape_width_um` for
+the `pin_escape.pad_escape` preflight; when the review recommends a route,
+`review.route_plan.recommended_options` preserves it when supplied. `route`
+accepts it for the actual neckdown retry
+and echoes it in requested/effective options.
 
 The five routing/review MCP tools carry the shared `rurouting-agent/1` fields
 (`schema_version`, `tool`, `reason_codes`, `input` and `manifest`); existing

@@ -91,7 +91,12 @@ drc/status -> review/artifacts`。每一步都使用相同的设计输入;若调
    `pin_escape`:在实际产出该路由的网格上,源或目标引脚没有可通行网格单元的
    连接。在该网格下更多协商时间无法启动它们;若在已配置的细网格细化与焊盘
    逃逸降宽之后仍然存在,应修改布局、封装或网类规则。预检画像可能列出规划
-   网格上的不可达连接,而路由结果报告最终剩余项。要把不可达连接与路由器只是
+   网格上的不可达连接,而路由结果报告最终剩余项。普通细间距或焊盘逃逸限制
+   属于路由器的受控 pad-escape 规则:`route`/`review` 接受
+   `pad_escape_width_um` 作为绝对局部降宽宽度,画像也会给出该宽度下的
+   `pin_escape.pad_escape` 预检。不要把同封装焊盘重叠、同器件 class-floor
+   或普通细间距逃逸交给外部摆放优化器;只有 `placement_fixable` 的跨器件
+   焊盘对才是摆放候选。要把不可达连接与路由器只是
    未能布通的可布连接区分开,
    并把 `drc.new_copper_violations` 与 `drc.fixed_input_clearance_violations`
    分开查看:没有引入新铜违规的布线,仍会把固定输入 SMT 焊盘 DRC 留给布局
@@ -297,7 +302,7 @@ BoardProfile(`rurouting-profile/1`)是板级设计的确定性只读静态视图
 | `design` | `name`、`layers`、`signal_layers`、`nets`、`components`、`placements`、`physical_pads`、`connections`、`existing_traces`、`existing_vias`、`planes`、`keepouts`、`outline_present`、`board_area_mm2` |
 | `hard_gate` | `ok`、`reasons`(`code`、`severity`、`message`)、`checked`、`not_checked` |
 | `connectivity` | `connections`、`pin_connections`、`plane_connections`、`nets_with_connections`、`dangling_pins`、`nets_with_dangling_pins`、`existing_copper_nets`、`ignored_classes`、`pour_deferred_nets`、`fixed_obstacle_nets`、`do_not_route_nets`、`routing_intent`、`note` |
-| `pin_escape` | `grid_pitch_um`、`grid_width`、`grid_height`、`connections`、`reachable_connections`、`unreachable_connections`、`unreachable_sources`、`unreachable_targets`、`unreachable_both`、`unreachable_pins`、`by_class`、`top_components`、`examples`、`note` |
+| `pin_escape` | `grid_pitch_um`、`grid_width`、`grid_height`、`connections`、`reachable_connections`、`unreachable_connections`、`unreachable_sources`、`unreachable_targets`、`unreachable_both`、`unreachable_pins`、`unreachable_pin_refs`、`pad_escape`(或 `null`)、`by_class`、`top_components`、`examples`、`note` |
 | `airwire` | `unit`(mm)、`connections_measured`、`connections_without_airwire`、HPWL 总计/p50/p95/max、`mst_total_mm`、`by_class`、`longest` |
 | `density` | `pin_pads`、每 100 mm2 的引脚与连接数、10 mm 窗口内的峰值引脚数及中心、单器件最大引脚数、最小引脚间距、最小焊盘到板边距离、`largest_components` |
 | `escape` | `risk`、`fine_pitch_components`、`fine_pitch_component_count`、`high_risk_component_count` |
@@ -324,19 +329,25 @@ BoardProfile(`rurouting-profile/1`)是板级设计的确定性只读静态视图
 `connectivity.via_feasibility` 字段。
 
 `pin_escape` 是布线预检:它构建与路由器相同的障碍图与可通行引脚过滤,统计在
-所选网类线宽/间距与网格间距下没有可通行源或目标引脚单元的连接。`by_class` 与
+所选网类线宽/间距与网格间距下没有可通行源或目标引脚单元的连接。
+`unreachable_pin_refs` 列出不同的不可达引脚;`by_class` 与
 `top_components` 定位问题,`examples` 给出受影响的网络与引脚;存在不可达连接时
 会显示 `pin_escape_unreachable` warning 问题。不可达连接不是路由器预算问题;
 在规划网格上,更多协商时间无法启动它们,而细网格细化或焊盘逃逸降宽仍可能
-恢复其中一部分;路由结果的 `pin_escape` 报告最终网格上仍不可达的连接。
+恢复其中一部分。配置 `pad_escape_width_um` 时,`pad_escape` 在该降宽宽度下
+重新运行过滤并报告 `width_um`、可达/不可达数、`unreachable_pins`、
+`recoverable_connections` 与 `by_class`;路由结果的 `pin_escape` 报告最终
+网格与实际宽度下仍不可达的连接。
 
 `hard_gate_fixed_input_drc` 消息与 `drc` 报告会对焊盘对发现分类。每个阻塞违规
 携带 `fixed_input`、`component`/`pin`(涉及两个焊盘时还有
 `component2`/`pin2`),以及 `same_footprint`/`placement_fixable` 标记。报告与
-摘要还暴露 `new_copper_violations`、`fixed_input_clearance_violations`、
+摘要还暴露 `class`/`class2` 网类名、`new_copper_violations`、`fixed_input_clearance_violations`、
 `same_footprint_violations` 与 `placement_fixable_violations` 计数。
 同封装发现主要是差分对/封装几何问题;跨封装且可摆放修复的发现可由布局负责人
 解决。`fixed_input_drc_intra_footprint` warning 问题会指出同封装占比。
+硬门槛与问题消息还会为剩余 "other" 发现(例如板边间距)计数,使摆放相关
+计数与总数可对账。
 
 每个数组都按稳定键确定性排序。问题尽可能局部化,带 `component`、`net` 与
 `location_mm`,并包含 `code`、`severity`、`message` 与 `action`。
@@ -348,7 +359,9 @@ BoardProfile(`rurouting-profile/1`)是板级设计的确定性只读静态视图
 中:`inspect.layout`、`layout_profile.profile`、`review.profile` 与
 `POST /layout-feedback` 响应。`layout_profile`、`review` 与 `/layout-feedback`
 接受 `time_budget_ms`;`inspect` 始终使用默认 900000 ms。在 `review` 中,请求的
-`time_budget_ms` 同时用于布局评分与 `route_plan.budget`。
+`time_budget_ms` 同时用于布局评分与 `route_plan.budget`。该估计基于默认 90%
+焊盘逃逸降宽;配置 `pad_escape_width_um` 会改变路由结果与
+`pin_escape.pad_escape` 预检,但不计入完成概率。
 
 | 字段 | 含义 |
 |------|------|
@@ -571,7 +584,7 @@ M0 中高静态风险优先于传入的 clean `route_result`,因此路由后的 
 | 字段 | 含义 |
 |------|------|
 | `route` | 当前是否建议布线。 |
-| `recommended_options` | 可直接原样传给 `route` 的路由参数对象;按需覆盖预算、pass/拆线保护、协商、网格细化、fanout、优化器与角度/过孔 DFM 字段。 |
+| `recommended_options` | 对 `route_now`/`route_with_tuning`:可直接原样传给 `route` 的路由参数对象;按需覆盖预算、pass/拆线保护、协商、网格细化、pad-escape 宽度、fanout、优化器与角度/过孔 DFM 字段。输入中的 `pad_escape_width_um`、过孔 DFM 与意图字段会被保留。非布线决策为空对象。 |
 | `budget` | `recommended_time_budget_ms`、`requested_time_budget_ms`、`max_threads` 与 `memory_budget_mb`。 |
 | `stages` | review 建议的有序阶段。`route_with_tuning` 使用 `inspect`、`drc`、`route`、`automatic_pad_escape_neckdown`、`drc`、`review`;其他决策使用更短列表,例如 `route_now` 的 `inspect`、`drc`、`route`、`drc`、`review`,或 `inspect_input` 的 `inspect`、`fix_input`、`review`。 |
 | `rationale` | `code`/`message` 条目,解释画像得出的决策。 |
