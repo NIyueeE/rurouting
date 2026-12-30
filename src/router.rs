@@ -1653,6 +1653,9 @@ fn route_board_once(
     // pins) first, shortest direct pin distance first. Those links share the
     // component's escape and bus lanes; routing them before unrelated
     // point-to-point nets keeps long detours from consuming those lanes.
+    // Connections with a planned layer preference (the dense-bus links) come
+    // before the remaining dense-component links, so the bus claims its
+    // lanes before local power and signal stubs fill them.
     let mut order: Vec<usize> = (0..connections.len()).collect();
     order.sort_by_key(|&index| {
         let connection = &connections[index];
@@ -1661,8 +1664,10 @@ fn route_board_once(
             ConnectionTarget::Plane => false,
         };
         let dense = is_dense(&connection.from) || to_dense;
+        let bus = connection.layer_bias != LayerBias::None;
         (
             u8::from(!priority_flags[index]),
+            u8::from(!bus),
             u8::from(!dense),
             direct_lengths
                 .get(index)
@@ -2570,6 +2575,8 @@ struct BusPairFrame {
     perp_y: f64,
     origin_x: f64,
     origin_y: f64,
+    centroid_a: (f64, f64),
+    centroid_b: (f64, f64),
 }
 
 #[derive(Debug, Clone)]
@@ -4295,9 +4302,13 @@ fn interpolate(delta: i64, length: i64, distance: i64) -> i64 {
 /// rows but whose order is reversed cross each other; a two-colouring of that
 /// crossing graph splits them between the pad layer and the opposite layer,
 /// the way a bus is routed in parallel lanes. When such a crossing dense bus
-/// is present, wrap-around connections and long links from dense components
-/// are pushed onto the opposite layer as trunks. Boards without a crossing
-/// dense bus are left unchanged.
+/// is present, a connection between two dense components whose endpoint sits
+/// on the far half of its component from the other component is a wrap on the
+/// opposite layer; an endpoint on the near half stays on the pad layer, so
+/// links that fan out beside the package are not sent around the back. Long
+/// links from a dense component to a non-dense part of the board (6 mm or
+/// more) still prefer the opposite layer. Boards without a crossing dense bus
+/// are left unchanged.
 #[expect(
     clippy::too_many_lines,
     reason = "bus detection, crossing colouring and bias assignment stay in one ordered pass"
@@ -4378,6 +4389,8 @@ fn assign_bus_layer_biases(board: &Board, connections: &mut [Connection]) {
             perp_y: py,
             origin_x: pa.0,
             origin_y: pa.1,
+            centroid_a: pa,
+            centroid_b: pb,
         })
     };
 
@@ -4506,7 +4519,38 @@ fn assign_bus_layer_biases(board: &Board, connections: &mut [Connection]) {
         let from_dense = dense(from.component.as_str());
         let to_dense = dense(to_pin.component.as_str());
         if from_dense && to_dense {
-            connection.layer_bias = LayerBias::PreferBack;
+            let (a, b) = if from.component <= to_pin.component {
+                (from.component.clone(), to_pin.component.clone())
+            } else {
+                (to_pin.component.clone(), from.component.clone())
+            };
+            let far = frames.get(&(a.clone(), b)).is_none_or(|frame| {
+                let (Some(from_center), Some(to_center)) = (
+                    pin_center(&from.component, &from.pin),
+                    pin_center(&to_pin.component, &to_pin.pin),
+                ) else {
+                    return true;
+                };
+                let pin_far = |point: Point, own: &str| -> bool {
+                    let (own_centroid, other_centroid) = if own == a.as_str() {
+                        (frame.centroid_a, frame.centroid_b)
+                    } else {
+                        (frame.centroid_b, frame.centroid_a)
+                    };
+                    let dx = other_centroid.0 - own_centroid.0;
+                    let dy = other_centroid.1 - own_centroid.1;
+                    let px = f64_from_i64(point.x) - own_centroid.0;
+                    let py = f64_from_i64(point.y) - own_centroid.1;
+                    px * dx + py * dy < 0.0
+                };
+                pin_far(from_center, from.component.as_str())
+                    || pin_far(to_center, to_pin.component.as_str())
+            });
+            connection.layer_bias = if far {
+                LayerBias::PreferBack
+            } else {
+                LayerBias::PreferFront
+            };
             continue;
         }
         if !from_dense && !to_dense {
@@ -8340,5 +8384,108 @@ mod tests {
                 "a board without a crossing dense bus keeps the default layers"
             );
         }
+    }
+    fn near_far_bus_board() -> Board {
+        let mut pads = Vec::new();
+        let mut push = |component: &str, pin: &str, x: i64, y: i64| {
+            pads.push(smd_pad(
+                0,
+                PinKey {
+                    component: component.to_string(),
+                    pin: pin.to_string(),
+                },
+                rect_shape(x, y, x + 3_000, y + 3_000),
+            ));
+        };
+        for index in 0..8 {
+            push(
+                "A",
+                &(index + 1).to_string(),
+                10_000 + index * 5_000,
+                10_000,
+            );
+        }
+        for index in 0..4 {
+            push(
+                "B",
+                &(index + 1).to_string(),
+                20_000 + index * 5_000,
+                40_000,
+            );
+            // Column pins sit more than the facing-row tolerance below the
+            // row; the first one is still on the near half towards component A.
+            push(
+                "B",
+                &(index + 5).to_string(),
+                35_000,
+                53_000 + index * 11_000,
+            );
+        }
+        Board {
+            name: "near-far-bus".to_string(),
+            resolution: Resolution {
+                unit: Unit::Um,
+                value: 10,
+            },
+            layers: vec![
+                Layer {
+                    name: "F.Cu".to_string(),
+                    signal: true,
+                },
+                Layer {
+                    name: "B.Cu".to_string(),
+                    signal: true,
+                },
+            ],
+            outlines: vec![vec![
+                Point::new(0, 0),
+                Point::new(200_000, 0),
+                Point::new(200_000, 200_000),
+                Point::new(0, 200_000),
+            ]],
+            pads,
+            nets: Vec::new(),
+            classes: Vec::new(),
+            clearance_matrix: crate::model::ClearanceMatrix::default(),
+            vias: Vec::new(),
+            keepouts: Vec::new(),
+            planes: Vec::new(),
+            traces: Vec::new(),
+            placed_vias: Vec::new(),
+            components: Vec::new(),
+            default_width: 1_524,
+            default_clearance: 1_524,
+            pad_local_clearances: std::collections::HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn dense_bus_routes_far_pins_on_the_back_layer_only() {
+        let board = near_far_bus_board();
+        let mut connections = vec![
+            bus_connection(("A", "1"), ("B", "2")),
+            bus_connection(("A", "2"), ("B", "1")),
+            bus_connection(("A", "3"), ("B", "3")),
+            bus_connection(("A", "4"), ("B", "4")),
+            bus_connection(("A", "5"), ("B", "5")),
+            bus_connection(("A", "6"), ("B", "8")),
+        ];
+        assign_bus_layer_biases(&board, &mut connections);
+        assert_ne!(
+            connections[0].layer_bias, connections[1].layer_bias,
+            "crossing connections must use opposite layers"
+        );
+        assert_eq!(connections[2].layer_bias, LayerBias::PreferFront);
+        assert_eq!(connections[3].layer_bias, LayerBias::PreferFront);
+        assert_eq!(
+            connections[4].layer_bias,
+            LayerBias::PreferFront,
+            "a link to the near half of the facing component stays on the pad layer"
+        );
+        assert_eq!(
+            connections[5].layer_bias,
+            LayerBias::PreferBack,
+            "a link to the far half of the facing component wraps on the back layer"
+        );
     }
 }

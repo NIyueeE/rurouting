@@ -115,18 +115,25 @@ connections that only need a straight local link.
 
 The router now detects such a bus before the first round: when two components
 with at least eight pins each have crossing connections between their facing
-rows, the crossing graph is two-coloured. One colour stays on the pad layer;
-the other colour, the bus's wrap-around connections and long links from dense
-components (6 mm or more) prefer the opposite signal layer as a trunk. The
-A* cost carries a small per-step penalty for the non-preferred layer, so via
-costs still keep short local links on the pad layer. Boards without a crossing
-dense bus keep their previous layers: in the 247-board regression D2 and D3-B
-are field-identical, three D3-A boards change wirelength/vias with Clean Pass
-unchanged, and `0496` rises from 77/83 to 79/83.
+rows, the crossing graph is two-coloured. One colour stays on the pad layer
+and the other prefers the opposite signal layer as a trunk. A link between
+two dense components is a wrap only when an endpoint sits on the far half of
+its component, away from the other component; links that fan out beside a
+package on the near half stay on the pad layer. Long links to non-dense parts
+of the board (6 mm or more) also prefer the opposite layer. Connections with a
+planned layer preference are routed before the remaining dense-component
+links, so the bus claims its lanes before local power and signal stubs fill
+them. The A* cost carries a small per-step penalty for the non-preferred
+layer, so via costs still keep short local links on the pad layer. Boards
+without a crossing dense bus keep their previous layers and order: in the
+247-board regression D2 and D3-B are field-identical, three D3-A boards change
+wirelength/vias with Clean Pass unchanged, and `0496` rises from 77/83 to
+80/83.
 
-`0496` still leaves four connections open. The remaining gap is search quality
-rather than a physical limit: the `0496` netlist is routable under the default
-45-degree and via rules.
+`0496` still leaves three connections open (`/LCD_COM3`, `/LCD_SEG11` and
+`/LCD_SEG7`). The remaining gap is search quality rather than a physical
+limit: the `0496` netlist is routable under the default 45-degree and via
+rules.
 
 ## Fine pitch is a resolution problem
 

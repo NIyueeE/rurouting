@@ -489,9 +489,9 @@ that still need a home there:
 - GPU work beyond base map rasterization, and wider validation on Windows DX12.
 - More ways to spend a large search budget only on the last few open
   connections.
-- D3-C 10-board subset is 9/10: `0496` leaves 4 of 83 connections open under
-  the default 45-degree rule (`/LCD_SEG13`, `/LCD_SEG7`, `/IR`, `/MAG_PWR`;
-  4 unconnected and 4 DRC records); it is the only open D3-C improvement
+- D3-C 10-board subset is 9/10: `0496` leaves 3 of 83 connections open under
+  the default 45-degree rule (`/LCD_COM3`, `/LCD_SEG11`, `/LCD_SEG7`; 3
+  unconnected and 3 DRC records); it is the only open D3-C improvement
   target, not a default-policy relaxation.
 - `0496` 10/10 investigation (2026-12-30): all 83 connections are pin-escape
   reachable on the final 19 um grid, so the 6 open connections are
@@ -564,31 +564,51 @@ that still need a home there:
   wrap-arounds on F.Cu (`SEG4` up to 67 mm and 8 vias) and fails short top
   links (`/LCD_COM2`, `/LCD_SEG14`) plus `/LCD_SEG8` and C1; total vias are
   94 versus the reference 68.
-- Dense-bus layer assignment (2026-12-30, implemented and committed): the
-  router plans layers for dense-component buses before the first negotiation
-  round. When two components with at least eight pins each face each other and
-  their facing-row connections cross, the crossing graph is two-coloured: one
-  colour stays on the pad layer while the other, the bus's wrap-around
-  connections and long links (6 mm or more) from dense components prefer the
-  opposite signal layer as a trunk. The A* step cost adds 2 for pad-layer
-  steps of back-preferred connections and 1 for back-layer steps of
-  front-preferred ones; via costs still apply, so short local links stay on
-  the pad layer. Boards without a crossing dense bus keep their previous
-  layers. On `0496` this gives 79/83 (up from 77/83; unconnected and DRC
-  records 6 -> 4, open `/LCD_SEG13`, `/LCD_SEG7`, `/IR`, `/MAG_PWR`) at
-  686.4 mm / 102 vias / 681 s versus 640.5 mm / 94 vias / 777 s. Full
-  247-board base-split rerun with the final binary (result dirs
-  `reference/pcbworld_data/rurouting_results_buslayers_d2`,
-  `reference/pcbworld_data/rurouting_results_buslayers_d3a`,
-  `reference/pcbworld_data_d3b/rurouting_results_buslayers_d3b`,
-  `reference/pcbworld_data_d3c/rurouting_results_buslayers_d3c`): D2 128/128
+- Dense-bus layer planning and routing order (2026-12-30, implemented and
+  committed): the router plans layers for dense-component buses before the
+  first negotiation round. When two components with at least eight pins each
+  face each other and their facing-row connections cross, the crossing graph
+  is two-coloured: one colour stays on the pad layer while the other prefers
+  the opposite signal layer as a trunk. A link between two dense components
+  wraps on the opposite layer only when an endpoint sits on the far half of
+  its component, away from the other component; links fanning out on the near
+  half stay on the pad layer. Long links (6 mm or more) from a dense component
+  to a non-dense part also prefer the opposite layer. Connections with a
+  planned layer preference are then routed before the remaining
+  dense-component links. The A* step cost adds 2 for pad-layer steps of
+  back-preferred connections and 1 for back-layer steps of front-preferred
+  ones; via costs still apply, so short local links stay on the pad layer.
+  Boards without a crossing dense bus keep their previous layers and order.
+  On `0496` this gives 80/83 (up from 77/83; unconnected and DRC records 6 -> 3,
+  open `/LCD_COM3`, `/LCD_SEG11`, `/LCD_SEG7`) at 601.0 mm / 76 vias / 665 s
+  versus 640.5 mm / 94 vias / 777 s. Full 247-board base-split rerun with the
+  final binary (result dirs `reference/pcbworld_data/rurouting_results_busorder_d2`,
+  `reference/pcbworld_data/rurouting_results_busorder_d3a`,
+  `reference/pcbworld_data_d3b/rurouting_results_busorder_d3b`,
+  `reference/pcbworld_data_d3c/rurouting_results_busorder_d3c`): D2 128/128
   field-identical; D3-A 99/99 with only 3 boards changing wirelength/vias
-  (`0033` 103.782 -> 81.100 mm and 0 -> 2 vias; `0048` 77.647 -> 77.664 mm;
-  `0049` 74.497 -> 74.501 mm) and mean WL 121.852 -> 121.623 mm; D3-B 10/10
-  field-identical; D3-C 9/10 with only `0496` changed; 243/247 boards
-  field-identical. The D* placement-search runs were not repeated. All
-  experimental switches used during exploration (order modes, repair radii,
-  via cost, penalty values) were removed; the layer planning is automatic.
+  (`0033` 103.782 -> 81.100 mm and 0 -> 2 vias; `0048` 77.647 -> 96.870 mm and
+  8 -> 6 vias; `0049` 74.497 -> 74.926 mm and 7 -> 10 vias) and mean WL
+  121.852 -> 121.821 mm; D3-B 10/10 field-identical; D3-C 9/10 with only
+  `0496` changed; 243/247 boards field-identical. The `0048` wirelength
+  increase comes from the bus-first order (near/far alone leaves it at
+  77.664 mm) and keeps Clean Pass; D3-A mean WL still improves. The D*
+  placement-search runs were not repeated. Ablations: near/far alone 77/83,
+  bus-first alone 77/83, both 80/83, keep-best-pass/longer passes/longer
+  rounds stay at 80/83, dense-other bias off 76/83, pair-only bus-first 77/83.
+  All experimental switches were removed; the planning and order are
+  automatic.
+- Planned escape-via field (2026-12-30, attempted and reverted): pre-placing
+  a pad-to-via stub for every back-preferred bus pin (source side, both
+  sides, and reference-style lane-staggered rows) reduced `0496` to 72-74/83.
+  The reference layout places 0.5 mm-pitch entry vias beside the QFN, but the
+  router's conservative trace map (one grid pitch of buffer) and DFM hole
+  spacing make those via rows seal the narrow channel and the corridor beside
+  the QFN instead of opening a B.Cu lane; the reference margins (about
+  0.48 mm trace-to-via) are below the router's 0.52 mm at the base grid and
+  around 0.496 mm only on the 14 um refinement. A structural escape field
+  would need the corridor geometry to be planned jointly with the lane rows,
+  not per pin; leave this as a future research direction.
 - Structural router exploration (2026-12-30): conflict-directed negotiation
   history (soft-path cells plus blocking-route cells instead of the straight
   bounding band) gave 75/83 (conflict cells only) or 76/83 (both) at four
@@ -599,10 +619,10 @@ that still need a home there:
   history, so that effect is mostly search-path noise. All reverted. The
   dense-bus trunk-layer preference explored here is now the implemented
   feature above; remaining ideas are bus lane spacing, a planned QFN escape
-  via field and Pathfinder-style negotiation. Note that the final crossing-gated
-  variant differs from the broad-gate experiment: broad gating (any dense
-  pair) achieved 79/83 but changed 38/99 D3-A boards, while crossing gating
-  reaches the same 79/83 and changes only 3 D3-A boards.
+  via field (see the failed attempt above) and Pathfinder-style negotiation.
+  The crossing-gated variant differs from the broad-gate experiment: broad
+  gating (any dense pair) changed 38/99 D3-A boards, while crossing gating
+  changes only 3.
 - `layout_score` calibration is intentionally lightweight; revisit its A*
   corridor factor, throughput and pressure constants only with broader route
   evidence, not by tuning on `0496`.

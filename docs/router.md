@@ -179,9 +179,12 @@ using the active angle restriction, then collinear points are removed.
 
 Before the first round, connections are ordered by priority net class, then
 by whether they touch a dense component (at least eight unique pins), then by
-direct pin distance. Connections attached to dense components are therefore
-routed before unrelated point-to-point nets and cannot lose their escape and
-bus lanes to long detours first. After a round leaves connections unrouted,
+direct pin distance. Connections with a planned layer preference (the
+dense-bus links described below) come before the other dense-component
+links, so the bus claims its lanes before local power and signal stubs fill
+them. Connections attached to dense components are therefore routed before
+unrelated point-to-point nets and cannot lose their escape and bus lanes to
+long detours first. After a round leaves connections unrouted,
 the router deposits an integer history cost on the grid cells along the
 Manhattan corridor between each failed connection's pins and starts another
 round from a fresh obstacle map. The next round orders failed connections
@@ -203,12 +206,17 @@ buses. Two components with at least eight pins that face each other form a
 bus: the connections between their facing rows are ordered along the row, and
 two of them cross when they reverse that order. When at least one crossing
 exists, the crossing graph is two-coloured so one colour stays on the pad
-layer while the other, the bus's wrap-around connections and long links from
-dense components (6 mm or more) prefer the opposite signal layer as a trunk.
-The search adds 2 to each pad-layer step of a back-preferred connection and 1
-to each back-layer step of a front-preferred connection; via costs still
-apply, so short local links stay on the pad layer. Boards without a crossing
-dense bus keep the default layer behaviour.
+layer while the other prefers the opposite signal layer as a trunk. A link
+between two dense components whose endpoint sits on the far half of its
+component from the other component is a wrap and prefers the opposite layer;
+a link whose endpoints both sit on the near half (the side facing the other
+component) stays on the pad layer, so links that fan out beside a package are
+not sent around the back. Long links from a dense component to a non-dense
+part of the board (6 mm or more) also prefer the opposite layer. The search
+adds 2 to each pad-layer step of a back-preferred connection and 1 to each
+back-layer step of a front-preferred connection; via costs still apply, so
+short local links stay on the pad layer. Boards without a crossing dense bus
+keep the default layer behaviour and routing order.
 
 The step-cost model uses 10 for an orthogonal step and 14 for a diagonal step.
 A via adds `via_cost` (default 80), crossing a foreign net in a soft search

@@ -9,17 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Automatic layer assignment for dense-component buses. When two components
-  with at least eight pins each face each other and their facing-row
-  connections cross, the router two-colours the crossing graph: one colour
-  stays on the pad layer while the other, the bus's wrap-around connections
-  and long links (6 mm or more) from dense components prefer the opposite
-  signal layer as a trunk (pad-layer step penalty 2, back-layer penalty 1;
-  via costs still apply). Boards without a crossing dense bus keep their
-  previous layers, and default DRC/DFM rules are unchanged. In the 247-board
-  base-split regression D2 and D3-B are unchanged, three D3-A boards change
-  wirelength/vias with Clean Pass unchanged, and D3-C `0496` routes 79/83
-  instead of 77/83.
+- Automatic layer planning and routing order for dense-component buses. When
+  two components with at least eight pins each face each other and their
+  facing-row connections cross, the router two-colours the crossing graph: one
+  colour stays on the pad layer while the other prefers the opposite signal
+  layer as a trunk. A link between two dense components wraps on the opposite
+  layer only when an endpoint sits on the far half of its component, away from
+  the other component; links fanning out on the near half stay on the pad
+  layer, and long links (6 mm or more) from a dense component to a non-dense
+  part also prefer the opposite layer. Connections with a planned layer
+  preference are routed before the remaining dense-component links (pad-layer
+  step penalty 2, back-layer penalty 1; via costs still apply). Boards without
+  a crossing dense bus keep their previous layers and order, and default
+  DRC/DFM rules are unchanged. In the 247-board base-split regression D2 and
+  D3-B are unchanged, three D3-A boards change wirelength/vias with Clean Pass
+  unchanged, and D3-C `0496` routes 80/83 instead of 77/83.
 - Routing intent for nets that are deliberately not routed:
   `routing-intent.json` (schema `easyeda-routing-intent/1`) or an inline MCP
   `routing_intent` object declares `pourNets` (closed later by top/bottom
