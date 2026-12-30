@@ -597,7 +597,10 @@ that still need a home there:
   bus-first alone 77/83, both 80/83, keep-best-pass/longer passes/longer
   rounds stay at 80/83, dense-other bias off 76/83, pair-only bus-first 77/83.
   All experimental switches were removed; the planning and order are
-  automatic.
+  automatic. Next steps towards 83/83: the three remaining connections are two
+  top-row links (`/LCD_COM3`, `/LCD_SEG11`) and one left wrap (`/LCD_SEG7`);
+  try an alternate layer bias for connections that still fail after a round,
+  and a bus order that groups links by target side instead of direct length.
 - Planned escape-via field (2026-12-30, attempted and reverted): pre-placing
   a pad-to-via stub for every back-preferred bus pin (source side, both
   sides, and reference-style lane-staggered rows) reduced `0496` to 72-74/83.
