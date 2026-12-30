@@ -46,7 +46,8 @@ drc/status -> review/artifacts`。每一步都使用相同的设计输入;若调
    `diagnostics`。`inspect.layout` 已包含默认 900000 ms 预算下的 BoardProfile 与
    `layout_score`,因此不需要其他预算或输出文件时,只调用 inspect 可能已经足够。
    返回的网类名可用于 `ignore_net_classes`(以及 `route` 的
-   `priority_net_classes`)。
+   `priority_net_classes`)。把 `ignore_net_classes` 传给 `inspect` 会让其剩余
+   连接、硬门槛与布局评分只统计可布线网类。
 2. **布局反馈。** 调用 `layout_profile`(本地 stdio 或托管 `/mcp`),或托管同步
    `POST /layout-feedback` 端点。传入设计与可选的 `time_budget_ms`(默认
    900000),读取 `profile.layout_score`:`probability`/`percent`、`band`、
@@ -73,7 +74,9 @@ drc/status -> review/artifacts`。每一步都使用相同的设计输入;若调
 5. **布线。** 使用评审后的选项与显式输出路径(或 `job_config` 文件)调用 `route`。
    只有 `status` 为 `completed`、`routing.unrouted` 为空且 `drc.violations` 为空时,
    布线才算成功。在默认 `via_dfm_fixed_copper: "warn"` 策略下,固定输入的过孔
-   DFM 发现留在 `drc.fixed_input_violations`,不阻挡成功。必须如实报告 partial、
+   DFM 发现留在 `drc.fixed_input_violations`,不阻挡成功。涉及被忽略网类的
+   固定输入 DRC 发现保留在 `drc.ignored_class_violations` 且不阻挡;新铜对
+   被忽略铜的发现仍留在 `drc.violations`。必须如实报告 partial、
    stopped、cancelled、未布通与 DRC 结果。
    长任务用 `job_submit` 提交相同参数(artifact job 加 `artifacts: true`),轮询
    `job_status`,需要提前结束时使用 `job_stop` 或 `job_cancel`。避免对同一块板
@@ -379,7 +382,8 @@ job snapshot(见[作业工具响应](#作业工具响应))并管理仅路由作�
   `diagnostics`。`layout` 携带默认 900000 ms 预算下的 BoardProfile 与
   `layout_score`。它接受 `design`/`design_text`、可选 `name`、固定铜选项与
   via DFM/钻孔映射参数(`via_drills_um`、`default_via_drill_um`、`via_in_pad`、
-  `via_touching_pad`、钻孔间距与 `via_dfm_fixed_copper`);不写任何文件。
+  `via_touching_pad`、钻孔间距与 `via_dfm_fixed_copper`),并接受
+  `ignore_net_classes` 以限定内嵌画像范围;不写任何文件。
 - `layout_profile`:只读静态 BoardProfile 与 `layout_score`。接受
   `design`/`design_text`、可选 `name`、`fixed_copper_nets`/`fixed_copper_map`、
   via DFM/钻孔映射参数、`ignore_net_classes`、`time_budget_ms`(默认 900000),
@@ -397,7 +401,9 @@ job snapshot(见[作业工具响应](#作业工具响应))并管理仅路由作�
   均不变;结果增加公共信封、manifest 与可选 `manifest_output`。长任务可用
   `job_submit` 以相同参数异步提交。
 - `drc`:现有 DRC 工具。它检查输入板(或带固定铜映射的设计)而不布线,增加公共
-  信封、manifest 与可选 `manifest_output`;提供 `output` 时写出完整结果。
+  信封、manifest 与可选 `manifest_output`;接受 `ignore_net_classes`,把涉及
+  被忽略网类的固定输入发现移入 `ignored_class_violations`;提供 `output` 时
+  写出完整结果。
 - `job_submit`:提交仅路由异步作业,参数与 route 相同并增加可选 `artifacts`
   (默认 false)。返回排队中的 job snapshot。`artifacts=true` 时要求服务端
   `artifact_dir`、内联 `design_text`,且不允许服务端路径/输出字段(与 `/jobs`
@@ -482,6 +488,7 @@ job snapshot(见[作业工具响应](#作业工具响应))并管理仅路由作�
     "clean": true,
     "violations": 0,
     "fixed_input_violations": 0,
+    "ignored_class_violations": 0,
     "via_dfm_checked": true
   },
   "route_summary": null,
@@ -501,6 +508,9 @@ job snapshot(见[作业工具响应](#作业工具响应))并管理仅路由作�
 硬门槛分类只使用 error 级别的 reason。像 `hard_gate_dfm_coverage` 这样的
 warning 仍保留在 `hard_gate.reasons`、`reason_codes` 与 `issues` 中,但不会覆盖
 物理性的 `hard_gate_fixed_input_drc` 错误,也不会把它变成 `inspect_input`。
+使用 `ignore_net_classes` 时,涉及被忽略网类的固定输入发现会进入
+`ignored_class_violations`,并以非阻塞的 `hard_gate_ignored_class_drc` warning
+报告,而不是 error。
 
 Review 决策只提供 DSN 布线指导。其中不包含内部布局搜索、原理图、文本转 PCB 或
 全局布局字段或建议,`next_actions` 也绝不指向布局工作流。外部布局改进建议只
@@ -529,7 +539,8 @@ M0 中高静态风险优先于传入的 clean `route_result`,因此路由后的 
 `route_now`/`route_with_tuning` 指向 `route`,`inspect_input` 指向 `inspect`,
 `fix_layout` 指向 `drc`。`include_drc` 为 true 或提供了
 `drc_result` 时给出 `drc_summary`;`source` 为 `computed` 或 `provided`,摘要报告
-`clean`、`violations`、`fixed_input_violations` 与 `via_dfm_checked`;否则
+`clean`、`violations`、`fixed_input_violations`、
+`ignored_class_violations` 与 `via_dfm_checked`;否则
 `drc_summary` 为 `null`。提供 `route_result` 时给出 `route_summary`,汇总
 `status`、`success`、连接/已布通/未布通数、`drc_violations`、
 `fixed_input_violations`、`stop_reason` 以及 `clean`、`incomplete`、`drc_failed` 或
@@ -738,6 +749,10 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
   预算同时用于布局评分与 `route_plan.budget`。route 预算耗尽时返回
   `status: "partial"` 与 `stop_reason: "time_budget"` 及最佳完整快照;partial
   结果不运行优化器。布局反馈预算绝不调度、启动或停止路由执行。
+- **回退阶段需要先完成协商。** 同网格顺序重试、细网格细化层级与焊盘逃逸降宽
+  只在协商轮结束后执行。若时间预算在协商轮内耗尽,路由会在这三个阶段之前
+  返回,并报告 `fallback_skipped_time_budget`;需要它们运行时请提高
+  `time_budget_ms`。
 - **评审预算指导。** 对 `review`,传入请求预算即可判断是否达到
   `route_plan.budget.recommended_time_budget_ms`;更低的请求可能得到带预算指导的
   `route_with_tuning`。同一预算会反映在布局评分与 `probability_by_budget_ms` 中。

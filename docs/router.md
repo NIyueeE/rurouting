@@ -53,11 +53,27 @@ copper cannot route through the edge clearance even when a pad itself sits
 inside it. Pins already inside the band therefore remain unreachable until the
 input is fixed (or the connection stays unrouted). A real copper conflict
 cannot be overridden either. Obstacle inflation is
-`clearance + trace_width / 2` and adds one grid pitch to account for the
-segment between two cell centers. Path shapes
+`clearance + trace_width / 2`; keepouts, existing copper, planes and board
+edges add one grid pitch to account for the segment between two cell centers,
+while pads whose center is already covered by a foreign pad's full-pitch halo
+add only half a grid pitch; other pads keep the full pitch. On a coarsened
+grid a full-pitch pad margin can close the narrow legal escape corridor along
+a fine-pitch pad row and turn the pad's own cells into hard blocks where
+adjacent halos meet; diagonal steps remain guarded by the side-cell
+passability checks. Path shapes
 are rasterized by scanning a row-wise corridor around each segment instead of
 its full bounding box, and per-class maps are built in parallel on the worker
 pool when multiple classes and workers are available.
+
+Before a hard search, a connection's source and target pin cells are filtered
+to cells that are passable for that net. A pad whose every pin cell lies
+inside a foreign clearance halo is therefore left unrouted (or recovered later
+by the pad-escape neckdown) instead of starting or ending copper on an illegal
+cell. Soft search used for rip-up probing still explores from the unfiltered
+pin cells; any final copper is re-routed through the passable-cell check. A
+via transition is allowed only when the destination layer's trace map is
+passable at that cell, so a trace leaving the via cannot start inside a pad
+halo that is smaller than the trace's own clearance.
 
 The A* search uses eight grid directions by default
 (`angle_restriction: 45_degree`), a via transition for every layer reachable
@@ -279,6 +295,12 @@ snapshot. CLI output adds a `neckdown: N trace(s) keep a reduced pad-escape
 width` line and MCP adds an `escape_width_neckdown` diagnostic; the traces
 themselves carry their reduced escape widths.
 
+The same-grid sequential retry, finer-grid refinement levels and pad-escape
+retry run only after the negotiation rounds finish. If `time_budget_ms`
+expires inside those rounds, the router returns the best snapshot before
+those fallback stages and reports a `fallback_skipped_time_budget` diagnostic;
+raise the budget if they should run.
+
 The default `45_degree` rule above already constructs strictly octilinear new
 copper, including partial and stopped snapshots. With
 `--router.octilinear_style.enabled` (MCP `octilinear_style_enabled`), an
@@ -388,7 +410,10 @@ and touching-pad violations, every via pair's hole-to-hole spacing (including
 same-net pairs) and via-hole to foreign-copper clearance. Fixed-input via DFM
 findings are reported separately according to `via_dfm_fixed_copper`; both
 blocking `violations` and `fixed_input_violations` use the same JSON entry
-shape. The result is a JSON document with the layer, nets, item types,
+shape. Fixed-input findings that involve a net class listed in
+`ignore_net_classes` are reported in `ignored_class_violations`; new-copper
+findings against ignored copper remain blocking. The result is a JSON
+document with the layer, nets, item types,
 position and required clearance, plus diagnostics, fixed-copper counts and
 the DRC effective options when returned by the CLI or MCP tool.
 

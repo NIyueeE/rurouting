@@ -1421,8 +1421,9 @@ fn hard_gate_json(
         });
     }
 
-    let report =
+    let mut report =
         drc::check_board_with_options(board, &[], &[], options.map.copper_to_edge, &options.dfm);
+    report.scope_ignored_classes(board, &options.ignore_net_classes);
     if !report.violations.is_empty() {
         let first = &report.violations[0];
         let message = format!(
@@ -1466,6 +1467,28 @@ fn hard_gate_json(
             location: Some(Point::new(first.x, first.y)),
             message,
             action: "Resolve or explicitly accept the fixed-input via DFM findings before routing.",
+        });
+    }
+    if !report.ignored_class_violations.is_empty() {
+        let first = &report.ignored_class_violations[0];
+        let message = format!(
+            "{} fixed-input DRC violation(s) involve ignored net classes and do not block the routing hard gate; first: {}",
+            report.ignored_class_violations.len(),
+            violation_summary(first, units_per_um)
+        );
+        reasons.push(HardGateReason {
+            code: "hard_gate_ignored_class_drc",
+            severity: "warning",
+            message: message.clone(),
+        });
+        issues.push(RiskIssue {
+            code: "hard_gate_ignored_class_drc",
+            severity: "warning",
+            component: None,
+            net: first.net.clone(),
+            location: Some(Point::new(first.x, first.y)),
+            message,
+            action: "Review ignored-class fixed-input findings; they are outside the routing scope but remain visible in DRC.",
         });
     }
 
@@ -3047,6 +3070,82 @@ mod tests {
                 .pointer("/airwire/connections_without_airwire")
                 .and_then(Value::as_u64),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn ignored_net_classes_scope_the_fixed_input_hard_gate() {
+        let mut board = blank_board();
+        board.pads = vec![
+            smd_pad(Some(0), "U1", "1", 8_000, 10_000, 500),
+            smd_pad(Some(0), "U2", "1", 12_000, 10_000, 500),
+            smd_pad(Some(1), "U3", "1", 8_900, 10_000, 500),
+            smd_pad(Some(1), "U4", "1", 15_000, 10_000, 500),
+        ];
+        board.nets = vec![
+            Net {
+                name: "SIG".to_string(),
+                class: 0,
+                pins: vec![pin("U1", "1"), pin("U2", "1")],
+                fromto: Vec::new(),
+            },
+            Net {
+                name: "GND".to_string(),
+                class: 1,
+                pins: vec![pin("U3", "1"), pin("U4", "1")],
+                fromto: Vec::new(),
+            },
+        ];
+        board.classes[0].nets = vec![0];
+        board.classes.push(NetClass {
+            name: "SKIP".to_string(),
+            width: 200,
+            clearance: 500,
+            nets: vec![1],
+            explicit_clearance: true,
+            use_via: None,
+            via_drill: None,
+        });
+        for (reference, x) in [("U1", 8_000), ("U2", 12_000), ("U3", 8_900), ("U4", 15_000)] {
+            add_placement(&mut board, reference, x, 10_000);
+        }
+
+        let default = build_board_profile(&board, &RouteConfig::default(), None);
+        assert_eq!(
+            default.pointer("/hard_gate/ok").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert!(has_hard_gate_reason(
+            &default,
+            "hard_gate_fixed_input_drc",
+            "error"
+        ));
+
+        let config = RouteConfig {
+            ignore_net_classes: vec!["SKIP".to_string()],
+            ..RouteConfig::default()
+        };
+        let scoped = build_board_profile(&board, &config, None);
+        assert_eq!(
+            scoped.pointer("/hard_gate/ok").and_then(Value::as_bool),
+            Some(true),
+            "ignored-class fixed DRC must not block the hard gate"
+        );
+        assert!(!has_hard_gate_reason(
+            &scoped,
+            "hard_gate_fixed_input_drc",
+            "error"
+        ));
+        assert!(has_hard_gate_reason(
+            &scoped,
+            "hard_gate_ignored_class_drc",
+            "warning"
+        ));
+        assert_eq!(
+            scoped
+                .pointer("/connectivity/connections")
+                .and_then(Value::as_u64),
+            Some(1)
         );
     }
 

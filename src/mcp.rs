@@ -399,6 +399,14 @@ impl AsyncJob {
                 .try_into()
                 .unwrap_or(u64::MAX)
         });
+        // Progress events are emitted at pass boundaries; keep the elapsed
+        // value live between events so a long first pass does not look frozen.
+        let mut progress = state.progress.clone();
+        if state.finished.is_none()
+            && let Some(record) = progress.as_mut().and_then(Value::as_object_mut)
+        {
+            record.insert("elapsed_ms".to_string(), json!(elapsed_ms));
+        }
         json!({
             "job_id": self.id,
             "tool": self.tool,
@@ -406,7 +414,7 @@ impl AsyncJob {
             "cancel_requested": self.cancel.load(Ordering::Relaxed),
             "stop_requested": self.stop.load(Ordering::Relaxed),
             "stop_reason": state.stop_reason,
-            "progress": state.progress,
+            "progress": progress,
             "elapsed_ms": elapsed_ms,
             "checkpoint": state.checkpoint,
             "last_checkpoint_ms": state.last_checkpoint_ms,
@@ -3843,6 +3851,11 @@ fn drc_input_schema() -> Value {
                 "minimum": 0,
                 "description": "Copper-to-board-edge clearance in micrometres (default 250)."
             },
+            "ignore_net_classes": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "description": "Net class names whose fixed-input DRC findings are reported separately in ignored_class_violations and do not block the DRC result."
+            },
         }),
     ]);
     json!({
@@ -3868,6 +3881,13 @@ fn inspect_input_schema() -> Value {
             design_input_schema(),
             fixed_copper_input_schema(),
             dfm_options_schema(),
+            json!({
+                "ignore_net_classes": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "description": "Net class names skipped when building residual router connections and scoping fixed-input DRC."
+                },
+            }),
         ]),
     })
 }
@@ -3895,13 +3915,17 @@ fn drc_report_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["violations", "fixed_input_violations"],
+        "required": ["violations", "fixed_input_violations", "ignored_class_violations"],
         "properties": {
             "violations": {
                 "type": "array",
                 "items": violation_schema(),
             },
             "fixed_input_violations": {
+                "type": "array",
+                "items": violation_schema(),
+            },
+            "ignored_class_violations": {
                 "type": "array",
                 "items": violation_schema(),
             },
@@ -3940,7 +3964,7 @@ fn drc_tool_output_schema() -> Value {
         "type": "object",
         "additionalProperties": false,
         "required": [
-            "violations", "fixed_input_violations", "diagnostics",
+            "violations", "fixed_input_violations", "ignored_class_violations", "diagnostics",
             "fixed_copper", "effective_options", "wrote",
             "schema_version", "tool", "reason_codes", "input", "manifest"
         ],
@@ -3950,6 +3974,10 @@ fn drc_tool_output_schema() -> Value {
                 "items": violation_schema(),
             },
             "fixed_input_violations": {
+                "type": "array",
+                "items": violation_schema(),
+            },
+            "ignored_class_violations": {
                 "type": "array",
                 "items": violation_schema(),
             },
@@ -4995,7 +5023,8 @@ fn review_output_schema() -> Value {
                         "additionalProperties": false,
                         "required": [
                             "included", "source", "clean", "violations",
-                            "fixed_input_violations", "via_dfm_checked"
+                            "fixed_input_violations", "ignored_class_violations",
+                            "via_dfm_checked"
                         ],
                         "properties": {
                             "included": {"type": "boolean"},
@@ -5003,6 +5032,7 @@ fn review_output_schema() -> Value {
                             "clean": {"type": "boolean"},
                             "violations": {"type": "integer"},
                             "fixed_input_violations": {"type": "integer"},
+                            "ignored_class_violations": {"type": "integer"},
                             "via_dfm_checked": {"type": ["boolean", "null"]},
                         },
                     },
@@ -6304,6 +6334,7 @@ fn run_route_with_prepared_inner(
                     drc_output: checkpoint_drc_output.map(PathBuf::from),
                     job_id: context.job_id.clone(),
                     dfm: options.dfm.clone(),
+                    ignore_net_classes: effective_config.ignore_net_classes.clone(),
                 },
             ))
         });
@@ -6482,6 +6513,17 @@ fn run_route_with_prepared_inner(
             "time_budget_exhausted",
             "time budget expired; returning the best complete snapshot reached so far",
         ));
+        if !routing.unrouted.is_empty() {
+            diagnostics.push(Diagnostic::warning(
+                "fallback_skipped_time_budget",
+                format!(
+                    "time budget ended during the negotiation rounds with {} connection(s) unrouted; the automatic same-grid retry (enabled={}), finer-grid refinement (max levels={}) and pad-escape neckdown were not attempted; raise time_budget_ms if those fallback stages should run",
+                    routing.unrouted.len(),
+                    options.sequential_retry_enabled,
+                    options.max_grid_refinements,
+                ),
+            ));
+        }
     }
     if routing.status == RouteStatus::Stopped {
         diagnostics.push(Diagnostic::warning(
@@ -6546,7 +6588,7 @@ fn run_route_with_prepared_inner(
             ));
         }
     }
-    let report = if routing.status == RouteStatus::Cancelled {
+    let mut report = if routing.status == RouteStatus::Cancelled {
         diagnostics.push(Diagnostic {
             code: "drc_skipped_cancelled".to_string(),
             severity: "info".to_string(),
@@ -6555,6 +6597,7 @@ fn run_route_with_prepared_inner(
         crate::drc::DrcReport {
             violations: Vec::new(),
             fixed_input_violations: Vec::new(),
+            ignored_class_violations: Vec::new(),
             fixed_input_dfm_findings: 0,
             items_checked: 0,
         }
@@ -6562,6 +6605,7 @@ fn run_route_with_prepared_inner(
         control.report(RoutePhase::Drc, None, None, None, None, None, None);
         check_routed_board(&board, &routing, &options)
     };
+    report.scope_ignored_classes(&board, &options.ignore_net_classes);
     if let Some(diagnostic) = engine::fixed_input_dfm_diagnostic(&report, &effective_config) {
         diagnostics.push(diagnostic);
     }
@@ -6856,7 +6900,7 @@ fn interrupted_summary(
             "rounds": [],
         },
         "unrouted": [],
-        "drc": {"violations": [], "fixed_input_violations": []},
+        "drc": {"violations": [], "fixed_input_violations": [], "ignored_class_violations": []},
         "fixed_copper": engine::fixed_copper_json(&FixedCopperSummary::default()),
         "wrote": {"session": null, "drc": null},
         "requested_options": requested_options_json(config, None, None),
@@ -6885,8 +6929,9 @@ fn run_drc_tool(args: &Value) -> Result<Value, String> {
     }
     config.validate()?;
     let options = config.to_router_options(&board);
-    let report =
+    let mut report =
         drc::check_board_with_options(&board, &[], &[], options.map.copper_to_edge, &options.dfm);
+    report.scope_ignored_classes(&board, &config.ignore_net_classes);
     engine::append_drc_diagnostics(&board, &config, &report, &mut diagnostics);
     let mut result = serde_json::from_str::<Value>(&report.to_json())
         .map_err(|error| format!("serialize DRC report: {error}"))?;
@@ -7130,8 +7175,9 @@ fn run_layout_profile_tool(args: &Value) -> Result<Value, String> {
 
 fn computed_drc_summary(board: &Board, config: &RouteConfig) -> Value {
     let options = config.to_router_options(board);
-    let report =
+    let mut report =
         drc::check_board_with_options(board, &[], &[], options.map.copper_to_edge, &options.dfm);
+    report.scope_ignored_classes(board, &config.ignore_net_classes);
     let (resolved, total) = options.dfm.drill_coverage(board);
     json!({
         "included": true,
@@ -7139,6 +7185,7 @@ fn computed_drc_summary(board: &Board, config: &RouteConfig) -> Value {
         "clean": report.violations.is_empty(),
         "violations": report.violations.len(),
         "fixed_input_violations": report.fixed_input_violations.len(),
+        "ignored_class_violations": report.ignored_class_violations.len(),
         "via_dfm_checked": resolved == total,
     })
 }
@@ -8529,6 +8576,52 @@ mod tests {
     }
 
     #[test]
+    fn inspect_and_drc_accept_ignore_net_classes() -> Result<(), String> {
+        let args = json!({
+            "design": fixture("two_pin.dsn"),
+            "ignore_net_classes": ["default"],
+        });
+        let inspect = call_tool_result("inspect", &args)?;
+        assert_eq!(inspect.get("isError"), Some(&json!(false)));
+        let structured = inspect
+            .get("structuredContent")
+            .ok_or("inspect missing structuredContent")?;
+        assert_eq!(
+            structured
+                .pointer("/layout/connectivity/connections")
+                .and_then(Value::as_u64),
+            Some(0)
+        );
+        let tool = tool_definition("inspect")?;
+        let output_schema = tool
+            .get("outputSchema")
+            .ok_or("inspect missing outputSchema")?;
+        validate_schema(output_schema, structured, "inspect")?;
+
+        let drc = call_tool_result("drc", &args)?;
+        assert_eq!(drc.get("isError"), Some(&json!(false)));
+        let structured = drc
+            .get("structuredContent")
+            .ok_or("drc missing structuredContent")?;
+        assert_eq!(
+            structured
+                .get("violations")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+        let ignored = structured
+            .pointer("/effective_options/ignore_net_classes")
+            .and_then(Value::as_array)
+            .ok_or("drc effective_options missing ignore_net_classes")?;
+        assert_eq!(ignored, &vec![json!("default")]);
+        let tool = tool_definition("drc")?;
+        let output_schema = tool.get("outputSchema").ok_or("drc missing outputSchema")?;
+        validate_schema(output_schema, structured, "drc")?;
+        Ok(())
+    }
+
+    #[test]
     fn output_schemas_accept_violations_and_unrouted_entries() -> Result<(), String> {
         let violation = json!({
             "type": "clearance",
@@ -8564,6 +8657,7 @@ mod tests {
         structured["drc"] = json!({
             "violations": [violation.clone()],
             "fixed_input_violations": [],
+            "ignored_class_violations": [],
         });
         structured["unrouted"] = json!([
             {"net": "SIG", "from": "U1-1", "to": "U1-2"}
@@ -9890,6 +9984,17 @@ mod tests {
             .filter_map(|entry| entry.get("code").and_then(Value::as_str))
             .collect();
         assert!(codes.contains(&"time_budget_exhausted"), "{codes:?}");
+        if structured
+            .pointer("/routing/unrouted")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            > 0
+        {
+            assert!(
+                codes.contains(&"fallback_skipped_time_budget"),
+                "time-budget fallback skip must be reported: {codes:?}"
+            );
+        }
         assert_eq!(
             structured
                 .pointer("/effective_options/time_budget_ms")

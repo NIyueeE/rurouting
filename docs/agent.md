@@ -56,7 +56,9 @@ have changed the files.
    `inspect.layout` already carries the BoardProfile including `layout_score`
    at the default 900000 ms budget, so inspect may be enough when no other
    budget or output file is needed. Use the returned class names for
-   `ignore_net_classes` (and `priority_net_classes` on `route`).
+   `ignore_net_classes` (and `priority_net_classes` on `route`). Passing
+   `ignore_net_classes` to `inspect` scopes its residual connections, hard gate
+   and layout score to the routed classes.
 2. **Layout feedback.** Call `layout_profile` (local stdio or hosted `/mcp`) or
    the hosted synchronous `POST /layout-feedback` endpoint. Pass the design and
    an optional `time_budget_ms` (default 900000) and read
@@ -94,6 +96,9 @@ have changed the files.
    `completed`, `routing.unrouted` is empty and `drc.violations` is empty.
    Fixed-input via DFM findings stay in `drc.fixed_input_violations` under the
    default `via_dfm_fixed_copper: "warn"` policy and do not block success.
+   Fixed-input DRC findings that involve an ignored net class stay visible in
+   `drc.ignored_class_violations` and do not block; new-copper findings against
+   ignored copper remain in `drc.violations`.
    Report partial, stopped, cancelled, unrouted and DRC outcomes explicitly.
    For long-running work, submit the same arguments through `job_submit`
    (adding `artifacts: true` for an artifact job), poll `job_status`, and use
@@ -450,7 +455,8 @@ and manage route-only jobs. `POST /layout-feedback` returns the
   It accepts `design`/`design_text`, optional `name`, fixed-copper options and
   the via DFM/drill mapping options (`via_drills_um`, `default_via_drill_um`,
   `via_in_pad`, `via_touching_pad`, hole clearances and
-  `via_dfm_fixed_copper`); it writes no files.
+  `via_dfm_fixed_copper`), plus `ignore_net_classes` to scope its embedded
+  profile; it writes no files.
 - `layout_profile`: read-only static BoardProfile with `layout_score`. Accepts
   `design`/`design_text`, optional `name`, `fixed_copper_nets`/
   `fixed_copper_map`, via DFM/drill mapping options, `ignore_net_classes`,
@@ -471,9 +477,10 @@ and manage route-only jobs. `POST /layout-feedback` returns the
   the common envelope, manifest and optional `manifest_output`. For long runs,
   `job_submit` accepts the same arguments asynchronously.
 - `drc`: the existing DRC tool. It checks an input board (or a design with
-  fixed-copper mapping) without routing, adds the common envelope, manifest
-  and optional `manifest_output`, and writes its full result to `output` when
-  given.
+  fixed-copper mapping) without routing, accepts `ignore_net_classes` to move
+  fixed-input findings that involve an ignored class into
+  `ignored_class_violations`, adds the common envelope, manifest and optional
+  `manifest_output`, and writes its full result to `output` when given.
 - `job_submit`: submit a route-only asynchronous job with the same route
   arguments plus optional `artifacts` (default false). Returns the queued job
   snapshot. With `artifacts=true`, requires server `artifact_dir`, inline
@@ -563,6 +570,7 @@ A `review` result looks like this (abridged; `profile` also includes
     "clean": true,
     "violations": 0,
     "fixed_input_violations": 0,
+    "ignored_class_violations": 0,
     "via_dfm_checked": true
   },
   "route_summary": null,
@@ -582,7 +590,9 @@ A `review` result looks like this (abridged; `profile` also includes
 Hard-gate classification uses error-severity reasons only. Warning reasons such
 as `hard_gate_dfm_coverage` remain in `hard_gate.reasons`, `reason_codes` and
 `issues`, but do not override a physical `hard_gate_fixed_input_drc` error (or
-turn it into `inspect_input`).
+turn it into `inspect_input`). With `ignore_net_classes`, fixed-input findings
+that involve an ignored class are reported as `ignored_class_violations` and a
+non-blocking `hard_gate_ignored_class_drc` warning instead of an error.
 
 Review decisions are DSN routing guidance only. They contain no internal
 placement search, schematic, text-to-PCB or global placement fields or
@@ -616,8 +626,9 @@ design input and the supplied arguments. Current decisions point at `route`
 for `route_now`/`route_with_tuning`, `inspect` for `inspect_input` and `drc`
 for `fix_layout`. `drc_summary` is present when `include_drc` is true or
 `drc_result` was supplied; `source` is `computed` or `provided` and the summary
-reports `clean`, `violations`, `fixed_input_violations` and
-`via_dfm_checked`. Otherwise `drc_summary` is `null`. `route_summary` is
+reports `clean`, `violations`, `fixed_input_violations`,
+`ignored_class_violations` and `via_dfm_checked`. Otherwise `drc_summary` is
+`null`. `route_summary` is
 present when `route_result` is supplied and summarizes `status`, `success`,
 connections/routed/unrouted, `drc_violations`, `fixed_input_violations`,
 `stop_reason` and an `assessment` of `clean`, `incomplete`, `drc_failed` or
@@ -872,6 +883,11 @@ and the manifest itself are never listed as their own artifacts.
   "partial"` and `stop_reason: "time_budget"` with the best complete snapshot;
   the optimizer is skipped on partial results. The layout-feedback budget never
   schedules, starts or stops route execution.
+- **Fallback stages need a completed negotiation.** The same-grid sequential
+  retry, finer-grid refinement levels and pad-escape neckdown run only after
+  the negotiation rounds finish. A time-budget stop inside those rounds returns
+  before them and reports `fallback_skipped_time_budget`; raise
+  `time_budget_ms` if those stages should run.
 - **Review budget guidance.** For `review`, pass a requested budget to see
   whether it meets `route_plan.budget.recommended_time_budget_ms`; a lower
   request can yield `route_with_tuning` with budget guidance. The same budget

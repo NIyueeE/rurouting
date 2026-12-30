@@ -1878,6 +1878,27 @@ impl RoundContext<'_> {
         });
     }
 
+    /// Reports live pass progress so clients do not stay at `phase=grid`
+    /// (or at the previous pass's routed count) until a pass finishes.
+    fn report_routing_progress(
+        &self,
+        round: u32,
+        pass: u32,
+        routes: &[Option<RouteCopper>],
+        best_routed: usize,
+    ) {
+        let pass_routed = routes.iter().filter(|route| route.is_some()).count();
+        self.control.report(
+            RoutePhase::Routing,
+            Some(round.saturating_add(1)),
+            Some(pass),
+            None,
+            Some(pass_routed),
+            Some(best_routed.max(pass_routed)),
+            Some(self.connections.len()),
+        );
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one routing round keeps the rip-up state machine in one place"
@@ -1942,6 +1963,7 @@ impl RoundContext<'_> {
                 break;
             }
             passes += 1;
+            self.report_routing_progress(round, passes, &routes, best_routed);
             let ripups_before = ripups;
             let mut next_pending = Vec::new();
             let mut progress = false;
@@ -1992,6 +2014,7 @@ impl RoundContext<'_> {
                                 maps.add_copper(board, &copper.traces, &copper.vias);
                                 routes[connection_index] = Some(copper);
                                 progress = true;
+                                self.report_routing_progress(round, passes, &routes, best_routed);
                             }
                         } else {
                             retry.push(connection_index);
@@ -2038,6 +2061,7 @@ impl RoundContext<'_> {
                             retry.push(connection_index);
                         }
                     }
+                    self.report_routing_progress(round, passes, &routes, best_routed);
                     if let Some(reason) = self.control.check_stop() {
                         stop = Some(reason);
                         break;
@@ -2091,6 +2115,7 @@ impl RoundContext<'_> {
                         maps.add_copper(board, &copper.traces, &copper.vias);
                         routes[connection_index] = Some(copper);
                         progress = true;
+                        self.report_routing_progress(round, passes, &routes, best_routed);
                     } else {
                         blocked.push(connection_index);
                     }
@@ -2112,6 +2137,7 @@ impl RoundContext<'_> {
                         &mut ripups,
                     ) {
                         progress = true;
+                        self.report_routing_progress(round, passes, &routes, best_routed);
                     } else {
                         next_pending.push(connection_index);
                     }
@@ -2144,6 +2170,7 @@ impl RoundContext<'_> {
                         maps.add_copper(board, &copper.traces, &copper.vias);
                         routes[connection_index] = Some(copper);
                         progress = true;
+                        self.report_routing_progress(round, passes, &routes, best_routed);
                     } else if soft_retry(
                         &ripup_args,
                         connection_index,
@@ -2153,6 +2180,7 @@ impl RoundContext<'_> {
                         &mut ripups,
                     ) {
                         progress = true;
+                        self.report_routing_progress(round, passes, &routes, best_routed);
                     } else {
                         next_pending.push(connection_index);
                     }
@@ -3771,12 +3799,31 @@ fn route_connection(
     let board = env.board;
     let net = board.nets.get(connection.net)?;
     let map = env.maps.for_class(net.class);
-    let sources = env.pin_states.get(&connection.from)?;
+    let sources = passable_pin_states(
+        map,
+        &env.maps.grid,
+        connection.net,
+        env.pin_states.get(&connection.from)?,
+    );
+    if sources.is_empty() {
+        // Every cell of the source pad is inside a foreign clearance halo.
+        // Starting a trace there would create a DRC violation, so leave the
+        // connection unrouted instead of exiting from an illegal cell.
+        return None;
+    }
     let empty: [usize; 0] = [];
-    let (target_cells, target_planes): (&[usize], &[usize]) = match &connection.to {
-        ConnectionTarget::Pin(pin) => (env.pin_states.get(pin)?, &empty),
-        ConnectionTarget::Plane => (
+    let (target_cells, target_planes): (Vec<usize>, &[usize]) = match &connection.to {
+        ConnectionTarget::Pin(pin) => (
+            passable_pin_states(
+                map,
+                &env.maps.grid,
+                connection.net,
+                env.pin_states.get(pin)?,
+            ),
             &empty,
+        ),
+        ConnectionTarget::Plane => (
+            Vec::new(),
             env.planes_by_net
                 .get(&connection.net)
                 .map_or(&empty, Vec::as_slice),
@@ -3787,8 +3834,8 @@ fn route_connection(
         map,
         board,
         connection.net,
-        sources,
-        target_cells,
+        &sources,
+        &target_cells,
         target_planes,
         env.history,
         false,
@@ -3815,6 +3862,20 @@ fn route_connection(
         }
     }
     Some(copper)
+}
+
+fn passable_pin_states(
+    map: &crate::grid::ObstacleMap,
+    grid: &crate::grid::Grid,
+    net: usize,
+    states: &[usize],
+) -> Vec<usize> {
+    let cells = grid.cells();
+    states
+        .iter()
+        .copied()
+        .filter(|state| map.trace_passable(state / cells, state % cells, net))
+        .collect()
 }
 
 fn soft_path(
@@ -4640,6 +4701,13 @@ impl Searcher {
                         continue;
                     }
                     for &other_layer in &link.other_layers {
+                        // The trace on the destination layer starts at this
+                        // cell. If it is blocked for the trace map (a pad
+                        // halo larger than the via's own clearance), leaving
+                        // the via there would start an illegal segment.
+                        if !map.trace_passable(other_layer, cell, net) {
+                            continue;
+                        }
                         let next_state = other_layer * self.cells + cell;
                         self.relax(heap, next_state, via_g, via_heuristic, state);
                     }
@@ -6601,6 +6669,142 @@ mod tests {
             result.traces
         );
         assert!(super::reduced_width_trace_count(&board, &result.traces) > 0);
+        let report = crate::drc::check_board_with_options(
+            &board,
+            &result.traces,
+            &result.vias,
+            0,
+            &options.dfm,
+        );
+        assert!(report.is_clean(), "violations: {:?}", report.violations);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture builds the edge geometry, options and assertions for the trapped wide trace"
+    )]
+    fn wide_trace_does_not_start_from_a_pin_cell_inside_a_foreign_halo() {
+        let source = PinKey {
+            component: "R1".to_string(),
+            pin: "1".to_string(),
+        };
+        let target = PinKey {
+            component: "R2".to_string(),
+            pin: "1".to_string(),
+        };
+        let neighbour = PinKey {
+            component: "R1".to_string(),
+            pin: "0".to_string(),
+        };
+        let board = Board {
+            name: "wide-escape".to_string(),
+            resolution: Resolution {
+                unit: Unit::Um,
+                value: 10,
+            },
+            layers: vec![Layer {
+                name: "F.Cu".to_string(),
+                signal: true,
+            }],
+            outlines: vec![vec![
+                Point::new(0, 0),
+                Point::new(60_000, 0),
+                Point::new(60_000, 60_000),
+                Point::new(0, 60_000),
+            ]],
+            pads: vec![
+                smd_pad(
+                    0,
+                    neighbour.clone(),
+                    rect_shape(27_460, 27_460, 32_540, 32_540),
+                ),
+                smd_pad(
+                    1,
+                    source.clone(),
+                    rect_shape(27_460, 37_620, 32_540, 42_700),
+                ),
+                smd_pad(
+                    1,
+                    target.clone(),
+                    rect_shape(42_460, 42_460, 47_540, 47_540),
+                ),
+            ],
+            nets: vec![
+                Net {
+                    name: "SIG".to_string(),
+                    class: 0,
+                    pins: vec![neighbour],
+                    fromto: Vec::new(),
+                },
+                Net {
+                    name: "PWR".to_string(),
+                    class: 1,
+                    pins: vec![source, target],
+                    fromto: Vec::new(),
+                },
+            ],
+            classes: vec![
+                NetClass {
+                    name: "default".to_string(),
+                    width: 2_540,
+                    clearance: 5_080,
+                    nets: vec![0],
+                    explicit_clearance: false,
+                    use_via: None,
+                    via_drill: None,
+                },
+                NetClass {
+                    name: "PWR".to_string(),
+                    width: 10_160,
+                    clearance: 5_080,
+                    nets: vec![1],
+                    explicit_clearance: true,
+                    use_via: None,
+                    via_drill: None,
+                },
+            ],
+            clearance_matrix: crate::model::ClearanceMatrix::default(),
+            vias: Vec::new(),
+            keepouts: Vec::new(),
+            planes: Vec::new(),
+            traces: Vec::new(),
+            placed_vias: Vec::new(),
+            components: Vec::new(),
+            default_width: 2_540,
+            default_clearance: 5_080,
+            pad_local_clearances: std::collections::HashMap::new(),
+        };
+        let options = RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: false,
+                pitch: Some(100),
+                copper_to_edge: 0,
+                plane_as_obstacle: false,
+                max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                gpu_adapter: None,
+                gpu_backend: crate::grid::GpuBackend::Auto,
+                gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+            },
+            max_threads: 1,
+            max_grid_refinements: 0,
+            sequential_retry_enabled: false,
+            optimizer: false,
+            negotiation_rounds: 1,
+            ..RouterOptions::default()
+        };
+        let result = route_board(&board, &options);
+        assert_eq!(result.stats.routed, 1, "traces: {:?}", result.traces);
+        assert_eq!(result.stats.unrouted, 0);
+        assert!(
+            super::reduced_width_trace_count(&board, &result.traces) > 0,
+            "full-width routing must not start from an illegal pin cell; only a narrower escape is legal: {:?}",
+            result.traces
+        );
         let report = crate::drc::check_board_with_options(
             &board,
             &result.traces,

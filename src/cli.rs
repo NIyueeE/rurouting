@@ -415,6 +415,7 @@ pub fn run(args: &[String]) -> ExitCode {
                     drc_output: checkpoint_drc_output.clone(),
                     job_id: None,
                     dfm: router_options.dfm.clone(),
+                    ignore_net_classes: config.ignore_net_classes.clone(),
                 },
             ))
         });
@@ -639,13 +640,14 @@ pub fn run(args: &[String]) -> ExitCode {
         println!("wrote {}", output.display());
     }
     if let Some(report_path) = cli.drc.as_deref() {
-        let report = drc::check_board_with_options(
+        let mut report = drc::check_board_with_options(
             &board,
             traces,
             vias,
             copper_to_edge,
             &router_options.dfm,
         );
+        report.scope_ignored_classes(&board, &router_options.ignore_net_classes);
         let mut report_diagnostics = loaded.diagnostics.clone();
         engine::append_drc_diagnostics(&board, &config, &report, &mut report_diagnostics);
         for diagnostic in &report_diagnostics {

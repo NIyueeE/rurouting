@@ -201,7 +201,9 @@ rurouting profile -de <design.dsn> [options]
 - `-mt`、`--router.max_threads <n>`:推测式布线工作线程数;0 使用全部可用
   核心。
 - `-inc`、`--router.autorouter.ignore_net_classes <a,b>`:跳过这些网类的
-  网络。
+  网络。涉及被忽略网类的固定输入 DRC 发现会报告到
+  `ignored_class_violations`,不再阻塞路由硬门槛;新铜对被忽略铜的发现仍会
+  阻塞。
 - `--router.grid_pitch_um <um>`:覆盖自适应网格间距,同时禁用自动细网格
   重试;多线程尝试后仍有未布通连接时仍会进行同网格顺序重试。
 - `--router.max_grid_cells_per_layer <n>`:每层网格单元上限,超过后自动变粗
@@ -313,8 +315,10 @@ rurouting profile -de <design.dsn> [options]
 不符合当前角度规则的固定输入走线会打印 `fixed copper:` 警告;DSN 缺少钻孔
 数据时会打印 `via drill data is missing` 警告。固定铜映射转换会打印
 `fixed copper: ...`;未知或无法转换的键会打印警告。`-drc` 写出的 JSON 报告
-包含 `violations`、`fixed_input_violations`、`diagnostics`、`fixed_copper`
-以及 DRC 的 `effective_options`;只有阻塞的 `violations` 才让命令以非零退出。
+包含 `violations`、`fixed_input_violations`、`ignored_class_violations`、
+`diagnostics`、`fixed_copper` 以及 DRC 的 `effective_options`;只有阻塞的
+`violations` 才让命令以非零退出。使用 `-inc` 时,涉及被忽略网类的固定输入
+发现会移入 `ignored_class_violations`,不再让命令失败。
 
 检查点文件先写入同目录临时文件、同步后再原子重命名;`<output>.status.json`
 sidecar 记录状态、轮次、pass、已布通/连接数、已用时间、`updated_at` 与 DRC
@@ -588,6 +592,10 @@ partial、优雅停止与检查点)都遵守该规则;`90_degree` 把搜索限�
 预算耗尽会让最终状态如实反映。CLI 输出
 `neckdown: N trace(s) keep a reduced pad-escape width`;走线对象各自带有宽度。
 
+同网格顺序重试、细网格细化层级与焊盘逃逸降宽重试都只在协商轮结束后执行。
+如果 `time_budget_ms` 在协商轮内耗尽,布线器会返回这些回退阶段之前的最佳
+快照,并增加 `fallback_skipped_time_budget` 诊断;需要它们运行时请提高预算。
+
 过孔 DFM 默认值为 `via_in_pad: false`、`via_touching_pad: false`、
 `hole_to_hole_clearance_um: 250` 与 `hole_clearance_um: 250`。前两项关闭时,
 过孔放置会拒绝中心落在同网 SMD 焊盘内以及过孔铜接触同网 SMD 焊盘铜;
@@ -676,15 +684,23 @@ partial 快照还会报告 `optimizer_skipped_partial`、`octilinear_cleanup`(�
 (DSN `(lock_type position)` 或 KiCad `(locked yes)`)、`fixed_copper`
 转换计数、输入 `diagnostics` 与 `layout`(只读 `rurouting-profile/1`
 BoardProfile,包含默认 900000 ms 预算下的 `layout_score`)。`drc` 返回
-`violations`、`fixed_input_violations`、与 `inspect`/`route`
+`violations`、`fixed_input_violations`、`ignored_class_violations`、与
+`inspect`/`route`
 相同形状的 `diagnostics`、`fixed_copper` 以及紧凑的 `effective_options`
 (`copper_to_edge_um`、`via_in_pad`、`via_touching_pad`、
 `hole_to_hole_clearance_um`、`hole_clearance_um`、`via_dfm_fixed_copper`、
 `fixed_copper_nets`、`via_drills_um`、`default_via_drill_um`、
-`via_drills_resolved`、`via_drills_total` 与 `via_dfm_checked`)。提供
+`ignore_net_classes`、`via_drills_resolved`、`via_drills_total` 与
+`via_dfm_checked`)。提供
 `output` 时,工具写出的 JSON 与返回值完全一致。`drc` 同样接受
 `fixed_copper_nets`/`fixed_copper_map` 与 `via_dfm_fixed_copper`,让仅调用
 DRC 的集成方看到与 `inspect`/`route` 相同的输入诊断、固定铜转换与钻孔覆盖。
+
+`inspect` 与 `drc` 也接受 `ignore_net_classes`。涉及被忽略网类的固定输入
+DRC 发现会移入 `ignored_class_violations` 且不再阻塞;新铜对被忽略铜的
+发现仍留在 `violations`。`inspect.layout` 使用同一组被忽略网类计算剩余连接
+与硬门槛。`review` 计算或接收该字段时,`drc_summary.ignored_class_violations`
+报告其数量。
 
 五个路由/评审 MCP 工具携带共享的 `rurouting-agent/1` 字段(`schema_version`、
 `tool`、`reason_codes`、`input` 与 `manifest`);既有 route/DRC 字段不变。
@@ -701,7 +717,9 @@ BoardProfile/布局评分分区、review 决策与 manifest/产物语义见
 
 stdio 下,`tools/call` 接受 `_meta.progressToken`,并为网格、布线 pass、
 细网格重试、优化器、DRC 与输出阶段发出标准 `notifications/progress`。事件
-只覆盖主要阶段,包含 phase/round/pass/routed/best_routed/elapsed 数据。客户端可以发送
+会在 pass 开始时与接受连接时发出;job 状态在事件之间刷新
+`progress.elapsed_ms`。事件包含 phase/round/pass/routed/best_routed/elapsed
+数据。客户端可以发送
 带匹配 `requestId` 的 `notifications/cancelled`;工作线程会在下一个安全
 边界停止。route 调用在工作线程执行,因此布线期间可以处理进度与取消。
 

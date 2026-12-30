@@ -27,6 +27,9 @@ pub struct Violation {
     pub y: i64,
     /// Required clearance in board units.
     pub required: i64,
+    /// True when both copper items belong to the fixed input (not routed
+    /// traces or vias).
+    pub fixed_input: bool,
 }
 
 /// Result of a DRC run.
@@ -36,6 +39,10 @@ pub struct DrcReport {
     pub violations: Vec<Violation>,
     /// Fixed-input via DFM findings reported separately under the active policy.
     pub fixed_input_violations: Vec<Violation>,
+    /// Fixed-input findings that involve an ignored net class. They are
+    /// reported for visibility but do not block routing under
+    /// `ignore_net_classes`.
+    pub ignored_class_violations: Vec<Violation>,
     /// Total fixed-input via DFM findings before policy filtering.
     pub fixed_input_dfm_findings: usize,
     /// Number of copper items checked.
@@ -49,6 +56,48 @@ impl DrcReport {
         self.violations.is_empty()
     }
 
+    /// Moves fixed-input findings that involve an ignored net class out of
+    /// the blocking arrays. New-copper findings always stay blocking, even
+    /// when the other side belongs to an ignored class.
+    pub fn scope_ignored_classes(&mut self, board: &Board, ignore_classes: &[String]) {
+        if ignore_classes.is_empty() {
+            return;
+        }
+        let ignored = |name: Option<&str>| {
+            let Some(name) = name else {
+                return false;
+            };
+            let Some(net) = board.nets.iter().find(|net| net.name == name) else {
+                return false;
+            };
+            board.classes.get(net.class).is_some_and(|class| {
+                ignore_classes
+                    .iter()
+                    .any(|ignored| ignored.eq_ignore_ascii_case(&class.name))
+            })
+        };
+        let mut keep = Vec::with_capacity(self.violations.len());
+        for violation in self.violations.drain(..) {
+            if violation.fixed_input
+                && (ignored(violation.net.as_deref()) || ignored(violation.net2.as_deref()))
+            {
+                self.ignored_class_violations.push(violation);
+            } else {
+                keep.push(violation);
+            }
+        }
+        self.violations = keep;
+        let mut keep = Vec::with_capacity(self.fixed_input_violations.len());
+        for violation in self.fixed_input_violations.drain(..) {
+            if ignored(violation.net.as_deref()) || ignored(violation.net2.as_deref()) {
+                self.ignored_class_violations.push(violation);
+            } else {
+                keep.push(violation);
+            }
+        }
+        self.fixed_input_violations = keep;
+    }
+
     /// Serialises the report as a small JSON document.
     #[must_use]
     pub fn to_json(&self) -> String {
@@ -56,6 +105,8 @@ impl DrcReport {
         write_violation_array(&mut output, &self.violations);
         output.push_str("  ],\n  \"fixed_input_violations\": [\n");
         write_violation_array(&mut output, &self.fixed_input_violations);
+        output.push_str("  ],\n  \"ignored_class_violations\": [\n");
+        write_violation_array(&mut output, &self.ignored_class_violations);
         output.push_str("  ]\n}\n");
         output
     }
@@ -93,6 +144,7 @@ struct Item {
     shape: Shape,
     bbox: BBox,
     label: &'static str,
+    fixed: bool,
 }
 
 /// Runs DRC on the existing board copper plus the newly routed copper,
@@ -116,9 +168,15 @@ pub fn check_board_with_options(
             shape: pad.shape.clone(),
             bbox: pad.shape.bbox(),
             label: "pad",
+            fixed: true,
         });
     }
-    for trace in board.traces.iter().chain(traces.iter()) {
+    for (trace, fixed) in board
+        .traces
+        .iter()
+        .map(|trace| (trace, true))
+        .chain(traces.iter().map(|trace| (trace, false)))
+    {
         let shape = Shape::Path {
             points: trace.points.clone(),
             radius: trace.width / 2,
@@ -132,9 +190,15 @@ pub fn check_board_with_options(
             shape,
             bbox: trace_shape_bbox(trace),
             label: "trace",
+            fixed,
         });
     }
-    for via in board.placed_vias.iter().chain(vias.iter()) {
+    for (via, fixed) in board
+        .placed_vias
+        .iter()
+        .map(|via| (via, true))
+        .chain(vias.iter().map(|via| (via, false)))
+    {
         let Some(definition) = board.vias.get(via.def) else {
             continue;
         };
@@ -152,12 +216,14 @@ pub fn check_board_with_options(
                 shape: shape.clone(),
                 bbox: shape.bbox(),
                 label: "via",
+                fixed,
             });
         }
     }
     let mut report = DrcReport {
         violations: Vec::new(),
         fixed_input_violations: Vec::new(),
+        ignored_class_violations: Vec::new(),
         fixed_input_dfm_findings: 0,
         items_checked: items.len(),
     };
@@ -255,6 +321,7 @@ fn check_via_pad_rules(
                         x: via.center.x,
                         y: via.center.y,
                         required: 0,
+                        fixed_input,
                     },
                 );
             }
@@ -273,6 +340,7 @@ fn check_via_pad_rules(
                         x: via.center.x,
                         y: via.center.y,
                         required: 0,
+                        fixed_input,
                     },
                 );
             }
@@ -307,6 +375,7 @@ fn check_via_hole_spacing(
                     required: first_radius
                         .saturating_add(second_radius)
                         .saturating_add(dfm.hole_to_hole_clearance.max(0)),
+                    fixed_input: first_fixed && second_fixed,
                 },
             );
         }
@@ -376,6 +445,7 @@ fn check_hole_against_pads(
                 x: via.center.x,
                 y: via.center.y,
                 required: dfm.hole_clearance,
+                fixed_input: via_fixed,
             },
         );
     }
@@ -429,6 +499,7 @@ fn check_hole_against_traces(
                 x: via.center.x,
                 y: via.center.y,
                 required: dfm.hole_clearance,
+                fixed_input: via_fixed && trace_fixed,
             },
         );
     }
@@ -471,6 +542,7 @@ fn check_hole_against_vias(
                 x: via.center.x,
                 y: via.center.y,
                 required: dfm.hole_clearance,
+                fixed_input: via_fixed && other_fixed,
             },
         );
     }
@@ -634,6 +706,7 @@ fn check_layer(
                     x: center.x,
                     y: center.y,
                     required: clearance,
+                    fixed_input: first.fixed && second.fixed,
                 });
             }
         }
@@ -668,6 +741,7 @@ fn check_outline(board: &Board, items: &[Item], copper_to_edge: i64, report: &mu
                         x: center.x,
                         y: center.y,
                         required,
+                        fixed_input: item.fixed,
                     });
                 }
             }
@@ -704,7 +778,7 @@ fn escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use crate::geom::{Point, Shape};
-    use crate::model::{Board, Layer, Net, NetClass, Pad, PinKey, Resolution, Unit};
+    use crate::model::{Board, Layer, Net, NetClass, Pad, PinKey, Resolution, Trace, Unit};
 
     use super::check_board_with_options;
 
@@ -796,6 +870,46 @@ mod tests {
             check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
         assert!(!report.is_clean());
         assert!(report.to_json().contains("clearance"));
+    }
+
+    #[test]
+    fn ignored_class_scope_moves_only_fixed_input_findings() {
+        let mut board = board_with_two_pads();
+        board.nets[1].class = 1;
+        board.classes[0].nets = vec![0];
+        board.classes.push(NetClass {
+            name: "SKIP".to_string(),
+            width: 100,
+            clearance: 300,
+            nets: vec![1],
+            explicit_clearance: true,
+            use_via: None,
+            via_drill: None,
+        });
+        let mut report =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
+        assert!(!report.is_clean());
+        report.scope_ignored_classes(&board, &["SKIP".to_string()]);
+        assert!(report.is_clean(), "{}", report.to_json());
+        assert_eq!(report.ignored_class_violations.len(), 1);
+        assert!(report.ignored_class_violations[0].fixed_input);
+        assert!(report.to_json().contains("ignored_class_violations"));
+
+        // New copper near an ignored pad stays blocking even though the pad's
+        // class is ignored.
+        let trace = Trace {
+            net: 0,
+            layer: 0,
+            width: 100,
+            points: vec![Point::new(0, 0), Point::new(0, 2_000)],
+            protected: false,
+        };
+        let mut report =
+            check_board_with_options(&board, &[trace], &[], 0, &crate::dfm::DfmOptions::default());
+        report.scope_ignored_classes(&board, &["SKIP".to_string()]);
+        assert_eq!(report.ignored_class_violations.len(), 1);
+        assert_eq!(report.violations.len(), 1);
+        assert!(!report.violations[0].fixed_input);
     }
 
     #[test]

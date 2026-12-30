@@ -791,6 +791,7 @@ pub fn drc_effective_options_json(board: &Board, config: &RouteConfig) -> Value 
         "hole_clearance_um": config.hole_clearance_um,
         "via_dfm_fixed_copper": policy.as_str(),
         "fixed_copper_nets": config.fixed_copper_nets,
+        "ignore_net_classes": config.ignore_net_classes,
         "via_drills_um": config.via_drills_um,
         "default_via_drill_um": config.default_via_drill_um,
         "via_drills_resolved": resolved,

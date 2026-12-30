@@ -229,7 +229,9 @@ rurouting profile -de <design.dsn> [options]
 - `-mt`, `--router.max_threads <n>`: speculative routing worker threads; 0
   uses all available cores.
 - `-inc`, `--router.autorouter.ignore_net_classes <a,b>`: skip nets in these
-  classes.
+  classes. Fixed-input DRC findings that involve an ignored class are reported
+  as `ignored_class_violations` rather than blocking the routing hard gate;
+  new-copper findings against ignored copper still block.
 - `--router.grid_pitch_um <um>`: override the adaptive grid pitch and disable
   the automatic finer-grid retries; the same-grid sequential retry still runs
   when a multithreaded attempt leaves connections unrouted.
@@ -369,8 +371,11 @@ Fixed input traces outside the active angle rule print a `fixed copper:`
 warning; missing DSN drill data prints a `via drill data is missing` warning.
 Fixed-copper map conversions print `fixed copper: ...`; unknown or unconvertible
 keys print a warning. `-drc` writes a JSON report containing `violations`,
-`fixed_input_violations`, `diagnostics`, `fixed_copper` and the DRC
-`effective_options`; only blocking `violations` make the command exit nonzero.
+`fixed_input_violations`, `ignored_class_violations`, `diagnostics`,
+`fixed_copper` and the DRC `effective_options`; only blocking `violations` make
+the command exit nonzero. With `-inc`, fixed-input findings that involve an
+ignored class move to `ignored_class_violations` instead of failing the
+command.
 
 Checkpoint files are written to a sibling temporary file, synced and renamed
 atomically; a `<output>.status.json` sidecar records status, round, pass,
@@ -694,6 +699,12 @@ result status accordingly. The CLI prints
 `neckdown: N trace(s) keep a reduced pad-escape width`; the trace objects carry
 their individual widths.
 
+The same-grid sequential retry, finer-grid refinement levels and pad-escape
+retry run only after the negotiation rounds finish. If `time_budget_ms` expires
+inside those rounds, the router returns the best snapshot before those fallback
+stages and adds a `fallback_skipped_time_budget` diagnostic; raise the budget
+if they should run.
+
 Via DFM defaults are `via_in_pad: false`, `via_touching_pad: false`,
 `hole_to_hole_clearance_um: 250` and `hole_clearance_um: 250`. With the first
 two disabled, via placement rejects centers inside same-net SMD pads and via
@@ -796,16 +807,24 @@ and the `graceful_stop`/`checkpoints` capabilities.
 `fixed_copper` conversion counts, input `diagnostics` and `layout` (the
 read-only `rurouting-profile/1` BoardProfile, including `layout_score` at the
 default 900000 ms budget). `drc` returns
-`violations`, `fixed_input_violations`,
+`violations`, `fixed_input_violations`, `ignored_class_violations`,
 the same `diagnostics` shape as `inspect`/`route`, `fixed_copper` and a compact
 `effective_options` object (`copper_to_edge_um`, `via_in_pad`,
 `via_touching_pad`, `hole_to_hole_clearance_um`, `hole_clearance_um`,
 `via_dfm_fixed_copper`, `fixed_copper_nets`, `via_drills_um`,
-`default_via_drill_um`, `via_drills_resolved`, `via_drills_total` and
+`default_via_drill_um`, `ignore_net_classes`, `via_drills_resolved`,
+`via_drills_total` and
 `via_dfm_checked`). If `output` is supplied, the tool writes exactly the JSON
 it returns. `drc` accepts `fixed_copper_nets` or `fixed_copper_map` and
 `via_dfm_fixed_copper` so DRC-only callers see the same input diagnostics,
 fixed-copper conversion and drill coverage as `inspect` and `route`.
+
+`inspect` and `drc` accept `ignore_net_classes` as well. Fixed-input DRC
+findings that involve an ignored net class move to `ignored_class_violations`
+and stop blocking; new-copper findings against ignored copper remain in
+`violations`. `inspect.layout` uses the same ignored classes for its residual
+connections and hard gate. `drc_summary.ignored_class_violations` reports the
+count when `review` computes or receives it.
 
 `inspect`, `layout_profile`, `review` and `drc` accept the via DFM and drill
 mapping options (`via_in_pad`, `via_touching_pad`, `hole_to_hole_clearance_um`,
@@ -832,8 +851,10 @@ manifest/artifact semantics are in [Agent routing](agent.md).
 
 Over stdio, `tools/call` accepts `_meta.progressToken` and emits standard
 `notifications/progress` for grid, routing passes, refinement, optimizer, DRC
-and output. Events are bounded to major phases and include phase/round/pass/
-routed/best_routed/elapsed data. A client can send `notifications/cancelled` with the
+and output. Routing emits pass-start and accepted-connection events, and job
+status refreshes `progress.elapsed_ms` between events; events include
+phase/round/pass/routed/best_routed/elapsed data. A client can send
+`notifications/cancelled` with the
 matching `requestId`; the worker stops at the next safe boundary. Route calls
 run in a worker thread so progress and cancellation are processed while
 routing.

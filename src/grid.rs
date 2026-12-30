@@ -440,6 +440,27 @@ impl ObstacleMap {
         );
     }
 
+    fn mark_pad_trace(
+        &mut self,
+        layer: usize,
+        shape: &Shape,
+        inflate: i64,
+        value: u32,
+        force: bool,
+    ) {
+        // The caller supplies the full pad inflation, including the per-pad
+        // safety margin chosen by `pad_trace_margins`.
+        mark_buffer(
+            &mut self.blocked,
+            &self.grid,
+            layer,
+            shape,
+            inflate,
+            value,
+            force,
+        );
+    }
+
     fn mark_via(&mut self, layer: usize, shape: &Shape, inflate: i64, value: u32, force: bool) {
         mark_buffer(
             &mut self.via_blocked,
@@ -914,9 +935,68 @@ fn add_keepouts(map: &mut ObstacleMap, board: &Board, class: usize, via_radius: 
     }
 }
 
+/// Chooses the pad-halo safety margin for every pad of one routing class.
+///
+/// Most pads keep a full grid pitch to cover the midpoint of an axis-aligned
+/// step between cell centers. A pad whose center is already covered by a
+/// foreign pad's full-pitch halo is in a dense pad row: keeping the full pitch
+/// there can seal the only legal escape corridor along the row and turn the
+/// pad's own cells into `HARD_BLOCK`. Those pads (and the foreign pads that
+/// cover them) use half a pitch instead. Pads that are not crowded keep the
+/// full margin, so ordinary boards keep their previous map.
+pub(crate) fn pad_trace_margins(board: &Board, class: usize, pitch: i64) -> Vec<i64> {
+    let width = board.class_width(class);
+    let count = board.pads.len();
+    let mut full = Vec::with_capacity(count);
+    for pad in &board.pads {
+        let item = board.pad_clearance_item(pad);
+        let local = board.pad_local_clearance(pad);
+        let clearance = board.clearance_to_item(class, item).max(local);
+        full.push(clearance.saturating_add(width / 2).saturating_add(pitch));
+    }
+    let mut reduced = vec![false; count];
+    for first in 0..count {
+        let Some(a) = board.pads.get(first) else {
+            continue;
+        };
+        let a_center = a.shape.report_center();
+        let a_point = BBox::new(a_center, a_center);
+        for second in (first + 1)..count {
+            let Some(b) = board.pads.get(second) else {
+                continue;
+            };
+            if a.layer != b.layer {
+                continue;
+            }
+            if a.net.is_some() && a.net == b.net {
+                continue;
+            }
+            if a.net.is_none() && b.net.is_none() {
+                continue;
+            }
+            let b_center = b.shape.report_center();
+            let b_point = BBox::new(b_center, b_center);
+            let b_covers_a = b.shape.bbox().expanded(full[second]).intersects(a_point)
+                && b.shape.contains_inflated(a_center, full[second]);
+            let a_covers_b = a.shape.bbox().expanded(full[first]).intersects(b_point)
+                && a.shape.contains_inflated(b_center, full[first]);
+            if b_covers_a || a_covers_b {
+                reduced[first] = true;
+                reduced[second] = true;
+            }
+        }
+    }
+    let half = pitch / 2;
+    reduced
+        .into_iter()
+        .map(|crowded| if crowded { half } else { pitch })
+        .collect()
+}
+
 fn add_pads(map: &mut ObstacleMap, board: &Board, class: usize, via_radius: i64) {
     let width = board.class_width(class);
-    for pad in &board.pads {
+    let margins = pad_trace_margins(board, class, map.grid.pitch);
+    for (index, pad) in board.pads.iter().enumerate() {
         let pad_item = board.pad_clearance_item(pad);
         let local_clearance = board.pad_local_clearance(pad);
         let trace_clearance = board
@@ -927,10 +1007,10 @@ fn add_pads(map: &mut ObstacleMap, board: &Board, class: usize, via_radius: i64)
             .max(local_clearance);
         let via_geometry_margin = pad_via_geometry_margin(board, &pad.shape);
         let value = pad.net.map_or(HARD_BLOCK, net_value);
-        map.mark_trace(
+        map.mark_pad_trace(
             pad.layer,
             &pad.shape,
-            trace_clearance + width / 2,
+            trace_clearance + width / 2 + margins.get(index).copied().unwrap_or(0),
             value,
             true,
         );
@@ -1469,6 +1549,87 @@ mod tests {
     }
 
     #[test]
+    fn fine_pitch_pad_row_keeps_escape_corridor_passable() -> Result<(), String> {
+        let mut board = empty_board();
+        board.outlines = vec![vec![
+            Point::new(0, 0),
+            Point::new(40_000, 0),
+            Point::new(40_000, 30_000),
+            Point::new(0, 30_000),
+        ]];
+        board.default_width = 2_540;
+        board.default_clearance = 2_540;
+        board.classes.push(NetClass {
+            name: "default".to_string(),
+            width: 2_540,
+            clearance: 2_540,
+            nets: vec![0, 1, 2],
+            explicit_clearance: false,
+            use_via: None,
+            via_drill: None,
+        });
+        for (index, (offset, name)) in [(0_i64, "A"), (6_000, "B"), (12_000, "C")]
+            .into_iter()
+            .enumerate()
+        {
+            board.nets.push(Net {
+                name: name.to_string(),
+                class: 0,
+                pins: Vec::new(),
+                fromto: Vec::new(),
+            });
+            board.pads.push(Pad {
+                net: Some(index),
+                pin: PinKey {
+                    component: format!("P{index}"),
+                    pin: "1".to_string(),
+                },
+                layer: 0,
+                is_smd: true,
+                shape: Shape::Polygon {
+                    points: vec![
+                        Point::new(10_000 + offset - 1_500, 15_000),
+                        Point::new(10_000 + offset + 1_500, 15_000),
+                        Point::new(10_000 + offset + 1_500, 25_000),
+                        Point::new(10_000 + offset - 1_500, 25_000),
+                    ],
+                },
+            });
+        }
+        let options = MapOptions {
+            pitch: Some(100),
+            copper_to_edge: 0,
+            gpu: false,
+            ..MapOptions::default()
+        };
+        let maps = build_mapset(&board, &options);
+        let grid = maps.grid;
+        let map = maps.for_class(0);
+        // The middle pad's 0.6 mm row leaves a 0.138 mm corridor at its
+        // centre (0.254 clearance + 0.254 trace width, 0.3 mm pad width).
+        // A full-pitch pad margin closes it and makes every pin cell
+        // HARD_BLOCK; the middle pad must keep at least one own-net cell.
+        let middle = grid
+            .cell_of(Point::new(16_000, 20_000))
+            .ok_or("middle pad cell missing")?;
+        assert_eq!(
+            map.value(0, middle),
+            net_value(1),
+            "middle pad must stay passable for its own net"
+        );
+        assert!(map.trace_passable(0, middle, 1));
+        // The gap between two pads is still blocked for foreign nets.
+        let gap = grid
+            .cell_of(Point::new(13_000, 20_000))
+            .ok_or("gap cell missing")?;
+        assert!(
+            !map.trace_passable(0, gap, 1),
+            "the inter-pad gap must remain blocked for a foreign net"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn local_pad_clearance_blocks_foreign_copper_cells() {
         let mut board = empty_board();
         board.nets.push(Net {
@@ -1512,7 +1673,7 @@ mod tests {
             ..MapOptions::default()
         };
         let base = build_mapset(&board, &options);
-        let Some(cell) = base.grid.cell_of(Point::new(5_850, 4_950)) else {
+        let Some(cell) = base.grid.cell_of(Point::new(5_750, 4_950)) else {
             panic!("test cell must be inside grid");
         };
         assert!(

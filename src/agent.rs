@@ -744,6 +744,7 @@ struct DrcFacts {
     clean: bool,
     violations: u64,
     fixed_input_violations: u64,
+    ignored_class_violations: u64,
     via_dfm_checked: Option<bool>,
 }
 
@@ -763,6 +764,7 @@ impl DrcFacts {
             }
         };
         let fixed_input_violations = as_count(value.get("fixed_input_violations")).unwrap_or(0);
+        let ignored_class_violations = as_count(value.get("ignored_class_violations")).unwrap_or(0);
         let included = value
             .get("included")
             .and_then(Value::as_bool)
@@ -782,6 +784,7 @@ impl DrcFacts {
             clean: violations == 0,
             violations,
             fixed_input_violations,
+            ignored_class_violations,
             via_dfm_checked: via_dfm_checked(value),
         })
     }
@@ -793,6 +796,7 @@ impl DrcFacts {
             "clean": self.clean,
             "violations": self.violations,
             "fixed_input_violations": self.fixed_input_violations,
+            "ignored_class_violations": self.ignored_class_violations,
             "via_dfm_checked": self.via_dfm_checked,
         })
     }
@@ -800,7 +804,28 @@ impl DrcFacts {
 
 fn drc_facts(args: &Value, computed: Option<&Value>) -> Result<Option<DrcFacts>, String> {
     if let Some(provided) = object_arg(args, "drc_result")? {
-        return Ok(Some(DrcFacts::from_value(provided, "provided", true)?));
+        let mut facts = DrcFacts::from_value(provided, "provided", true)?;
+        if let Some(route) = args.get("route_result").and_then(Value::as_object) {
+            if facts.via_dfm_checked.is_none() {
+                facts.via_dfm_checked = args
+                    .pointer("/route_result/effective_options/via_dfm_checked")
+                    .and_then(Value::as_bool)
+                    .or_else(|| {
+                        route
+                            .get("drc")
+                            .and_then(|drc| drc.get("via_dfm_checked"))
+                            .and_then(Value::as_bool)
+                    });
+            }
+            if facts.ignored_class_violations == 0 {
+                facts.ignored_class_violations = route
+                    .get("drc")
+                    .and_then(|drc| drc.get("ignored_class_violations"))
+                    .and_then(|value| as_count(Some(value)))
+                    .unwrap_or(0);
+            }
+        }
+        return Ok(Some(facts));
     }
     if parse_include_drc(args)?
         && let Some(summary) = computed
@@ -1393,11 +1418,20 @@ impl ReviewAnalysis<'_> {
             .find(|reason| reason.severity == "error")
             .or_else(|| failure.reasons.first())?;
         let trimmed = reason.message.trim().trim_end_matches('.').trim();
-        if trimmed.is_empty() {
+        let message = if trimmed.is_empty() {
             Some(reason.code.clone())
         } else {
             Some(trimmed.to_string())
-        }
+        };
+        message.map(|text| {
+            if self.route.is_some() {
+                // The hard gate is computed on the input board; when a route
+                // result is supplied, do not imply that no copper was routed.
+                text.replace(" with empty routed copper", "")
+            } else {
+                text
+            }
+        })
     }
 
     fn tuned_summary(&self) -> String {
@@ -2211,6 +2245,7 @@ mod tests {
             "clean": true,
             "violations": 0,
             "fixed_input_violations": 0,
+            "ignored_class_violations": 0,
             "via_dfm_checked": via_dfm_checked,
         })
     }
@@ -2787,6 +2822,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the 0496 acceptance test asserts decision, budget and DRC fields together"
+    )]
     fn review_0496_like_high_fine_pitch_uses_tuning_without_placement() -> Result<(), String> {
         let profile = review_profile(
             "high",
@@ -2822,6 +2861,7 @@ mod tests {
                 "clean": true,
                 "violations": 0,
                 "fixed_input_violations": 0,
+                "ignored_class_violations": 0,
                 "via_dfm_checked": true,
             }))
         );
@@ -3132,6 +3172,7 @@ mod tests {
                 "clean": false,
                 "violations": 1,
                 "fixed_input_violations": 0,
+                "ignored_class_violations": 0,
                 "via_dfm_checked": true,
             }))
         );
@@ -3173,6 +3214,7 @@ mod tests {
                 "clean": true,
                 "violations": 0,
                 "fixed_input_violations": 2,
+                "ignored_class_violations": 0,
                 "via_dfm_checked": false,
             }))
         );

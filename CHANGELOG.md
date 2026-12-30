@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep fine-pitch pad escape corridors open in the CPU and GPU obstacle maps:
+  pads whose center is covered by a foreign pad's full-pitch halo use half a
+  grid pitch on top of `clearance + trace_width / 2`; other pads and obstacles
+  keep the full-pitch margin. Overlapping pad halos no longer seal an otherwise
+  legal escape corridor along a fine-pitch pad row; diagonal steps remain
+  protected by the side-cell passability checks.
+- Do not start or end a trace on a pin cell that lies inside another net's
+  clearance halo. Connections whose only pin cells are blocked stay unrouted
+  (or are recovered by the narrower pad-escape neckdown) instead of producing
+  a DRC-violating trace endpoint; pin cells passable for the connection net are
+  still used normally. A layer-changing via is likewise allowed only when the
+  destination layer's trace map is passable at the via cell.
 - Honor class-local typed DSN clearances such as
   `(clearance 0.2 (type smd_smd))` for same-class SMD-SMD pads instead of
   collapsing them to the class's untyped clearance; cross-class pad pairs keep
@@ -32,6 +44,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hard-gate-blocked `layout_score` summary, and document that `review`'s
   recommended budget is a risk-tier practical budget rather than
   `estimated_route_ms`.
+- Apply `ignore_net_classes` consistently: `inspect` and `drc` now accept it,
+  fixed-input DRC findings that involve an ignored net class are reported as
+  `ignored_class_violations` (counted in `drc_summary.ignored_class_violations`)
+  and no longer block the routing hard gate or the DRC result, while
+  new-copper findings against ignored copper still block. The profile emits a
+  non-blocking `hard_gate_ignored_class_drc` warning and `drc.effective_options`
+  echoes the ignored classes.
+- Report live routing progress inside a pass (pass start and accepted
+  connections) and keep `elapsed_ms` current in job status between progress
+  events, so a long first pass no longer appears as `phase=grid` with a frozen
+  elapsed value. Add a `fallback_skipped_time_budget` diagnostic when a
+  time-budget stop ends the negotiation rounds before the same-grid retry,
+  refinement levels or pad-escape neckdown could run.
+- When `review` receives a route result or a provided DRC summary, fill
+  `drc_summary.via_dfm_checked` from the route's effective options when the
+  provided summary omits it, and do not say "empty routed copper" in the
+  fix-layout summary when routed copper is supplied.
 
 ## [0.3.0] - 2026-12-29
 

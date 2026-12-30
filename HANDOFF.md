@@ -61,14 +61,42 @@ what is still open.
   parts; `SKIP` for GND and `SKIP_2` for the 183 netless pads) has 1662
   fixed-input findings after the fixes (the 1738 reported by the pre-fix
   binary drops by the same 76 typed-clearance/exact-boundary false positives).
-  With `ignore_net_classes=["SKIP","SKIP_2"]` it has 738 connections and
-  routes 129/738 in 300 s (`partial`, 0 new DRC); without ignore it reports
-  1338 connections and 179/1338, of which 50 are SKIP-class connections.
-  581/609 unrouted connections have at least one endpoint whose pin cells
-  have no reachable neighbour in the obstacle map (U1 108/108, JK12 26/26,
-  JK14 18/18, JK15 15/15); the sequential retry, finer-grid refinement and
-  neckdown stages currently do not run on a time-budget `partial` route.
-  See Open and deferred threads.
+  With `ignore_net_classes=["SKIP","SKIP_2"]` it exposes 738 routable
+  connections; scoped DRC is 308 (1354 further findings involve SKIP/SKIP_2
+  and are reported as `ignored_class_violations`). Before the follow-up fixes
+  it routed 129/738 in 300 s; without ignore it reports 1338 connections and
+  179/1338, of which 50 are SKIP-class connections. Independent grid
+  modelling had shown 581/609 unrouted connections with at least one endpoint
+  whose pin cells had no reachable neighbour (U1 108/108, JK12 26/26,
+  JK14 18/18, JK15 15/15). See Open and deferred threads.
+
+- Follow-up fixes from that DSN: crowded fine-pitch pads (centre covered by a
+  foreign pad's full-pitch halo) use half a grid pitch in the pad halo, other
+  pads keep the full pitch, and CPU/GPU share `pad_trace_margins`; hard search
+  only starts/ends on pin cells passable for the net, and a layer-changing via
+  requires the destination-layer trace map to be passable at the via cell.
+  `ignore_net_classes` is now accepted by `inspect` and `drc`; fixed-input
+  findings involving ignored classes move to `ignored_class_violations`
+  (counted in `drc_summary`), no longer block the hard gate/DRC, and emit a
+  non-blocking `hard_gate_ignored_class_drc` warning, while new-copper
+  findings against ignored copper stay blocking. Routing reports pass-start
+  and accepted-connection progress; job status refreshes
+  `progress.elapsed_ms` between events, and a time-budget stop before the
+  fallback stages emits `fallback_skipped_time_budget`. Post-route review
+  inherits `via_dfm_checked` from the route effective options and no longer
+  says "empty routed copper" when copper was routed.
+- Validation of the follow-up fixes: local `schema2pcb` 300 s route (SKIP/
+  SKIP_2 ignored) routes 139/738 (was 129), scoped DRC 308 + ignored 1354 with
+  **0 new** violations; the minimal fine-pitch repro routes 3/3 at
+  auto/76.2/38.1/25.4/12.7 um and 2/3 at 152.4 um; 247-board D* review is
+  unchanged (only `0045`); D* baseline KiCad regression keeps every Clean
+  Pass/DRC/unconnected count (D2* 128/128, D3-A* 99/99, D3-B* 10/10, D3-C*
+  9/10). D2* geometry is identical; D3-A* mean WL 121.914 -> 121.852 mm and
+  vias 2.889 unchanged; D3-B* 435.123 -> 430.600 mm and vias 16.400 -> 16.500;
+  D3-C* trades WL 1122.047 -> 1179.086 mm and vias 77.700 -> 83.200 for mean
+  wall time 124.8 -> 84.4 s (`0473` 309 -> 5.7 s, `0599` 315.6 -> 23.2 s,
+  `0496` 571 -> 762 s) with unchanged reward/potential. Tests: 197 + 17 and
+  188 + 17 (`--no-default-features`); clippy and docs gate pass.
 
 - Documentation is split by task. The README is the entry point; `usage` owns
   install, inputs, CLI and MCP; `agent` owns the agent workflow, shared
@@ -333,30 +361,27 @@ that still need a home there:
   output. `0045` now passes the hard gate; KiCad may still apply a net-class
   floor above a class-local `smd_smd` exception to fixed pads, so benchmark
   DRC remains the ground truth for any changed result.
-- The supplied `schema2pcb` board still has genuine fixed-input DRC (1735 on
-  the first DSN, 1662 on the downstream-optimised one), netless pads and
-  several edge-constrained pads; it remains only partially routable
-  (158/1157 and 129/738 in 300 s). Routing passes are the cost, not map
-  build: the downstream DSN's first pass took 121.9 s and its second 122.3 s
-  (the 1338-connection default took 216.2 s for pass 1), while a
-  `max_steps=1` probe over 738 connections plus DRC took 5.8 s.
-- The downstream DSN exposed two router limits that the earlier count hid:
-  overlapping pad-clearance halos of different nets become `HARD_BLOCK`, so
-  636/1055 routable pad shapes (1055 = all non-SKIP pads) have no reachable
-  pin cell and most connections can never start; and the automatic
-  same-grid retry, finer-grid refinement and pad-escape neckdown only run
-  after a `Completed` route, so a `time_budget` stop skips them. The first
-  pass also keeps the progress snapshot at `phase=grid` with a frozen
-  `elapsed_ms` until the pass ends. Fixes are pending design review; the
-  previous "grid construction 196 s" note was a misread of that snapshot.
-- The downstream placement move fixed 421 fixed-input violations but
-  introduced 348 (all gap >= 0.2032 mm, class-floor driven: 270 GND, 67
-  routable-signal, 11 no-net). The 67 new routable-signal findings are all
-  cross-class class floors (PWR_4-SIG 26, PWR_3-SIG 26, ...), so an
-  external optimiser must model the larger class clearance, not just the
-  global/smd_smd value. `ignore_net_classes` also does not remove ignored
-  classes from fixed-input DRC/hard gate (1354/1662 findings involve
-  SKIP/SKIP_2), and `inspect`/`drc` do not accept the option.
+- The downstream-optimised `schema2pcb` board still has 308 fixed-input DRC
+  findings between routable nets (1662 total; 1354 involve SKIP/SKIP_2), plus
+  183 netless pads and edge-constrained pads; it remains partially routable
+  (139/738 in 300 s with 0 new DRC). The downstream move fixed 421
+  fixed-input violations but introduced 348 (all gap >= 0.2032 mm, class-floor
+  driven: 270 GND, 67 routable-signal, 11 no-net). The 67 new routable-signal
+  findings are all cross-class class floors (PWR_4-SIG 26, PWR_3-SIG 26, ...),
+  so an external optimiser must model the larger class clearance, not just the
+  global/smd_smd value. U1/JK12 and similar 0.5 mm-pitch pads also remain
+  limited by actual trace-to-pad clearance / class width; the router now
+  refuses illegal full-width starts rather than hiding them.
+- The automatic same-grid retry, finer-grid refinement and pad-escape
+  neckdown still run only after the negotiation rounds complete; a
+  time-budget stop before them reports `fallback_skipped_time_budget`. On the
+  downstream DSN pass 1 takes ~114 s; a 116 um refinement run on the pre-fix
+  map took ~193 s for 133/738, so reserving budget for refinement was not a
+  clear win. Raise `time_budget_ms` when the fallback stages are needed.
+  Progress and elapsed reporting are now live during a pass.
+- The D3-C* quality tradeoff (more WL/vias, much less wall time) under the
+  crowded-pad margin should be revisited if WL/via quality becomes a scored
+  target rather than an informational metric.
 
 ### Deferred and closed backlog
 

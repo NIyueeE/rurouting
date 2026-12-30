@@ -54,8 +54,9 @@ breakdown below. This rerun used the v0.2.5 codebase (main after issues
 #40-#48; `Cargo.toml` was 0.2.5 at the rerun); v0.3.0 does not change routing
 defaults or SES geometry, so this table remains the v0.2.5/v0.3.0 measurement.
 The post-release defect-fix regression on the D* baseline (see below) keeps
-every Clean Pass and DRC count unchanged and moves only one D3-A* board's
-wirelength by +0.09 mm.
+every Clean Pass, DRC and unconnected count unchanged; D2* geometry is
+identical, D3-A*/D3-B* change mean wirelength slightly, and D3-C* trades
+longer copper and more vias for much lower wall time on the long boards.
 D2/D3-A/D3-B remain at 100% Clean Pass with unchanged split potentials and
 routability; the dense-component routing order, local clearance import and
 via-geometry margin moved their mean wirelength/via/time values slightly (see
@@ -161,17 +162,26 @@ by default, so the default D3-C 9/10 result above is unchanged. Its wall-time
 overhead is material on dense boards (D3-C* mean 664.5 s versus 124.8 s);
 `max_candidates`, `max_rounds` and `time_budget_ms` bound that search cost.
 
-A post-0.3.0 defect-fix regression (class-local `smd_smd`, exact-boundary
-clearance and board-edge blocking; branch `fix/schema2pcb-clearance-defects`)
-reran the D* baseline rows with the same harness and KiCad 9.0.8. Clean Pass,
-error-level DRC, unconnected, wirelength and via counts were unchanged for
-D2* (128/128), D3-B* (10/10) and D3-C* (9/10); D3-A* stayed 99/99. The only
-functional delta was `0077_HaveSome_PCB_HaveSomePCB` (D3-A*), whose KiCad
-wirelength moved from 49.058 to 49.145 mm (+0.087 mm), track count from 32 to
-33, with the same 19/19 routed count, 6 vias and zero DRC. SES geometry for
-the long D3-C* boards (0473, 0496, 0599) was identical to the baseline apart
-from the host version string; their wall time varied with host load (D3-C*
-mean 144.4 s here versus 124.8 s recorded above).
+A post-0.3.0 defect-fix regression on branch
+`fix/schema2pcb-clearance-defects` (class-local `smd_smd`, exact-boundary
+clearance, board-edge blocking, crowded-pad half-pitch halos, passable pin
+cells and via target-layer trace checks) reran the D* baseline rows with the
+same harness and KiCad 9.0.8. Clean Pass, error-level DRC and unconnected
+counts were unchanged everywhere: D2* 128/128, D3-A* 99/99, D3-B* 10/10 and
+D3-C* 9/10 (`0496` still 77/83 with 6 unconnected/DRC). D2* wirelength and via
+counts were identical (342.029 mm, 3.766 vias). D3-A* kept 2.889 vias and moved
+mean wirelength from 121.914 to 121.852 mm; 11 boards changed only in
+wirelength/via counts (e.g. `0077` 49.058 -> 49.145 mm, `0081` -4.95 mm,
+`0092` +3.02 mm). D3-B* moved mean wirelength from 435.123 to 430.600 mm and
+mean vias from 16.400 to 16.500 (`0006` -45.28 mm/+1 via, `0005` +0.05 mm).
+D3-C* moved mean wirelength from 1122.047 to 1179.086 mm and mean vias from
+77.700 to 83.200 while mean wall time fell from 124.8 to 84.4 s: `0473` now
+routes 92/92 at the base 50 um grid in 5.7 s instead of 309 s with refinement
+and 193 reduced-width escapes, and `0599` falls from 315.6 to 23.2 s, while
+`0496` takes 762 s instead of 571 s. The benchmark reward config has zero
+wirelength/via penalties, so `potential_gain` and the reported Clean
+Pass/DRC outcome are unchanged; the coarse-grid win trades longer D3-C copper
+and more vias for much lower wall time on the long boards.
 
 ## Published PCBWorld-Bench results
 

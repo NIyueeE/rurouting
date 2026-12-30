@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::geom::{BBox, Shape, polygon_edges};
 use crate::grid::{
     EDGE_BLOCK, GpuBackend, GpuStatus, Grid, HARD_BLOCK, MapOptions, ObstacleMap, class_via_radius,
-    net_value, pad_via_geometry_margin,
+    net_value, pad_trace_margins, pad_via_geometry_margin,
 };
 use crate::model::{Board, ClearanceItem};
 
@@ -758,7 +758,8 @@ impl WorkBuilder<'_> {
             }
         }
 
-        for pad in &self.board.pads {
+        let pad_margins = pad_trace_margins(self.board, self.class, self.pitch);
+        for (index, pad) in self.board.pads.iter().enumerate() {
             let item = self.board.pad_clearance_item(pad);
             let local_clearance = self.board.pad_local_clearance(pad);
             let trace_clearance = self
@@ -769,9 +770,11 @@ impl WorkBuilder<'_> {
                 .board
                 .clearance_between(self.board.via_clearance_for_class(self.class), item)
                 .max(local_clearance);
+            // Pad halos already include the routed half-width; add the same
+            // per-pad safety margin as the CPU pad rasterizer.
             let trace_inflate = trace_clearance
                 .saturating_add(width / 2)
-                .saturating_add(self.pitch);
+                .saturating_add(pad_margins.get(index).copied().unwrap_or(0));
             let via_inflate = via_clearance
                 .saturating_add(self.via_radius)
                 .saturating_add(pad_via_geometry_margin(self.board, &pad.shape));
