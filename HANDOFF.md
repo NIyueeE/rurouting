@@ -495,19 +495,36 @@ that still need a home there:
 - `0496` 10/10 investigation (2026-12-30): all 83 connections are pin-escape
   reachable on the final 19 um grid, so the 6 open connections are
   search/congestion failures, not package or clearance failures. Every
-  general knob tried failed to improve on 77/83: `negotiation_rounds 8` is
-  77/83 (later rounds regress), `fanout.enabled` is 77/83, `via_in_pad` is
-  77/83 with the same 6, `any_angle` is 76/83, `via_cost` 40 or 160 is 76/83
-  each, and a 14 um grid is 75/83. Uncommitted experimental repair stages
-  (dense-bundle, window, LNS/pathfinder) plateau at 79/83; the remaining four
-  are all U2->U1 LCD bus signals (`/LCD_SEG5`, `/LCD_COM3`, `/LCD_COM1`,
-  `/LCD_SEG8`), and the failing subset shifts with routing order. This points
-  to an over-subscribed dense parallel bus that current negotiation cannot
-  close, not a 45-degree or via DFM limit. Reaching 10/10 would need a
-  genuinely new dense-bus/global-negotiation capability (or per-board tuning
-  on `0496`, which is overfitting and was declined); default 45-degree and
-  via rules were not relaxed. If pursued, design and validate the general
-  improvement on a broad board set, not on `0496`.
+  general routing knob tried failed to improve on 77/83: `negotiation_rounds
+  8` is 77/83 (later rounds regress), `fanout.enabled` is 77/83, `any_angle`
+  is 76/83, `via_cost` 40 or 160 is 76/83 each, and a 14 um grid is 75/83. A
+  `--via_in_pad true` run alone was a no-op because `via_touching_pad` stayed
+  false (pads remained via-blocked); enabling both gives 76/83 at default,
+  77/83 at `via_cost 40`, and 77/83 with the right passive cluster shifted
+  500 um, so via-in-pad does not close the gap. Uncommitted experimental
+  repair stages (dense-bundle, window, LNS/pathfinder) plateau at 79/83; the
+  remaining four there are U2->U1 LCD bus signals (`/LCD_SEG5`, `/LCD_COM3`,
+  `/LCD_COM1`, `/LCD_SEG8`), and the failing subset shifts with routing order.
+- `0496` placement search / D3-C* (2026-12-30): the recorded D3-C* placement
+  run is 9/10 with `0496` at 0 moved components and 77/83 (fallback). D3-C*
+  locks U1 (QFN-64, 80 pads) and U2 (LCD, 27 pads); only 14 passive parts are
+  movable. Full-route micro-move experiments on D3-C* (legal placements,
+  default routing) cap at 79/83: single moves are 75-78/83 (`R1` left 500 um
+  is 78), the right passive cluster (C5, U4, C6, C7, C8) shifted right 500 um
+  is 79/83 with C1 / `/LCD_COM2` / `/LCD_SEG8` / `/LCD_SEG14` open,
+  combinations with bottom or left moves are 74-79, larger cluster moves
+  (700-1500 um) and both-side moves are 75-79, and grid-aligned moves do not
+  help (495.3 um = 13 x 38.1 um gives 77, 500 um gives 79, 533.4 um gives 75:
+  non-monotonic, so grid phase is noise, not the lever). Moving the LCD
+  connector U2 itself on unlocked D3-C (0.5-1.5 mm down/left/right/up) gives
+  73-76/83, worse than baseline. Passive moves shuffle which connections fail
+  but never remove more than two of the original six. The limit is routing
+  capacity in the QFN-64 bottom/right escape and the 24-net LCD bus, not
+  something micro-adjusting free passives can solve; the next step is a
+  structural routing change (organized QFN escape/fanout plus bus
+  channel/layer planning), validated on a broad board set rather than tuned
+  on `0496`. No default 45-degree, via or DFM rule was changed; via-in-pad
+  was only run with explicit flags for diagnosis.
 - `layout_score` calibration is intentionally lightweight; revisit its A*
   corridor factor, throughput and pressure constants only with broader route
   evidence, not by tuning on `0496`.
