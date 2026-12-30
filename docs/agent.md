@@ -1053,9 +1053,11 @@ D3-A 99, D3-B 10, D3-C 10) with their supplemental KiCad project/PCB inputs:
 only `0045` reported `fix_layout`, and `0496` reported 27% (`unlikely`,
 `route_with_tuning`). The subsequent exact-clearance boundary fix makes
 `0045`'s only fixed-input finding legal, so the local `0045` reference now
-passes the hard gate at 97% (`likely`, priority `none`); the 247-board
-profile/review rerun should replace the historical `0045` count before it is
-quoted as current validation. Default CLI route SES and DRC outputs on five
+passes the hard gate at 97% (`likely`, priority `none`). Re-running all 247
+boards after the fix produced 0 errors and 0 nondeterminism; only `0045`
+changed (`fix_layout` -> `route_with_tuning`, 97% `likely`), while the other
+246 boards kept identical decisions, scores, DRC counts and recommended
+budgets against `ecb671a`. Default CLI route SES and DRC outputs on five
 boards spanning D2/D3-A/D3-B/D3-C were byte-identical to the `main` baseline.
 
 ## Related pages

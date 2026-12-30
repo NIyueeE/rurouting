@@ -43,7 +43,9 @@ KiCad DRC 记录(评分器的合并字段 `drc_errors` 同时计入缺失连接,
 的 `drc_errors` 为 6)。全部 237 个 D2/D3-A/D3-B 板都布通所有连接且 error
 级 KiCad DRC 记录为 0;D3-C 有 1 个非 Clean 的板,逐板拆分见下。本次重跑使用
 `v0.2.5` 代码库(issue #40-#48 之后的 main,重跑时 `Cargo.toml` 版本为 0.2.5);
-`v0.3.0` 不改变布线默认值与 SES 几何,因此这些仍是当前布线测量结果。
+`v0.3.0` 不改变布线默认值与 SES 几何,因此这张表仍是 v0.2.5/v0.3.0 的测量
+结果。发布后的缺陷修复在 D* 基线上的回归见下文:所有 Clean Pass 与 DRC 计数
+不变,仅一块 D3-A* 板的线长增加 0.09 mm。
 D2/D3-A/D3-B 仍为 100% Clean Pass,split potential 与 routability 不变;
 密集元件布线顺序、本地间距导入与过孔几何余量使其平均线长/过孔/时间略有
 变化(见上表),D3-C 是新增数据。原先被困焊盘的 D3-A 板
@@ -128,6 +130,15 @@ D3-C* 重板为墙钟时间拆成三个相同配置的并发 harness 运行后�
 搜索默认关闭,因此上面的默认 D3-C 9/10 结果不变。其在重板上的墙钟开销显著
 (D3-C* 平均 664.5 s,基线 124.8 s);`max_candidates`、`max_rounds` 与
 `time_budget_ms` 可限制搜索成本。
+
+发布后的一次缺陷修复回归(网类局部 `smd_smd`、精确边界间距与板边阻挡;分支
+`fix/schema2pcb-clearance-defects`)用同一 harness 与 KiCad 9.0.8 重跑了 D*
+基线行。D2*(128/128)、D3-B*(10/10) 与 D3-C*(9/10) 的 Clean Pass、error 级
+DRC、未布通、线长与过孔数均不变;D3-A* 仍为 99/99。唯一的功能差异是
+`0077_HaveSome_PCB_HaveSomePCB`(D3-A*):KiCad 线长从 49.058 mm 变为
+49.145 mm(+0.087 mm),track 数从 32 变为 33,19/19 连通、6 个过孔与 0 DRC
+均不变。D3-C* 重板(0473、0496、0599)的 SES 几何除 host 版本字符串外与基线
+完全一致;墙钟时间随宿主负载波动(D3-C* 本次平均 144.4 s,上表记录为 124.8 s)。
 
 ## 已发表的 PCBWorld-Bench 结果
 

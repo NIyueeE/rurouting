@@ -52,7 +52,10 @@ D3-C). All 237 D2/D3-A/D3-B boards route every connection with zero
 error-level KiCad DRC records; D3-C has one non-clean board with the
 breakdown below. This rerun used the v0.2.5 codebase (main after issues
 #40-#48; `Cargo.toml` was 0.2.5 at the rerun); v0.3.0 does not change routing
-defaults or SES geometry, so these remain the current routing measurements.
+defaults or SES geometry, so this table remains the v0.2.5/v0.3.0 measurement.
+The post-release defect-fix regression on the D* baseline (see below) keeps
+every Clean Pass and DRC count unchanged and moves only one D3-A* board's
+wirelength by +0.09 mm.
 D2/D3-A/D3-B remain at 100% Clean Pass with unchanged split potentials and
 routability; the dense-component routing order, local clearance import and
 via-geometry margin moved their mean wirelength/via/time values slightly (see
@@ -157,6 +160,18 @@ original 77/83 result rather than regressing it. Placement search is disabled
 by default, so the default D3-C 9/10 result above is unchanged. Its wall-time
 overhead is material on dense boards (D3-C* mean 664.5 s versus 124.8 s);
 `max_candidates`, `max_rounds` and `time_budget_ms` bound that search cost.
+
+A post-0.3.0 defect-fix regression (class-local `smd_smd`, exact-boundary
+clearance and board-edge blocking; branch `fix/schema2pcb-clearance-defects`)
+reran the D* baseline rows with the same harness and KiCad 9.0.8. Clean Pass,
+error-level DRC, unconnected, wirelength and via counts were unchanged for
+D2* (128/128), D3-B* (10/10) and D3-C* (9/10); D3-A* stayed 99/99. The only
+functional delta was `0077_HaveSome_PCB_HaveSomePCB` (D3-A*), whose KiCad
+wirelength moved from 49.058 to 49.145 mm (+0.087 mm), track count from 32 to
+33, with the same 19/19 routed count, 6 vias and zero DRC. SES geometry for
+the long D3-C* boards (0473, 0496, 0599) was identical to the baseline apart
+from the host version string; their wall time varied with host load (D3-C*
+mean 144.4 s here versus 124.8 s recorded above).
 
 ## Published PCBWorld-Bench results
 

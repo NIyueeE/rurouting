@@ -875,8 +875,10 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
 KiCad 工程/PCB 补充输入运行了 profile/review:重复调用 0 错误、0 非确定性;
 当时仅 `0045` 报告 `fix_layout`,`0496` 为 27%(`unlikely`、`route_with_tuning`)。
 后续的精确间距边界修复使 `0045` 唯一的固定输入发现变为合法,因此本地 `0045`
-参考用例现在以 97%(`likely`、优先级 `none`)通过硬门槛;在把历史 `0045` 计数
-当作当前验证引用前,应先重跑 247 块板的 profile/review。
+参考用例现在以 97%(`likely`、优先级 `none`)通过硬门槛。修复后重跑全部 247
+块板:0 错误、0 非确定性;仅 `0045` 发生变化(`fix_layout` ->
+`route_with_tuning`,97% `likely`),其余 246 块的决策、评分、DRC 计数与推荐预算
+均与 `ecb671a` 一致。
 横跨 D2/D3-A/D3-B/D3-C 的 5 块板在默认 CLI 路由下的 SES 与 DRC 输出与 `main`
 基线逐字节一致。
 

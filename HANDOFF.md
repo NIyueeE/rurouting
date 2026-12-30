@@ -44,8 +44,16 @@ what is still open.
   violations (all 12 edge findings remain fixed-pad input findings; the two
   J1-p5 GND connections are now left unrouted rather than crossing the edge
   band). Grid construction still took 196 s of the 300 s budget. Full
-  247-board profile/review and PCBWorld/KiCad DRC reruns remain pending; see
-  Open and deferred threads.
+  247-board D* profile/review regression against `ecb671a` passed with 0
+  errors and 0 nondeterminism: only `0045` changed
+  (`fix_layout` -> `route_with_tuning`, 97% `likely`); the other 246 boards
+  kept identical decisions, scores, DRC counts and budgets. PCBWorld/KiCad
+  DRC regression on the D* baseline splits also passed: D2* 128/128, D3-A*
+  99/99, D3-B* 10/10 and D3-C* 9/10 kept their Clean Pass/DRC/unconnected
+  counts. The only functional delta is D3-A* `0077_HaveSome_PCB_HaveSomePCB`
+  (wirelength 49.058 -> 49.145 mm, 32 -> 33 tracks, same 19/19 routed,
+  6 vias, 0 DRC); the long D3-C* SES files are identical apart from the host
+  version string. See Open and deferred threads.
 
 - Documentation is split by task. The README is the entry point; `usage` owns
   install, inputs, CLI and MCP; `agent` owns the agent workflow, shared
@@ -305,11 +313,11 @@ that still need a home there:
 - `layout_score` calibration is intentionally lightweight; revisit its A*
   corridor factor, throughput and pressure constants only with broader route
   evidence, not by tuning on `0496`.
-- Re-run the 247-board profile/review validation and the PCBWorld/KiCad DRC
-  checks after the class-local typed-clearance and exact-boundary changes.
-  `0045` now passes the hard gate; KiCad may still apply a net-class floor
-  above a class-local `smd_smd` exception to fixed pads, so benchmark DRC
-  must be treated as the ground truth for any changed result.
+- Base-split (non-D*) PCBWorld and placement-search benchmark reruns are
+  still pending; the D* baseline regression above covers the default route
+  output. `0045` now passes the hard gate; KiCad may still apply a net-class
+  floor above a class-local `smd_smd` exception to fixed pads, so benchmark
+  DRC remains the ground truth for any changed result.
 - The supplied `schema2pcb` board still has genuine fixed-input DRC (1735
   after false positives were removed), 183 netless pads and several
   edge-constrained pads; it remains only partially routable (158/1157 in
