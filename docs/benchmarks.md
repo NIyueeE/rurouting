@@ -169,11 +169,13 @@ cells and via target-layer trace checks) reran the D* baseline rows with the
 same harness and KiCad 9.0.8. Clean Pass, error-level DRC and unconnected
 counts were unchanged everywhere: D2* 128/128, D3-A* 99/99, D3-B* 10/10 and
 D3-C* 9/10 (`0496` still 77/83 with 6 unconnected/DRC). D2* wirelength and via
-counts were identical (342.029 mm, 3.766 vias). D3-A* kept 2.889 vias and moved
-mean wirelength from 121.914 to 121.852 mm; 11 boards changed only in
-wirelength/via counts (e.g. `0077` 49.058 -> 49.145 mm, `0081` -4.95 mm,
-`0092` +3.02 mm). D3-B* moved mean wirelength from 435.123 to 430.600 mm and
-mean vias from 16.400 to 16.500 (`0006` -45.28 mm/+1 via, `0005` +0.05 mm).
+counts were identical (342.029 mm, 3.766 vias). D3-A* moved mean wirelength
+from 121.914 to 121.852 mm and mean vias from 2.889 to 2.899; 11 boards changed
+in wirelength/via counts (e.g. `0077` 49.058 -> 49.145 mm, `0081` -4.95 mm,
+`0092` +3.02 mm) and `0043` changed in track count only. D3-B* moved mean
+wirelength from 435.123 to 430.600 mm and
+mean vias from 16.400 to 16.500 (`0006` -45.28 mm/+1 via, `0005` +0.05 mm;
+`0009` changed in track count only).
 D3-C* moved mean wirelength from 1122.047 to 1179.086 mm and mean vias from
 77.700 to 83.200 while mean wall time fell from 124.8 to 84.4 s: `0473` now
 routes 92/92 at the base 50 um grid in 5.7 s instead of 309 s with refinement
@@ -182,6 +184,32 @@ and 193 reduced-width escapes, and `0599` falls from 315.6 to 23.2 s, while
 wirelength/via penalties, so `potential_gain` and the reported Clean
 Pass/DRC outcome are unchanged; the coarse-grid win trades longer D3-C copper
 and more vias for much lower wall time on the long boards.
+
+### Full base-split regression on the fix branch
+
+The complete four-split PCBWorld benchmark (all 247 base-split boards, not D*)
+was rerun from branch head `b7ba9fa` with the same harness and KiCad 9.0.8.
+Obstacle-map rasterization fell back to CPU because the container had no GPU
+adapter, and the D2/D3-A/D3-B run overlapped the D3-C run; wall times are
+therefore not comparable to the GPU rows above. Clean Pass, error-level DRC
+and unconnected totals matched the post-fix expectation exactly:
+
+| Split | Boards | Clean Pass | Unconn. | DRV | Routability | Pot. | Mean WL | Mean vias | Mean time |
+|-------|-------:|------------|--------:|----:|-------------|------|---------|-----------|-----------|
+| D2, synthetic | 128 | 128/128 (100%) | 0 | 0 | 1.000 | 17.25 | 342.029 mm | 3.766 | 1.25 s |
+| D3-A, real | 99 | 99/99 (100%) | 0 | 0 | 1.000 | 23.73 | 121.852 mm | 2.899 | 0.94 s |
+| D3-B, real | 10 | 10/10 (100%) | 0 | 0 | 1.000 | 66.05 | 430.600 mm | 16.5 | 3.27 s |
+| D3-C, real (10-board subset) | 10 | 9/10 (90%) | 6 | 0 | 0.993 | 158.38 | 1179.086 mm | 83.2 | 85.9 s |
+
+The D2 rows are field-identical to the pre-fix baseline (`reference/pcbworld_data_d_star/rurouting_results_d2_baseline`).
+The D3-A rows are field-identical to the immediate parent commit `0c32739`
+(0 differences across 99 boards); compared with the pre-fix D* baseline they
+match the post-fix changes above. `0496` is still the only non-clean board
+(77/83, 6 unconnected and 6 DRC records); `0473` routes 92/92 in 6.1 s,
+`0599` routes 141/141 in 23.1 s, and `0496` took 777 s under the CPU/concurrent
+run. A D* D3-A spot check (`current_dstar_d3a`) gave the same 121.852 mm and
+2.899 vias as the base run; the D* placement-search runs were not repeated
+because placement search is disabled by default and unchanged.
 
 ## Published PCBWorld-Bench results
 

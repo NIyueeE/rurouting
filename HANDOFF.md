@@ -92,7 +92,7 @@ what is still open.
   unchanged (only `0045`); D* baseline KiCad regression keeps every Clean
   Pass/DRC/unconnected count (D2* 128/128, D3-A* 99/99, D3-B* 10/10, D3-C*
   9/10). D2* geometry is identical; D3-A* mean WL 121.914 -> 121.852 mm and
-  vias 2.889 unchanged; D3-B* 435.123 -> 430.600 mm and vias 16.400 -> 16.500;
+  vias 2.889 -> 2.899; D3-B* 435.123 -> 430.600 mm and vias 16.400 -> 16.500;
   D3-C* trades WL 1122.047 -> 1179.086 mm and vias 77.700 -> 83.200 for mean
   wall time 124.8 -> 84.4 s (`0473` 309 -> 5.7 s, `0599` 315.6 -> 23.2 s,
   `0496` 571 -> 762 s) with unchanged reward/potential. Tests: 197 + 17 and
@@ -217,6 +217,25 @@ what is still open.
   (`--no-default-features`); clippy, docs gate and `just check` pass. Docs
   updated in `usage`, `agent`, `router`, `structure`, `CHANGELOG` and the DSN
   routing skill.
+
+- Full base-split PCBWorld benchmark regression on branch head `b7ba9fa`
+  (D2/D3-A/D3-B/D3-C, all 247 base boards, same harness and KiCad 9.0.8; CPU
+  obstacle maps, D2/D3-A/D3-B overlapped with D3-C): D2 128/128 (342.029 mm,
+  3.766 vias), D3-A 99/99 (121.852 mm, 2.899 vias), D3-B 10/10 (430.600 mm,
+  16.5 vias), D3-C 9/10 (1179.086 mm, 83.2 vias; 6 unconnected/DRC all on
+  `0496`, 77/83). D2 rows are field-identical to the pre-fix D* baseline;
+  D3-A rows are field-identical to the immediate parent commit `0c32739`
+  (0 differences over 99 boards); D3-B/D3-C match the documented post-fix
+  deltas; a D* D3-A spot check gives the same 121.852 mm / 2.899 vias as the
+  base run. D3-A mean vias are 2.899, not 2.889 as the earlier note said
+  (the D* and base runs agree). `0496` took 777 s under CPU/concurrent load;
+  `0473` 6.1 s and `0599` 23.1 s. No Clean Pass, error-level DRC or
+  unconnected regression. `just check` passes; benchmark docs and HANDOFF
+  were corrected for the D3-A via count. Result dirs:
+  `reference/pcbworld_data/rurouting_results_regression_20261230_d2`,
+  `reference/pcbworld_data/rurouting_results_regression_20261230_d3a`,
+  `reference/pcbworld_data_d3b/rurouting_results_regression_20261230_d3b`,
+  `reference/pcbworld_data_d3c/rurouting_results_regression_20261230_d3c`.
 
 - Documentation is split by task. The README is the entry point; `usage` owns
   install, inputs, CLI and MCP; `agent` owns the agent workflow, shared
