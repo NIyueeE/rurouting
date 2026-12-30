@@ -349,6 +349,13 @@ BoardProfile(`rurouting-profile/1`)是板级设计的确定性只读静态视图
 `recommended`,0.45 至低于 0.75 为 `consider`,0.75 及以上为 `none`;
 `optimization.recommended` 在 `required` 与 `recommended` 时为 true。
 
+硬门槛失败已经使所有预算档位的概率为 0,因此 blocked 摘要不会再把请求预算列为
+另一个阻塞原因:在硬门槛修复前,增加时间并不能解锁布线。`time_budget` 因子仍
+保留在 factors 中以便查看。`review` 推荐的是风险档位的实用预算(按档位为
+120000、300000 或 900000 ms),而不是更大的 `estimated_route_ms`;长估计时两者
+的差异可在 `estimated.estimated_route_ms` 与预算扫掠中看到。仅在确实建议布线时,
+低于推荐档位预算的请求仍会报告 `budget_below_recommendation`。
+
 `optimization.message` 可能建议改进外部输入布局并重新运行布局反馈;它绝不推荐
 内部布局搜索、原理图生成或文本转 PCB。`layout_score` 只是提示:它不是可布通性
 保证或不可布通证书,校准刻意保持轻量,route/DRC 结果才是事实依据。布局反馈
@@ -370,16 +377,18 @@ job snapshot(见[作业工具响应](#作业工具响应))并管理仅路由作�
 - `inspect`:解析设计并返回层、网类、禁布区、已有铜、显式计数、排序后的
   `component_refs`、`locked_components`、`fixed_copper` 转换计数与输入
   `diagnostics`。`layout` 携带默认 900000 ms 预算下的 BoardProfile 与
-  `layout_score`。它接受 `design`/`design_text`、可选 `name` 与固定铜选项;
-  不写任何文件。
+  `layout_score`。它接受 `design`/`design_text`、可选 `name`、固定铜选项与
+  via DFM/钻孔映射参数(`via_drills_um`、`default_via_drill_um`、`via_in_pad`、
+  `via_touching_pad`、钻孔间距与 `via_dfm_fixed_copper`);不写任何文件。
 - `layout_profile`:只读静态 BoardProfile 与 `layout_score`。接受
   `design`/`design_text`、可选 `name`、`fixed_copper_nets`/`fixed_copper_map`、
-  `ignore_net_classes`、`time_budget_ms`(默认 900000),以及可选 `output`/
-  `manifest_output`。`output` 写出完整工具结果。它不布线、不修改设计,也不宣称
-  可布通性;其 `layout_score.optimization` 建议仅用于外部布局分诊。
+  via DFM/钻孔映射参数、`ignore_net_classes`、`time_budget_ms`(默认 900000),
+  以及可选 `output`/`manifest_output`。`output` 写出完整工具结果。它不布线、
+  不修改设计,也不宣称可布通性;其 `layout_score.optimization` 建议仅用于外部
+  布局分诊。
 - `review`:只读布线评审。接受 `design`/`design_text`、可选 `name`、固定铜选项、
-  `ignore_net_classes`、`time_budget_ms`、`max_threads`、`memory_budget_mb`、
-  `include_drc`(默认 true)、`copper_to_edge_um`、`via_dfm_fixed_copper`、可选
+  via DFM/钻孔映射参数、`ignore_net_classes`、`time_budget_ms`、`max_threads`、
+  `memory_budget_mb`、`include_drc`(默认 true)、`copper_to_edge_um`、可选
   `route_result` 与 `drc_result` 对象,以及可选 `output`、`profile_output` 与
   `manifest_output`。其 `profile` 包含请求 `time_budget_ms` 下的 `layout_score`;
   同一预算也是请求的路由预算。详见
@@ -488,6 +497,10 @@ job snapshot(见[作业工具响应](#作业工具响应))并管理仅路由作�
 | `route_with_tuning` | 带指导地布线:fanout/细化/协商/修复选项与时间预算。用于静态风险中/高、请求预算低于推荐值,或提供的 `route_result` 非 clean 的情况。即使 `layout_score` 建议改进外部布局,高静态风险仍保持该决策。 |
 | `inspect_input` | 硬门槛的输入、网表或完整性问题,需先检查或修复再布线。 |
 | `fix_layout` | 硬门槛的板框、焊盘摆放或固定输入物理问题,或阻塞性 DRC 违规,需先修复再布线。 |
+
+硬门槛分类只使用 error 级别的 reason。像 `hard_gate_dfm_coverage` 这样的
+warning 仍保留在 `hard_gate.reasons`、`reason_codes` 与 `issues` 中,但不会覆盖
+物理性的 `hard_gate_fixed_input_drc` 错误,也不会把它变成 `inspect_input`。
 
 Review 决策只提供 DSN 布线指导。其中不包含内部布局搜索、原理图、文本转 PCB 或
 全局布局字段或建议,`next_actions` 也绝不指向布局工作流。外部布局改进建议只
@@ -795,8 +808,11 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
 | 自适应网格细化 | 最多 2 层更细网格 |
 
 `layout_profile`、`/layout-feedback`、`review` 与 `inspect` 的
-`layout_score.time_budget_ms` 默认为 `900000`。缺少钻孔数据时报告
-`via_drill_unknown` 与 `via_dfm_checked: false`,不会当作钻孔检查通过。固定输入
+`layout_score.time_budget_ms` 默认为 `900000`。缺少钻孔数据时在 BoardProfile
+硬门槛中报告 `hard_gate_dfm_coverage` 警告(`drc`/route 诊断中为
+`via_drill_unknown`);在映射钻孔前,`review.drc_summary.via_dfm_checked` 与
+`drc.effective_options.via_dfm_checked` 为 false。提供 `via_drills_um`、
+`default_via_drill_um` 或 KiCad 工程/网类钻孔数据即可消除该警告。固定输入
 铜只报告、不重写。代理指导的默认做法:先 inspect 与布局反馈再布线;用
 `layout_score` 判断是否值得改进外部布局;原样传入评审选项;请求显式输出;用时间
 预算约束长时间路由;托管路由优先使用 MCP job 工具(非 MCP HTTP 客户端使用仅
@@ -857,7 +873,10 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
 
 开发期验证还对全部 247 块 D* 板(D2 128、D3-A 99、D3-B 10、D3-C 10)连同其
 KiCad 工程/PCB 补充输入运行了 profile/review:重复调用 0 错误、0 非确定性;
-仅 `0045` 报告 `fix_layout`,`0496` 为 27%(`unlikely`、`route_with_tuning`)。
+当时仅 `0045` 报告 `fix_layout`,`0496` 为 27%(`unlikely`、`route_with_tuning`)。
+后续的精确间距边界修复使 `0045` 唯一的固定输入发现变为合法,因此本地 `0045`
+参考用例现在以 97%(`likely`、优先级 `none`)通过硬门槛;在把历史 `0045` 计数
+当作当前验证引用前,应先重跑 247 块板的 profile/review。
 横跨 D2/D3-A/D3-B/D3-C 的 5 块板在默认 CLI 路由下的 SES 与 DRC 输出与 `main`
 基线逐字节一致。
 

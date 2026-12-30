@@ -1094,10 +1094,15 @@ fn hard_gate_failure(profile: &Value) -> Option<HardGateFailure> {
     if !failed {
         return None;
     }
+    // Only error-severity reasons block the hard gate; warnings (for example
+    // incomplete via-drill DFM coverage) stay reported but must not override
+    // the classification of a blocking fixed-input DRC or outline failure.
+    let has_blocking_reason = reasons.iter().any(|reason| reason.severity == "error");
     let has_inspect_reason = reasons
         .iter()
+        .filter(|reason| reason.severity == "error")
         .any(|reason| classify_hard_gate_reason(reason) == HardGateClass::InspectInput);
-    let decision = if reasons.is_empty() || has_inspect_reason {
+    let decision = if !has_blocking_reason || has_inspect_reason {
         "inspect_input"
     } else {
         "fix_layout"
@@ -1380,7 +1385,13 @@ impl ReviewAnalysis<'_> {
 
     fn first_hard_gate_message(&self) -> Option<String> {
         let failure = self.hard_gate.as_ref()?;
-        let reason = failure.reasons.first()?;
+        // Lead with the blocking (error) reason so the summary matches the
+        // classification instead of surfacing an advisory warning.
+        let reason = failure
+            .reasons
+            .iter()
+            .find(|reason| reason.severity == "error")
+            .or_else(|| failure.reasons.first())?;
         let trimmed = reason.message.trim().trim_end_matches('.').trim();
         if trimmed.is_empty() {
             Some(reason.code.clone())
@@ -1841,7 +1852,7 @@ impl ReviewAnalysis<'_> {
                 push_unique(&mut codes, "via_dfm_unchecked");
             }
         }
-        if self.budget_below {
+        if self.budget_below && self.decision == "route_with_tuning" {
             push_unique(&mut codes, "budget_below_recommendation");
         }
         if let Some(route) = self.route
@@ -2957,6 +2968,81 @@ mod tests {
         let empty_profile = review_profile("low", false, &[], &[], &[]);
         let body = build_review_body(&review_args(), &empty_profile, None)?;
         assert_eq!(text(&body, "/decision")?, "inspect_input");
+        Ok(())
+    }
+
+    #[test]
+    fn review_hard_gate_warning_does_not_override_blocking_error() -> Result<(), String> {
+        // Mirrors a real profile where fixed-input DRC is the only blocking
+        // error and incomplete via-drill DFM coverage is an advisory warning.
+        let profile = review_profile(
+            "high",
+            false,
+            &[
+                json!({
+                    "code": "hard_gate_dfm_coverage",
+                    "severity": "warning",
+                    "message": "Via drill data covers 0/4 via padstack(s); missing: via0, via1, via_pwr, via_sig.",
+                }),
+                json!({
+                    "code": "hard_gate_fixed_input_drc",
+                    "severity": "error",
+                    "message": "1810 fixed-input DRC violation(s) with empty routed copper; first: clearance on TopLayer between pad (VIN) and pad (GND) at (8.000, 186.290) mm, required 1.524 mm",
+                }),
+            ],
+            &[],
+            &[],
+        );
+        let body = build_review_body(&review_args(), &profile, None)?;
+        assert_eq!(text(&body, "/decision")?, "fix_layout");
+        assert!(!flag(&body, "/route_plan/route")?);
+        assert_eq!(
+            body.pointer("/next_actions/0/code"),
+            Some(&json!("fix_layout"))
+        );
+        assert_eq!(text(&body, "/next_actions/0/tool")?, "drc");
+        assert_eq!(
+            body.pointer("/route_plan/avoid/0/code"),
+            Some(&json!("route_before_layout_fix"))
+        );
+        let codes = body
+            .get("reason_codes")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing reason_codes".to_string())?;
+        for expected in [
+            "review_fix_layout",
+            "hard_gate_fixed_input_drc",
+            "hard_gate_dfm_coverage",
+        ] {
+            assert!(
+                codes.iter().any(|code| code.as_str() == Some(expected)),
+                "missing reason code {expected} in {codes:?}"
+            );
+        }
+        let issues = body
+            .get("issues")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing issues".to_string())?;
+        for (code, severity) in [
+            ("hard_gate_fixed_input_drc", "error"),
+            ("hard_gate_dfm_coverage", "warning"),
+        ] {
+            let issue = issues
+                .iter()
+                .find(|issue| issue.get("code").and_then(Value::as_str) == Some(code))
+                .ok_or_else(|| format!("missing issue {code}"))?;
+            assert_eq!(
+                issue.get("severity").and_then(Value::as_str),
+                Some(severity)
+            );
+        }
+        assert!(
+            text(&body, "/summary")?
+                .starts_with("Hard-gate layout problem: 1810 fixed-input DRC violation(s)"),
+            "unexpected summary {}",
+            text(&body, "/summary")?
+        );
+        assert_no_placement_recommendation(&body);
         Ok(())
     }
 

@@ -75,9 +75,13 @@ rurouting profile -de tests/fixtures/two_pin.dsn
 | `wiring` | 已有走线和过孔,在 SES 输出中保留 `(type protect)` |
 
 `(clearance 50 (type smd_smd))` 这类带类型的规则和 `class_class` 作用域会
-填充覆盖走线、SMD、通孔、过孔、区域和板边间距类的间距矩阵。布线器和 DRC
-按项类别查询该矩阵。平面参与连通,`--router.plane_as_obstacle` 可把它们当作
-其他网络的障碍。
+填充覆盖走线、SMD、通孔、过孔、区域和板边间距类的间距矩阵。`structure`
+作用域中的带类型规则是 PCB 级默认值;网类内部声明的带类型规则是该网类局部的:
+对焊盘对,它作用于同一网类中匹配的焊盘类型两两组合(例如同网类的 SMD-SMD
+焊盘),并优先于该网类的无类型 clearance。不同网类的焊盘保持 class-to-class 间距(没有
+`class_class` 规则时取两个网类 clearance 的较大值)。布线器和 DRC 按项类别
+查询该矩阵。正间距是最小值:间隙恰好等于要求值合法,零间距下接触异网铜仍属
+违规。平面参与连通,`--router.plane_as_obstacle` 可把它们当作其他网络的障碍。
 
 如果 DSN 省略了 `(resolution <unit> <value>)` 的值,解析器会报告
 `default_resolution_used` 警告,并按所声明单位使用默认的 100 units,而不是
@@ -790,6 +794,12 @@ HTTP 传输是无状态的:不发放 `Mcp-Session-Id`,不提供 SSE 流,对 MCP 
   `violations`、`fixed_input_violations`、`diagnostics`、`fixed_copper`、
   DRC `effective_options`、公共 `rurouting-agent/1` 字段与 `manifest` 的
   JSON 结果;`manifest_output` 写出 manifest。
+- `inspect`、`layout_profile`、`review` 与 `drc` 都接受 via DFM/钻孔映射参数
+  (`via_in_pad`、`via_touching_pad`、`hole_to_hole_clearance_um`、
+  `hole_clearance_um`、`via_drills_um`、`default_via_drill_um`、
+  `via_dfm_fixed_copper`);生成 BoardProfile 的工具会把这些参数应用到固定输入
+  DRC/DFM 硬门槛。因此无需 `.kicad_pro` 补充文件,提供 `via_drills_um` 或
+  `default_via_drill_um` 即可消除 `hard_gate_dfm_coverage` 警告。
 - `inspect`:解析设计并返回层、网络、网类、平面与计数。新增显式计数字段
   `placements`、`footprint_images`、`physical_pads`、`pad_layer_shapes`、
   `via_definitions` 与 `placed_vias`;旧字段 `components`、`pads`、`vias`

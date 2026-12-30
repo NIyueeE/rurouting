@@ -3,7 +3,8 @@
 //! One map is built per net class because the obstacle inflation depends on
 //! the trace width and on the pairwise clearance of the two classes. Cells
 //! store `0` for free space, `1 + net` for copper of a known net and
-//! `HARD_BLOCK` for board edges, keepouts and unconnected copper.
+//! `EDGE_BLOCK` for board-edge clearance and `HARD_BLOCK` for keepouts,
+//! unconnected copper and impossible overlaps.
 
 use rayon::ThreadPool;
 use rayon::prelude::*;
@@ -14,7 +15,10 @@ use crate::model::{Board, ClearanceItem, Trace, Via};
 
 /// Marker for a cell that no net may enter.
 pub const HARD_BLOCK: u32 = u32::MAX;
-/// Marker for a board-edge clearance cell that a pad may override.
+/// Marker for a board-edge clearance cell that no net may enter.
+///
+/// A pad clearance halo that reaches the edge-clearance band promotes those
+/// cells to `HARD_BLOCK`; no pad may make them passable.
 pub const EDGE_BLOCK: u32 = u32::MAX - 1;
 
 /// Default maximum number of grid cells on one layer before coarsening.
@@ -1224,8 +1228,13 @@ fn clamp_cell_i128(value: i128, width: usize) -> usize {
 }
 
 fn next_value(current: u32, value: u32, force: bool) -> u32 {
+    // `force` marks a hard obstacle (edge, keepout or pad) rather than
+    // existing copper. Neither kind may unblock the board edge: a pad halo
+    // that reaches the edge-clearance band is promoted to `HARD_BLOCK` instead
+    // of claiming those cells for the pad's net, so no trace can route through
+    // the band.
     if force {
-        if current == 0 || current == value || current == EDGE_BLOCK {
+        if current == 0 || current == value {
             value
         } else {
             HARD_BLOCK
@@ -1287,8 +1296,8 @@ mod tests {
     use super::{
         DEFAULT_ADAPTIVE_PITCH_DIVISOR, DEFAULT_ADAPTIVE_PITCH_MAX_UM,
         DEFAULT_ADAPTIVE_PITCH_MIN_UM, DEFAULT_GPU_MAX_ELEMENTS, DEFAULT_GPU_MAX_TILES,
-        DEFAULT_MAX_CELLS_PER_LAYER, GpuBackend, HARD_BLOCK, MapOptions, build_grid_with_reason,
-        build_mapset, net_value,
+        DEFAULT_MAX_CELLS_PER_LAYER, EDGE_BLOCK, GpuBackend, HARD_BLOCK, MapOptions,
+        build_grid_with_reason, build_mapset, net_value,
     };
 
     fn empty_board() -> Board {
@@ -1373,6 +1382,90 @@ mod tests {
                 .as_deref()
                 .is_some_and(|reason| reason.contains("built without the gpu feature"))
         );
+    }
+
+    #[test]
+    fn board_edge_block_is_never_overridden() {
+        // A pad halo is a forced net mark, but it must not turn a board-edge
+        // clearance cell into passable copper for the pad's net.
+        assert_eq!(
+            super::next_value(EDGE_BLOCK, net_value(7), true),
+            HARD_BLOCK
+        );
+        assert_eq!(super::next_value(EDGE_BLOCK, HARD_BLOCK, true), HARD_BLOCK);
+        // Re-marking the edge keeps the edge marker.
+        assert_eq!(super::next_value(EDGE_BLOCK, EDGE_BLOCK, true), EDGE_BLOCK);
+        // Free and same-net cells still take the marked value, and a foreign
+        // net still becomes a hard block.
+        assert_eq!(super::next_value(0, net_value(7), true), net_value(7));
+        assert_eq!(
+            super::next_value(net_value(7), net_value(7), true),
+            net_value(7)
+        );
+        assert_eq!(
+            super::next_value(net_value(3), net_value(7), true),
+            HARD_BLOCK
+        );
+    }
+
+    #[test]
+    fn edge_near_same_net_pad_halo_does_not_unblock_board_edge() -> Result<(), String> {
+        let mut board = empty_board();
+        board.classes.push(NetClass {
+            name: "default".to_string(),
+            width: 100,
+            clearance: 100,
+            nets: vec![0],
+            explicit_clearance: false,
+            use_via: None,
+            via_drill: None,
+        });
+        board.nets.push(Net {
+            name: "GND".to_string(),
+            class: 0,
+            pins: Vec::new(),
+            fromto: Vec::new(),
+        });
+        board.pads.push(Pad {
+            net: Some(0),
+            pin: PinKey {
+                component: "J1".to_string(),
+                pin: "5".to_string(),
+            },
+            layer: 0,
+            is_smd: true,
+            shape: Shape::Circle {
+                center: Point::new(450, 5_000),
+                radius: 200,
+            },
+        });
+        let options = MapOptions {
+            pitch: Some(100),
+            copper_to_edge: 200,
+            gpu: false,
+            ..MapOptions::default()
+        };
+        let maps = build_mapset(&board, &options);
+        let grid = maps.grid;
+        let map = maps.for_class(0);
+        // The pad halo reaches the left board-edge clearance band while the
+        // cell is outside the actual pad copper. The pad's own net must not
+        // be able to route through the edge band there.
+        let edge_cell = grid
+            .cell_of(Point::new(250, 5_050))
+            .ok_or("edge cell missing")?;
+        assert_eq!(map.value(0, edge_cell), HARD_BLOCK);
+        assert!(
+            !map.trace_passable(0, edge_cell, 0),
+            "pad halo must not make board-edge cells trace-passable for its net"
+        );
+        // The same halo outside the edge band still belongs to the pad's net.
+        let halo_cell = grid
+            .cell_of(Point::new(750, 5_050))
+            .ok_or("halo cell missing")?;
+        assert_eq!(map.value(0, halo_cell), net_value(0));
+        assert!(map.trace_passable(0, halo_cell, 0));
+        Ok(())
     }
 
     #[test]

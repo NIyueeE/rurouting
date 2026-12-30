@@ -89,6 +89,7 @@ struct Item {
     layer: usize,
     clearance: ClearanceItem,
     local_clearance: i64,
+    pad: Option<usize>,
     shape: Shape,
     bbox: BBox,
     label: &'static str,
@@ -105,12 +106,13 @@ pub fn check_board_with_options(
     dfm: &DfmOptions,
 ) -> DrcReport {
     let mut items = Vec::new();
-    for pad in &board.pads {
+    for (index, pad) in board.pads.iter().enumerate() {
         items.push(Item {
             net: pad.net,
             layer: pad.layer,
             clearance: board.pad_clearance_item(pad),
             local_clearance: board.pad_local_clearance(pad),
+            pad: Some(index),
             shape: pad.shape.clone(),
             bbox: pad.shape.bbox(),
             label: "pad",
@@ -126,6 +128,7 @@ pub fn check_board_with_options(
             layer: trace.layer,
             clearance: ClearanceItem::Trace(board.nets.get(trace.net).map_or(0, |net| net.class)),
             local_clearance: 0,
+            pad: None,
             shape,
             bbox: trace_shape_bbox(trace),
             label: "trace",
@@ -145,6 +148,7 @@ pub fn check_board_with_options(
                 layer: *layer,
                 clearance: board.via_clearance_item(via.net),
                 local_clearance: 0,
+                pad: None,
                 shape: shape.clone(),
                 bbox: shape.bbox(),
                 label: "via",
@@ -606,8 +610,13 @@ fn check_layer(
             if first.net.is_some() && first.net == second.net {
                 continue;
             }
-            let clearance = board
-                .clearance_between(first.clearance, second.clearance)
+            let modeled_clearance = match (first.pad, second.pad) {
+                (Some(first_pad), Some(second_pad)) => {
+                    board.pad_pair_clearance(&board.pads[first_pad], &board.pads[second_pad])
+                }
+                _ => board.clearance_between(first.clearance, second.clearance),
+            };
+            let clearance = modeled_clearance
                 .max(first.local_clearance)
                 .max(second.local_clearance);
             if first.shape.violates(&second.shape, clearance) {
@@ -816,6 +825,86 @@ mod tests {
                 .violations
                 .iter()
                 .any(|violation| violation.kind == "clearance" && violation.required >= 300)
+        );
+    }
+
+    #[test]
+    fn class_local_smd_clearance_uses_typed_rule() {
+        let dsn = r"(pcb class_local_smd
+          (resolution um 10)
+          (unit um)
+          (structure
+            (layer F.Cu (type signal) (property (index 0)))
+            (boundary (path pcb 0 0 0 10000 0 10000 10000 0 10000 0 0))
+            (rule (width 200) (clearance 300))
+          )
+          (placement
+            (component PAD
+              (place U1 3000 5000 front 0)
+              (place U2 4000 5000 front 0)
+            )
+          )
+          (library
+            (image PAD (pin p 1 0 0))
+            (padstack p (shape (rect F.Cu -150 -150 150 150)))
+          )
+          (network
+            (net A (pins U1-1))
+            (net B (pins U2-1))
+            (class FAST A B
+              (rule (width 200) (clearance 1000) (clearance 200 (type smd_smd)))
+            )
+          )
+        )";
+        let board = crate::dsn::parse_dsn(dsn, "class_local_smd")
+            .unwrap_or_else(|error| panic!("parse class_local_smd: {error}"));
+        let report =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
+        assert!(report.is_clean(), "{}", report.to_json());
+    }
+
+    #[test]
+    fn cross_class_smd_clearance_keeps_class_pair_rule() {
+        let dsn = r"(pcb cross_class_smd
+          (resolution um 10)
+          (unit um)
+          (structure
+            (layer F.Cu (type signal) (property (index 0)))
+            (boundary (path pcb 0 0 0 10000 0 10000 10000 0 10000 0 0))
+            (rule (width 200) (clearance 300))
+          )
+          (placement
+            (component PAD
+              (place U1 3000 5000 front 0)
+              (place U2 4000 5000 front 0)
+            )
+          )
+          (library
+            (image PAD (pin p 1 0 0))
+            (padstack p (shape (rect F.Cu -150 -150 150 150)))
+          )
+          (network
+            (net A (pins U1-1))
+            (net B (pins U2-1))
+            (class FAST A
+              (rule (width 200) (clearance 1000) (clearance 200 (type smd_smd)))
+            )
+            (class FAST2 B
+              (rule (width 200) (clearance 1000) (clearance 200 (type smd_smd)))
+            )
+          )
+        )";
+        let board = crate::dsn::parse_dsn(dsn, "cross_class_smd")
+            .unwrap_or_else(|error| panic!("parse cross_class_smd: {error}"));
+        let report =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|violation| violation.kind == "clearance" && violation.required == 10_000),
+            "{}",
+            report.to_json()
         );
     }
 

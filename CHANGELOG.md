@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Honor class-local typed DSN clearances such as
+  `(clearance 0.2 (type smd_smd))` for same-class SMD-SMD pads instead of
+  collapsing them to the class's untyped clearance; cross-class pad pairs keep
+  the class-to-class clearance. DRC, routing obstacle maps, placement legality
+  and the GPU rasterizer share the same pad-pair model.
+- Treat a positive clearance as a minimum in DRC and placement checks: a gap
+  exactly equal to the required clearance is legal, while overlapping or
+  touching shapes at zero clearance remain violations.
+- Stop pad clearance halos from unblocking board-edge clearance cells in the
+  CPU and GPU obstacle maps. Pads already inside the edge band no longer make
+  the band passable, so newly routed copper is not steered beyond the outline.
+- Classify blocked `review` decisions from error-severity hard-gate reasons
+  only. A warning such as `hard_gate_dfm_coverage` stays in `hard_gate.reasons`,
+  `reason_codes` and `issues` but no longer turns a fixed-input DRC error into
+  `inspect_input`.
+- Accept `via_drills_um` and `default_via_drill_um` (plus the other via DFM
+  options) on MCP `inspect`, `layout_profile` and `review`, and apply them to
+  the BoardProfile hard gate. This makes the documented drill-coverage
+  remediation executable without a `.kicad_pro` supplement.
+- Do not list the requested time budget as an additional blocking reason in a
+  hard-gate-blocked `layout_score` summary, and document that `review`'s
+  recommended budget is a risk-tier practical budget rather than
+  `estimated_route_ms`.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added

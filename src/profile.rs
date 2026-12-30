@@ -2015,7 +2015,10 @@ fn layout_score_json(
             reasons.push(format!("{level} {label}"));
         }
     }
-    if time_factor < 0.8 && estimated_route_ms > 0.0 {
+    // A hard-gate failure already zeroes the probability at every budget.
+    // Reporting the budget as another blocking reason would imply that more
+    // time could unlock routing, which is not true until the gate is fixed.
+    if hard_ok && time_factor < 0.8 && estimated_route_ms > 0.0 {
         reasons.push(format!("{time_level} {budget_ms} ms budget"));
     }
     let reason_text = if reasons.is_empty() {
@@ -2588,6 +2591,30 @@ mod tests {
             "risk_blocked_hard_gate"
         ));
         assert!(has_issue(&profile, "hard_gate_outline_missing", None));
+    }
+
+    #[test]
+    fn blocked_layout_score_does_not_blame_budget() {
+        let mut board = clean_two_pin_board();
+        board.outlines.clear();
+        let profile =
+            build_board_profile_with_budget(&board, &RouteConfig::default(), None, Some(1));
+        let summary = profile
+            .pointer("/layout_score/summary")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(summary.contains("hard gate blocked"), "{summary}");
+        assert!(!summary.contains("ms budget"), "{summary}");
+        assert_eq!(
+            profile
+                .pointer("/layout_score/factors")
+                .and_then(Value::as_array)
+                .and_then(|factors| factors.last())
+                .and_then(|factor| factor.get("name"))
+                .and_then(Value::as_str),
+            Some("time_budget"),
+            "the time-budget factor should still be reported"
+        );
     }
 
     #[test]
@@ -3289,7 +3316,7 @@ mod tests {
     }
 
     #[test]
-    fn local_d_star_0045_reports_blocked_layout_score_for_router_drc() {
+    fn local_d_star_0045_hard_gate_passes_after_exact_clearance_fix() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let dsn = root.join(
             "reference/pcbworld_data_d_star/d3a/dsn/0045_retroreflectors_TANGOFLOCK/processed_v9_guide_v3_unrouted.dsn",
@@ -3315,11 +3342,14 @@ mod tests {
             &RouteConfig::default(),
             Some(&loaded.fixed_copper),
         );
+        // 0045's only fixed-input DRC finding was a gap exactly equal to the
+        // required clearance. A positive clearance is a minimum, so the board
+        // now passes the hard gate instead of being reported as blocked.
         assert_eq!(
             profile.pointer("/hard_gate/ok").and_then(Value::as_bool),
-            Some(false)
+            Some(true)
         );
-        assert!(has_hard_gate_reason(
+        assert!(!has_hard_gate_reason(
             &profile,
             "hard_gate_fixed_input_drc",
             "error"
@@ -3328,19 +3358,19 @@ mod tests {
             profile
                 .pointer("/layout_score/band")
                 .and_then(Value::as_str),
-            Some("blocked")
+            Some("likely")
         );
         assert_eq!(
             profile
                 .pointer("/layout_score/probability")
                 .and_then(Value::as_f64),
-            Some(0.0)
+            Some(0.97)
         );
         assert_eq!(
             profile
                 .pointer("/layout_score/optimization/priority")
                 .and_then(Value::as_str),
-            Some("required")
+            Some("none")
         );
     }
 }

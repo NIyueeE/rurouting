@@ -409,6 +409,16 @@ passing hard gate scores 1.0 (`likely`, priority `none`). Otherwise
 below 0.75 and `none` at 0.75 or above; `optimization.recommended` is true for
 `required` and `recommended`.
 
+Because a hard-gate failure already zeroes every budget sweep entry, the
+blocked summary does not list the requested time budget as another blocking
+reason: adding time cannot unlock routing until the gate is fixed. The
+`time_budget` factor is still reported for transparency. `review` recommends a
+practical risk-tier budget (120000, 300000 or 900000 ms by tier), not the
+larger `estimated_route_ms` value; for a long estimate the difference is
+visible in `estimated.estimated_route_ms` and the budget sweep. A request below
+the recommended tier budget is still reported with
+`budget_below_recommendation` when routing is actually recommended.
+
 `optimization.message` may advise improving the input layout externally and
 re-running layout feedback; it never recommends internal placement search,
 schematic generation or text-to-PCB. The `layout_score` is advisory only: it
@@ -437,19 +447,22 @@ and manage route-only jobs. `POST /layout-feedback` returns the
   copper, explicit counts, sorted `component_refs`, `locked_components`,
   `fixed_copper` conversion counts and input `diagnostics`. `layout` carries
   the BoardProfile including `layout_score` at the default 900000 ms budget.
-  It accepts `design`/`design_text`, optional `name` and fixed-copper options;
-  it writes no files.
+  It accepts `design`/`design_text`, optional `name`, fixed-copper options and
+  the via DFM/drill mapping options (`via_drills_um`, `default_via_drill_um`,
+  `via_in_pad`, `via_touching_pad`, hole clearances and
+  `via_dfm_fixed_copper`); it writes no files.
 - `layout_profile`: read-only static BoardProfile with `layout_score`. Accepts
   `design`/`design_text`, optional `name`, `fixed_copper_nets`/
-  `fixed_copper_map`, `ignore_net_classes`, `time_budget_ms` (default 900000),
-  and optional `output`/`manifest_output`. `output` writes the full tool
-  result. It never routes, modifies the design or claims routability; its
-  `layout_score.optimization` advice is external-layout triage only.
+  `fixed_copper_map`, via DFM/drill mapping options, `ignore_net_classes`,
+  `time_budget_ms` (default 900000), and optional `output`/`manifest_output`.
+  `output` writes the full tool result. It never routes, modifies the design or
+  claims routability; its `layout_score.optimization` advice is external-layout
+  triage only.
 - `review`: read-only routing review. Accepts `design`/`design_text`, optional
-  `name`, fixed-copper options, `ignore_net_classes`, `time_budget_ms`,
-  `max_threads`, `memory_budget_mb`, `include_drc` (default true),
-  `copper_to_edge_um`, `via_dfm_fixed_copper`, optional `route_result` and
-  `drc_result` objects, and optional `output`, `profile_output` and
+  `name`, fixed-copper options, via DFM/drill mapping options,
+  `ignore_net_classes`, `time_budget_ms`, `max_threads`, `memory_budget_mb`,
+  `include_drc` (default true), `copper_to_edge_um`, optional `route_result`
+  and `drc_result` objects, and optional `output`, `profile_output` and
   `manifest_output`. Its `profile` includes `layout_score` at the requested
   `time_budget_ms`; the same budget is the requested route budget. See
   [Review decisions and guidance](#review-decisions-and-guidance).
@@ -565,6 +578,11 @@ A `review` result looks like this (abridged; `profile` also includes
 | `route_with_tuning` | Route with guidance: fanout/refinement/negotiation/repair options and a time budget. Used for moderate/high static risk, when the requested budget is below the recommendation, or when a supplied `route_result` is not clean. High static risk keeps this decision even when `layout_score` recommends external layout improvement. |
 | `inspect_input` | Hard-gate input, netlist or integrity problem to inspect or fix before routing. |
 | `fix_layout` | Hard-gate board outline, pad placement or fixed-input physical problem, or blocking DRC violations, to fix before routing. |
+
+Hard-gate classification uses error-severity reasons only. Warning reasons such
+as `hard_gate_dfm_coverage` remain in `hard_gate.reasons`, `reason_codes` and
+`issues`, but do not override a physical `hard_gate_fixed_input_drc` error (or
+turn it into `inspect_input`).
 
 Review decisions are DSN routing guidance only. They contain no internal
 placement search, schematic, text-to-PCB or global placement fields or
@@ -941,9 +959,13 @@ Route defaults are unchanged by the agent layer:
 | adaptive grid refinement | up to 2 finer levels |
 
 `layout_score.time_budget_ms` defaults to `900000` for `layout_profile`,
-`/layout-feedback`, `review` and `inspect`. Missing drill data is reported as
-`via_drill_unknown` with `via_dfm_checked: false` rather than treated as a
-clean hole check. Fixed input copper is reported but never rewritten. Agent
+`/layout-feedback`, `review` and `inspect`. Missing drill data appears as a
+`hard_gate_dfm_coverage` warning in the BoardProfile hard gate
+(`via_drill_unknown` in `drc`/route diagnostics);
+`review.drc_summary.via_dfm_checked` and
+`drc.effective_options.via_dfm_checked` are false until drills are mapped.
+Supplying `via_drills_um`, `default_via_drill_um` or KiCad project/net-class
+drills clears that warning. Fixed input copper is reported but never rewritten. Agent
 guidance defaults are: inspect and run layout feedback before routing; use
 `layout_score` to decide whether external layout rework is worthwhile; pass
 reviewed options unchanged; request explicit outputs; bound long routes with a
@@ -1027,10 +1049,14 @@ maintained here; router benchmark results are in
 
 Development validation also ran profile/review on all 247 D* boards (D2 128,
 D3-A 99, D3-B 10, D3-C 10) with their supplemental KiCad project/PCB inputs:
-0 errors and 0 nondeterministic results across repeated calls; only `0045`
-reported `fix_layout`, and `0496` reported 27% (`unlikely`,
-`route_with_tuning`). Default CLI route SES and DRC outputs on five boards
-spanning D2/D3-A/D3-B/D3-C were byte-identical to the `main` baseline.
+0 errors and 0 nondeterministic results across repeated calls; at that time
+only `0045` reported `fix_layout`, and `0496` reported 27% (`unlikely`,
+`route_with_tuning`). The subsequent exact-clearance boundary fix makes
+`0045`'s only fixed-input finding legal, so the local `0045` reference now
+passes the hard gate at 97% (`likely`, priority `none`); the 247-board
+profile/review rerun should replace the historical `0045` count before it is
+quoted as current validation. Default CLI route SES and DRC outputs on five
+boards spanning D2/D3-A/D3-B/D3-C were byte-identical to the `main` baseline.
 
 ## Related pages
 

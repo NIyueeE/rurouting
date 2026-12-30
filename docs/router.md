@@ -47,10 +47,14 @@ for via landings, not for horizontal traces.
 For every net class, `src/grid.rs` rasterizes board edges, keepouts, pads,
 existing traces, existing vias and the outline into a map. A cell stores `0`
 for free space, `1 + net` for copper of a known net, and a hard marker for
-blocked space. A board-edge clearance cell can be overridden by a pad, so pins
-placed near the outline remain reachable; a real copper conflict cannot be
-overridden. Obstacle inflation is `clearance + trace_width / 2` and adds one
-grid pitch to account for the segment between two cell centers. Path shapes
+blocked space. A board-edge clearance cell is never made passable by a pad: a
+pad halo that reaches the band promotes those cells to a hard block, so new
+copper cannot route through the edge clearance even when a pad itself sits
+inside it. Pins already inside the band therefore remain unreachable until the
+input is fixed (or the connection stays unrouted). A real copper conflict
+cannot be overridden either. Obstacle inflation is
+`clearance + trace_width / 2` and adds one grid pitch to account for the
+segment between two cell centers. Path shapes
 are rasterized by scanning a row-wise corridor around each segment instead of
 its full bounding box, and per-class maps are built in parallel on the worker
 pool when multiple classes and workers are available.
@@ -388,6 +392,15 @@ shape. The result is a JSON document with the layer, nets, item types,
 position and required clearance, plus diagnostics, fixed-copper counts and
 the DRC effective options when returned by the CLI or MCP tool.
 
+Pad-pair clearance honors a class-local typed rule such as
+`(clearance 0.2 (type smd_smd))` for same-class SMD-SMD pads; different net
+classes keep their class-to-class clearance. A positive clearance is a
+minimum: a gap exactly equal to the required clearance is legal, while shape
+overlap or touching at zero clearance is still a violation. This keeps
+datasheet-pitch pads that sit exactly on a clearance floor from being reported
+as errors; it is also why the geometry checks compare strict `<` for positive
+clearance rather than `<=`.
+
 Pads that intentionally sit on or near the board outline are reported as edge
 clearance violations, as they are in a full DRC. Pass
 `--router.copper_to_edge_clearance_um=0` to disable the edge check.
@@ -431,7 +444,8 @@ other pads, keepouts, fixed traces and fixed vias, plus same-net physical
 non-overlap between different components. Pad-pair checks take the larger of the
 modeled clearance and the net-class/default floor, so a DSN `smd_smd` exception
 smaller than the net-class clearance cannot produce a KiCad-visible clearance
-error. Footprint keepouts are not associated
+error. The modeled clearance uses the same class-local typed rule as DRC.
+Footprint keepouts are not associated
 with a movable component and remain fixed; a move that would overlap a keepout
 is rejected by the legality gate, so components whose image keepout overlaps
 their pads stay in place. Since existing copper is never moved,

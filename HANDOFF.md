@@ -25,7 +25,27 @@ what is still open.
 - Remote: `https://github.com/NIyueeE/rurouting`; pushes to `main` run CI;
   releases are tag-driven.
 
-## Current state (2026-12-29)
+## Current state (2026-12-30)
+
+- Defect-fix batch after the `schema2pcb` routing investigation: class-local
+  typed `smd_smd` clearance for same-class SMD-SMD pads (cross-class keeps
+  class-to-class clearance); strict `<` for positive clearance (exact gap is
+  legal); pad clearance halos no longer override the board-edge block in CPU
+  or GPU obstacle maps; `review` classifies hard-gate failures from
+  error-severity reasons only; `inspect`/`layout_profile`/`review` accept the
+  DFM/drill mapping options and apply them to the BoardProfile gate; blocked
+  `layout_score` summaries no longer list the budget as another blocker.
+  Verified on the supplied `schema2pcb` DSN: fixed-input DRC drops from 1810
+  to 1735 (75 false positives removed), `review` returns `fix_layout`, and
+  `via_drills_um` clears `hard_gate_dfm_coverage`. `0045` now passes the hard
+  gate at 97% (`likely`) because its only fixed-input finding was exact-boundary.
+  A fresh 300 s release route on `schema2pcb` after the fixes finished
+  `partial`: 158/1157 routed (999 unrouted), DRC 1735 with **0 new**
+  violations (all 12 edge findings remain fixed-pad input findings; the two
+  J1-p5 GND connections are now left unrouted rather than crossing the edge
+  band). Grid construction still took 196 s of the 300 s budget. Full
+  247-board profile/review and PCBWorld/KiCad DRC reruns remain pending; see
+  Open and deferred threads.
 
 - Documentation is split by task. The README is the entry point; `usage` owns
   install, inputs, CLI and MCP; `agent` owns the agent workflow, shared
@@ -285,6 +305,17 @@ that still need a home there:
 - `layout_score` calibration is intentionally lightweight; revisit its A*
   corridor factor, throughput and pressure constants only with broader route
   evidence, not by tuning on `0496`.
+- Re-run the 247-board profile/review validation and the PCBWorld/KiCad DRC
+  checks after the class-local typed-clearance and exact-boundary changes.
+  `0045` now passes the hard gate; KiCad may still apply a net-class floor
+  above a class-local `smd_smd` exception to fixed pads, so benchmark DRC
+  must be treated as the ground truth for any changed result.
+- The supplied `schema2pcb` board still has genuine fixed-input DRC (1735
+  after false positives were removed), 183 netless pads and several
+  edge-constrained pads; it remains only partially routable (158/1157 in
+  300 s). Its obstacle-map build still consumes about 196 s before routing;
+  progress/cancellation during grid construction and the remaining input
+  defects are open.
 
 ### Deferred and closed backlog
 

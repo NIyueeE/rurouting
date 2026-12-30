@@ -6,6 +6,8 @@
 // the final cell values are bit-identical to the integer CPU rasterizer.
 
 const HARD_BLOCK: u32 = 0xffffffffu;
+// Written by the Stamp phase for board-edge clearance; no later phase may
+// unblock it, so a pad halo reaching the edge band promotes the cell instead.
 const EDGE_BLOCK: u32 = 0xfffffffeu;
 const JOB_WORDS: u32 = 8u;
 const TILE_WORDS: u32 = 5u;
@@ -243,7 +245,7 @@ fn finalize_pad(
         var next = atomicLoad(&state[index]);
         if (low != high) {
             next = HARD_BLOCK;
-        } else if (next == 0u || next == EDGE_BLOCK || next == high) {
+        } else if (next == 0u || next == high) {
             next = high;
         } else {
             next = HARD_BLOCK;

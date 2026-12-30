@@ -3441,12 +3441,53 @@ fn placement_options_schema() -> Value {
     })
 }
 
+fn dfm_options_schema() -> Value {
+    json!({
+        "via_in_pad": {
+            "type": "boolean",
+            "description": "Allow a via center inside a same-net SMD pad (default false)."
+        },
+        "via_touching_pad": {
+            "type": "boolean",
+            "description": "Allow via copper to touch same-net SMD pad copper (default false)."
+        },
+        "hole_to_hole_clearance_um": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Minimum edge-to-edge drill spacing between every pair of vias in micrometres (default 250)."
+        },
+        "hole_clearance_um": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Minimum edge-to-edge spacing between a via drill and foreign copper in micrometres (default 250)."
+        },
+        "via_drills_um": {
+            "type": "object",
+            "additionalProperties": {
+                "type": "number",
+                "exclusiveMinimum": 0
+            },
+            "description": "Per-via-padstack drill diameter mapping in micrometres, for example {\"via_sig\": 200}."
+        },
+        "default_via_drill_um": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Fallback via drill diameter in micrometres when the input carries no drill data."
+        },
+        "via_dfm_fixed_copper": {
+            "type": "string",
+            "enum": ["error", "warn", "ignore"],
+            "description": "Policy for via DFM findings that exist entirely in fixed input copper (default warn: reported separately in fixed_input_violations without blocking success)."
+        },
+    })
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the flat JSON schema table is the public route option contract"
 )]
 fn routing_options_schema() -> Value {
-    json!({
+    let properties = json!({
         "max_passes": {
             "type": "integer",
             "minimum": 0,
@@ -3697,42 +3738,6 @@ fn routing_options_schema() -> Value {
             "enum": ["45_degree", "90_degree", "any_angle"],
             "description": "Board-level router trace angle policy (default 45_degree); fixed input copper is reported but not rewritten."
         },
-        "via_in_pad": {
-            "type": "boolean",
-            "description": "Allow a via center inside a same-net SMD pad (default false)."
-        },
-        "via_touching_pad": {
-            "type": "boolean",
-            "description": "Allow via copper to touch same-net SMD pad copper (default false)."
-        },
-        "hole_to_hole_clearance_um": {
-            "type": "number",
-            "minimum": 0,
-            "description": "Minimum edge-to-edge drill spacing between every pair of vias in micrometres (default 250)."
-        },
-        "hole_clearance_um": {
-            "type": "number",
-            "minimum": 0,
-            "description": "Minimum edge-to-edge spacing between a via drill and foreign copper in micrometres (default 250)."
-        },
-        "via_drills_um": {
-            "type": "object",
-            "additionalProperties": {
-                "type": "number",
-                "exclusiveMinimum": 0
-            },
-            "description": "Per-via-padstack drill diameter mapping in micrometres, for example {\"via_sig\": 200}."
-        },
-        "default_via_drill_um": {
-            "type": "number",
-            "exclusiveMinimum": 0,
-            "description": "Fallback via drill diameter in micrometres when the input carries no drill data."
-        },
-        "via_dfm_fixed_copper": {
-            "type": "string",
-            "enum": ["error", "warn", "ignore"],
-            "description": "Policy for via DFM findings that exist entirely in fixed input copper (default warn: reported separately in fixed_input_violations without blocking success)."
-        },
         "checkpoint_on_best": {
             "type": "boolean",
             "description": "Write a live-best checkpoint on every global-best routed-count gain (default false)."
@@ -3766,7 +3771,8 @@ fn routing_options_schema() -> Value {
             "minimum": 1,
             "description": "Soft per-job memory budget in MiB used for deterministic grid/search preflight and server admission, not an OS hard limit."
         },
-    })
+    });
+    merge_properties(&[properties, dfm_options_schema()])
 }
 
 fn class_options_schema() -> Value {
@@ -3820,6 +3826,7 @@ fn drc_input_schema() -> Value {
     let properties = merge_properties(&[
         design_input_schema(),
         fixed_copper_input_schema(),
+        dfm_options_schema(),
         json!({
             "output": {
                 "type": "string",
@@ -3835,42 +3842,6 @@ fn drc_input_schema() -> Value {
                 "type": "number",
                 "minimum": 0,
                 "description": "Copper-to-board-edge clearance in micrometres (default 250)."
-            },
-            "via_in_pad": {
-                "type": "boolean",
-                "description": "Allow a via center inside a same-net SMD pad (default false)."
-            },
-            "via_touching_pad": {
-                "type": "boolean",
-                "description": "Allow via copper to touch same-net SMD pad copper (default false)."
-            },
-            "hole_to_hole_clearance_um": {
-                "type": "number",
-                "minimum": 0,
-                "description": "Minimum edge-to-edge drill spacing between every pair of vias in micrometres (default 250)."
-            },
-            "hole_clearance_um": {
-                "type": "number",
-                "minimum": 0,
-                "description": "Minimum edge-to-edge spacing between a via drill and foreign copper in micrometres (default 250)."
-            },
-            "via_drills_um": {
-                "type": "object",
-                "additionalProperties": {
-                    "type": "number",
-                    "exclusiveMinimum": 0
-                },
-                "description": "Per-via-padstack drill diameter mapping in micrometres."
-            },
-            "default_via_drill_um": {
-                "type": "number",
-                "exclusiveMinimum": 0,
-                "description": "Fallback via drill diameter in micrometres when the input carries no drill data."
-            },
-            "via_dfm_fixed_copper": {
-                "type": "string",
-                "enum": ["error", "warn", "ignore"],
-                "description": "Policy for via DFM findings that exist entirely in fixed input copper (default warn: reported separately in fixed_input_violations without blocking success)."
             },
         }),
     ]);
@@ -3893,7 +3864,11 @@ fn inspect_input_schema() -> Value {
             {"required": ["design"]},
             {"required": ["design_text"]},
         ],
-        "properties": merge_properties(&[design_input_schema(), fixed_copper_input_schema()]),
+        "properties": merge_properties(&[
+            design_input_schema(),
+            fixed_copper_input_schema(),
+            dfm_options_schema(),
+        ]),
     })
 }
 
@@ -4770,6 +4745,7 @@ fn layout_profile_input_schema() -> Value {
     let properties = merge_properties(&[
         design_input_schema(),
         fixed_copper_input_schema(),
+        dfm_options_schema(),
         json!({
             "ignore_net_classes": {
                 "type": "array",
@@ -4856,6 +4832,7 @@ fn review_input_schema() -> Value {
     let properties = merge_properties(&[
         design_input_schema(),
         fixed_copper_input_schema(),
+        dfm_options_schema(),
         json!({
             "ignore_net_classes": {
                 "type": "array",
@@ -4885,11 +4862,6 @@ fn review_input_schema() -> Value {
                 "type": "number",
                 "minimum": 0,
                 "description": "Copper-to-board-edge clearance in micrometres for the DRC summary (default 250 or supplemental KiCad project value)."
-            },
-            "via_dfm_fixed_copper": {
-                "type": "string",
-                "enum": ["error", "warn", "ignore"],
-                "description": "Policy for fixed-input via DFM findings in the DRC summary."
             },
             "route_result": {
                 "type": "object",
@@ -6959,7 +6931,7 @@ fn run_inspect_tool(args: &Value) -> Result<Value, String> {
         fixed_copper,
         ..
     } = load_design(args, &fixed_copper_nets)?;
-    let mut profile_config = RouteConfig::default();
+    let mut profile_config = profile_config_from_args(args)?;
     if let Some(value) = copper_override {
         profile_config.copper_to_edge_um = value;
     }
@@ -7516,6 +7488,20 @@ mod tests {
 
     fn fixture(name: &str) -> String {
         format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn hard_gate_reason_codes(profile: &Value) -> Vec<String> {
+        let Some(reasons) = profile
+            .pointer("/hard_gate/reasons")
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+        reasons
+            .iter()
+            .filter_map(|reason| reason.get("code").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect()
     }
 
     #[test]
@@ -10761,6 +10747,82 @@ mod tests {
         )
         .map_err(|error| error.to_string())?;
         assert_eq!(written, returned);
+        Ok(())
+    }
+
+    #[test]
+    fn inspect_review_and_layout_profile_apply_via_drill_mapping() -> Result<(), String> {
+        let design = fixture("keepout_diagnostics.dsn");
+        for (tool, pointer) in [("inspect", "/layout"), ("layout_profile", "/profile")] {
+            let result = call_tool_result(tool, &json!({"design": design}))?;
+            let structured = result
+                .get("structuredContent")
+                .ok_or_else(|| format!("{tool} missing structuredContent"))?;
+            let profile = structured
+                .pointer(pointer)
+                .ok_or_else(|| format!("{tool} missing {pointer}"))?;
+            let codes = hard_gate_reason_codes(profile);
+            assert!(
+                codes.contains(&"hard_gate_dfm_coverage".to_string()),
+                "{tool} baseline should report missing drill coverage: {codes:?}"
+            );
+        }
+        let unresolved_review = call_tool_result("review", &json!({"design": design}))?;
+        let unresolved_review = unresolved_review
+            .get("structuredContent")
+            .ok_or_else(|| "review missing structuredContent".to_string())?;
+        assert_eq!(
+            unresolved_review
+                .pointer("/drc_summary/via_dfm_checked")
+                .and_then(Value::as_bool),
+            Some(false),
+            "baseline review should report unchecked via DFM"
+        );
+
+        let drill_mappings = [
+            ("via_drills_um", json!({"pvia": 304.8})),
+            ("default_via_drill_um", json!(304.8)),
+        ];
+        for tool in ["inspect", "layout_profile", "review"] {
+            let pointer = if tool == "inspect" {
+                "/layout"
+            } else {
+                "/profile"
+            };
+            for (argument, value) in drill_mappings.clone() {
+                let mut arguments = json!({"design": design});
+                arguments[argument] = value;
+                let result = call_tool_result(tool, &arguments)
+                    .map_err(|error| format!("{tool} rejected {argument}: {error}"))?;
+                let structured = result
+                    .get("structuredContent")
+                    .ok_or_else(|| format!("{tool} missing structuredContent"))?;
+                validate_schema(
+                    tool_definition(tool)?
+                        .get("outputSchema")
+                        .ok_or_else(|| format!("{tool} missing outputSchema"))?,
+                    structured,
+                    tool,
+                )?;
+                let profile = structured
+                    .pointer(pointer)
+                    .ok_or_else(|| format!("{tool} missing {pointer}"))?;
+                let codes = hard_gate_reason_codes(profile);
+                assert!(
+                    !codes.contains(&"hard_gate_dfm_coverage".to_string()),
+                    "{tool} still reported missing drill coverage with {argument}: {codes:?}"
+                );
+                if tool == "review" {
+                    assert_eq!(
+                        structured
+                            .pointer("/drc_summary/via_dfm_checked")
+                            .and_then(Value::as_bool),
+                        Some(true),
+                        "review should report checked via DFM with {argument}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 

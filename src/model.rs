@@ -128,6 +128,7 @@ pub struct ClearanceMatrix {
     values: Vec<i64>,
     bases: Vec<i64>,
     default_value: i64,
+    class_typed: BTreeMap<(String, String, String), i64>,
 }
 
 impl ClearanceMatrix {
@@ -197,6 +198,36 @@ impl ClearanceMatrix {
         self.set(first_id, second_id, value);
     }
 
+    /// Stores a typed clearance rule scoped to one net class.
+    ///
+    /// Class-local typed rules are resolved by
+    /// [`Board::pad_pair_clearance`] for same-class pad pairs; they do not
+    /// widen or narrow cross-class pairs.
+    pub fn set_class_typed(&mut self, class: &str, first: &str, second: &str, value: i64) {
+        let (first, second) = ordered_clearance_names(first, second);
+        self.class_typed.insert(
+            (class.to_string(), first.to_string(), second.to_string()),
+            value,
+        );
+    }
+
+    /// Returns an explicit typed rule scoped to one net class, if present.
+    #[must_use]
+    pub fn class_typed_value(&self, class: &str, first: &str, second: &str) -> Option<i64> {
+        let (first, second) = ordered_clearance_names(first, second);
+        let key = (class.to_string(), first.to_string(), second.to_string());
+        self.class_typed.get(&key).copied()
+    }
+
+    /// Raises every class-local typed rule for one class to at least `value`.
+    pub fn raise_class_typed(&mut self, class: &str, value: i64) {
+        for ((entry_class, _, _), entry) in &mut self.class_typed {
+            if entry_class == class {
+                *entry = (*entry).max(value);
+            }
+        }
+    }
+
     /// Resolves the clearance between two classes.
     #[must_use]
     pub fn value(&self, first: usize, second: usize) -> i64 {
@@ -254,6 +285,9 @@ impl ClearanceMatrix {
                 *entry = (*entry).max(value);
             }
         }
+        for entry in self.class_typed.values_mut() {
+            *entry = (*entry).max(value);
+        }
     }
 
     /// Raises a symmetric named entry to at least `value`.
@@ -264,6 +298,14 @@ impl ClearanceMatrix {
         let current = self.value(first_id, second_id).max(value);
         self.values[first_id * size + second_id] = current;
         self.values[second_id * size + first_id] = current;
+    }
+}
+
+fn ordered_clearance_names<'a>(first: &'a str, second: &'a str) -> (&'a str, &'a str) {
+    if first <= second {
+        (first, second)
+    } else {
+        (second, first)
     }
 }
 
@@ -561,6 +603,41 @@ impl Board {
         }
     }
 
+    /// Returns the modeled clearance between two pads.
+    ///
+    /// A DSN class-local typed rule such as `(clearance 0.2 (type smd_smd))`
+    /// applies to same-class pads of the matching type and takes precedence
+    /// over the class's untyped clearance. Different classes keep the
+    /// class-to-class clearance (the larger class clearance when no
+    /// `class_class` rule exists), matching the class-local typed-rule
+    /// semantics used by Freerouting.
+    #[must_use]
+    pub fn pad_pair_clearance(&self, first: &Pad, second: &Pad) -> i64 {
+        let first_class = first
+            .net
+            .and_then(|index| self.nets.get(index))
+            .map(|net| net.class);
+        let second_class = second
+            .net
+            .and_then(|index| self.nets.get(index))
+            .map(|net| net.class);
+        if first_class == second_class
+            && let Some(class) = first_class.and_then(|index| self.classes.get(index))
+        {
+            let (first_type, second_type) = pad_type_pair(first, second);
+            if let Some(value) =
+                self.clearance_matrix
+                    .class_typed_value(&class.name, first_type, second_type)
+            {
+                return value;
+            }
+        }
+        self.clearance_between(
+            self.pad_clearance_item(first),
+            self.pad_clearance_item(second),
+        )
+    }
+
     /// Returns the local clearance floor for a pad's component pin, or zero
     /// when no footprint or pad override was imported.
     #[must_use]
@@ -644,6 +721,8 @@ impl Board {
     pub fn raise_clearance(&mut self, first: usize, second: usize, value: i64) {
         let first_name = self.trace_class_name(first).to_string();
         let second_name = self.trace_class_name(second).to_string();
+        self.clearance_matrix.raise_class_typed(&first_name, value);
+        self.clearance_matrix.raise_class_typed(&second_name, value);
         self.clearance_matrix
             .raise_by_name(&first_name, &second_name, value);
         let item_classes = ["smd", "pin", "via", "area", "boundary"];
@@ -701,5 +780,14 @@ impl Board {
             .enumerate()
             .filter_map(|(index, via)| via.spans(first, second).then_some(index))
             .collect()
+    }
+}
+
+const fn pad_type_pair(first: &Pad, second: &Pad) -> (&'static str, &'static str) {
+    match (first.is_smd, second.is_smd) {
+        (true, true) => ("smd", "smd"),
+        (false, false) => ("pin", "pin"),
+        (true, false) => ("smd", "pin"),
+        (false, true) => ("pin", "smd"),
     }
 }

@@ -83,9 +83,16 @@ the Freerouting `KiCad` JSON schema, not a `.kicad_pcb` file renamed to
 
 Typed rules such as `(clearance 50 (type smd_smd))` and `class_class` scopes
 populate the clearance matrix over trace, SMD, pin, via, area and boundary
-classes. The router and DRC query the matrix by item class. Planes take part
-in connectivity, and `--router.plane_as_obstacle` can treat them as obstacles
-for foreign nets.
+classes. A typed rule in the `structure` scope is a PCB-level default. A typed
+rule declared inside a net class is class-local: for pad pairs it applies to
+matching pad types on that same net class (for example same-class SMD-SMD
+pads) and takes precedence over the class's untyped clearance. Pads in
+different net classes keep the class-to-class clearance (the larger class
+clearance when no `class_class` rule exists). The router and DRC query the
+matrix by item class. A positive clearance is a minimum: a gap exactly equal
+to the required clearance is legal, while touching foreign copper at zero
+clearance is a violation. Planes take part in connectivity, and
+`--router.plane_as_obstacle` can treat them as obstacles for foreign nets.
 
 If a DSN omits its `(resolution <unit> <value>)` value, the parser reports a
 `default_resolution_used` warning and uses the default 100 units per declared
@@ -799,6 +806,14 @@ the same `diagnostics` shape as `inspect`/`route`, `fixed_copper` and a compact
 it returns. `drc` accepts `fixed_copper_nets` or `fixed_copper_map` and
 `via_dfm_fixed_copper` so DRC-only callers see the same input diagnostics,
 fixed-copper conversion and drill coverage as `inspect` and `route`.
+
+`inspect`, `layout_profile`, `review` and `drc` accept the via DFM and drill
+mapping options (`via_in_pad`, `via_touching_pad`, `hole_to_hole_clearance_um`,
+`hole_clearance_um`, `via_drills_um`, `default_via_drill_um`,
+`via_dfm_fixed_copper`); the profile-producing tools apply them to the
+fixed-input DRC/DFM gate. Supplying `via_drills_um` or `default_via_drill_um`
+can therefore clear a `hard_gate_dfm_coverage` warning on a DSN without a
+`.kicad_pro` supplement.
 
 The five routing/review MCP tools carry the shared `rurouting-agent/1` fields
 (`schema_version`, `tool`, `reason_codes`, `input` and `manifest`); existing
