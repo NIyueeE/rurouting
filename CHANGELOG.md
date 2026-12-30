@@ -25,6 +25,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   report the roles; `review.route_plan.recommended_options` preserves inline
   intent and `via_drills_um`/`via_dfm_fixed_copper` inputs, and fixed-input via
   DFM checks remain enabled.
+- Tool-side preflight and DRC diagnostics for the `schema2pcb` investigation
+  (default routing policy unchanged): `inspect.layout`, `layout_profile.profile`
+  and `route` results report `pin_escape`, the map-based preflight of
+  connections whose source or target pin has no passable cell at the selected
+  class width/clearance and grid pitch, with per-class and per-component
+  localisation, examples, a `pin_escape_unreachable` warning issue and
+  `pin_escape_unreachable` reason code. A profile summary is computed at the
+  planned grid while a route summary reflects the grid of the returned route,
+  so finer-grid refinement and pad-escape neckdown may still recover preflight
+  findings; the diagnostics qualify what more time at that configuration can
+  start. Route results carry
+  `routing.reachable_connections`/`routing.unreachable_connections`; a
+  time-budget `fallback_skipped_time_budget` diagnostic reports how many
+  unrouted connections are unreachable, and `route_unreachable_connections`
+  separates them from routable-but-unrouted connections. DRC entries and
+  reports now carry pad `component`/`pin` references with
+  `same_footprint`/`placement_fixable` flags and split blocking findings into
+  `new_copper_violations` and `fixed_input_clearance_violations`, with
+  `same_footprint_violations` and `placement_fixable_violations` counts;
+  `fixed_input_drc_intra_footprint` warns about same-footprint findings, and
+  the hard-gate message reports the same-footprint/two-pin/placement-fixable
+  breakdown. Review `drc_summary`/`route_summary` expose the new counts;
+  `route_summary` adds `new_copper_clean` and `unreachable_connections`, and
+  a route that only leaves fixed-input DRC is reported as having introduced no
+  new copper violations (`route_result_fixed_input_drc`). `reason_codes` split
+  into `route_fixed_input_drc`/`route_new_copper_drc` and
+  `drc_fixed_input_clearance_violations`/`drc_new_copper_violations` while
+  retaining the existing codes for callers without the new counts.
 
 ### Fixed
 
@@ -80,6 +108,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `drc_summary.via_dfm_checked` from the route's effective options when the
   provided summary omits it, and do not say "empty routed copper" in the
   fix-layout summary when routed copper is supplied.
+- Make the fine-pitch pad-row escape regression test actually exercise the
+  half-pitch halo rule: its 0.6 mm pitch aligned no pad centre with a grid
+  cell, so it passed even with the full-pitch margin bug. The fixture now uses
+  a 0.54 mm pitch on a 10 um grid, where the middle pad centre is only
+  passable with the half-pitch margin.
 
 ## [0.3.0] - 2026-12-29
 

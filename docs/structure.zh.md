@@ -17,7 +17,7 @@
 | `src/connectivity.rs` | 对已有焊盘、走线、过孔和平面的并查集分析 |
 | `src/engine.rs` | 共享的布线/DRC 流水线与布线配置 |
 | `src/intent.rs` | `routing-intent.json` 侧车解析与角色:pour-deferred 网络与无连接固定物理障碍,以及内置 `__ROUTING_NO_NET_OBSTACLES__` 处理 |
-| `src/profile.rs` | 只读、确定性的 `rurouting-profile/1` BoardProfile:硬门、布线器连接模型连通性、飞线、密度/逃逸、近似交叉、风险问题,以及与布线逻辑对齐的静态完成概率(`layout_score`) |
+| `src/profile.rs` | 只读、确定性的 `rurouting-profile/1` BoardProfile:硬门、布线器连接模型连通性、引脚逃逸预检、飞线、密度/逃逸、近似交叉、风险问题,以及与布线逻辑对齐的静态完成概率(`layout_score`) |
 | `src/agent.rs` | 共享的 `rurouting-agent/1` 信封、输入/选项摘要、运行 manifest 与 artifact 记录,以及 review 决策与布线计划构造 |
 | `src/checkpoint.rs` | 实时最佳快照检查点:原子写出 SES/DRC、JSON sidecar 与间隔节流 |
 | `src/dfm.rs` | 共享过孔 DFM 规则:钻孔数据解析、同网 SMD 焊盘约束与钻孔间距 |
@@ -27,9 +27,9 @@
 | `src/grid.rs` | 自适应布线网格、走廊式栅格化与按网类的障碍图 |
 | `src/gpu.rs` | `wgpu` 适配器选择、tile/job 编码、调度与障碍图 CPU 回退 |
 | `src/gpu.wgsl` | 用于 GPU 障碍图栅格化的精确 64 位 WGSL compute kernel |
-| `src/router.rs` | 带角度限制、可达性剪枝、状态循环/停滞早停、优雅停止、pass 级全局最佳快照回调、自适应细网格重试、过孔换层与 DFM、拆线重布、优化器与可选正交/45 度风格清理(覆盖会被序列化的快照)的 radix-heap A* 布线及 rayon 工作线程池 |
+| `src/router.rs` | 带角度限制、可达性剪枝、引脚逃逸预检、状态循环/停滞早停、优雅停止、pass 级全局最佳快照回调、自适应细网格重试、过孔换层与 DFM、拆线重布、优化器与可选正交/45 度风格清理(覆盖会被序列化的快照)的 radix-heap A* 布线及 rayon 工作线程池 |
 | `src/placement.rs` | 可选的由布线结果引导的布局微调:固定/可移动解析、有界候选移动、合法化检查、探测/完整布线评估、无回退比较、含基线画像与逐 trial 静态差值的试验报告,以及 DSN/KiCad 摆放改写 |
-| `src/drc.rs` | 间距与配置的过孔 DFM 检查及 JSON 报告 |
+| `src/drc.rs` | 间距与配置的过孔 DFM 检查及 JSON 报告,含焊盘 `component`/`pin` 引用与新铜/固定输入、同封装/可摆放修复分类 |
 | `src/ses.rs` | 保留布局锁定信息的 Specctra SES 写出 |
 | `src/mcp.rs` | MCP 2025-06-18 服务:stdio 与无状态 Streamable HTTP、JSON Schema 工具契约、`route`/`drc`/`inspect`/`layout_profile`/`review`,以及包装仅 route `/jobs` 生命周期与产物的 `job_submit`/`job_status`/`job_stop`/`job_cancel`/`job_artifacts`/`job_artifact` 工具;独立同步 `/layout-feedback` 端点、`/jobs` 准入/进度/取消/优雅停止、检查点及 route artifact 端点 |
 | `src/mcp_config.rs` | MCP 服务器启动配置:严格 `rurouting-server/1` 解析、CLI 覆盖、校验、限制与可选托管 `artifact_dir` |

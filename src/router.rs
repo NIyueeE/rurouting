@@ -7,10 +7,12 @@
 //! and rerouted in later passes.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
 
 use crate::connectivity::analyze_net;
 use crate::dfm::DfmOptions;
@@ -722,6 +724,119 @@ pub struct Unrouted {
     pub to: String,
 }
 
+/// Per-class counts in the pin-escape preflight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinEscapeClass {
+    /// Net class name.
+    pub class: String,
+    /// Connections in this class.
+    pub connections: usize,
+    /// Connections with passable source and target cells.
+    pub reachable: usize,
+    /// Connections with at least one endpoint without a passable pin cell.
+    pub unreachable: usize,
+}
+
+/// Component with at least one unreachable connection endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinEscapeComponent {
+    /// Component reference.
+    pub component: String,
+    /// Number of connection endpoints on this component that have no
+    /// passable pin cell.
+    pub unreachable_endpoints: usize,
+}
+
+/// One example connection that cannot start or end at the current grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinEscapeExample {
+    /// Net name.
+    pub net: String,
+    /// Net class name.
+    pub class: String,
+    /// Source pin rendered as `component-pin`.
+    pub from: String,
+    /// Target pin rendered as `component-pin`, or `plane`.
+    pub to: String,
+    /// Stable reason code.
+    pub reason: &'static str,
+}
+
+/// Result of the pin-escape preflight that uses the same obstacle maps and
+/// passable-pin filter as routing.
+///
+/// A connection whose source or target has no passable pin cell cannot be
+/// started at the current class width/clearance and grid. Finer-grid
+/// refinement and the pad-escape neckdown may still make some pin cells
+/// passable, so a profile summary is advisory before routing; the route
+/// result's summary is computed on the grid that produced the returned route.
+#[derive(Debug, Clone, Default)]
+pub struct PinEscapeSummary {
+    /// Selected grid pitch in micrometres.
+    pub grid_pitch_um: f64,
+    /// Grid width in cells.
+    pub grid_width: usize,
+    /// Grid height in cells.
+    pub grid_height: usize,
+    /// Number of residual connections considered.
+    pub connections: usize,
+    /// Connections with passable source and target cells (or a plane target).
+    pub reachable_connections: usize,
+    /// Connections with at least one unreachable endpoint.
+    pub unreachable_connections: usize,
+    /// Connections whose source pin has no passable cell.
+    pub unreachable_sources: usize,
+    /// Connections whose pin target has no passable cell.
+    pub unreachable_targets: usize,
+    /// Connections whose source and pin target are both unreachable.
+    pub unreachable_both: usize,
+    /// Distinct pins with no passable cell.
+    pub unreachable_pins: usize,
+    /// Counts per net class.
+    pub by_class: Vec<PinEscapeClass>,
+    /// Components with the most unreachable endpoints.
+    pub top_components: Vec<PinEscapeComponent>,
+    /// First few unreachable connections, for quick inspection.
+    pub examples: Vec<PinEscapeExample>,
+}
+
+impl PinEscapeSummary {
+    /// Returns the stable JSON document used by profile and route results.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({
+            "grid_pitch_um": self.grid_pitch_um,
+            "grid_width": self.grid_width,
+            "grid_height": self.grid_height,
+            "connections": self.connections,
+            "reachable_connections": self.reachable_connections,
+            "unreachable_connections": self.unreachable_connections,
+            "unreachable_sources": self.unreachable_sources,
+            "unreachable_targets": self.unreachable_targets,
+            "unreachable_both": self.unreachable_both,
+            "unreachable_pins": self.unreachable_pins,
+            "by_class": self.by_class.iter().map(|entry| json!({
+                "class": entry.class,
+                "connections": entry.connections,
+                "reachable": entry.reachable,
+                "unreachable": entry.unreachable,
+            })).collect::<Vec<_>>(),
+            "top_components": self.top_components.iter().map(|entry| json!({
+                "component": entry.component,
+                "unreachable_endpoints": entry.unreachable_endpoints,
+            })).collect::<Vec<_>>(),
+            "examples": self.examples.iter().map(|entry| json!({
+                "net": entry.net,
+                "class": entry.class,
+                "from": entry.from,
+                "to": entry.to,
+                "reason": entry.reason,
+            })).collect::<Vec<_>>(),
+            "note": "Passable pin cells use the same obstacle maps and passable_pin_states filter as routing. A connection with no passable source or target cell cannot be started at the current class width/clearance and grid; finer-grid refinement and pad-escape neckdown may still recover some of them, so use a route result's summary to see what remains unreachable under the configured fallback stages.",
+        })
+    }
+}
+
 struct ParallelWorkers {
     pool: ThreadPool,
     buffers: Mutex<Vec<Searcher>>,
@@ -802,6 +917,9 @@ pub struct RoutingResult {
     pub unrouted: Vec<Unrouted>,
     /// Whether the run completed or stopped early.
     pub status: RouteStatus,
+    /// Pin-escape preflight for the reported run. `None` when routing stopped
+    /// before obstacle maps were built.
+    pub pin_escape: Option<PinEscapeSummary>,
 }
 
 /// Routes a board with the grid maze router, retrying on a finer grid once when
@@ -1358,6 +1476,7 @@ fn stopped_before_maps(
         },
         unrouted,
         status,
+        pin_escape: None,
     }
 }
 
@@ -1424,13 +1543,6 @@ fn route_board_once(
         (None, Vec::new(), Vec::new(), 0, 0)
     };
     let mut pending_maps = initial_maps;
-    let mut gpu_status = pending_maps.as_ref().map_or_else(
-        || GpuStatus {
-            attempted: options.map.gpu,
-            ..GpuStatus::default()
-        },
-        |maps| maps.gpu_status.clone(),
-    );
     let mut searcher = Searcher::new(grid, board.layers.len().max(1));
     searcher.max_steps = options.max_steps;
     searcher.via_cost = options.via_cost;
@@ -1438,17 +1550,25 @@ fn route_board_once(
     searcher.reachability_budget = options.reachability_budget_cells;
     searcher.angle_restriction = options.angle_restriction;
     searcher.control = Some(control.clone());
-    let mut pin_states: HashMap<PinKey, Vec<usize>> = HashMap::new();
-    for connection in &connections {
-        pin_states
-            .entry(connection.from.clone())
-            .or_insert_with(|| pin_cells(board, &pin_pads, grid, &connection.from));
-        if let ConnectionTarget::Pin(pin) = &connection.to {
-            pin_states
-                .entry(pin.clone())
-                .or_insert_with(|| pin_cells(board, &pin_pads, grid, pin));
-        }
+    let pin_states = build_pin_states(board, &pin_pads, grid, &connections);
+    if pending_maps.is_none() {
+        pending_maps = Some(build_maps(
+            board,
+            &options.map,
+            workers.as_ref(),
+            &options.dfm,
+        ));
     }
+    let mut gpu_status = pending_maps.as_ref().map_or_else(
+        || GpuStatus {
+            attempted: options.map.gpu,
+            ..GpuStatus::default()
+        },
+        |maps| maps.gpu_status.clone(),
+    );
+    let pin_escape = pending_maps
+        .as_ref()
+        .map(|maps| pin_escape_summary_from_maps(board, &connections, &pin_states, maps, grid));
     let priority_flags: Vec<bool> = connections
         .iter()
         .map(|connection| connection_priority(board, options, connection))
@@ -1727,6 +1847,7 @@ fn route_board_once(
         stats: routing_stats,
         unrouted,
         status,
+        pin_escape,
     }
 }
 
@@ -3231,6 +3352,208 @@ fn build_connections(
         result.extend(mst_connections(board, net_index, pin_pads, &analysis, pins));
     }
     result
+}
+
+fn build_pin_states(
+    board: &Board,
+    pin_pads: &HashMap<PinKey, Vec<usize>>,
+    grid: crate::grid::Grid,
+    connections: &[Connection],
+) -> HashMap<PinKey, Vec<usize>> {
+    let mut pin_states = HashMap::new();
+    for connection in connections {
+        pin_states
+            .entry(connection.from.clone())
+            .or_insert_with(|| pin_cells(board, pin_pads, grid, &connection.from));
+        if let ConnectionTarget::Pin(pin) = &connection.to {
+            pin_states
+                .entry(pin.clone())
+                .or_insert_with(|| pin_cells(board, pin_pads, grid, pin));
+        }
+    }
+    pin_states
+}
+
+/// Builds the pin-escape preflight summary using the same obstacle maps and
+/// passable-pin filter as routing.
+///
+/// This is used by `inspect`/`layout_profile`/`review` to explain connections
+/// that cannot start or end at the current class rules. It does not route and
+/// does not change any default policy.
+#[must_use]
+pub(crate) fn pin_escape_summary(board: &Board, options: &RouterOptions) -> PinEscapeSummary {
+    let pin_pads = board.pin_pads();
+    let connections = build_connections(board, &pin_pads, options);
+    let (grid, _) = build_grid_with_reason(board, &options.map);
+    let units_per_um = board.resolution.units_per_micrometer();
+    let grid_pitch_um = if units_per_um.is_finite() && units_per_um > 0.0 {
+        f64_from_i64(grid.pitch) / units_per_um
+    } else {
+        0.0
+    };
+    let mut summary = PinEscapeSummary {
+        grid_pitch_um,
+        grid_width: grid.width,
+        grid_height: grid.height,
+        connections: connections.len(),
+        ..PinEscapeSummary::default()
+    };
+    if connections.is_empty() {
+        return summary;
+    }
+    let maps = build_maps(board, &options.map, None, &options.dfm);
+    let pin_states = build_pin_states(board, &pin_pads, grid, &connections);
+    fill_pin_escape_summary(&mut summary, board, &connections, &pin_states, &maps, &grid);
+    summary
+}
+
+fn pin_escape_summary_from_maps(
+    board: &Board,
+    connections: &[Connection],
+    pin_states: &HashMap<PinKey, Vec<usize>>,
+    maps: &MapSet,
+    grid: crate::grid::Grid,
+) -> PinEscapeSummary {
+    let units_per_um = board.resolution.units_per_micrometer();
+    let grid_pitch_um = if units_per_um.is_finite() && units_per_um > 0.0 {
+        f64_from_i64(grid.pitch) / units_per_um
+    } else {
+        0.0
+    };
+    let mut summary = PinEscapeSummary {
+        grid_pitch_um,
+        grid_width: grid.width,
+        grid_height: grid.height,
+        connections: connections.len(),
+        ..PinEscapeSummary::default()
+    };
+    fill_pin_escape_summary(&mut summary, board, connections, pin_states, maps, &grid);
+    summary
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the pin-escape preflight aggregates per-class, per-component and per-connection failures in one pass"
+)]
+fn fill_pin_escape_summary(
+    summary: &mut PinEscapeSummary,
+    board: &Board,
+    connections: &[Connection],
+    pin_states: &HashMap<PinKey, Vec<usize>>,
+    maps: &MapSet,
+    grid: &crate::grid::Grid,
+) {
+    const EXAMPLE_LIMIT: usize = 16;
+    const COMPONENT_LIMIT: usize = 16;
+    let mut by_class: BTreeMap<String, PinEscapeClass> = BTreeMap::new();
+    let mut components: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unreachable_pins: BTreeSet<PinKey> = BTreeSet::new();
+    let mut unreachable_connections = 0_usize;
+    let mut reachable_connections = 0_usize;
+    let mut unreachable_sources = 0_usize;
+    let mut unreachable_targets = 0_usize;
+    let mut unreachable_both = 0_usize;
+    let mut examples = Vec::new();
+    for connection in connections {
+        let Some(net) = board.nets.get(connection.net) else {
+            continue;
+        };
+        let class_name = board
+            .classes
+            .get(net.class)
+            .map_or("default", |class| class.name.as_str());
+        let map = maps.for_class(net.class);
+        let source_states = pin_states
+            .get(&connection.from)
+            .map_or(&[][..], Vec::as_slice);
+        let source_ok = !passable_pin_states(map, grid, connection.net, source_states).is_empty();
+        let (target_ok, target_pin) = match &connection.to {
+            ConnectionTarget::Pin(pin) => {
+                let states = pin_states.get(pin).map_or(&[][..], Vec::as_slice);
+                (
+                    !passable_pin_states(map, grid, connection.net, states).is_empty(),
+                    Some(pin),
+                )
+            }
+            ConnectionTarget::Plane => (true, None),
+        };
+        let entry = by_class
+            .entry(class_name.to_string())
+            .or_insert_with(|| PinEscapeClass {
+                class: class_name.to_string(),
+                connections: 0,
+                reachable: 0,
+                unreachable: 0,
+            });
+        entry.connections += 1;
+        if source_ok && target_ok {
+            entry.reachable += 1;
+            reachable_connections += 1;
+            continue;
+        }
+        entry.unreachable += 1;
+        unreachable_connections += 1;
+        let source_bad = !source_ok;
+        let target_bad = target_pin.is_some() && !target_ok;
+        if source_bad {
+            unreachable_sources += 1;
+            *components
+                .entry(connection.from.component.clone())
+                .or_default() += 1;
+            unreachable_pins.insert(connection.from.clone());
+        }
+        if let Some(pin) = target_pin
+            && target_bad
+        {
+            unreachable_targets += 1;
+            *components.entry(pin.component.clone()).or_default() += 1;
+            unreachable_pins.insert(pin.clone());
+        }
+        if source_bad && target_bad {
+            unreachable_both += 1;
+        }
+        if examples.len() < EXAMPLE_LIMIT {
+            let reason = match (source_bad, target_bad) {
+                (true, true) => "both_endpoints_no_passable_pin_cell",
+                (true, false) => "source_no_passable_pin_cell",
+                (false, true) => "target_no_passable_pin_cell",
+                (false, false) => "unreachable",
+            };
+            examples.push(PinEscapeExample {
+                net: net.name.clone(),
+                class: class_name.to_string(),
+                from: format!("{}-{}", connection.from.component, connection.from.pin),
+                to: match &connection.to {
+                    ConnectionTarget::Pin(pin) => format!("{}-{}", pin.component, pin.pin),
+                    ConnectionTarget::Plane => "plane".to_string(),
+                },
+                reason,
+            });
+        }
+    }
+    let mut top_components: Vec<PinEscapeComponent> = components
+        .into_iter()
+        .map(|(component, unreachable_endpoints)| PinEscapeComponent {
+            component,
+            unreachable_endpoints,
+        })
+        .collect();
+    top_components.sort_by(|first, second| {
+        second
+            .unreachable_endpoints
+            .cmp(&first.unreachable_endpoints)
+            .then_with(|| first.component.cmp(&second.component))
+    });
+    top_components.truncate(COMPONENT_LIMIT);
+    summary.reachable_connections = reachable_connections;
+    summary.unreachable_connections = unreachable_connections;
+    summary.unreachable_sources = unreachable_sources;
+    summary.unreachable_targets = unreachable_targets;
+    summary.unreachable_both = unreachable_both;
+    summary.unreachable_pins = unreachable_pins.len();
+    summary.by_class = by_class.into_values().collect();
+    summary.top_components = top_components;
+    summary.examples = examples;
 }
 
 fn plane_connections(
@@ -6844,6 +7167,33 @@ mod tests {
         let result = route_board(&board, &options);
         assert_eq!(result.stats.routed, 1, "traces: {:?}", result.traces);
         assert_eq!(result.stats.unrouted, 0);
+        let summary = super::pin_escape_summary(&board, &options);
+        assert_eq!(summary.connections, 1);
+        assert_eq!(summary.reachable_connections, 0);
+        assert_eq!(summary.unreachable_connections, 1);
+        assert_eq!(summary.unreachable_sources, 1);
+        assert_eq!(summary.unreachable_targets, 0);
+        assert_eq!(summary.unreachable_both, 0);
+        assert_eq!(summary.unreachable_pins, 1);
+        assert_eq!(
+            summary
+                .top_components
+                .first()
+                .map(|entry| (entry.component.as_str(), entry.unreachable_endpoints)),
+            Some(("R1", 1))
+        );
+        assert_eq!(
+            summary.examples.first().map(|entry| entry.reason),
+            Some("source_no_passable_pin_cell")
+        );
+        assert_eq!(
+            result
+                .pin_escape
+                .as_ref()
+                .map(|entry| entry.unreachable_connections),
+            Some(0),
+            "the accepted escape-width recovery map should be passable"
+        );
         assert!(
             super::reduced_width_trace_count(&board, &result.traces) > 0,
             "full-width routing must not start from an illegal pin cell; only a narrower escape is legal: {:?}",

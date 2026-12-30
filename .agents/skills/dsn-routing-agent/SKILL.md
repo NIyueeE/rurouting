@@ -95,7 +95,16 @@ subset.
    `drc.violations` is empty. Fixed-input via DFM findings in
    `drc.fixed_input_violations` do not block success under the default
    `via_dfm_fixed_copper: "warn"` policy. Always report `partial`, `stopped`,
-   `cancelled`, unrouted connections and DRC counts explicitly. For long runs,
+   `cancelled`, unrouted connections and DRC counts explicitly. Read
+   `pin_escape` and `routing.unreachable_connections`: connections whose
+   source or target pin has no passable cell on the returned grid cannot be
+   started by more time at that configuration; when they remain after the
+   configured refinement and pad-escape neckdown, report them as
+   layout/footprint/class-rule problems instead of rerunning. A preflight
+   profile may list them at the planned grid before fallback stages run.
+   Check `drc.new_copper_violations` and
+   `drc.fixed_input_clearance_violations` separately: routing with no new
+   copper violations can still leave fixed-input DRC for the layout owner. For long runs,
    use `job_submit` with the same options (and `artifacts: true` for an
    artifact job), poll `job_status`, and control it with `job_stop` or
    `job_cancel`.
@@ -195,8 +204,10 @@ Include in the final report:
 - profile risk tier and key `reason_codes`, plus the `review` decision and
   summary;
 - the exact route outcome: `status`, `stop_reason`, connections/routed/
-  unrouted, DRC `violations` and `fixed_input_violations`, and whether
-  `via_dfm_checked` was true;
+  unrouted, reachable/unreachable connections, DRC `violations`,
+  `fixed_input_violations`, `new_copper_violations` and
+  `fixed_input_clearance_violations` (plus the same-footprint/placement-fixable
+  split when present), and whether `via_dfm_checked` was true;
 - artifact paths, artifact names/content used, or URLs with manifest digests;
 - any limitation that affects the claim: the profile and `layout_score` are
   static advisory estimates, not a routability guarantee or infeasibility

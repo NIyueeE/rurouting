@@ -8,7 +8,7 @@ use crate::intent::RoutingIntent;
 use crate::model::{Board, ClearanceItem, Trace, Via, ViaDef};
 
 /// One clearance violation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Violation {
     /// `clearance` or `edge_clearance`.
     pub kind: &'static str,
@@ -31,6 +31,20 @@ pub struct Violation {
     /// True when both copper items belong to the fixed input (not routed
     /// traces or vias).
     pub fixed_input: bool,
+    /// First pad's component reference, when the first item is a pad.
+    pub component: Option<String>,
+    /// First pad's pin name, when the first item is a pad.
+    pub pin: Option<String>,
+    /// Second pad's component reference, when the second item is a pad.
+    pub component2: Option<String>,
+    /// Second pad's pin name, when the second item is a pad.
+    pub pin2: Option<String>,
+    /// True/false when both items are pads of the same/different footprints;
+    /// `None` when the finding is not a pad-pair finding.
+    pub same_footprint: Option<bool>,
+    /// True when moving components could fix a cross-footprint pad-pair
+    /// finding; `None` for findings that placement cannot address.
+    pub placement_fixable: Option<bool>,
 }
 
 /// Result of a DRC run.
@@ -126,6 +140,43 @@ impl DrcReport {
         self.fixed_input_violations = keep;
     }
 
+    /// Blocking findings introduced by routed copper (at least one item is
+    /// outside the fixed input).
+    #[must_use]
+    pub fn new_copper_violations(&self) -> usize {
+        self.violations
+            .iter()
+            .filter(|violation| !violation.fixed_input)
+            .count()
+    }
+
+    /// Blocking fixed-input clearance/edge findings that remain after routing.
+    #[must_use]
+    pub fn fixed_input_clearance_violations(&self) -> usize {
+        self.violations
+            .iter()
+            .filter(|violation| violation.fixed_input)
+            .count()
+    }
+
+    /// Blocking findings between two pads of the same footprint.
+    #[must_use]
+    pub fn same_footprint_violations(&self) -> usize {
+        self.violations
+            .iter()
+            .filter(|violation| violation.same_footprint == Some(true))
+            .count()
+    }
+
+    /// Blocking cross-footprint pad-pair findings that placement could address.
+    #[must_use]
+    pub fn placement_fixable_violations(&self) -> usize {
+        self.violations
+            .iter()
+            .filter(|violation| violation.placement_fixable == Some(true))
+            .count()
+    }
+
     /// Serialises the report as a small JSON document.
     #[must_use]
     pub fn to_json(&self) -> String {
@@ -135,7 +186,14 @@ impl DrcReport {
         write_violation_array(&mut output, &self.fixed_input_violations);
         output.push_str("  ],\n  \"ignored_class_violations\": [\n");
         write_violation_array(&mut output, &self.ignored_class_violations);
-        output.push_str("  ]\n}\n");
+        let _ = write!(
+            output,
+            "  ],\n  \"new_copper_violations\": {},\n  \"fixed_input_clearance_violations\": {},\n  \"same_footprint_violations\": {},\n  \"placement_fixable_violations\": {}\n}}\n",
+            self.new_copper_violations(),
+            self.fixed_input_clearance_violations(),
+            self.same_footprint_violations(),
+            self.placement_fixable_violations()
+        );
         output
     }
 }
@@ -149,7 +207,7 @@ fn write_violation_array(output: &mut String, violations: &[Violation]) {
         };
         let _ = writeln!(
             output,
-            "    {{\"type\": \"{}\", \"layer\": \"{}\", \"net\": {}, \"net2\": {}, \"item\": \"{}\", \"item2\": \"{}\", \"x\": {}, \"y\": {}, \"required\": {}}}{comma}",
+            "    {{\"type\": \"{}\", \"layer\": \"{}\", \"net\": {}, \"net2\": {}, \"item\": \"{}\", \"item2\": \"{}\", \"x\": {}, \"y\": {}, \"required\": {}, \"fixed_input\": {}, \"component\": {}, \"pin\": {}, \"component2\": {}, \"pin2\": {}, \"same_footprint\": {}, \"placement_fixable\": {}}}{comma}",
             violation.kind,
             escape(&violation.layer),
             json_string(violation.net.as_deref()),
@@ -158,7 +216,14 @@ fn write_violation_array(output: &mut String, violations: &[Violation]) {
             violation.item2,
             violation.x,
             violation.y,
-            violation.required
+            violation.required,
+            violation.fixed_input,
+            json_string(violation.component.as_deref()),
+            json_string(violation.pin.as_deref()),
+            json_string(violation.component2.as_deref()),
+            json_string(violation.pin2.as_deref()),
+            json_bool(violation.same_footprint),
+            json_bool(violation.placement_fixable)
         );
     }
 }
@@ -350,6 +415,7 @@ fn check_via_pad_rules(
                         y: via.center.y,
                         required: 0,
                         fixed_input,
+                        ..Violation::default()
                     },
                 );
             }
@@ -369,6 +435,7 @@ fn check_via_pad_rules(
                         y: via.center.y,
                         required: 0,
                         fixed_input,
+                        ..Violation::default()
                     },
                 );
             }
@@ -404,6 +471,7 @@ fn check_via_hole_spacing(
                         .saturating_add(second_radius)
                         .saturating_add(dfm.hole_to_hole_clearance.max(0)),
                     fixed_input: first_fixed && second_fixed,
+                    ..Violation::default()
                 },
             );
         }
@@ -474,6 +542,7 @@ fn check_hole_against_pads(
                 y: via.center.y,
                 required: dfm.hole_clearance,
                 fixed_input: via_fixed,
+                ..Violation::default()
             },
         );
     }
@@ -528,6 +597,7 @@ fn check_hole_against_traces(
                 y: via.center.y,
                 required: dfm.hole_clearance,
                 fixed_input: via_fixed && trace_fixed,
+                ..Violation::default()
             },
         );
     }
@@ -571,6 +641,7 @@ fn check_hole_against_vias(
                 y: via.center.y,
                 required: dfm.hole_clearance,
                 fixed_input: via_fixed && other_fixed,
+                ..Violation::default()
             },
         );
     }
@@ -721,6 +792,10 @@ fn check_layer(
                 .max(second.local_clearance);
             if first.shape.violates(&second.shape, clearance) {
                 let center = first.shape.report_center();
+                let (component, pin) = pad_identity(board, first.pad);
+                let (component2, pin2) = pad_identity(board, second.pad);
+                let (same_footprint, placement_fixable) =
+                    pad_pair_classification(board, first.pad, second.pad);
                 report.violations.push(Violation {
                     kind: "clearance",
                     layer: board
@@ -735,6 +810,12 @@ fn check_layer(
                     y: center.y,
                     required: clearance,
                     fixed_input: first.fixed && second.fixed,
+                    component,
+                    pin,
+                    component2,
+                    pin2,
+                    same_footprint,
+                    placement_fixable,
                 });
             }
         }
@@ -756,6 +837,7 @@ fn check_outline(board: &Board, items: &[Item], copper_to_edge: i64, report: &mu
                     .max(board.clearance_between(item.clearance, ClearanceItem::Boundary));
                 if item.shape.violates(&edge, required) {
                     let center = item.shape.report_center();
+                    let (component, pin) = pad_identity(board, item.pad);
                     report.violations.push(Violation {
                         kind: "edge_clearance",
                         layer: board
@@ -770,6 +852,12 @@ fn check_outline(board: &Board, items: &[Item], copper_to_edge: i64, report: &mu
                         y: center.y,
                         required,
                         fixed_input: item.fixed,
+                        component,
+                        pin,
+                        component2: None,
+                        pin2: None,
+                        same_footprint: None,
+                        placement_fixable: None,
                     });
                 }
             }
@@ -781,10 +869,40 @@ fn net_name(board: &Board, net: usize) -> Option<String> {
     board.nets.get(net).map(|entry| entry.name.clone())
 }
 
+fn pad_identity(board: &Board, pad: Option<usize>) -> (Option<String>, Option<String>) {
+    pad.and_then(|index| board.pads.get(index))
+        .map_or((None, None), |pad| {
+            (Some(pad.pin.component.clone()), Some(pad.pin.pin.clone()))
+        })
+}
+
+fn pad_pair_classification(
+    board: &Board,
+    first: Option<usize>,
+    second: Option<usize>,
+) -> (Option<bool>, Option<bool>) {
+    let (Some(first), Some(second)) = (first, second) else {
+        return (None, None);
+    };
+    let (Some(first), Some(second)) = (board.pads.get(first), board.pads.get(second)) else {
+        return (None, None);
+    };
+    let same_footprint = first.pin.component == second.pin.component;
+    (Some(same_footprint), Some(!same_footprint))
+}
+
 fn json_string(value: Option<&str>) -> String {
     match value {
         Some(value) => format!("\"{}\"", escape(value)),
         None => "null".to_string(),
+    }
+}
+
+fn json_bool(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "null",
     }
 }
 
@@ -899,6 +1017,62 @@ mod tests {
             check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
         assert!(!report.is_clean());
         assert!(report.to_json().contains("clearance"));
+    }
+
+    #[test]
+    fn reports_pad_references_and_classification_counts() {
+        let mut board = board_with_two_pads();
+        let report =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
+        assert_eq!(report.violations.len(), 1);
+        let violation = &report.violations[0];
+        assert_eq!(violation.component.as_deref(), Some("U1"));
+        assert_eq!(violation.pin.as_deref(), Some("1"));
+        assert_eq!(violation.component2.as_deref(), Some("U2"));
+        assert_eq!(violation.pin2.as_deref(), Some("1"));
+        assert_eq!(violation.same_footprint, Some(false));
+        assert_eq!(violation.placement_fixable, Some(true));
+        assert_eq!(report.new_copper_violations(), 0);
+        assert_eq!(report.fixed_input_clearance_violations(), 1);
+        assert_eq!(report.same_footprint_violations(), 0);
+        assert_eq!(report.placement_fixable_violations(), 1);
+        let json = report.to_json();
+        for expected in [
+            "\"new_copper_violations\": 0",
+            "\"fixed_input_clearance_violations\": 1",
+            "\"same_footprint_violations\": 0",
+            "\"placement_fixable_violations\": 1",
+            "\"component\": \"U1\"",
+            "\"pin\": \"1\"",
+            "\"component2\": \"U2\"",
+            "\"pin2\": \"1\"",
+            "\"same_footprint\": false",
+            "\"placement_fixable\": true",
+            "\"fixed_input\": true",
+        ] {
+            assert!(json.contains(expected), "missing {expected:?}: {json}");
+        }
+
+        board.pads[1].pin.component = "U1".to_string();
+        let report =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
+        assert_eq!(report.violations.len(), 1);
+        assert_eq!(report.violations[0].same_footprint, Some(true));
+        assert_eq!(report.violations[0].placement_fixable, Some(false));
+        assert_eq!(report.same_footprint_violations(), 1);
+        assert_eq!(report.placement_fixable_violations(), 0);
+
+        let trace = Trace {
+            net: 0,
+            layer: 0,
+            width: 100,
+            points: vec![Point::new(500, 0), Point::new(500, 1_000)],
+            protected: false,
+        };
+        let report =
+            check_board_with_options(&board, &[trace], &[], 0, &crate::dfm::DfmOptions::default());
+        assert!(report.new_copper_violations() >= 1);
+        assert!(report.fixed_input_clearance_violations() >= 1);
     }
 
     #[test]

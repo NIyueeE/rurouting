@@ -116,6 +116,18 @@ have changed the files.
    findings stay in real blocking `drc.violations` even when their class is
    ignored. They are not in `routing.unrouted` and are not failed
    connections.
+   The route result also reports `pin_escape`: connections whose source or
+   target pin has no passable grid cell on the grid that produced the returned
+   route. At that grid more negotiation time cannot start them; if they remain
+   after the configured refinement and pad-escape neckdown, fix the layout,
+   footprint or class rules instead. A preflight profile may list them at the
+   planned grid before routing; the route result reports what remains. Keep
+   unreachable connections distinct from routable
+   connections the router merely left unrouted, and check
+   `drc.new_copper_violations` separately from
+   `drc.fixed_input_clearance_violations`: a route that introduces no new
+   copper violations still leaves fixed-input SMT-pad DRC for the layout
+   owner.
    Report partial, stopped, cancelled, unrouted and DRC outcomes explicitly.
    For long-running work, submit the same arguments through `job_submit`
    (adding `artifacts: true` for an artifact job), poll `job_status`, and use
@@ -189,8 +201,11 @@ enumeration. Current examples:
 
 - route: `route_completed`, `route_partial`, `route_cancelled`,
   `route_failed`, `route_clean`, `route_unrouted_connections`,
-  `route_drc_violations`, `route_fixed_input_violations`;
+  `route_unreachable_connections`, `route_drc_violations`,
+  `route_fixed_input_drc`, `route_new_copper_drc`,
+  `route_fixed_input_violations`;
 - drc: `drc_clean`, `drc_violations`, `drc_fixed_input_violations`,
+  `drc_new_copper_violations`, `drc_fixed_input_clearance_violations`,
   `drc_via_dfm_checked`, `drc_via_dfm_unchecked`;
 - inspect: `inspect_ok` or `inspect_input_errors`, `inspect_input_warnings`,
   `inspect_locked_components`, `inspect_fixed_copper_converted`,
@@ -338,6 +353,7 @@ writing files.
 | `design` | `name`, `layers`, `signal_layers`, `nets`, `components`, `placements`, `physical_pads`, `connections`, `existing_traces`, `existing_vias`, `planes`, `keepouts`, `outline_present`, `board_area_mm2` |
 | `hard_gate` | `ok`, `reasons` (`code`, `severity`, `message`), `checked`, `not_checked` |
 | `connectivity` | `connections`, `pin_connections`, `plane_connections`, `nets_with_connections`, `dangling_pins`, `nets_with_dangling_pins`, `existing_copper_nets`, `ignored_classes`, `pour_deferred_nets`, `fixed_obstacle_nets`, `do_not_route_nets`, `routing_intent`, `note` |
+| `pin_escape` | `grid_pitch_um`, `grid_width`, `grid_height`, `connections`, `reachable_connections`, `unreachable_connections`, `unreachable_sources`, `unreachable_targets`, `unreachable_both`, `unreachable_pins`, `by_class`, `top_components`, `examples`, `note` |
 | `airwire` | `unit` (mm), `connections_measured`, `connections_without_airwire`, HPWL totals/p50/p95/max, `mst_total_mm`, `by_class`, `longest` |
 | `density` | `pin_pads`, pins and connections per 100 mm2, peak pins in a 10 mm window and its center, max pins per component, minimum pin pitch, minimum pad-to-edge distance, `largest_components` |
 | `escape` | `risk`, `fine_pitch_components`, `fine_pitch_component_count`, `high_risk_component_count` |
@@ -367,6 +383,28 @@ risk. Fixed copper mapped into the board is part of the existing-copper
 connection model; via feasibility (via-in-pad, touching-pad, hole spacing and
 drill coverage) is checked by the hard gate's `fixed_input_drc`/`dfm_coverage`
 checks rather than a separate `connectivity.via_feasibility` field.
+
+`pin_escape` is the routing preflight: it builds the same obstacle maps and
+passable-pin filter the router uses and counts connections that have no
+passable source or target pin cell at the selected class width/clearance and
+grid pitch. `by_class` and `top_components` localize the problem, `examples`
+name the affected nets and pins, and a `pin_escape_unreachable` warning issue
+appears when any connection is unreachable. Unreachable connections are not a
+router budget problem at the planned grid: more negotiation time cannot start
+them, while finer-grid refinement or pad-escape neckdown may still recover
+some. A route result's `pin_escape` reports what remains unreachable on its
+final grid.
+
+The `hard_gate_fixed_input_drc` message and `drc` report classify pad-pair
+findings. Each blocking violation carries `fixed_input`, `component`/`pin`
+(and `component2`/`pin2` when two pads are involved), and `same_footprint` /
+`placement_fixable` flags. Reports and summaries also expose
+`new_copper_violations`, `fixed_input_clearance_violations`,
+`same_footprint_violations` and `placement_fixable_violations` counts.
+Same-footprint findings are mostly differential-pair/footprint geometry;
+cross-footprint placement-fixable findings can be resolved by the layout
+owner. A warning issue `fixed_input_drc_intra_footprint` calls out the
+same-footprint share.
 
 Deterministic ordering applies to every array, keyed by stable values.
 Issues are localized where possible with `component`, `net` and
@@ -588,6 +626,10 @@ A `review` result looks like this (abridged; `profile` also includes
     "violations": 0,
     "fixed_input_violations": 0,
     "ignored_class_violations": 0,
+    "new_copper_violations": 0,
+    "fixed_input_clearance_violations": 0,
+    "same_footprint_violations": 0,
+    "placement_fixable_violations": 0,
     "via_dfm_checked": true
   },
   "route_summary": null,
@@ -648,12 +690,23 @@ for `route_now`/`route_with_tuning`, `inspect` for `inspect_input` and `drc`
 for `fix_layout`. `drc_summary` is present when `include_drc` is true or
 `drc_result` was supplied; `source` is `computed` or `provided` and the summary
 reports `clean`, `violations`, `fixed_input_violations`,
-`ignored_class_violations` and `via_dfm_checked`. Otherwise `drc_summary` is
+`ignored_class_violations`, `new_copper_violations`,
+`fixed_input_clearance_violations`, `same_footprint_violations`,
+`placement_fixable_violations` and `via_dfm_checked`; the four classification
+counts are omitted when a caller-supplied legacy DRC summary lacks them.
+Otherwise `drc_summary` is
 `null`. `route_summary` is
 present when `route_result` is supplied and summarizes `status`, `success`,
 connections/routed/unrouted, `drc_violations`, `fixed_input_violations`,
-`stop_reason` and an `assessment` of `clean`, `incomplete`, `drc_failed` or
-`failed`; otherwise it is `null`.
+`new_copper_violations`, `fixed_input_clearance_violations`,
+`new_copper_clean`, `unreachable_connections`, `stop_reason` and an
+`assessment` of `clean`, `incomplete`, `drc_failed` or `failed` (the new
+counts, `new_copper_clean` and `unreachable_connections` are omitted when a
+caller-supplied legacy route result lacks them); otherwise it
+is `null`. When `drc_failed` comes from fixed-input findings only
+(`new_copper_clean: true`), the summary and reason codes say that no new
+copper violations were introduced, and a `route_result_fixed_input_drc`
+reason code distinguishes it from a route that introduced new copper DRC.
 
 ### 0496 guidance
 

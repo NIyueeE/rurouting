@@ -62,6 +62,7 @@ fn profile_command_prints_short_summary() -> Result<(), Box<dyn Error>> {
         "hard gate: ok",
         "risk: low",
         "connections: 1",
+        "pin escape: 0 unreachable of 1 connection(s) (1 reachable)",
         "airwire: HPWL",
         "layout score: 100% (likely)",
         "optimization priority none",
@@ -1026,6 +1027,10 @@ fn placement_outputs_require_enabled_search() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end test covers intent discovery, connection exclusion, real DRC counts and SES output"
+)]
 fn routing_intent_excludes_pour_and_fixed_nets_but_keeps_real_drc() -> Result<(), Box<dyn Error>> {
     let board = fixture("routing_intent/board.dsn");
     let drc_path = temp_path("routing-intent", "json");
@@ -1067,6 +1072,43 @@ fn routing_intent_excludes_pour_and_fixed_nets_but_keeps_real_drc() -> Result<()
         Some(0),
         "intent physical nets must not be hidden as ignored: {}",
         serde_json::to_string(&report)?
+    );
+    assert_eq!(
+        report
+            .get("new_copper_violations")
+            .and_then(serde_json::Value::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        report
+            .get("fixed_input_clearance_violations")
+            .and_then(serde_json::Value::as_u64),
+        Some(3)
+    );
+    assert_eq!(
+        report
+            .get("same_footprint_violations")
+            .and_then(serde_json::Value::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        report
+            .get("placement_fixable_violations")
+            .and_then(serde_json::Value::as_u64),
+        Some(3)
+    );
+    assert!(
+        violations.iter().all(|violation| {
+            violation
+                .get("fixed_input")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+                && violation
+                    .get("component")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
+        }),
+        "pad violations must carry fixed_input and component references"
     );
     let nets: Vec<&str> = violations
         .iter()

@@ -3143,7 +3143,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "route",
             "title": "Route PCB",
-            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Optional router-guided placement micro-adjustment (placement_enabled=true) nudges movable components within placement_radius_um while keeping DSN/KiCad-locked and placement_fixed_components immovable; candidates are judged by real routing, the result includes a placement report and moved components, and placement_report_output/adjusted_dsn_output/adjusted_pcb_output write the report and adjusted design copies. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. A supplied routing-intent.json (easyeda-routing-intent/1) or inline routing_intent declares pourNets and fixedObstacleNets: those nets are excluded from routing targets, routing.unrouted and failed connections, but their copper remains a physical obstacle in the map and real DRC (even when their class is also in ignore_net_classes); __ROUTING_NO_NET_OBSTACLES__ is always a fixed no-connect obstacle. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Routing, placement, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint and GPU policy options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names.",
+            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Optional router-guided placement micro-adjustment (placement_enabled=true) nudges movable components within placement_radius_um while keeping DSN/KiCad-locked and placement_fixed_components immovable; candidates are judged by real routing, the result includes a placement report and moved components, and placement_report_output/adjusted_dsn_output/adjusted_pcb_output write the report and adjusted design copies. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. A supplied routing-intent.json (easyeda-routing-intent/1) or inline routing_intent declares pourNets and fixedObstacleNets: those nets are excluded from routing targets, routing.unrouted and failed connections, but their copper remains a physical obstacle in the map and real DRC (even when their class is also in ignore_net_classes); __ROUTING_NO_NET_OBSTACLES__ is always a fixed no-connect obstacle. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Results include pin_escape (connections with no passable pin cell on the returned grid), routing.reachable_connections/routing.unreachable_connections and reason_codes that separate route_unreachable_connections, route_fixed_input_drc and route_new_copper_drc; DRC entries carry pad component/pin references and new_copper/fixed-input plus same-footprint/placement-fixable counts. Routing, placement, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint and GPU policy options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names.",
             "inputSchema": route_input_schema(),
             "outputSchema": route_output_schema(),
             "annotations": {
@@ -3156,7 +3156,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "drc",
             "title": "Run DRC",
-            "description": "Run design-rule checking on an existing Specctra DSN or KiCad JSON design without routing; writes files only when output is supplied. Checks clearances, board edges and configured via DFM rules (via-in-pad, pad touching, hole-to-hole and hole-to-copper). Returns violations (blocking findings, including fixed-input geometry of routing-intent physical nets), fixed_input_violations (fixed-input via DFM findings under via_dfm_fixed_copper), ignored_class_violations (other ignored classes), input diagnostics, fixed_copper counts and effective_options including routing_intent and via_dfm_checked. Nets declared pour-deferred or fixed-obstacle by routing-intent.json/routing_intent stay in real violations even when their class is listed in ignore_net_classes; __ROUTING_NO_NET_OBSTACLES__ is always such a fixed obstacle. DSN drill data can be mapped with via_drills_um or default_via_drill_um, and KiCad project net classes supply via_drill. fixed_copper_nets or fixed_copper_map is accepted for named fixed copper.",
+            "description": "Run design-rule checking on an existing Specctra DSN or KiCad JSON design without routing; writes files only when output is supplied. Checks clearances, board edges and configured via DFM rules (via-in-pad, pad touching, hole-to-hole and hole-to-copper). Returns violations (blocking findings, including fixed-input geometry of routing-intent physical nets), fixed_input_violations (fixed-input via DFM findings under via_dfm_fixed_copper), ignored_class_violations (other ignored classes), input diagnostics, fixed_copper counts and effective_options including routing_intent and via_dfm_checked. Findings carry fixed_input, pad component/pin references and same_footprint/placement_fixable flags; the report also counts new_copper_violations, fixed_input_clearance_violations, same_footprint_violations and placement_fixable_violations. Nets declared pour-deferred or fixed-obstacle by routing-intent.json/routing_intent stay in real violations even when their class is listed in ignore_net_classes; __ROUTING_NO_NET_OBSTACLES__ is always such a fixed obstacle. DSN drill data can be mapped with via_drills_um or default_via_drill_um, and KiCad project net classes supply via_drill. fixed_copper_nets or fixed_copper_map is accepted for named fixed copper.",
             "inputSchema": drc_input_schema(),
             "outputSchema": drc_tool_output_schema(),
             "annotations": {
@@ -3169,7 +3169,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "inspect",
             "title": "Inspect PCB",
-            "description": "Read-only preflight: parse a design and return layers, classes, keepouts, existing copper, component_refs, locked_components and unambiguous counts (placements, footprint_images, physical_pads, pad_layer_shapes, via_definitions, placed_vias), plus fixed_copper conversion counts and diagnostics such as fixed copper exported as keepouts. Also returns layout: the read-only rurouting-profile/1 BoardProfile for static risk review (hard gate, residual router connections, airwire, density/escape, approximate crossings); its connectivity reports pour_deferred_nets, fixed_obstacle_nets, do_not_route_nets and the routing_intent object, and excludes those nets from residual connections. A sibling routing-intent.json, a design '+' sidecar or inline routing_intent declares easyeda-routing-intent/1 roles; use component_refs and locked_components to choose placement_fixed_components or placement_movable_components for the route tool. Accepts fixed_copper_nets or fixed_copper_map to normalize named fixed copper before inspecting. Use the route schema for cost/optimizer/grid/fanout/teardrop/GPU policy knobs.",
+            "description": "Read-only preflight: parse a design and return layers, classes, keepouts, existing copper, component_refs, locked_components and unambiguous counts (placements, footprint_images, physical_pads, pad_layer_shapes, via_definitions, placed_vias), plus fixed_copper conversion counts and diagnostics such as fixed copper exported as keepouts. Also returns layout: the read-only rurouting-profile/1 BoardProfile for static risk review (hard gate, residual router connections, pin escape, airwire, density/escape, approximate crossings); pin_escape lists reachable/unreachable connections with per-class and top-component counts and examples, and its note explains that fallback stages may still recover them. Its connectivity reports pour_deferred_nets, fixed_obstacle_nets, do_not_route_nets and the routing_intent object, and excludes those nets from residual connections. A sibling routing-intent.json, a design '+' sidecar or inline routing_intent declares easyeda-routing-intent/1 roles; use component_refs and locked_components to choose placement_fixed_components or placement_movable_components for the route tool. Accepts fixed_copper_nets or fixed_copper_map to normalize named fixed copper before inspecting. Use the route schema for cost/optimizer/grid/fanout/teardrop/GPU policy knobs.",
             "inputSchema": inspect_input_schema(),
             "outputSchema": inspect_output_schema(),
             "annotations": {
@@ -3182,7 +3182,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "layout_profile",
             "title": "Profile PCB Layout",
-            "description": "Read-only static layout review (rurouting-profile/1): parses a DSN/KiCad design and returns a deterministic BoardProfile with hard-gate checks, residual router connection counts, airwire HPWL/MST, local pin density, fine-pitch/escape risk, an approximate straight-line foreign-crossing indicator, localized issues and layout_score. Routing intent (easyeda-routing-intent/1, from a routing-intent.json sidecar or inline routing_intent) removes pourNets and fixedObstacleNets from residual connections but keeps their fixed-input DRC in the hard gate; connectivity echoes the roles. layout_score estimates the probability that the current router policy completes all residual connections within a finite time budget, using the router connection model, planned-grid A* work, failure-pressure retries and layout pressure factors; its optimization advice may suggest improving the input layout externally, while rurouting itself never routes or moves parts and never claims exact routability or infeasibility. Optional output and manifest_output write the full tool result and its manifest; otherwise no file is written. Use review for a route decision and recommended options.",
+            "description": "Read-only static layout review (rurouting-profile/1): parses a DSN/KiCad design and returns a deterministic BoardProfile with hard-gate checks, residual router connection counts, pin-escape preflight, airwire HPWL/MST, local pin density, fine-pitch/escape risk, an approximate straight-line foreign-crossing indicator, localized issues and layout_score. pin_escape counts connections with no passable pin cell at the planned grid and emits a pin_escape_unreachable warning issue; refinement or pad-escape neckdown may still recover them. Routing intent (easyeda-routing-intent/1, from a routing-intent.json sidecar or inline routing_intent) removes pourNets and fixedObstacleNets from residual connections but keeps their fixed-input DRC in the hard gate; connectivity echoes the roles. layout_score estimates the probability that the current router policy completes all residual connections within a finite time budget, using the router connection model, planned-grid A* work, failure-pressure retries and layout pressure factors; its optimization advice may suggest improving the input layout externally, while rurouting itself never routes or moves parts and never claims exact routability or infeasibility. Optional output and manifest_output write the full tool result and its manifest; otherwise no file is written. Use review for a route decision and recommended options.",
             "inputSchema": layout_profile_input_schema(),
             "outputSchema": layout_profile_output_schema(),
             "annotations": {
@@ -3195,7 +3195,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "review",
             "title": "Review Routing Plan",
-            "description": "Read-only DSN routing review: computes the BoardProfile (including layout_score and its external-layout optimization advice), optionally runs DRC, and returns decision (route_now, route_with_tuning, inspect_input or fix_layout), a route_plan with recommended route options/budget/stages, localized issues, next_actions and optional drc_summary/route_summary from supplied route_result or drc_result. Routing intent (easyeda-routing-intent/1) removes pour-deferred and fixed-obstacle nets from residual connections and unrouted results, while their copper and fixed-input DRC remain real (hard-gate violations even when the class is in ignore_net_classes). It gives routing guidance only: no placement search, schematic generation, text-to-PCB or global placement. 0496-style high fine-pitch/escape risk is route_with_tuning with fanout/escape/repair emphasis. Deterministic rurouting-agent/1 envelope with reason_codes, input identity and manifest; optional output, profile_output and manifest_output write artifacts explicitly.",
+            "description": "Read-only DSN routing review: computes the BoardProfile (including layout_score and its external-layout optimization advice), optionally runs DRC, and returns decision (route_now, route_with_tuning, inspect_input or fix_layout), a route_plan with recommended route options/budget/stages, localized issues, next_actions and optional drc_summary/route_summary from supplied route_result or drc_result. route_summary/drc_summary separate new-copper from fixed-input DRC counts (new_copper_clean, unreachable_connections) and report a fixed-input-only drc_failed route without claiming new copper violations. Routing intent (easyeda-routing-intent/1) removes pour-deferred and fixed-obstacle nets from residual connections and unrouted results, while their copper and fixed-input DRC remain real (hard-gate violations even when the class is in ignore_net_classes). It gives routing guidance only: no placement search, schematic generation, text-to-PCB or global placement. 0496-style high fine-pitch/escape risk is route_with_tuning with fanout/escape/repair emphasis. Deterministic rurouting-agent/1 envelope with reason_codes, input identity and manifest; optional output, profile_output and manifest_output write artifacts explicitly.",
             "inputSchema": review_input_schema(),
             "outputSchema": review_output_schema(),
             "annotations": {
@@ -3912,6 +3912,13 @@ fn violation_schema() -> Value {
             "x": {"type": "integer"},
             "y": {"type": "integer"},
             "required": {"type": "integer"},
+            "fixed_input": {"type": "boolean"},
+            "component": {"type": ["string", "null"]},
+            "pin": {"type": ["string", "null"]},
+            "component2": {"type": ["string", "null"]},
+            "pin2": {"type": ["string", "null"]},
+            "same_footprint": {"type": ["boolean", "null"]},
+            "placement_fixable": {"type": ["boolean", "null"]},
         },
     })
 }
@@ -3920,7 +3927,11 @@ fn drc_report_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["violations", "fixed_input_violations", "ignored_class_violations"],
+        "required": [
+            "violations", "fixed_input_violations", "ignored_class_violations",
+            "new_copper_violations", "fixed_input_clearance_violations",
+            "same_footprint_violations", "placement_fixable_violations"
+        ],
         "properties": {
             "violations": {
                 "type": "array",
@@ -3934,6 +3945,10 @@ fn drc_report_schema() -> Value {
                 "type": "array",
                 "items": violation_schema(),
             },
+            "new_copper_violations": {"type": "integer"},
+            "fixed_input_clearance_violations": {"type": "integer"},
+            "same_footprint_violations": {"type": "integer"},
+            "placement_fixable_violations": {"type": "integer"},
         },
     })
 }
@@ -3970,6 +3985,8 @@ fn drc_tool_output_schema() -> Value {
         "additionalProperties": false,
         "required": [
             "violations", "fixed_input_violations", "ignored_class_violations", "diagnostics",
+            "new_copper_violations", "fixed_input_clearance_violations",
+            "same_footprint_violations", "placement_fixable_violations",
             "fixed_copper", "effective_options", "wrote",
             "schema_version", "tool", "reason_codes", "input", "manifest"
         ],
@@ -3986,6 +4003,10 @@ fn drc_tool_output_schema() -> Value {
                 "type": "array",
                 "items": violation_schema(),
             },
+            "new_copper_violations": {"type": "integer"},
+            "fixed_input_clearance_violations": {"type": "integer"},
+            "same_footprint_violations": {"type": "integer"},
+            "placement_fixable_violations": {"type": "integer"},
             "diagnostics": diagnostics_schema(),
             "fixed_copper": fixed_copper_summary_schema(),
             "effective_options": {"type": "object"},
@@ -4061,7 +4082,7 @@ fn route_output_schema() -> Value {
         "type": "object",
         "additionalProperties": false,
         "required": [
-            "status", "success", "board", "routing", "unrouted", "drc", "wrote",
+            "status", "success", "board", "routing", "unrouted", "pin_escape", "drc", "wrote",
             "requested_options", "effective_options", "diagnostics", "fixed_copper",
             "schema_version", "tool", "reason_codes", "input", "manifest"
         ],
@@ -4087,7 +4108,8 @@ fn route_output_schema() -> Value {
                 "type": "object",
                 "additionalProperties": false,
                 "required": [
-                    "connections", "routed", "unrouted", "passes", "nodes",
+                    "connections", "routed", "unrouted", "reachable_connections",
+                    "unreachable_connections", "passes", "nodes",
                     "optimizer_improved", "optimizer_vias_saved", "optimizer_candidates",
                     "optimizer_cost_before", "optimizer_cost_after", "fanout_vias",
                     "fanout_candidates", "fanout_skipped", "teardrops",
@@ -4101,6 +4123,8 @@ fn route_output_schema() -> Value {
                     "connections": {"type": "integer"},
                     "routed": {"type": "integer"},
                     "unrouted": {"type": "integer"},
+                    "reachable_connections": {"type": "integer"},
+                    "unreachable_connections": {"type": "integer"},
                     "passes": {"type": "integer"},
                     "nodes": {"type": "integer"},
                     "optimizer_improved": {"type": "integer"},
@@ -4144,6 +4168,7 @@ fn route_output_schema() -> Value {
                     },
                 },
             },
+            "pin_escape": pin_escape_schema(),
             "drc": drc_report_schema(),
             "fixed_copper": fixed_copper_summary_schema(),
             "wrote": {
@@ -4512,6 +4537,74 @@ fn layout_score_schema() -> Value {
     })
 }
 
+fn pin_escape_schema() -> Value {
+    let object = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "grid_pitch_um", "grid_width", "grid_height", "connections",
+            "reachable_connections", "unreachable_connections",
+            "unreachable_sources", "unreachable_targets", "unreachable_both",
+            "unreachable_pins", "by_class", "top_components", "examples", "note"
+        ],
+        "properties": {
+            "grid_pitch_um": {"type": "number"},
+            "grid_width": {"type": "integer"},
+            "grid_height": {"type": "integer"},
+            "connections": {"type": "integer"},
+            "reachable_connections": {"type": "integer"},
+            "unreachable_connections": {"type": "integer"},
+            "unreachable_sources": {"type": "integer"},
+            "unreachable_targets": {"type": "integer"},
+            "unreachable_both": {"type": "integer"},
+            "unreachable_pins": {"type": "integer"},
+            "by_class": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["class", "connections", "reachable", "unreachable"],
+                    "properties": {
+                        "class": {"type": "string"},
+                        "connections": {"type": "integer"},
+                        "reachable": {"type": "integer"},
+                        "unreachable": {"type": "integer"},
+                    },
+                },
+            },
+            "top_components": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["component", "unreachable_endpoints"],
+                    "properties": {
+                        "component": {"type": "string"},
+                        "unreachable_endpoints": {"type": "integer"},
+                    },
+                },
+            },
+            "examples": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["net", "class", "from", "to", "reason"],
+                    "properties": {
+                        "net": {"type": "string"},
+                        "class": {"type": "string"},
+                        "from": {"type": "string"},
+                        "to": {"type": "string"},
+                        "reason": {"type": "string"},
+                    },
+                },
+            },
+            "note": {"type": "string"},
+        },
+    });
+    json!({"oneOf": [object, {"type": "null"}]})
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the rurouting-profile/1 schema is a public contract and reads better as one nested object"
@@ -4523,7 +4616,7 @@ fn profile_schema() -> Value {
         "required": [
             "schema_version", "reason_codes", "design", "hard_gate",
             "connectivity", "airwire", "density", "escape", "crossings",
-            "risk", "layout_score"
+            "risk", "pin_escape", "layout_score"
         ],
         "properties": {
             "schema_version": {"type": "string", "enum": ["rurouting-profile/1"]},
@@ -4762,6 +4855,7 @@ fn profile_schema() -> Value {
                     "note": {"type": "string"},
                 },
             },
+            "pin_escape": pin_escape_schema(),
             "layout_score": layout_score_schema(),
         },
     })
@@ -5044,6 +5138,10 @@ fn review_output_schema() -> Value {
                             "violations": {"type": "integer"},
                             "fixed_input_violations": {"type": "integer"},
                             "ignored_class_violations": {"type": "integer"},
+                            "new_copper_violations": {"type": ["integer", "null"]},
+                            "fixed_input_clearance_violations": {"type": ["integer", "null"]},
+                            "same_footprint_violations": {"type": ["integer", "null"]},
+                            "placement_fixable_violations": {"type": ["integer", "null"]},
                             "via_dfm_checked": {"type": ["boolean", "null"]},
                         },
                     },
@@ -5068,6 +5166,10 @@ fn review_output_schema() -> Value {
                             "unrouted": {"type": ["integer", "null"]},
                             "drc_violations": {"type": ["integer", "null"]},
                             "fixed_input_violations": {"type": ["integer", "null"]},
+                            "new_copper_violations": {"type": ["integer", "null"]},
+                            "fixed_input_clearance_violations": {"type": ["integer", "null"]},
+                            "new_copper_clean": {"type": ["boolean", "null"]},
+                            "unreachable_connections": {"type": ["integer", "null"]},
                             "stop_reason": {"type": ["string", "null"]},
                             "assessment": {
                                 "type": "string",
@@ -6535,16 +6637,55 @@ fn run_route_with_prepared_inner(
             "time budget expired; returning the best complete snapshot reached so far",
         ));
         if !routing.unrouted.is_empty() {
-            diagnostics.push(Diagnostic::warning(
-                "fallback_skipped_time_budget",
+            let unreachable = routing
+                .pin_escape
+                .as_ref()
+                .map_or(0, |summary| summary.unreachable_connections);
+            let reachable_unrouted = routing.unrouted.len().saturating_sub(unreachable);
+            let message = if unreachable > 0 {
+                format!(
+                    "time budget ended during the negotiation rounds with {} connection(s) unrouted; {} have at least one endpoint with no passable pin cell at the current class width/clearance and grid and cannot be started at that grid; the automatic same-grid retry (enabled={}), finer-grid refinement (max levels={}) and pad-escape neckdown were not attempted and may recover some; raise time_budget_ms if those fallback stages should run (the other {} unrouted connection(s) may be reachable)",
+                    routing.unrouted.len(),
+                    unreachable,
+                    options.sequential_retry_enabled,
+                    options.max_grid_refinements,
+                    reachable_unrouted,
+                )
+            } else {
                 format!(
                     "time budget ended during the negotiation rounds with {} connection(s) unrouted; the automatic same-grid retry (enabled={}), finer-grid refinement (max levels={}) and pad-escape neckdown were not attempted; raise time_budget_ms if those fallback stages should run",
                     routing.unrouted.len(),
                     options.sequential_retry_enabled,
                     options.max_grid_refinements,
-                ),
-            ));
+                )
+            };
+            diagnostics.push(Diagnostic::warning("fallback_skipped_time_budget", message));
         }
+    }
+    if let Some(summary) = routing.pin_escape.as_ref()
+        && summary.unreachable_connections > 0
+    {
+        let guidance = if routing.status == RouteStatus::Completed {
+            "the returned result is the best route under the configured grid, refinement and pad-escape neckdown; these connections were not started; change net-class width/clearance or footprint geometry, or accept them"
+        } else {
+            "finer-grid refinement and pad-escape neckdown may still recover some; if the final route result still reports them unreachable, change net-class width/clearance or footprint geometry, or accept them"
+        };
+        diagnostics.push(Diagnostic::warning(
+            "pin_escape_unreachable",
+            format!(
+                "{} of {} connection(s) have at least one endpoint with no passable pin cell at the {:.3} um grid ({} source-only, {} target-only, {} both); {guidance}",
+                summary.unreachable_connections,
+                summary.connections,
+                summary.grid_pitch_um,
+                summary
+                    .unreachable_sources
+                    .saturating_sub(summary.unreachable_both),
+                summary
+                    .unreachable_targets
+                    .saturating_sub(summary.unreachable_both),
+                summary.unreachable_both,
+            ),
+        ));
     }
     if routing.status == RouteStatus::Stopped {
         diagnostics.push(Diagnostic::warning(
@@ -6745,6 +6886,18 @@ fn run_route_with_prepared_inner(
         .collect();
     let drc_json = serde_json::from_str::<Value>(&report.to_json())
         .map_err(|error| format!("serialize DRC report: {error}"))?;
+    let pin_escape_json = routing
+        .pin_escape
+        .as_ref()
+        .map(crate::router::PinEscapeSummary::to_json);
+    let reachable_connections = routing
+        .pin_escape
+        .as_ref()
+        .map_or(0, |summary| summary.reachable_connections);
+    let unreachable_connections = routing
+        .pin_escape
+        .as_ref()
+        .map_or(0, |summary| summary.unreachable_connections);
     let violations = drc_json
         .get("violations")
         .and_then(Value::as_array)
@@ -6764,6 +6917,8 @@ fn run_route_with_prepared_inner(
             "connections": routing_stats.connections,
             "routed": routing_stats.routed,
             "unrouted": routing_stats.unrouted,
+            "reachable_connections": reachable_connections,
+            "unreachable_connections": unreachable_connections,
             "passes": routing_stats.passes,
             "nodes": routing_stats.nodes,
             "optimizer_improved": routing_stats.optimizer_improved,
@@ -6804,6 +6959,7 @@ fn run_route_with_prepared_inner(
                 .collect::<Vec<Value>>(),
         },
         "unrouted": unrouted,
+        "pin_escape": pin_escape_json,
         "drc": drc_json,
         "fixed_copper": engine::fixed_copper_json(&fixed_copper),
         "wrote": {
@@ -6898,6 +7054,8 @@ fn interrupted_summary(
             "connections": 0,
             "routed": 0,
             "unrouted": 0,
+            "reachable_connections": 0,
+            "unreachable_connections": 0,
             "passes": 0,
             "nodes": 0,
             "optimizer_improved": 0,
@@ -6925,7 +7083,16 @@ fn interrupted_summary(
             "rounds": [],
         },
         "unrouted": [],
-        "drc": {"violations": [], "fixed_input_violations": [], "ignored_class_violations": []},
+        "pin_escape": null,
+        "drc": {
+            "violations": [],
+            "fixed_input_violations": [],
+            "ignored_class_violations": [],
+            "new_copper_violations": 0,
+            "fixed_input_clearance_violations": 0,
+            "same_footprint_violations": 0,
+            "placement_fixable_violations": 0,
+        },
         "fixed_copper": engine::fixed_copper_json(&FixedCopperSummary::default()),
         "wrote": {"session": null, "drc": null},
         "requested_options": requested_options_json(config, None, None),
@@ -7225,6 +7392,10 @@ fn computed_drc_summary(board: &Board, config: &RouteConfig) -> Value {
         "violations": report.violations.len(),
         "fixed_input_violations": report.fixed_input_violations.len(),
         "ignored_class_violations": report.ignored_class_violations.len(),
+        "new_copper_violations": report.new_copper_violations(),
+        "fixed_input_clearance_violations": report.fixed_input_clearance_violations(),
+        "same_footprint_violations": report.same_footprint_violations(),
+        "placement_fixable_violations": report.placement_fixable_violations(),
         "via_dfm_checked": resolved == total,
     })
 }
@@ -8776,6 +8947,10 @@ mod tests {
             "violations": [violation.clone()],
             "fixed_input_violations": [],
             "ignored_class_violations": [],
+            "new_copper_violations": 0,
+            "fixed_input_clearance_violations": 0,
+            "same_footprint_violations": 0,
+            "placement_fixable_violations": 0,
         });
         structured["unrouted"] = json!([
             {"net": "SIG", "from": "U1-1", "to": "U1-2"}

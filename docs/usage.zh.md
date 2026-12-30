@@ -207,9 +207,9 @@ rurouting profile -de <design.dsn> [options]
 - `-de <file>[+<extra>...]`:主输入 Specctra `.dsn` 或 `KiCad` `.json` 板,
   可再加可选 `.rules`、`.kicad_dru`、`.kicad_pro` 与 `.kicad_pcb` 文件。
 - `rurouting profile -de <design> [options]`:把 BoardProfile 与 `layout_score`
-  的简短摘要(硬门槛、风险维度、连接、飞线与完成评分)打印到 stdout。它接受与
-  `route` 相同的输入、补充文件与路由策略选项,但绝不布线,也不写路由、DRC 或
-  布局输出;评分使用默认 900000 ms 预算。
+  的简短摘要(硬门槛、风险维度、连接、引脚逃逸、飞线与完成评分)打印到
+  stdout。它接受与 `route` 相同的输入、补充文件与路由策略选项,但绝不布线,
+  也不写路由、DRC 或布局输出;评分使用默认 900000 ms 预算。
 - `-do <file>`:写出 Specctra SES。
 - `-drc <file>`:写出 JSON 间距报告。同时给出 `-do` 时报告包含新布的铜;
   否则检查输入板。
@@ -375,7 +375,12 @@ rurouting profile -de <design.dsn> [options]
 数据时会打印 `via drill data is missing` 警告。固定铜映射转换会打印
 `fixed copper: ...`;未知或无法转换的键会打印警告。`-drc` 写出的 JSON 报告
 包含 `violations`、`fixed_input_violations`、`ignored_class_violations`、
-`diagnostics`、`fixed_copper` 以及 DRC 的 `effective_options`;只有阻塞的
+`diagnostics`、`fixed_copper` 以及 DRC 的 `effective_options`。阻塞的
+`violations` 条目携带 `fixed_input`、`component`/`pin`(以及
+`component2`/`pin2`)、`same_footprint` 与 `placement_fixable`;报告顶层还有
+覆盖阻塞 `violations` 的 `new_copper_violations`、
+`fixed_input_clearance_violations`、`same_footprint_violations` 与
+`placement_fixable_violations` 计数。只有阻塞的
 `violations` 才让命令以非零退出。使用 `-inc` 时,涉及被忽略网类的固定输入
 发现会移入 `ignored_class_violations`,不再让命令失败。
 
@@ -656,6 +661,9 @@ partial、优雅停止与检查点)都遵守该规则;`90_degree` 把搜索限�
 同网格顺序重试、细网格细化层级与焊盘逃逸降宽重试都只在协商轮结束后执行。
 如果 `time_budget_ms` 在协商轮内耗尽,布线器会返回这些回退阶段之前的最佳
 快照,并增加 `fallback_skipped_time_budget` 诊断;需要它们运行时请提高预算。
+引脚逃逸预检发现某些连接在当前网类规则与网格下没有可通行的源/目标单元时,
+该诊断还会报告有多少未布通连接在当前网格下无法启动;被跳过的同网格重试、
+细网格细化与焊盘逃逸降宽仍可能恢复一部分,需要这些回退阶段运行时请提高预算。
 
 过孔 DFM 默认值为 `via_in_pad: false`、`via_touching_pad: false`、
 `hole_to_hole_clearance_um: 250` 与 `hole_clearance_um: 250`。前两项关闭时,
@@ -744,8 +752,19 @@ partial 快照还会报告 `optimizer_skipped_partial`、`octilinear_cleanup`(�
 `inspect` 返回板级摘要、排序后的 `component_refs` 与 `locked_components`
 (DSN `(lock_type position)` 或 KiCad `(locked yes)`)、`fixed_copper`
 转换计数、输入 `diagnostics` 与 `layout`(只读 `rurouting-profile/1`
-BoardProfile,包含默认 900000 ms 预算下的 `layout_score`)。`drc` 返回
-`violations`、`fixed_input_violations`、`ignored_class_violations`、与
+BoardProfile,包含默认 900000 ms 预算下的 `layout_score`)。`layout` 包含
+`pin_escape`:它使用与布线报告相同的障碍图与可通行引脚过滤,报告
+`connections`、`reachable_connections`、`unreachable_connections`、
+源/目标/两端计数、`unreachable_pins`、按网类与头部组件的计数以及少量示例;
+不可达连接指在所规划网类线宽/间距与网格下,其源或目标引脚没有可通行单元。
+`pin_escape_unreachable` 警告问题报告计数与受影响组件,并说明在该网格下
+更多协商时间也无法启动这些连接;细网格细化或焊盘逃逸降宽仍可能恢复其中一部分。
+`drc` 返回
+`violations`、`fixed_input_violations`、`ignored_class_violations`、
+`new_copper_violations`、`fixed_input_clearance_violations`、
+`same_footprint_violations` 与 `placement_fixable_violations`;每个阻塞
+违规携带 `fixed_input`、焊盘 `component`/`pin` 引用,焊盘对发现还带
+`same_footprint`/`placement_fixable` 标记,并与
 `inspect`/`route`
 相同形状的 `diagnostics`、`fixed_copper` 以及紧凑的 `effective_options`
 (`copper_to_edge_um`、`via_in_pad`、`via_touching_pad`、
@@ -770,6 +789,17 @@ DRC 发现会移入 `ignored_class_violations` 且不再阻塞;新铜对被忽�
 `fixed_obstacle_nets`、`do_not_route_nets` 与完整的 `routing_intent` 对象;这些
 网络不出现在剩余连接、`routing.unrouted` 或失败结果中,但其固定输入几何即使在
 所属网类同时列入 `ignore_net_classes` 时仍留在真实 DRC 中。
+
+路由结果包含 `pin_escape`(在障碍图构建前停止时为 `null`)以及
+`routing.reachable_connections` / `routing.unreachable_connections`。路由结果
+的 `pin_escape` 基于实际产出该路由的网格计算:细网格细化或焊盘逃逸降宽可能
+消除预检发现,仍然列出的连接就是返回配置无法启动的连接。仅当返回的路由仍有
+不可达连接时才发出 `pin_escape_unreachable`;其消息说明回退阶段是否仍可能
+恢复它们(partial/stopped/cancelled)或已经执行(completed)。
+`reason_codes` 区分 `route_unreachable_connections`、`route_fixed_input_drc`
+与 `route_new_copper_drc`(固定输入过孔 DFM 发现仍使用
+`route_fixed_input_violations`);即使固定输入 DRC 仍在,只要本次布线没有
+引入新的铜违规,结果也会如实区分。
 
 五个路由/评审 MCP 工具携带共享的 `rurouting-agent/1` 字段(`schema_version`、
 `tool`、`reason_codes`、`input` 与 `manifest`);既有 route/DRC 字段不变。

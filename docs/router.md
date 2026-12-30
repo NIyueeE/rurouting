@@ -88,6 +88,17 @@ via transition is allowed only when the destination layer's trace map is
 passable at that cell, so a trace leaving the via cannot start inside a pad
 halo that is smaller than the trace's own clearance.
 
+The same maps and passable-pin filter power a pin-escape preflight
+(`pin_escape` in profiles and route results). It counts connections whose
+source or target pin has no passable cell at the selected class width,
+clearance and grid pitch, grouped by net class and component with a few
+examples. At that grid those connections cannot be started by more search
+time, so they are reported separately from routable connections the router
+left unrouted. Finer-grid refinement and the pad-escape neckdown may still
+make some pin cells passable; a profile summary is computed at the planned
+grid, while a route result's summary is computed on the grid that produced
+the returned route.
+
 The A* search uses eight grid directions by default
 (`angle_restriction: 45_degree`), a via transition for every layer reachable
 through a via definition, an octile heuristic and a via cost.
@@ -312,7 +323,10 @@ The same-grid sequential retry, finer-grid refinement levels and pad-escape
 retry run only after the negotiation rounds finish. If `time_budget_ms`
 expires inside those rounds, the router returns the best snapshot before
 those fallback stages and reports a `fallback_skipped_time_budget` diagnostic;
-raise the budget if they should run.
+raise the budget if they should run. When the pin-escape preflight found
+unreachable connections, that diagnostic also reports their count, which the
+same-grid negotiation stages cannot reduce; the skipped same-grid retry,
+finer-grid refinement and pad-escape neckdown may still recover some.
 
 The default `45_degree` rule above already constructs strictly octilinear new
 copper, including partial and stopped snapshots. With
@@ -427,8 +441,14 @@ shape. Fixed-input findings that involve a net class listed in
 `ignore_net_classes` are reported in `ignored_class_violations`; new-copper
 findings against ignored copper remain blocking. The result is a JSON
 document with the layer, nets, item types,
-position and required clearance, plus diagnostics, fixed-copper counts and
-the DRC effective options when returned by the CLI or MCP tool.
+position and required clearance, pad `component`/`pin` references and
+`same_footprint`/`placement_fixable` classification flags for pad pairs, plus
+diagnostics, fixed-copper counts and the DRC effective options when returned
+by the CLI or MCP tool. Blocking violations split into
+`new_copper_violations` and `fixed_input_clearance_violations`; fixed-input
+pad-pair findings further split into `same_footprint_violations` and
+`placement_fixable_violations`, so a route that adds no new copper DRC is not
+conflated with the fixed input's own placement defects.
 
 Routing-intent physical nets (`pourNets`, `fixedObstacleNets`, and always
 `__ROUTING_NO_NET_OBSTACLES__`) override that ignored-class scoping: their

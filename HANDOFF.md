@@ -127,6 +127,58 @@ what is still open.
   (`--no-default-features`); clippy and docs gate pass. Docs updated in
   `usage`, `agent`, `router`, `structure` and `CHANGELOG`.
 
+- Tool-side preflight and DRC diagnostics for the downstream `schema2pcb`
+  workflow (the P0 batch of the follow-up plan; default routing policy
+  unchanged): `inspect.layout`, `layout_profile.profile` and `route` results
+  report `pin_escape` (grid geometry, reachable/unreachable counts,
+  source/target/both, unreachable pins, per-class and top-component lists,
+  examples), with a `pin_escape_unreachable` warning issue/reason code and
+  route `routing.reachable_connections`/`unreachable_connections`. A profile
+  summary is computed at the planned grid; a route summary is computed on the
+  grid of the returned route. D3-A `0054` shows why the distinction matters:
+  4/15 connections are pin-escape unreachable at the base 50 um grid, and
+  refinement to 25 um routes all 15, so the guidance says only that more time
+  at the current grid cannot start them and that refinement/neckdown may
+  recover some. The `fallback_skipped_time_budget` diagnostic reports how many
+  unrouted connections cannot start at the current grid and that the skipped
+  fallback stages may recover some. DRC entries carry pad `component`/`pin`
+  (and pair) references with `same_footprint`/`placement_fixable` flags;
+  reports split `new_copper_violations`, `fixed_input_clearance_violations`,
+  `same_footprint_violations` and `placement_fixable_violations`;
+  `fixed_input_drc_intra_footprint` and the hard-gate message report the
+  breakdown; review `drc_summary`/`route_summary` and route/DRC reason codes
+  split fixed-input from new-copper DRC, and a fixed-input-only `drc_failed`
+  route reports `new_copper_clean: true`/`route_result_fixed_input_drc`
+  (post-route review issues no longer say "empty routed copper"). Final v3
+  DSN 300 s release route is unchanged from the intent run: `partial/
+  time_budget`, 146/738 routed, 592 unrouted, 583/738 pin-escape unreachable
+  at the 152.4 um grid (155 reachable; U1 115, JK12 33, JK14 18, JK15 17),
+  DRC 1641 with **0 new** copper findings, 975 same-footprint (259 two-pin),
+  654 placement-fixable and 12 edge findings; route reason codes are
+  `route_partial`, `route_unrouted_connections`,
+  `route_unreachable_connections` and `route_fixed_input_drc`. Review with
+  that route result is `fix_layout` with `route_summary` `drc_failed`,
+  `new_copper_clean: true`, `unreachable_connections: 583`, reason code
+  `route_result_fixed_input_drc`, and the fixed-input issue without the
+  empty-copper phrase. Full 247-board D* `review` against `9fcaabc`: 0
+  mismatches, 0 nondeterminism (226 `route_with_tuning`, 21 `route_now`; 5
+  boards report preflight unreachable connections: D3-A `0054` 4/15 and
+  `0083` 2/17, D3-B `0004` 7/38 and `0008` 3/55, D3-C `0496` 5/83). The
+  fine-pitch pad-row regression test now uses a 0.54 mm pitch on a 10 um grid
+  and fails on the pre-fix code (middle pad HARD_BLOCK), proving it exercises
+  the half-margin rule. Tests: 211 + 18 and 202 + 18
+  (`--no-default-features`); clippy, docs gate and `just check` pass. Docs
+  updated in `usage`, `agent`, `router`, `structure`, `CHANGELOG` and the DSN
+  routing skill.
+  Grid-resolution check on v3: pin-escape unreachable is 583 at the default
+  coarsened 152.4 um, 599 at explicit 115 um (about the finest refinement the
+  default 4M-cell cap can fit), 578 at 100 um with a 10M cap and 560 at
+  76.2 um with a 12M cap; raising `max_grid_cells_per_layer` may enable
+  useful refinement but does not replace layout/class fixes. P0 adds one
+  obstacle-map build to `profile`/`inspect`/`layout_profile`/`review`
+  (v3 release: ~1.8 s vs ~0.04 s before; D2 `00000` review ~0.03 s vs
+  ~0.004 s).
+
 - Documentation is split by task. The README is the entry point; `usage` owns
   install, inputs, CLI and MCP; `agent` owns the agent workflow, shared
   contract, BoardProfile, review decisions and hosted artifacts; `benchmarks`
@@ -390,17 +442,28 @@ that still need a home there:
   output. `0045` now passes the hard gate; KiCad may still apply a net-class
   floor above a class-local `smd_smd` exception to fixed pads, so benchmark
   DRC remains the ground truth for any changed result.
-- The downstream-optimised `schema2pcb` board still has 308 fixed-input DRC
-  findings between routable nets (1662 total; 1354 involve SKIP/SKIP_2), plus
-  183 netless pads and edge-constrained pads; it remains partially routable
-  (139/738 in 300 s with 0 new DRC). The downstream move fixed 421
-  fixed-input violations but introduced 348 (all gap >= 0.2032 mm, class-floor
-  driven: 270 GND, 67 routable-signal, 11 no-net). The 67 new routable-signal
-  findings are all cross-class class floors (PWR_4-SIG 26, PWR_3-SIG 26, ...),
-  so an external optimiser must model the larger class clearance, not just the
-  global/smd_smd value. U1/JK12 and similar 0.5 mm-pitch pads also remain
-  limited by actual trace-to-pad clearance / class width; the router now
-  refuses illegal full-width starts rather than hiding them.
+- The downstream `schema2pcb` v3 board (actual `routing-intent.json` with GND
+  pour-deferred and the no-connect sentinel; 738 routable connections, 1641
+  real fixed-input DRC findings and no ignored-class findings) remains
+  `fix_layout`: 975 findings are within one footprint (259 on two-pin parts),
+  654 are cross-footprint placement-fixable and 12 are edge findings. P0 now
+  surfaces that split and the pin-escape preflight. The layout owner should
+  resolve the intra-footprint/footprint-rule and edge findings and re-place
+  components for the 654 placement-fixable ones. A 300 s route still routes
+  146/738 with 0 new copper DRC; 583/738 connections are pin-escape
+  unreachable at the 152.4 um coarse grid, but the budget ends before the
+  fallback stages, so finer-grid refinement or neckdown may still recover some
+  (D3-A `0054` demonstrates recovery); raise the budget when fallbacks should
+  run or fix the layout/class rules. The earlier pre-intent numbers (308
+  scoped DRC, 139/738) are superseded by the intent run; the downstream
+  move's 348 new class-floor findings remain a warning that an external
+  optimiser must model class-to-class clearance, not only the global/smd_smd
+  value.
+- P1/P2 items deliberately not implemented in the P0 batch: a configurable
+  pad-escape neckdown width (currently a fixed 90% with the narrowest class
+  width as floor), a warning when an ignored net class still has obstacle
+  copper, and an optional `fixed_input_drc_policy` so callers can choose
+  whether fixed-input findings block route success.
 - The automatic same-grid retry, finer-grid refinement and pad-escape
   neckdown still run only after the negotiation rounds complete; a
   time-budget stop before them reports `fallback_skipped_time_budget`. On the

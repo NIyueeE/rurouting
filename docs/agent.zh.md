@@ -87,7 +87,15 @@ drc/status -> review/artifacts`。每一步都使用相同的设计输入;若调
    被忽略铜的发现仍留在 `drc.violations`。布线意图声明的网络(`pourNets`、
    `fixedObstacleNets` 以及始终生效的 `__ROUTING_NO_NET_OBSTACLES__`)是例外:
    即使所属网类被忽略,其固定输入发现仍留在真实阻塞的 `drc.violations` 中;它们
-   不出现在 `routing.unrouted` 中,也不是失败连接。必须如实报告 partial、
+   不出现在 `routing.unrouted` 中,也不是失败连接。路由结果还报告
+   `pin_escape`:在实际产出该路由的网格上,源或目标引脚没有可通行网格单元的
+   连接。在该网格下更多协商时间无法启动它们;若在已配置的细网格细化与焊盘
+   逃逸降宽之后仍然存在,应修改布局、封装或网类规则。预检画像可能列出规划
+   网格上的不可达连接,而路由结果报告最终剩余项。要把不可达连接与路由器只是
+   未能布通的可布连接区分开,
+   并把 `drc.new_copper_violations` 与 `drc.fixed_input_clearance_violations`
+   分开查看:没有引入新铜违规的布线,仍会把固定输入 SMT 焊盘 DRC 留给布局
+   负责人。必须如实报告 partial、
    stopped、cancelled、未布通与 DRC 结果。
    长任务用 `job_submit` 提交相同参数(artifact job 加 `artifacts: true`),轮询
    `job_status`,需要提前结束时使用 `job_stop` 或 `job_cancel`。避免对同一块板
@@ -150,8 +158,11 @@ BoardProfile 都包含 `layout_score`。既有的 route 与 DRC 语义(`status`�
 
 - route:`route_completed`、`route_partial`、`route_cancelled`、
   `route_failed`、`route_clean`、`route_unrouted_connections`、
-  `route_drc_violations`、`route_fixed_input_violations`;
+  `route_unreachable_connections`、`route_drc_violations`、
+  `route_fixed_input_drc`、`route_new_copper_drc`、
+  `route_fixed_input_violations`;
 - drc:`drc_clean`、`drc_violations`、`drc_fixed_input_violations`、
+  `drc_new_copper_violations`、`drc_fixed_input_clearance_violations`、
   `drc_via_dfm_checked`、`drc_via_dfm_unchecked`;
 - inspect:`inspect_ok` 或 `inspect_input_errors`、`inspect_input_warnings`、
   `inspect_locked_components`、`inspect_fixed_copper_converted`、
@@ -286,6 +297,7 @@ BoardProfile(`rurouting-profile/1`)是板级设计的确定性只读静态视图
 | `design` | `name`、`layers`、`signal_layers`、`nets`、`components`、`placements`、`physical_pads`、`connections`、`existing_traces`、`existing_vias`、`planes`、`keepouts`、`outline_present`、`board_area_mm2` |
 | `hard_gate` | `ok`、`reasons`(`code`、`severity`、`message`)、`checked`、`not_checked` |
 | `connectivity` | `connections`、`pin_connections`、`plane_connections`、`nets_with_connections`、`dangling_pins`、`nets_with_dangling_pins`、`existing_copper_nets`、`ignored_classes`、`pour_deferred_nets`、`fixed_obstacle_nets`、`do_not_route_nets`、`routing_intent`、`note` |
+| `pin_escape` | `grid_pitch_um`、`grid_width`、`grid_height`、`connections`、`reachable_connections`、`unreachable_connections`、`unreachable_sources`、`unreachable_targets`、`unreachable_both`、`unreachable_pins`、`by_class`、`top_components`、`examples`、`note` |
 | `airwire` | `unit`(mm)、`connections_measured`、`connections_without_airwire`、HPWL 总计/p50/p95/max、`mst_total_mm`、`by_class`、`longest` |
 | `density` | `pin_pads`、每 100 mm2 的引脚与连接数、10 mm 窗口内的峰值引脚数及中心、单器件最大引脚数、最小引脚间距、最小焊盘到板边距离、`largest_components` |
 | `escape` | `risk`、`fine_pitch_components`、`fine_pitch_component_count`、`high_risk_component_count` |
@@ -310,6 +322,21 @@ BoardProfile(`rurouting-profile/1`)是板级设计的确定性只读静态视图
 (过孔入盘、接触焊盘、钻孔间距与钻孔覆盖率)由硬门槛的
 `fixed_input_drc`/`dfm_coverage` 检查,而不是单独的
 `connectivity.via_feasibility` 字段。
+
+`pin_escape` 是布线预检:它构建与路由器相同的障碍图与可通行引脚过滤,统计在
+所选网类线宽/间距与网格间距下没有可通行源或目标引脚单元的连接。`by_class` 与
+`top_components` 定位问题,`examples` 给出受影响的网络与引脚;存在不可达连接时
+会显示 `pin_escape_unreachable` warning 问题。不可达连接不是路由器预算问题;
+在规划网格上,更多协商时间无法启动它们,而细网格细化或焊盘逃逸降宽仍可能
+恢复其中一部分;路由结果的 `pin_escape` 报告最终网格上仍不可达的连接。
+
+`hard_gate_fixed_input_drc` 消息与 `drc` 报告会对焊盘对发现分类。每个阻塞违规
+携带 `fixed_input`、`component`/`pin`(涉及两个焊盘时还有
+`component2`/`pin2`),以及 `same_footprint`/`placement_fixable` 标记。报告与
+摘要还暴露 `new_copper_violations`、`fixed_input_clearance_violations`、
+`same_footprint_violations` 与 `placement_fixable_violations` 计数。
+同封装发现主要是差分对/封装几何问题;跨封装且可摆放修复的发现可由布局负责人
+解决。`fixed_input_drc_intra_footprint` warning 问题会指出同封装占比。
 
 每个数组都按稳定键确定性排序。问题尽可能局部化,带 `component`、`net` 与
 `location_mm`,并包含 `code`、`severity`、`message` 与 `action`。
@@ -500,6 +527,10 @@ job snapshot(见[作业工具响应](#作业工具响应))并管理仅路由作�
     "violations": 0,
     "fixed_input_violations": 0,
     "ignored_class_violations": 0,
+    "new_copper_violations": 0,
+    "fixed_input_clearance_violations": 0,
+    "same_footprint_violations": 0,
+    "placement_fixable_violations": 0,
     "via_dfm_checked": true
   },
   "route_summary": null,
@@ -555,11 +586,20 @@ M0 中高静态风险优先于传入的 clean `route_result`,因此路由后的 
 `fix_layout` 指向 `drc`。`include_drc` 为 true 或提供了
 `drc_result` 时给出 `drc_summary`;`source` 为 `computed` 或 `provided`,摘要报告
 `clean`、`violations`、`fixed_input_violations`、
-`ignored_class_violations` 与 `via_dfm_checked`;否则
-`drc_summary` 为 `null`。提供 `route_result` 时给出 `route_summary`,汇总
+`ignored_class_violations`、`new_copper_violations`、
+`fixed_input_clearance_violations`、`same_footprint_violations`、
+`placement_fixable_violations` 与 `via_dfm_checked`;否则
+`drc_summary` 为 `null`。调用方提供的旧版 DRC 摘要缺少这些字段时,四个分类
+计数会省略。提供 `route_result` 时给出 `route_summary`,汇总
 `status`、`success`、连接/已布通/未布通数、`drc_violations`、
-`fixed_input_violations`、`stop_reason` 以及 `clean`、`incomplete`、`drc_failed` 或
-`failed` 的 `assessment`;否则为 `null`。
+`fixed_input_violations`、`new_copper_violations`、
+`fixed_input_clearance_violations`、`new_copper_clean`、
+`unreachable_connections`、`stop_reason` 以及 `clean`、`incomplete`、
+`drc_failed` 或 `failed` 的 `assessment`;否则为 `null`。调用方提供的旧版
+route 结果缺少这些字段时,新计数、`new_copper_clean` 与
+`unreachable_connections` 会省略。当 `drc_failed` 仅来自
+固定输入发现(`new_copper_clean: true`)时,摘要与 reason 代码会说明没有引入
+新的铜违规,`route_result_fixed_input_drc` 代码把它与引入新铜 DRC 的布线区分开。
 
 ### 0496 指导
 

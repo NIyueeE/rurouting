@@ -1568,7 +1568,10 @@ mod tests {
             use_via: None,
             via_drill: None,
         });
-        for (index, (offset, name)) in [(0_i64, "A"), (6_000, "B"), (12_000, "C")]
+        // 0.54 mm pitch (5400 units at 10 units/um) with 0.3 mm pads and a
+        // 10 um grid. The middle pad centre must align with a grid cell so
+        // the full-pitch and half-pitch margins differ at that cell.
+        for (index, (offset, name)) in [(0_i64, "A"), (5_400, "B"), (10_800, "C")]
             .into_iter()
             .enumerate()
         {
@@ -1588,10 +1591,10 @@ mod tests {
                 is_smd: true,
                 shape: Shape::Polygon {
                     points: vec![
-                        Point::new(10_000 + offset - 1_500, 15_000),
-                        Point::new(10_000 + offset + 1_500, 15_000),
-                        Point::new(10_000 + offset + 1_500, 25_000),
-                        Point::new(10_000 + offset - 1_500, 25_000),
+                        Point::new(9_950 + offset - 1_500, 15_000),
+                        Point::new(9_950 + offset + 1_500, 15_000),
+                        Point::new(9_950 + offset + 1_500, 25_000),
+                        Point::new(9_950 + offset - 1_500, 25_000),
                     ],
                 },
             });
@@ -1605,12 +1608,13 @@ mod tests {
         let maps = build_mapset(&board, &options);
         let grid = maps.grid;
         let map = maps.for_class(0);
-        // The middle pad's 0.6 mm row leaves a 0.138 mm corridor at its
-        // centre (0.254 clearance + 0.254 trace width, 0.3 mm pad width).
-        // A full-pitch pad margin closes it and makes every pin cell
-        // HARD_BLOCK; the middle pad must keep at least one own-net cell.
+        // Full-pitch margin: 0.15 pad half + 0.254 clearance + 0.127 trace
+        // half + 0.01 grid = 0.541 mm > 0.54 mm, so the neighbouring halo
+        // covers the middle pad centre. Half-pitch margin is 0.536 mm, which
+        // leaves the centre cell passable. The old code did not reduce the
+        // margin here and made the middle pad's cells HARD_BLOCK.
         let middle = grid
-            .cell_of(Point::new(16_000, 20_000))
+            .cell_of(Point::new(15_350, 20_000))
             .ok_or("middle pad cell missing")?;
         assert_eq!(
             map.value(0, middle),
@@ -1620,7 +1624,7 @@ mod tests {
         assert!(map.trace_passable(0, middle, 1));
         // The gap between two pads is still blocked for foreign nets.
         let gap = grid
-            .cell_of(Point::new(13_000, 20_000))
+            .cell_of(Point::new(12_650, 20_000))
             .ok_or("gap cell missing")?;
         assert!(
             !map.trace_passable(0, gap, 1),

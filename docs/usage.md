@@ -236,7 +236,8 @@ rurouting profile -de <design.dsn> [options]
   plus optional `.rules`, `.kicad_dru`, `.kicad_pro` and `.kicad_pcb` files.
 - `rurouting profile -de <design> [options]`: read-only short summary of the
   BoardProfile and `layout_score` (hard gate, risk dimensions, connections,
-  airwire and completion score) printed to stdout. It accepts the same input,
+  pin escape, airwire and completion score) printed to stdout. It accepts the
+  same input,
   supplement and routing-policy options as `route`, but never routes and
   writes no route, DRC or placement outputs; the score uses the default
   900000 ms budget.
@@ -438,7 +439,12 @@ warning; missing DSN drill data prints a `via drill data is missing` warning.
 Fixed-copper map conversions print `fixed copper: ...`; unknown or unconvertible
 keys print a warning. `-drc` writes a JSON report containing `violations`,
 `fixed_input_violations`, `ignored_class_violations`, `diagnostics`,
-`fixed_copper` and the DRC `effective_options`; only blocking `violations` make
+`fixed_copper` and the DRC `effective_options`. Blocking `violations` entries
+carry `fixed_input`, `component`/`pin` (and `component2`/`pin2`),
+`same_footprint` and `placement_fixable`; the report also has top-level
+`new_copper_violations`, `fixed_input_clearance_violations`,
+`same_footprint_violations` and `placement_fixable_violations` counts over
+blocking `violations`. Only blocking `violations` make
 the command exit nonzero. With `-inc`, fixed-input findings that involve an
 ignored class move to `ignored_class_violations` instead of failing the
 command.
@@ -772,7 +778,11 @@ The same-grid sequential retry, finer-grid refinement levels and pad-escape
 retry run only after the negotiation rounds finish. If `time_budget_ms` expires
 inside those rounds, the router returns the best snapshot before those fallback
 stages and adds a `fallback_skipped_time_budget` diagnostic; raise the budget
-if they should run.
+if they should run. When the pin-escape preflight finds connections with no
+passable source/target cell, that diagnostic also reports how many unrouted
+connections cannot be started at the current grid. The skipped same-grid
+retry, finer-grid refinement and pad-escape neckdown may still recover some,
+so raise the budget if those fallback stages should run.
 
 Via DFM defaults are `via_in_pad: false`, `via_touching_pad: false`,
 `hole_to_hole_clearance_um: 250` and `hole_clearance_um: 250`. With the first
@@ -875,8 +885,21 @@ and the `graceful_stop`/`checkpoints` capabilities.
 `locked_components` (DSN `(lock_type position)` or KiCad `(locked yes)`),
 `fixed_copper` conversion counts, input `diagnostics` and `layout` (the
 read-only `rurouting-profile/1` BoardProfile, including `layout_score` at the
-default 900000 ms budget). `drc` returns
+default 900000 ms budget). `layout` includes `pin_escape`: the same obstacle
+maps and passable-pin filter as routing report `connections`,
+`reachable_connections`, `unreachable_connections`, source/target/both
+counts, `unreachable_pins`, per-class and top-component counts and a few
+examples; an unreachable connection has no passable pin cell for its source
+or pin target at the planned class width/clearance and grid. A
+`pin_escape_unreachable` warning issue reports the counts and affected
+components and that more negotiation time at that grid cannot start those
+connections; finer-grid refinement or pad-escape neckdown may still recover
+some of them. `drc` returns
 `violations`, `fixed_input_violations`, `ignored_class_violations`,
+`new_copper_violations`, `fixed_input_clearance_violations`,
+`same_footprint_violations` and `placement_fixable_violations`; each
+blocking violation carries `fixed_input`, pad `component`/`pin` references and
+`same_footprint`/`placement_fixable` flags when it is a pad-pair finding,
 the same `diagnostics` shape as `inspect`/`route`, `fixed_copper` and a compact
 `effective_options` object (`copper_to_edge_um`, `via_in_pad`,
 `via_touching_pad`, `hole_to_hole_clearance_um`, `hole_clearance_um`,
@@ -903,6 +926,20 @@ the inline `routing_intent` object (same schema as `routing-intent.json`).
 object; those nets are absent from residual connections, `routing.unrouted`
 and failed results, but their fixed-input geometry stays in real DRC even when
 their class is also listed in `ignore_net_classes`.
+
+Route results include `pin_escape` (or `null` when routing stopped before maps)
+and `routing.reachable_connections` / `routing.unreachable_connections`. A route
+result's `pin_escape` is computed on the grid of the returned route: finer-grid
+refinement or the pad-escape neckdown can resolve a preflight finding, and
+connections that remain are ones the returned configuration could not start.
+`pin_escape_unreachable` is emitted only when the returned route still has
+unreachable connections; its message says whether the fallback stages may
+still recover them (partial, stopped or cancelled) or already ran (completed).
+`reason_codes` separate `route_unreachable_connections`,
+`route_fixed_input_drc` and `route_new_copper_drc` (and keep
+`route_fixed_input_violations` for fixed-input via DFM findings); a route that
+introduces no new copper violations is reported as such even when fixed-input
+DRC remains.
 
 `inspect`, `layout_profile`, `review` and `drc` accept the via DFM and drill
 mapping options (`via_in_pad`, `via_touching_pad`, `hole_to_hole_clearance_um`,

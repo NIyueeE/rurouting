@@ -14,7 +14,10 @@ use crate::drc::{self, Violation};
 use crate::engine::RouteConfig;
 use crate::geom::{BBox, Point, Shape, point_in_polygon, polygon_edges, segments_within};
 use crate::model::{Board, FixedCopperSummary, PinKey};
-use crate::router::{ConnectionSummary, RouterOptions, connection_summaries, planning_grid};
+use crate::router::{
+    ConnectionSummary, PinEscapeSummary, RouterOptions, connection_summaries, pin_escape_summary,
+    planning_grid,
+};
 
 /// Schema identifier emitted in every `BoardProfile`.
 pub const PROFILE_SCHEMA_VERSION: &str = "rurouting-profile/1";
@@ -304,6 +307,8 @@ fn build_board_profile_internal(
     time_budget_ms: Option<u64>,
 ) -> Value {
     let facts = BoardFacts::collect(board, options);
+    let pin_escape = pin_escape_summary(board, options);
+    let pin_escape_value = pin_escape.to_json();
     let connectivity = connectivity_json(board, options, &facts);
     let airwire = airwire_json(&facts, facts.connections.len());
     let crossing_info = crossing_info(&facts);
@@ -321,6 +326,7 @@ fn build_board_profile_internal(
         &escape,
         &crossing_info,
         board_scale,
+        &pin_escape,
     );
     let mut reason_codes = vec![
         if hard_gate["ok"].as_bool() == Some(true) {
@@ -344,6 +350,7 @@ fn build_board_profile_internal(
         "escape": escape_value,
         "crossings": crossings,
         "risk": risk,
+        "pin_escape": pin_escape_value,
         "layout_score": layout_score,
     })
 }
@@ -1437,9 +1444,15 @@ fn hard_gate_json(
     );
     if !report.violations.is_empty() {
         let first = &report.violations[0];
+        let same_footprint = report.same_footprint_violations();
+        let placement_fixable = report.placement_fixable_violations();
+        let two_terminal = two_terminal_component_violations(board, &report);
         let message = format!(
-            "{} fixed-input DRC violation(s) with empty routed copper; first: {}",
+            "{} fixed-input DRC violation(s) with empty routed copper; {} are within one footprint ({} on two-pin components) and {} are cross-footprint placement-fixable; first: {}",
             report.violations.len(),
+            same_footprint,
+            two_terminal,
+            placement_fixable,
             violation_summary(first, units_per_um)
         );
         reasons.push(HardGateReason {
@@ -1456,6 +1469,23 @@ fn hard_gate_json(
             message,
             action: "Fix fixed-input clearance or board-edge violations before routing.",
         });
+        if same_footprint > 0 {
+            issues.push(RiskIssue {
+                code: "fixed_input_drc_intra_footprint",
+                severity: "warning",
+                component: None,
+                net: None,
+                location: None,
+                message: format!(
+                    "{} of {} fixed-input DRC finding(s) are within one footprint ({} on two-pin components); moving components cannot fix them. Only {} cross-footprint finding(s) are placement-fixable.",
+                    same_footprint,
+                    report.violations.len(),
+                    two_terminal,
+                    placement_fixable,
+                ),
+                action: "Fix footprint/class rules for intra-footprint findings or accept them; restrict placement optimization to cross-footprint findings.",
+            });
+        }
     }
     if !report.fixed_input_violations.is_empty() {
         let first = &report.fixed_input_violations[0];
@@ -1587,6 +1617,27 @@ fn hard_gate_json(
     (hard_gate, issues)
 }
 
+fn two_terminal_component_violations(board: &Board, report: &drc::DrcReport) -> usize {
+    let mut pins: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for pad in &board.pads {
+        pins.entry(pad.pin.component.as_str())
+            .or_default()
+            .insert(pad.pin.pin.as_str());
+    }
+    report
+        .violations
+        .iter()
+        .filter(|violation| violation.same_footprint == Some(true))
+        .filter(|violation| {
+            violation
+                .component
+                .as_deref()
+                .and_then(|component| pins.get(component))
+                .is_some_and(|pins| pins.len() == 2)
+        })
+        .count()
+}
+
 fn severity_rank(severity: &str) -> u8 {
     u8::from(severity != "error")
 }
@@ -1650,6 +1701,47 @@ fn escape_issues(escape: &EscapeInfo) -> Vec<RiskIssue> {
         });
     }
     issues
+}
+
+fn pin_escape_risk_issue(pin_escape: &PinEscapeSummary) -> Option<RiskIssue> {
+    if pin_escape.unreachable_connections == 0 {
+        return None;
+    }
+    let top = pin_escape
+        .top_components
+        .first()
+        .map_or_else(String::new, |entry| {
+            format!(
+                "; top component {} has {} unreachable endpoint(s)",
+                entry.component, entry.unreachable_endpoints
+            )
+        });
+    let message = format!(
+        "{} of {} connection(s) have at least one endpoint with no passable pin cell at the planned {:.3} um grid ({} source-only, {} target-only, {} both; {} distinct pin(s)){top}.",
+        pin_escape.unreachable_connections,
+        pin_escape.connections,
+        pin_escape.grid_pitch_um,
+        pin_escape
+            .unreachable_sources
+            .saturating_sub(pin_escape.unreachable_both),
+        pin_escape
+            .unreachable_targets
+            .saturating_sub(pin_escape.unreachable_both),
+        pin_escape.unreachable_both,
+        pin_escape.unreachable_pins,
+    );
+    Some(RiskIssue {
+        code: "pin_escape_unreachable",
+        severity: "warning",
+        component: pin_escape
+            .top_components
+            .first()
+            .map(|entry| entry.component.clone()),
+        net: None,
+        location: None,
+        message,
+        action: "At the planned grid, more negotiation time cannot start them; finer-grid refinement and pad-escape neckdown may recover some. If the final route result still reports them unreachable, change the net-class width/clearance or footprint geometry, or accept these connections.",
+    })
 }
 
 fn density_issue(facts: &BoardFacts, density: &DensityInfo) -> Option<RiskIssue> {
@@ -1778,6 +1870,7 @@ fn risk_json(
     escape: &EscapeInfo,
     crossings: &CrossingInfo,
     board_scale: RiskSeverity,
+    pin_escape: &PinEscapeSummary,
 ) -> (Value, Vec<String>) {
     let hard_gate_ok = !hard_gate_issues
         .iter()
@@ -1801,9 +1894,16 @@ fn risk_json(
             RiskSeverity::Low => {}
         }
     }
+    let pin_escape_issue = pin_escape_risk_issue(pin_escape);
+    if pin_escape_issue.is_some() {
+        reason_codes.push("pin_escape_unreachable".to_string());
+    }
     reason_codes.sort();
     let mut issues = hard_gate_issues;
     issues.extend(escape_issues(escape));
+    if let Some(issue) = pin_escape_issue {
+        issues.push(issue);
+    }
     if let Some(issue) = density_issue(facts, density) {
         issues.push(issue);
     }
@@ -3083,6 +3183,37 @@ mod tests {
                 .and_then(Value::as_u64),
             Some(0)
         );
+    }
+
+    #[test]
+    fn profile_reports_pin_escape_preflight() {
+        let board = clean_two_pin_board();
+        let profile = build_board_profile(&board, &RouteConfig::default(), None);
+        assert_eq!(
+            profile
+                .pointer("/pin_escape/connections")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            profile
+                .pointer("/pin_escape/reachable_connections")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            profile
+                .pointer("/pin_escape/unreachable_connections")
+                .and_then(Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            profile
+                .pointer("/pin_escape/by_class/0/class")
+                .and_then(Value::as_str),
+            Some("default")
+        );
+        assert!(!has_issue(&profile, "pin_escape_unreachable", None));
     }
 
     #[test]

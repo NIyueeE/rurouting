@@ -815,6 +815,18 @@ fn profile_summary(profile: &Value) -> String {
         .pointer("/connectivity/dangling_pins")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let pin_escape_connections = profile
+        .pointer("/pin_escape/connections")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let pin_escape_reachable = profile
+        .pointer("/pin_escape/reachable_connections")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let pin_escape_unreachable = profile
+        .pointer("/pin_escape/unreachable_connections")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let hpwl = profile
         .pointer("/airwire/hpwl_total_mm")
         .and_then(Value::as_f64)
@@ -838,7 +850,7 @@ fn profile_summary(profile: &Value) -> String {
         .unwrap_or(0);
     let priority = profile_text(profile, "/layout_score/optimization/priority");
     format!(
-        "profile: {name}\n{gate_line}\nrisk: {tier} (fine_pitch_escape={fine}, local_density={density}, airwire_crossings={crossings}, board_scale={scale})\nconnections: {connections} (pin {pin_connections}, plane {plane_connections}), dangling pins: {dangling}\nairwire: HPWL {hpwl:.3} mm, MST {mst:.3} mm, estimated foreign crossings: {foreign_crossings}\nlayout score: {percent}% ({band}) at {budget} ms; optimization priority {priority}"
+        "profile: {name}\n{gate_line}\nrisk: {tier} (fine_pitch_escape={fine}, local_density={density}, airwire_crossings={crossings}, board_scale={scale})\nconnections: {connections} (pin {pin_connections}, plane {plane_connections}), dangling pins: {dangling}\npin escape: {pin_escape_unreachable} unreachable of {pin_escape_connections} connection(s) ({pin_escape_reachable} reachable)\nairwire: HPWL {hpwl:.3} mm, MST {mst:.3} mm, estimated foreign crossings: {foreign_crossings}\nlayout score: {percent}% ({band}) at {budget} ms; optimization priority {priority}"
     )
 }
 

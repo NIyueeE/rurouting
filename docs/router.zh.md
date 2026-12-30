@@ -68,6 +68,13 @@
 换层过孔只在目标层的走线图在该单元可通行时才允许使用,因此从过孔离开的
 走线不会起始于比走线自身间距更小的焊盘 halo 内。
 
+同一批障碍图与可通行引脚过滤还驱动引脚逃逸预检(画像与路由结果中的
+`pin_escape`)。它统计在所选网类线宽、间距与网格间距下源或目标引脚没有可
+通行单元的连接,按网类与组件分组并给出少量示例。这些连接在布线开始前就
+无法在该网格上启动:更多搜索时间也无法启动它们,因此会与路由器只是未能布通
+的可布连接分开报告。细网格细化与焊盘逃逸降宽仍可能让部分引脚单元变为可
+通行;画像摘要基于规划网格计算,而路由结果摘要基于产出该路由的网格计算。
+
 A* 搜索默认使用八个网格方向(`angle_restriction: 45_degree`),对每个过孔
 定义覆盖的可达层做换层,使用八方向启发式与过孔代价。`angle_restriction`
 在构造与优化路径时即生效:`90_degree` 在正向与反向搜索中过滤对角移动并使用
@@ -230,6 +237,8 @@ octilinear 风格清理与优化器,保留原始网格点,以便逐格检查线�
 同网格顺序重试、细网格细化层级与焊盘逃逸降宽重试都只在协商轮结束后执行。
 如果 `time_budget_ms` 在协商轮内耗尽,布线器会返回这些回退阶段之前的最佳
 快照,并报告 `fallback_skipped_time_budget` 诊断;需要它们运行时请提高预算。
+引脚逃逸预检发现不可达连接时,该诊断还会报告其数量,同网格协商阶段无法减少
+它们;被跳过的同网格重试、细网格细化与焊盘逃逸降宽仍可能恢复一部分。
 
 上面的默认 `45_degree` 规则已经让新布铜线(包括 partial 与 stopped 快照)
 严格保持正交/45 度。启用 `--router.octilinear_style.enabled`(MCP 为
@@ -318,7 +327,12 @@ GPU 障碍图。CLI 输出新增
 `ignore_net_classes` 中网类的固定输入发现报告到
 `ignored_class_violations`,新铜对被忽略铜的发现仍会阻塞。结果是 JSON 文档,
 包含层、网络、项类型、位置和所需间距;通过 CLI 或 MCP 工具返回时还包含
-诊断、固定铜计数与 DRC 有效选项。
+焊盘 `component`/`pin` 引用与焊盘对的
+`same_footprint`/`placement_fixable` 分类标记,以及诊断、固定铜计数与 DRC
+有效选项。阻塞违规拆分为 `new_copper_violations` 与
+`fixed_input_clearance_violations`;固定输入焊盘对发现再拆分为
+`same_footprint_violations` 与 `placement_fixable_violations`,因此不会把
+没有引入新铜 DRC 的布线同固定输入自身的布局缺陷混为一谈。
 
 布线意图的物理网络(`pourNets`、`fixedObstacleNets` 以及始终生效的
 `__ROUTING_NO_NET_OBSTACLES__`)会覆盖上述被忽略网类作用域:即使所属网类也在
