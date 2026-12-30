@@ -492,6 +492,22 @@ that still need a home there:
 - D3-C 10-board subset is 9/10: `0496` still leaves 6 of 83 connections open
   under the default 45-degree rule (no non-connectivity DRC); it is the only
   open D3-C improvement target, not a default-policy relaxation.
+- `0496` 10/10 investigation (2026-12-30): all 83 connections are pin-escape
+  reachable on the final 19 um grid, so the 6 open connections are
+  search/congestion failures, not package or clearance failures. Every
+  general knob tried failed to improve on 77/83: `negotiation_rounds 8` is
+  77/83 (later rounds regress), `fanout.enabled` is 77/83, `via_in_pad` is
+  77/83 with the same 6, `any_angle` is 76/83, `via_cost` 40 or 160 is 76/83
+  each, and a 14 um grid is 75/83. Uncommitted experimental repair stages
+  (dense-bundle, window, LNS/pathfinder) plateau at 79/83; the remaining four
+  are all U2->U1 LCD bus signals (`/LCD_SEG5`, `/LCD_COM3`, `/LCD_COM1`,
+  `/LCD_SEG8`), and the failing subset shifts with routing order. This points
+  to an over-subscribed dense parallel bus that current negotiation cannot
+  close, not a 45-degree or via DFM limit. Reaching 10/10 would need a
+  genuinely new dense-bus/global-negotiation capability (or per-board tuning
+  on `0496`, which is overfitting and was declined); default 45-degree and
+  via rules were not relaxed. If pursued, design and validate the general
+  improvement on a broad board set, not on `0496`.
 - `layout_score` calibration is intentionally lightweight; revisit its A*
   corridor factor, throughput and pressure constants only with broader route
   evidence, not by tuning on `0496`.
