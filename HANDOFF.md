@@ -734,7 +734,23 @@ that still need a home there:
   target-side/under-pad instead of as one far-left bundle, and include the
   U1 side-pin escapes (`P3`, `P4`, `VCC`, `B_LIGHT`, `LED_2`, `B_MODE`, `C1`)
   in the same window as the group. The reference also confirms the netlist
-  is routable at 83/83 under the default rules.
+  is routable at 83/83 under the default rules. Decoding the reference's
+  left-column layout (all on the existing pads): U1 pins 18-24 (`VCC`, `P3`,
+  `P4`, `B_LIGHT`, `LED_2`, `B_MODE`, `IR`) exit left on F.Cu in pin order at
+  rows y=-95.25..-98.25 to x~51.5 and then fan around the left cluster; the
+  lower-left bus pins 25-32 (`SEG9`..`SEG2`) use B.Cu lanes packed against the
+  U1 left pad column (`SEG9` 53.15, `SEG8` 52.80, `SEG7` 52.44, `SEG6` 52.09,
+  `SEG5` 51.74, `SEG4` 51.39; `SEG3`/`SEG2` 48.80/48.45) with their target
+  vias at y=-98..-102.5, and `SEG1` wraps the bottom. Our planner instead
+  packs all nine left wraps into x 48.2..52.7 and puts their target vias in
+  the left cluster, which leaves no F.Cu corridor for the side-pin rows.
+  Concrete next step if pursued: a side-pin-aware planner pass that (a)
+  routes U1 side-pin F.Cu rows in pin order to a breakout column first, (b)
+  anchors the lower-left bus lanes and their target vias against the pad
+  column (x~51.4..53.2) leaving x<51.2 free, and (c) only then routes the
+  remaining wraps, with the whole set inside one window. Validate on the full
+  247-board set and D3-C*; expect D3-A `0033`/`0048`/`0049`/`0098` and D3-C
+  `0546` to move again with Clean Pass unchanged.
 - Planned escape-via field (2026-12-30/31, attempted and reverted):
   pre-placing a pad-to-via stub for every back-preferred bus pin (source
   side, both sides, and reference-style lane-staggered rows) reduced `0496`
