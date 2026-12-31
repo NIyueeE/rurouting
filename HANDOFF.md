@@ -718,7 +718,23 @@ that still need a home there:
   guard rejects it. Closing `/P3` needs a more global multi-net search (joint
   lane/escape reservation or an exhaustive order search over the 16-member
   group), not another local window. Decision: keep 82/83 and the validated
-  247/D3-C* results; ask the human before investing further.
+  247/D3-C* results; ask the human before investing further. Reference
+  comparison (the shipped `final.json` solution): it routes `/Net-(P3-Pad1)`
+  entirely on F.Cu through the far-left cluster (U1-19 left at y=-95.75 to
+  x~51.5, down-left across y~-97, up at x~48.0, above U2 at y~-89, to P3);
+  `/Net-(P4-Pad1)` and `VCC` run in parallel with it (P4 exits U1-20 at
+  y=-96.25, VCC at y=-95.25); `SEG7`/`SEG8`/`SEG9` use B.Cu lanes under the U1
+  left pad column (x~52.44/52.80/53.15); `C1` stays on its short right-side
+  route and `SEG3`/`SEG4` wrap around the far left. A 83/83 solution
+  therefore needs a joint plan of the U1 side-pin escapes and the bus lanes
+  (lanes under the pads, side pins in parallel on the pad layer); the current
+  lane planner packs all left wraps into x 48.2..52.7 and the repair keeps
+  the side-pin routes out of the re-plan, so it cannot reach that
+  arrangement. Next idea if this is pursued: plan the left wrap lanes
+  target-side/under-pad instead of as one far-left bundle, and include the
+  U1 side-pin escapes (`P3`, `P4`, `VCC`, `B_LIGHT`, `LED_2`, `B_MODE`, `C1`)
+  in the same window as the group. The reference also confirms the netlist
+  is routable at 83/83 under the default rules.
 - Planned escape-via field (2026-12-30/31, attempted and reverted):
   pre-placing a pad-to-via stub for every back-preferred bus pin (source
   side, both sides, and reference-style lane-staggered rows) reduced `0496`
