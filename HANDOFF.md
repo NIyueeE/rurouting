@@ -770,7 +770,17 @@ that still need a home there:
   links to the left corridor (allowing vias) *and* move the crossing group's
   left-column targets (`SEG2`-`SEG9`, `SEG1`) to wrap-style target slots at
   the U1 left pad column, which is the same target-via/lane placement change
-  identified above.
+  identified above. Seventh attempt (2026-12-31, reverted): reserved the
+  planned bus guides (lane polylines and via-guide slots) as copper while
+  routing the early side links first so they could not cut through the bus
+  channel on a via; with `PreferFront` the early links still fail (`B_LIGHT`
+  has no route in any variant once the preceding `VCC`/`P3`/`P4` early routes
+  are placed around the reserved guides), and the bus-first window wins as
+  before (82/83). Conclusion after eleven reverted attempts: order, window
+  and layer-bias changes around the current guide plan cannot close `/P3`;
+  the planner has to place the crossing group's left-column/bottom targets
+  and their target vias against the U1 left pad column (wrap-style) before
+  any repair window is tried.
 - Planned escape-via field (2026-12-30/31, attempted and reverted):
   pre-placing a pad-to-via stub for every back-preferred bus pin (source
   side, both sides, and reference-style lane-staggered rows) reduced `0496`
