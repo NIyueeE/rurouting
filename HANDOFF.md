@@ -599,19 +599,46 @@ that still need a home there:
   All experimental switches were removed; the planning and order are
   automatic. Next steps towards 83/83: the three remaining connections are two
   top-row links (`/LCD_COM3`, `/LCD_SEG11`) and one left wrap (`/LCD_SEG7`);
-  try an alternate layer bias for connections that still fail after a round,
-  and a bus order that groups links by target side instead of direct length.
-- Planned escape-via field (2026-12-30, attempted and reverted): pre-placing
-  a pad-to-via stub for every back-preferred bus pin (source side, both
-  sides, and reference-style lane-staggered rows) reduced `0496` to 72-74/83.
-  The reference layout places 0.5 mm-pitch entry vias beside the QFN, but the
-  router's conservative trace map (one grid pitch of buffer) and DFM hole
-  spacing make those via rows seal the narrow channel and the corridor beside
-  the QFN instead of opening a B.Cu lane; the reference margins (about
-  0.48 mm trace-to-via) are below the router's 0.52 mm at the base grid and
-  around 0.496 mm only on the 14 um refinement. A structural escape field
-  would need the corridor geometry to be planned jointly with the lane rows,
-  not per pin; leave this as a future research direction.
+  see the plateau exploration below (alternate bias and target-side order were
+  tried and did not beat 80/83).
+- Planned escape-via field (2026-12-30/31, attempted and reverted):
+  pre-placing a pad-to-via stub for every back-preferred bus pin (source
+  side, both sides, and reference-style lane-staggered rows) reduced `0496`
+  to 72-74/83. The reference layout places 0.5 mm-pitch entry vias beside the
+  QFN, but the router's conservative trace map (one grid pitch of buffer) and
+  DFM hole spacing make those via rows seal the narrow channel and the
+  corridor beside the QFN instead of opening a B.Cu lane; the reference
+  margins (about 0.48 mm trace-to-via) are below the router's 0.52 mm at the
+  base grid and around 0.496 mm only on the 14 um refinement. A second attempt
+  on 2026-12-31 pre-placed only the ring-component entry vias (and then both
+  ends), using the improved row planner: at 14 um it reproduced the reference
+  rows (`U2` vias at y=92.07 under the pads, `U1` top entries at y=93.22 with
+  x=54.07..55.93, left-column entries alternating x=52.31/52.72, 25 of 26
+  vias placed) and still gave 74-76/83. Pre-placed rows and stubs consume the
+  channel and corridor that the search otherwise threads better on its own.
+  Leave a joint lane/via-field planner as a future research direction.
+- Dense-bus plateau exploration (2026-12-31, all reverted; scratch runs lost
+  when `/tmp` was cleaned, only completed observations are recorded): `0496`
+  stays at 80/83 across parameter, order and repair variants of the shipped
+  near/far + bus-first feature. First-round bus order: length ascending 80
+  (default), front-first 79, target-coordinate 78, back-first 75, descending
+  length 77, source x 76, reverse source x 78; per-round order cycling 77-78.
+  Retrying failed connections with flipped or cleared bias: 77 (76 with
+  target order). Cost sweep: history step 5/15/20/40 and band 4/8/12/16 all 77,
+  foreign-net penalty 100 78 and 400 80, via cost 60 77 and 100 80, pass
+  limits disabled 80, `keep_best_pass` 80, eight rounds 80, stagnation off 80.
+  Layer penalties: pad 3/4/6/8 and front 2/3 gave 76-78. A post-round corridor
+  repair (ranked rip-up prefixes 1-12 within 4-6 mm, original/flipped/cleared
+  bias) stayed at 80. Pad-escape neckdown widths 170/160/152.4 um ran past
+  30 min and were stopped. Grid variants: adaptive divisor 3 and 5 both 80
+  (same three open), a 5M per-layer cell cap (13 um refinement) 77. The three
+  open connections are consistently `/LCD_COM3`, `/LCD_SEG11` and
+  `/LCD_SEG7` whenever the result is 80; other variants shift the failure set
+  but never exceed 80. This looks like a search-architecture plateau: more
+  parameter tuning is unlikely to close the last three. A different search
+  (multi-commodity negotiation with per-connection via fields, or a structured
+  dense-bus pre-router that plans lanes and vias jointly) is the next
+  direction. D3-C* placement has still not been rerun.
 - Structural router exploration (2026-12-30): conflict-directed negotiation
   history (soft-path cells plus blocking-route cells instead of the straight
   bounding band) gave 75/83 (conflict cells only) or 76/83 (both) at four
