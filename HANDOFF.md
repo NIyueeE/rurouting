@@ -489,10 +489,10 @@ that still need a home there:
 - GPU work beyond base map rasterization, and wider validation on Windows DX12.
 - More ways to spend a large search budget only on the last few open
   connections.
-- D3-C 10-board subset is 9/10: `0496` leaves 3 of 83 connections open under
-  the default 45-degree rule (`/LCD_COM3`, `/LCD_SEG11`, `/LCD_SEG7`; 3
-  unconnected and 3 DRC records); it is the only open D3-C improvement
-  target, not a default-policy relaxation.
+- D3-C 10-board subset is 9/10: `0496` leaves 2 of 83 connections open under
+  the default 45-degree rule (`/LCD_COM3`, `/LCD_SEG7`; 2 unconnected and 2
+  DRC records); it is the only open D3-C improvement target, not a
+  default-policy relaxation.
 - `0496` 10/10 investigation (2026-12-30): all 83 connections are pin-escape
   reachable on the final 19 um grid, so the 6 open connections are
   search/congestion failures, not package or clearance failures. Every
@@ -597,10 +597,34 @@ that still need a home there:
   bus-first alone 77/83, both 80/83, keep-best-pass/longer passes/longer
   rounds stay at 80/83, dense-other bias off 76/83, pair-only bus-first 77/83.
   All experimental switches were removed; the planning and order are
-  automatic. Next steps towards 83/83: the three remaining connections are two
-  top-row links (`/LCD_COM3`, `/LCD_SEG11`) and one left wrap (`/LCD_SEG7`);
-  see the plateau exploration below (alternate bias and target-side order were
-  tried and did not beat 80/83).
+  automatic. The local window repair below then lifted `0496` to 81/83; the
+  two remaining connections are `/LCD_COM3` and `/LCD_SEG7`.
+- Last-mile window repair (2026-12-31): `repair_unrouted_window` runs after
+  the negotiation rounds and before optimization when connections remain
+  unrouted. For each failed connection it ranks foreign routes by distance to
+  the connection's pin corridor, takes the nearest eight within 2 mm, rips
+  them and re-routes the window (failed first, then by direct pin length, hard
+  search then `soft_retry`, failures promoted to the front of the next round;
+  at most 3 rounds); only a fully routed window is committed. On `0496` it
+  closes `/LCD_SEG11` (5.3 mm, 2 vias): 81/83, 627.9 mm, 82 vias, 876 s under
+  the concurrent CPU run, open `/LCD_COM3` and `/LCD_SEG7`. Tuning on `0496`:
+  windows 2-2.5 mm with 6-10 routes, 3-4 rounds and 1-3 passes all gave 81/83;
+  3-4 mm windows with 12-16 routes stayed at 80, and alternate-bias or
+  ordering variants were stopped without a result. The repair is tracked as
+  `window_repair_recovered`: a board routed cleanly only by the repair is
+  still refined at finer pitches. Without that flag `0052` and `0098`
+  early-returned at the coarse adaptive grid and regressed (145.5 mm and
+  78.1 mm); with it `0052` is back at 86.924 mm / 4 vias. Full 247-board rerun
+  (`rurouting_results_window2_*`): D2 128/128 and D3-B 10/10 field-identical;
+  D3-A 99/99, mean WL 121.852 -> 121.806 mm and vias 2.899 -> 2.949, with a
+  fourth changed board `0098` (78.307 mm / 4 vias -> 76.804 mm / 6 vias);
+  D3-C 9/10, mean WL 1179.086 -> 1173.669 mm, vias 83.2 -> 82.5, unconnected
+  6 -> 2, only `0496` and `0546` changed (`0546` 1852.783 mm / 11 vias ->
+  1811.256 mm / 16 vias, Clean Pass unchanged); 241/247 boards
+  field-identical and Clean Pass counts unchanged except `0496` still
+  non-clean. A `window_repair_recovers_a_blocked_connection` unit test covers
+  the repair. Next: the two remaining connections (`/LCD_COM3`, `/LCD_SEG7`);
+  D3-C* placement search has still not been rerun.
 - Planned escape-via field (2026-12-30/31, attempted and reverted):
   pre-placing a pad-to-via stub for every back-preferred bus pin (source
   side, both sides, and reference-style lane-staggered rows) reduced `0496`
@@ -638,7 +662,8 @@ that still need a home there:
   parameter tuning is unlikely to close the last three. A different search
   (multi-commodity negotiation with per-connection via fields, or a structured
   dense-bus pre-router that plans lanes and vias jointly) is the next
-  direction. D3-C* placement has still not been rerun.
+  direction. The local window repair above later broke this plateau to 81/83.
+  D3-C* placement has still not been rerun.
 - Structural router exploration (2026-12-30): conflict-directed negotiation
   history (soft-path cells plus blocking-route cells instead of the straight
   bounding band) gave 75/83 (conflict cells only) or 76/83 (both) at four
@@ -652,7 +677,7 @@ that still need a home there:
   via field (see the failed attempt above) and Pathfinder-style negotiation.
   The crossing-gated variant differs from the broad-gate experiment: broad
   gating (any dense pair) changed 38/99 D3-A boards, while crossing gating
-  changes only 3.
+  alone changes only 3 (4 with the window repair's `0098`).
 - `layout_score` calibration is intentionally lightweight; revisit its A*
   corridor factor, throughput and pressure constants only with broader route
   evidence, not by tuning on `0496`.

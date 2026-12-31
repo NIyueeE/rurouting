@@ -618,6 +618,8 @@ pub struct RouteStats {
     pub optimizer_cost_after: i64,
     /// Vias inserted by the fanout stage.
     pub fanout_vias: usize,
+    /// Connections recovered by the last-mile window repair.
+    pub window_repair_recovered: usize,
     /// Fanout candidate pads considered.
     pub fanout_candidates: usize,
     /// Fanout candidates that produced no via.
@@ -1047,7 +1049,7 @@ fn route_board_with_control_impl(
     if best.status != RouteStatus::Completed {
         return best;
     }
-    if best.stats.unrouted == 0 {
+    if best.stats.unrouted == 0 && best.stats.window_repair_recovered == 0 {
         return best;
     }
     let base_pitch = build_grid(board, &options.map).pitch;
@@ -1114,10 +1116,14 @@ fn route_board_with_control_impl(
         candidate.stats.grid_pitch_reason = GridPitchReason::Refinement;
         let candidate_status = candidate.status;
         totals.add(&candidate);
-        if candidate.stats.routed > best.stats.routed {
+        let better = candidate.stats.routed > best.stats.routed
+            || (candidate.stats.routed == best.stats.routed
+                && best.stats.window_repair_recovered > 0
+                && candidate.stats.window_repair_recovered == 0);
+        if better {
             best = candidate;
             totals.accepted = totals.accepted.saturating_add(1);
-            if best.stats.unrouted == 0 {
+            if best.stats.unrouted == 0 && best.stats.window_repair_recovered == 0 {
                 break;
             }
         }
@@ -1511,6 +1517,7 @@ fn stopped_before_maps(
             optimizer_cost_before: 0,
             optimizer_cost_after: 0,
             fanout_vias: 0,
+            window_repair_recovered: 0,
             fanout_candidates: 0,
             fanout_skipped: 0,
             teardrops: 0,
@@ -1813,6 +1820,27 @@ fn route_board_once(
     }
     let mut routes = best_routes.unwrap_or_else(|| vec![None; connections.len()]);
     let mut style_maps = best_maps;
+    let unrouted_before_repair = routes.iter().filter(|route| route.is_none()).count();
+    if status == RouteStatus::Completed
+        && routes.iter().any(Option::is_none)
+        && let Some(maps) = style_maps.as_mut()
+    {
+        let args = RipupArgs {
+            board,
+            options,
+            connections: &connections,
+            via_links: &via_links,
+            pin_states: &pin_states,
+            planes_by_net: &planes_by_net,
+            extra_traces: &fanout_traces,
+            extra_vias: &fanout_vias,
+            history: &history,
+            workers: workers.as_ref(),
+        };
+        repair_unrouted_window(&args, maps, &mut routes, &mut searcher, control);
+    }
+    let window_repair_recovered = unrouted_before_repair
+        .saturating_sub(routes.iter().filter(|route| route.is_none()).count());
     let optimizer_summary =
         if status == RouteStatus::Completed && options.optimizer && options.optimizer_passes > 0 {
             let context = OptimizerContext {
@@ -1890,6 +1918,7 @@ fn route_board_once(
         optimizer_cost_before: optimizer_summary.cost_before,
         optimizer_cost_after: optimizer_summary.cost_after,
         fanout_vias: fanout_vias.len(),
+        window_repair_recovered,
         fanout_candidates,
         fanout_skipped,
         teardrops: teardrop_traces.len(),
@@ -2545,6 +2574,7 @@ fn deposit_history(
     }
 }
 
+#[derive(Clone)]
 struct Connection {
     net: usize,
     from: PinKey,
@@ -3061,6 +3091,254 @@ fn direct_lengths(
             Some((from.x - to.x).abs() + (from.y - to.y).abs())
         })
         .collect()
+}
+
+/// Returns foreign routes nearest to a connection's pin corridor first.
+fn ranked_foreign_connections(
+    args: &RipupArgs<'_>,
+    connection_index: usize,
+    routes: &[Option<RouteCopper>],
+    grid: &crate::grid::Grid,
+    radius: i64,
+) -> Vec<usize> {
+    let Some(connection) = args.connections.get(connection_index) else {
+        return Vec::new();
+    };
+    let cells = grid.cells();
+    let mut centers = Vec::new();
+    if let Some(states) = args.pin_states.get(&connection.from)
+        && let Some(center) = pin_center_from_states(grid, states, cells)
+    {
+        centers.push(center);
+    }
+    if let ConnectionTarget::Pin(pin) = &connection.to
+        && let Some(states) = args.pin_states.get(pin)
+        && let Some(center) = pin_center_from_states(grid, states, cells)
+    {
+        centers.push(center);
+    }
+    if centers.is_empty() {
+        return Vec::new();
+    }
+    if centers.len() >= 2 {
+        let first = centers[0];
+        let last = centers[centers.len() - 1];
+        for step in 1..8_i64 {
+            centers.push(Point::new(
+                first.x + (last.x - first.x) * step / 8,
+                first.y + (last.y - first.y) * step / 8,
+            ));
+        }
+    }
+    let mut ranked: Vec<(i128, usize)> = Vec::new();
+    for (index, route) in routes.iter().enumerate() {
+        let Some(route) = route else {
+            continue;
+        };
+        let Some(entry) = args.connections.get(index) else {
+            continue;
+        };
+        if entry.net == connection.net {
+            continue;
+        }
+        let mut distance = i128::MAX;
+        for trace in &route.traces {
+            let reach = i128::from(radius + trace.width / 2);
+            for point in &trace.points {
+                for center in &centers {
+                    let dx = i128::from(point.x - center.x);
+                    let dy = i128::from(point.y - center.y);
+                    let value = dx * dx + dy * dy;
+                    if value < distance && value <= reach * reach {
+                        distance = value;
+                    }
+                }
+            }
+        }
+        for via in &route.vias {
+            let reach = i128::from(radius);
+            for center in &centers {
+                let dx = i128::from(via.center.x - center.x);
+                let dy = i128::from(via.center.y - center.y);
+                let value = dx * dx + dy * dy;
+                if value < distance && value <= reach * reach {
+                    distance = value;
+                }
+            }
+        }
+        if distance < i128::MAX {
+            ranked.push((distance, index));
+        }
+    }
+    ranked.sort_unstable();
+    ranked.into_iter().map(|(_, index)| index).collect()
+}
+
+/// Tries a local window negotiation for connections still unrouted after the
+/// negotiation rounds. The nearest foreign routes around the failed
+/// connection's corridor are removed, then the window is re-routed with the
+/// failed connection first and any connection that fails again promoted to
+/// the front of the next window round. Only a window that routes completely is
+/// committed, so the best route state is never regressed.
+#[expect(
+    clippy::too_many_lines,
+    reason = "window negotiation keeps window selection, re-routing and commit in one pass"
+)]
+fn repair_unrouted_window(
+    args: &RipupArgs<'_>,
+    maps: &mut MapSet,
+    routes: &mut [Option<RouteCopper>],
+    searcher: &mut Searcher,
+    control: &RouteControl,
+) -> bool {
+    // A 2 mm corridor window of the eight nearest routes, re-negotiated for
+    // up to three rounds, recovers the last blocked dense-bus links.
+    let radius_um = 2_000.0_f64;
+    let max_window = 8_usize;
+    let max_rounds = 3_u32;
+    let units_per_micrometer = args.board.resolution.units_per_micrometer();
+    let radius = i64_from_f64(radius_um * units_per_micrometer);
+    let grid = maps.grid;
+    let cells = grid.cells();
+    let pin_states_center = |pin: &PinKey| -> Option<Point> {
+        let states = args.pin_states.get(pin)?;
+        pin_center_from_states(&grid, states, cells)
+    };
+    let direct_length = |connection: &Connection| -> i64 {
+        let Some(from) = pin_states_center(&connection.from) else {
+            return i64::MAX;
+        };
+        let to = match &connection.to {
+            ConnectionTarget::Pin(pin) => pin_states_center(pin),
+            ConnectionTarget::Plane => None,
+        };
+        to.map_or(i64::MAX, |to| (from.x - to.x).abs() + (from.y - to.y).abs())
+    };
+    let failed: Vec<usize> = routes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, route)| route.is_none().then_some(index))
+        .collect();
+    let mut repaired = false;
+    for index in failed {
+        if routes.get(index).is_some_and(Option::is_some) {
+            continue;
+        }
+        if control.check_stop().is_some() {
+            break;
+        }
+        let mut window = ranked_foreign_connections(args, index, routes, &maps.grid, radius);
+        window.truncate(max_window.max(1));
+        if window.is_empty() {
+            continue;
+        }
+        let window_all: Vec<usize> = std::iter::once(index)
+            .chain(window.iter().copied())
+            .collect();
+        let mut fixed_traces = args.extra_traces.to_vec();
+        let mut fixed_vias = args.extra_vias.to_vec();
+        for (i, route) in routes.iter().enumerate() {
+            if window_all.contains(&i) {
+                continue;
+            }
+            if let Some(route) = route {
+                fixed_traces.extend(route.traces.iter().cloned());
+                fixed_vias.extend(route.vias.iter().cloned());
+            }
+        }
+        let mut base_maps = build_maps(
+            args.board,
+            &args.options.map,
+            args.workers,
+            &args.options.dfm,
+        );
+        base_maps.add_copper(args.board, &fixed_traces, &fixed_vias);
+        let trial_connections: Vec<Connection> = args.connections.to_vec();
+        let trial_args = RipupArgs {
+            board: args.board,
+            options: args.options,
+            connections: &trial_connections,
+            via_links: args.via_links,
+            pin_states: args.pin_states,
+            planes_by_net: args.planes_by_net,
+            extra_traces: &fixed_traces,
+            extra_vias: &fixed_vias,
+            history: args.history,
+            workers: args.workers,
+        };
+        let mut order = window_all.clone();
+        order.sort_by_key(|&i| (u8::from(i != index), direct_length(&trial_connections[i])));
+        let mut round_routes: Vec<Option<RouteCopper>> = vec![None; args.connections.len()];
+        let mut round_maps = base_maps.clone();
+        let mut succeeded = false;
+        for _ in 0..max_rounds.max(1) {
+            if control.check_stop().is_some() {
+                break;
+            }
+            round_maps = base_maps.clone();
+            round_routes = vec![None; args.connections.len()];
+            let mut failed_this: Vec<usize> = Vec::new();
+            for &i in &order {
+                let env = RouteEnv {
+                    board: args.board,
+                    maps: &round_maps,
+                    via_links: args.via_links,
+                    pin_states: args.pin_states,
+                    planes_by_net: args.planes_by_net,
+                    history: args.history,
+                    max_steps: args.options.max_steps,
+                    via_cost: args.options.via_cost,
+                    foreign_penalty: args.options.foreign_net_penalty,
+                    reachability_budget: args.options.reachability_budget_cells,
+                    angle_restriction: args.options.angle_restriction,
+                };
+                if let Some(copper) = route_connection(
+                    &env,
+                    searcher,
+                    &trial_connections[i],
+                    args.options.optimizer,
+                ) {
+                    round_maps.add_copper(args.board, &copper.traces, &copper.vias);
+                    round_routes[i] = Some(copper);
+                    continue;
+                }
+                let mut ripups = 0_u32;
+                if soft_retry(
+                    &trial_args,
+                    i,
+                    &mut round_routes,
+                    &mut round_maps,
+                    searcher,
+                    &mut ripups,
+                ) {
+                    continue;
+                }
+                failed_this.push(i);
+            }
+            if failed_this.is_empty() {
+                succeeded = true;
+                break;
+            }
+            let mut rest: Vec<usize> = order
+                .iter()
+                .copied()
+                .filter(|i| !failed_this.contains(i))
+                .collect();
+            rest.sort_by_key(|&i| direct_length(&trial_connections[i]));
+            failed_this
+                .sort_by_key(|&i| (u8::from(i != index), direct_length(&trial_connections[i])));
+            order = failed_this;
+            order.extend(rest);
+        }
+        if succeeded {
+            for &i in &window_all {
+                routes[i] = round_routes[i].take();
+            }
+            *maps = round_maps;
+            repaired = true;
+        }
+    }
+    repaired
 }
 
 struct OptimizerContext<'a> {
@@ -5832,12 +6110,14 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        AngleRestriction, Connection, ConnectionTarget, LayerBias, RoundGuardCounters, RoundStats,
-        RoundStopReason, RouteControl, RouteCopper, RoutePhase, RouteProgress, RouteSnapshot,
-        RouteStatus, RouterOptions, adopt_best_pass, assign_bus_layer_biases, connection_priority,
-        create_teardrops, fanout_offsets, non_compliant_fixed_trace_count, octilinear,
-        round_guard_reason, round_state_seen, route_board, route_board_with_control,
-        route_exceeds_detour_threshold, route_state_hash,
+        AngleRestriction, Connection, ConnectionTarget, LayerBias, RipupArgs, RoundGuardCounters,
+        RoundStats, RoundStopReason, RouteControl, RouteCopper, RoutePhase, RouteProgress,
+        RouteSnapshot, RouteStatus, RouterOptions, Searcher, adopt_best_pass,
+        assign_bus_layer_biases, build_connections, build_maps, build_pin_states, build_via_links,
+        connection_priority, create_teardrops, fanout_offsets, non_compliant_fixed_trace_count,
+        octilinear, plane_indices_by_net, repair_unrouted_window, round_guard_reason,
+        round_state_seen, route_board, route_board_with_control, route_exceeds_detour_threshold,
+        route_state_hash,
     };
 
     fn two_pin_board() -> Board {
@@ -8486,6 +8766,168 @@ mod tests {
             connections[5].layer_bias,
             LayerBias::PreferBack,
             "a link to the far half of the facing component wraps on the back layer"
+        );
+    }
+    fn window_repair_board() -> Board {
+        let mut pads = Vec::new();
+        let mut push = |component: &str, pin: &str, net: usize, cx: i64, cy: i64| {
+            pads.push(Pad {
+                net: Some(net),
+                pin: PinKey {
+                    component: component.to_string(),
+                    pin: pin.to_string(),
+                },
+                layer: 0,
+                is_smd: true,
+                shape: rect_shape(cx - 1_500, cy - 1_500, cx + 1_500, cy + 1_500),
+            });
+        };
+        push("U1", "1", 0, 20_000, 45_000);
+        push("U1", "2", 0, 20_000, 55_000);
+        push("U2", "1", 1, 15_000, 66_000);
+        push("U2", "2", 1, 25_000, 66_000);
+        Board {
+            name: "window-repair".to_string(),
+            resolution: Resolution {
+                unit: Unit::Um,
+                value: 10,
+            },
+            layers: vec![
+                Layer {
+                    name: "F.Cu".to_string(),
+                    signal: true,
+                },
+                Layer {
+                    name: "B.Cu".to_string(),
+                    signal: true,
+                },
+            ],
+            outlines: vec![vec![
+                Point::new(0, 0),
+                Point::new(40_000, 0),
+                Point::new(40_000, 68_000),
+                Point::new(0, 68_000),
+            ]],
+            pads,
+            nets: vec![
+                Net {
+                    name: "A".to_string(),
+                    class: 0,
+                    pins: vec![
+                        PinKey {
+                            component: "U1".to_string(),
+                            pin: "1".to_string(),
+                        },
+                        PinKey {
+                            component: "U1".to_string(),
+                            pin: "2".to_string(),
+                        },
+                    ],
+                    fromto: Vec::new(),
+                },
+                Net {
+                    name: "B".to_string(),
+                    class: 0,
+                    pins: vec![
+                        PinKey {
+                            component: "U2".to_string(),
+                            pin: "1".to_string(),
+                        },
+                        PinKey {
+                            component: "U2".to_string(),
+                            pin: "2".to_string(),
+                        },
+                    ],
+                    fromto: Vec::new(),
+                },
+            ],
+            classes: vec![NetClass {
+                name: "default".to_string(),
+                width: 2_000,
+                clearance: 1_524,
+                nets: vec![0, 1],
+                explicit_clearance: false,
+                use_via: None,
+                via_drill: None,
+            }],
+            clearance_matrix: crate::model::ClearanceMatrix::default(),
+            vias: Vec::new(),
+            keepouts: Vec::new(),
+            planes: Vec::new(),
+            traces: Vec::new(),
+            placed_vias: Vec::new(),
+            components: Vec::new(),
+            default_width: 2_000,
+            default_clearance: 1_524,
+            pad_local_clearances: std::collections::HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn window_repair_recovers_a_blocked_connection() {
+        let board = window_repair_board();
+        let options = RouterOptions {
+            negotiation_rounds: 1,
+            max_grid_refinements: 0,
+            sequential_retry_enabled: false,
+            optimizer: false,
+            ..RouterOptions::default()
+        };
+        let pin_pads = board.pin_pads();
+        let connections = build_connections(&board, &pin_pads, &options);
+        assert_eq!(connections.len(), 2);
+        let via_links = build_via_links(&board);
+        let planes_by_net = plane_indices_by_net(&board);
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let pin_states = build_pin_states(&board, &pin_pads, grid, &connections);
+        let history = vec![0_u32; grid.cells()];
+        let blocking = Trace {
+            net: 1,
+            layer: 0,
+            width: 2_000,
+            points: vec![
+                Point::new(15_000, 66_000),
+                Point::new(15_000, 50_000),
+                Point::new(25_000, 50_000),
+                Point::new(25_000, 66_000),
+            ],
+            protected: false,
+        };
+        let mut maps = build_maps(&board, &options.map, None, &options.dfm);
+        maps.add_trace(&board, &blocking);
+        let mut routes: Vec<Option<RouteCopper>> = vec![
+            None,
+            Some(RouteCopper {
+                traces: vec![blocking],
+                vias: Vec::new(),
+            }),
+        ];
+        let args = RipupArgs {
+            board: &board,
+            options: &options,
+            connections: &connections,
+            via_links: &via_links,
+            pin_states: &pin_states,
+            planes_by_net: &planes_by_net,
+            extra_traces: &[],
+            extra_vias: &[],
+            history: &history,
+            workers: None,
+        };
+        let control = RouteControl::unlimited();
+        let mut searcher = Searcher::new(grid, board.layers.len());
+        searcher.max_steps = options.max_steps;
+        searcher.via_cost = options.via_cost;
+        searcher.foreign_penalty = options.foreign_net_penalty;
+        searcher.reachability_budget = options.reachability_budget_cells;
+        searcher.angle_restriction = options.angle_restriction;
+        searcher.control = Some(control.clone());
+        let repaired =
+            repair_unrouted_window(&args, &mut maps, &mut routes, &mut searcher, &control);
+        assert!(repaired, "window repair should recover net A");
+        assert!(
+            routes.iter().all(Option::is_some),
+            "window repair must leave both connections routed"
         );
     }
 }

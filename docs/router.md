@@ -218,6 +218,17 @@ back-layer step of a front-preferred connection; via costs still apply, so
 short local links stay on the pad layer. Boards without a crossing dense bus
 keep the default layer behaviour and routing order.
 
+When a completed round loop still leaves connections unrouted, the router
+tries one local window negotiation before optimizing. For each unrouted
+connection it ranks foreign routes by distance to the connection's pin
+corridor, takes the nearest eight within 2 mm, removes them and re-routes the
+window: the failed connection first, then the rest by pin distance, with the
+A* search and the existing local rip-up allowed; a connection that fails again
+is promoted to the front of the next window round (at most three). The window
+is committed only when every connection in it routes, so the best route state
+is never regressed. On `0496` this recovers one more dense-bus link (81/83).
+Boards that route everything in the round loop never enter the repair.
+
 The step-cost model uses 10 for an orthogonal step and 14 for a diagonal step.
 A via adds `via_cost` (default 80), crossing a foreign net in a soft search
 adds `foreign_net_penalty` (default 200), and a failed connection deposits

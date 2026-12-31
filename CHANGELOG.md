@@ -21,9 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   preference are routed before the remaining dense-component links (pad-layer
   step penalty 2, back-layer penalty 1; via costs still apply). Boards without
   a crossing dense bus keep their previous layers and order, and default
-  DRC/DFM rules are unchanged. In the 247-board base-split regression D2 and
-  D3-B are unchanged, three D3-A boards change wirelength/vias with Clean Pass
-  unchanged, and D3-C `0496` routes 80/83 instead of 77/83.
+  DRC/DFM rules are unchanged. A local window negotiation after the
+  negotiation rounds recovers a still-blocked connection by ripping the
+  nearest foreign routes around its corridor and re-routing that window for up
+  to three rounds; a window is committed only when it routes completely, and
+  the repair is tracked separately so repaired boards are still refined. In
+  the 247-board base-split regression D2 and D3-B are unchanged, four D3-A
+  boards change wirelength/vias with Clean Pass unchanged, and D3-C `0496`
+  routes 81/83 instead of 77/83.
 - Routing intent for nets that are deliberately not routed:
   `routing-intent.json` (schema `easyeda-routing-intent/1`) or an inline MCP
   `routing_intent` object declares `pourNets` (closed later by top/bottom

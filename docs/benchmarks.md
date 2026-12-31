@@ -213,32 +213,35 @@ because placement search is disabled by default and unchanged.
 
 ### Dense-bus layer planning
 
-The automatic layer planner and routing order for dense-component buses (see
+The automatic layer planner, routing order and local window repair for
+dense-component buses (see
 [Router algorithm](router.md#routing-algorithm)) were validated with the same
 harness and a full 247-board base-split rerun into the
-`rurouting_results_busorder_*` result directories. The D2/D3-A/D3-B run again
+`rurouting_results_window2_*` result directories. The D2/D3-A/D3-B run again
 overlapped the D3-C run on CPU rasterization, so wall times are indicative
-only. 243 of 247 boards are field-identical to the fix-branch run above, and
+only. 241 of 247 boards are field-identical to the fix-branch run above, and
 Clean Pass, unconnected and DRV counts are unchanged on every split except
 `0496`:
 
 | Split | Boards | Clean Pass | Unconn. | DRV | Routability | Pot. | Mean WL | Mean vias | Mean time |
 |-------|-------:|------------|--------:|----:|-------------|------|---------|-----------|-----------|
-| D2, synthetic | 128 | 128/128 (100%) | 0 | 0 | 1.000 | 17.25 | 342.029 mm | 3.766 | 1.19 s |
-| D3-A, real | 99 | 99/99 (100%) | 0 | 0 | 1.000 | 23.73 | 121.821 mm | 2.929 | 0.87 s |
-| D3-B, real | 10 | 10/10 (100%) | 0 | 0 | 1.000 | 66.05 | 430.600 mm | 16.5 | 3.48 s |
-| D3-C, real (10-board subset) | 10 | 9/10 (90%) | 3 | 0 | 0.996 | 158.94 | 1175.137 mm | 81.4 | 74.3 s |
+| D2, synthetic | 128 | 128/128 (100%) | 0 | 0 | 1.000 | 17.25 | 342.029 mm | 3.766 | 1.36 s |
+| D3-A, real | 99 | 99/99 (100%) | 0 | 0 | 1.000 | 23.73 | 121.806 mm | 2.949 | 1.14 s |
+| D3-B, real | 10 | 10/10 (100%) | 0 | 0 | 1.000 | 66.05 | 430.600 mm | 16.5 | 5.19 s |
+| D3-C, real (10-board subset) | 10 | 9/10 (90%) | 2 | 0 | 0.998 | 159.15 | 1173.669 mm | 82.5 | 98.3 s |
 
-D2 and D3-B change no field. Three D3-A boards change wirelength/via counts
+D2 and D3-B change no field. Four D3-A boards change wirelength/via counts
 with Clean Pass unchanged: `0033` routes 9/9 in 81.100 mm with 2 vias instead
 of 103.782 mm with 0 vias, `0048` routes 13/13 in 96.870 mm with 6 vias
-instead of 77.647 mm with 8 vias, and `0049` routes 13/13 in 74.926 mm with 10
-vias instead of 74.497 mm with 7 vias. Only D3-C `0496` changes: 80/83 instead
-of 77/83, with unconnected and error-level DRC records falling from 6 to 3, at
-601.0 mm and 76 vias instead of 640.5 mm and 94 vias; the three remaining
-connections are `/LCD_COM3`, `/LCD_SEG7` and `/LCD_SEG11`. The D*
-placement-search runs were not repeated because placement search is disabled
-by default and unchanged.
+instead of 77.647 mm with 8 vias, `0049` routes 13/13 in 74.926 mm with 10
+vias instead of 74.497 mm with 7 vias, and `0098` routes 24/24 in 76.804 mm
+with 6 vias instead of 78.307 mm with 4 vias. On D3-C only `0496` and `0546`
+change: `0496` routes 81/83 instead of 77/83, with unconnected records falling
+from 6 to 2, at 627.9 mm and 82 vias instead of 640.5 mm and 94 vias; the two
+remaining connections are `/LCD_COM3` and `/LCD_SEG7`. `0546` routes 144/144
+in 1811.3 mm with 16 vias instead of 1852.8 mm with 11 vias. `0496` took
+876 s under the concurrent CPU run. The D* placement-search runs were not
+repeated because placement search is disabled by default and unchanged.
 
 ## Published PCBWorld-Bench results
 

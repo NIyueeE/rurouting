@@ -126,14 +126,21 @@ links, so the bus claims its lanes before local power and signal stubs fill
 them. The A* cost carries a small per-step penalty for the non-preferred
 layer, so via costs still keep short local links on the pad layer. Boards
 without a crossing dense bus keep their previous layers and order: in the
-247-board regression D2 and D3-B are field-identical, three D3-A boards change
+247-board regression D2 and D3-B are field-identical, four D3-A boards change
 wirelength/vias with Clean Pass unchanged, and `0496` rises from 77/83 to
-80/83.
+81/83.
 
-`0496` still leaves three connections open (`/LCD_COM3`, `/LCD_SEG11` and
-`/LCD_SEG7`). The remaining gap is search quality rather than a physical
-limit: the `0496` netlist is routable under the default 45-degree and via
-rules.
+A local window repair then recovers the last blocked link: when an attempt
+still leaves connections unrouted, the router removes the nearest foreign
+routes around each failed connection's corridor (up to eight within 2 mm) and
+re-negotiates that window for up to three rounds, committing only a window
+that routes completely. The repair is reported separately, so a board that
+only routes cleanly because of it is still refined at finer pitches; on
+`0496` it closes `/LCD_SEG11` and reaches 81/83.
+
+`0496` still leaves two connections open (`/LCD_COM3` and `/LCD_SEG7`). The
+remaining gap is search quality rather than a physical limit: the `0496`
+netlist is routable under the default 45-degree and via rules.
 
 ## Fine pitch is a resolution problem
 
