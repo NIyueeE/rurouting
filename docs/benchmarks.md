@@ -243,6 +243,80 @@ in 1811.3 mm with 16 vias instead of 1852.8 mm with 11 vias. `0496` took
 876 s under the concurrent CPU run. The D* placement-search runs were not
 repeated because placement search is disabled by default and unchanged.
 
+### Structured dense-bus lane repair
+
+When the negotiation rounds and the local window repair still leave at most two
+connections open on a board with a crossing dense bus, the router re-plans the
+bus as a unit on ordered lane guides (see
+[Router algorithm](router.md#routing-algorithm)): pad-layer front lanes,
+opposite-layer trunk lanes and wrap fans with staggered entry-via slots,
+routed in lane order with strict layer locks. Foreign routes that still clear
+the new bus keep their exact copper, the displaced connections are re-routed
+around it, and any that still fail are recovered first with the committed bus
+links protected and then by an unprotected re-negotiation; the repair commits
+only when the board ends with fewer open connections, is tracked as
+`dense_bus_recovered`, and keeps the finer-grid refinement path.
+
+A full 247-board base-split rerun (`rurouting_results_busfix_d2`,
+`rurouting_results_busfix_d3a`, `rurouting_results_busfix_d3b`,
+`rurouting_results_busfix_d3c`) used the same harness and KiCad 9.0.8. The
+D2/D3-A/D3-B run again overlapped the D3-C and D3-C* runs on CPU rasterization,
+so wall times are indicative only. Against the previous dense-bus run
+(`window2_*`), 245 of 247 boards are field-identical, there are no Clean Pass,
+unconnected or DRC regressions, and the only metric change is `0496`:
+
+| Split | Boards | Clean Pass | Unconn. | DRV | Routability | Pot. | Mean WL | Mean vias | Mean time |
+|-------|-------:|------------|--------:|----:|-------------|------|---------|-----------|-----------|
+| D2, synthetic | 128 | 128/128 (100%) | 0 | 0 | 1.000 | 17.25 | 342.029 mm | 3.766 | 1.47 s |
+| D3-A, real | 99 | 99/99 (100%) | 0 | 0 | 1.000 | 23.73 | 121.806 mm | 2.949 | 1.23 s |
+| D3-B, real | 10 | 10/10 (100%) | 0 | 0 | 1.000 | 66.05 | 430.600 mm | 16.5 | 4.59 s |
+| D3-C, real (10-board subset) | 10 | 9/10 (90%) | 1 | 0 | 0.999 | 159.37 | 1172.107 mm | 82.1 | 106.8 s |
+
+The D2 row is field-identical to `rurouting_results_window2_d2` and the D3-B
+row to `rurouting_results_window2_d3b`. D3-A is field-identical on 98 of 99
+boards; `0024` only changes SES track segmentation (track_count 643 -> 59;
+wirelength 22.121427 -> 22.121491 mm; vias and Clean Pass unchanged) because
+non-optimizer copper paths now drop collinear vertices. On D3-C, nine boards
+are field-identical and `0496` routes 82/83 instead of 81/83: unconnected and
+DRC records fall from 2 to 1 (the remaining record is the missing connection,
+so there is no error-level non-connectivity DRC), wirelength falls from 627.864
+to 612.244 mm, vias from 82 to 78, and track_count rises from 411 to 476. The
+closed connections are `/LCD_COM3` and `/LCD_SEG7`; the repair moves
+`/Net-(C1-Pad1)` and `/LCD_SEG13` to longer paths and displaces `/P3`, which
+remains the single open connection (U1-19 to P3-1). Its pin sits in a pocket
+sealed by the U1 pad row and exposed pad, the bus entry-via rows, the
+`/Net-(P4-Pad1)` pad-layer diagonal and `/B_LIGHT`; any pad-layer escape must
+cross the U2 pad/source-via row through the narrow left band already occupied
+by `/Net-(P4-Pad1)`, `/B_LIGHT`, `/LED_2`, `/B_MODE`, `/Net-(P10-Pad1)`,
+`/Net-(C1-Pad1)` and `/LCD_SEG13`. Closing it needs a coordinated re-route of
+that left-corridor cluster; the `0496` netlist remains routable under the
+default 45-degree and via rules, so the remaining gap is search quality rather
+than a physical or rule limit. A standalone default harness run on `0496`
+gives the same 82/83, 612.244 mm, 78 vias and 476 tracks in 989 s at the
+140 um refined grid (2 refinements accepted, 1 sequential retry); its single
+unconnected record is `/P3` and there is no non-connectivity DRC.
+
+The D3-C* placement-search rerun (`rurouting_results_busfix_d3c_placement`, merged
+from concurrent identical-settings parts) keeps Clean Pass at 9/10 against the
+recorded baseline (`rurouting_results_d3c_placement`): `0496` routes 82/83
+instead of 77/83 and unconnected/DRC records fall from 6 to 1; mean wirelength
+moves from 1116.655 to 1158.974 mm, mean vias from 77.700 to 81.900 and mean
+wall time from 664.5 to 346.6 s. The `0496` placement search moved no
+components and fell back to its baseline route, now the same 82/83, 612.244 mm
+and 78 vias as the default run (2191 s including placement trials). All ten
+boards keep their Clean Pass outcome; 12 components moved across the split, all
+translations of at most 200 um, and fixed/locked parts never moved. Three
+boards are field-identical to the recorded baseline (`0423`, `0448`, `0571`)
+and seven differ (the `0496` route above, plus wirelength, via, track or
+placement changes on `0400`, `0473`, `0520`, `0546`, `0599`, `0626`) because
+the branch's routing defaults changed after that baseline was recorded (the
+coarse-grid/defect-fix batch and dense-bus planning/order/window); compared
+with the current branch's default D3-C run, the placement search improves
+wirelength on six boards (`0400`, `0423`, `0473`, `0520`, `0546`, `0599`) and
+falls back to the default route on four (`0448`, `0496`, `0571`, `0626`). The
+D3-C* parts overlapped the 247-board run and each other, so their wall times
+are indicative only; placement search is disabled by default.
+
 ## Published PCBWorld-Bench results
 
 The table below is the PCBWorld paper's main **Table 3** (`@5` protocol:

@@ -614,6 +614,84 @@ impl MapSet {
         }
     }
 
+    /// Marks routed traces and vias as hard obstacles on every class map.
+    /// The dense-bus recovery uses this on the protected bus routes so a soft
+    /// detour for a displaced foreign connection searches around them instead
+    /// of treating their copper as ordinary foreign copper.
+    pub fn add_blocked_copper(&mut self, board: &Board, traces: &[Trace], vias: &[Via]) {
+        for trace in traces {
+            let Some(net) = board.nets.get(trace.net) else {
+                continue;
+            };
+            let shape = Shape::Path {
+                points: trace.points.clone(),
+                radius: trace.width / 2,
+            };
+            for (class, map) in self.maps.iter_mut().enumerate() {
+                let via_radius = self
+                    .class_via_radii
+                    .get(class)
+                    .copied()
+                    .unwrap_or(self.via_radius);
+                let trace_clearance = board.clearance(class, net.class);
+                let via_clearance = board.clearance_between(
+                    board.via_clearance_for_class(class),
+                    ClearanceItem::Trace(net.class),
+                );
+                let width = board.class_width(class);
+                map.mark_trace(
+                    trace.layer,
+                    &shape,
+                    trace_clearance + width / 2,
+                    HARD_BLOCK,
+                    true,
+                );
+                map.mark_via(
+                    trace.layer,
+                    &shape,
+                    via_clearance + via_radius,
+                    HARD_BLOCK,
+                    true,
+                );
+            }
+        }
+        for via in vias {
+            let Some(definition) = board.vias.get(via.def) else {
+                continue;
+            };
+            if board.nets.get(via.net).is_none() {
+                continue;
+            }
+            let shape = Shape::Circle {
+                center: via.center,
+                radius: definition.radius,
+            };
+            for (class, map) in self.maps.iter_mut().enumerate() {
+                let via_radius = self
+                    .class_via_radii
+                    .get(class)
+                    .copied()
+                    .unwrap_or(self.via_radius);
+                let obstacle_via = board.via_clearance_item(via.net);
+                let trace_clearance = board.clearance_to_item(class, obstacle_via);
+                let via_clearance =
+                    board.clearance_between(board.via_clearance_for_class(class), obstacle_via);
+                let width = board.class_width(class);
+                for (layer, _) in &definition.shapes {
+                    map.mark_trace(
+                        *layer,
+                        &shape,
+                        trace_clearance + width / 2,
+                        HARD_BLOCK,
+                        true,
+                    );
+                    map.mark_via(*layer, &shape, via_clearance + via_radius, HARD_BLOCK, true);
+                }
+            }
+            self.mark_via_hole(board, via);
+        }
+    }
+
     /// Applies via-in-pad, pad-touching and hole-spacing constraints to every
     /// class map. Existing placed vias get their drill keepout rasterized so
     /// later via transitions cannot overlap their holes.

@@ -24,10 +24,11 @@ SES geometry unchanged):** D2 128/128, D3-A
 237 boards, plus D3-C 9/10 on the fixed 10-board `hard.test` subset, matching
 the local reference layouts and the self-reported TraceMaker 90% result and
 above fluxpcb 80%, the paper-era PCBRouteAgent 4/10 and Freerouting 3/10. The
-only D3-C failure is `0496`; the current branch routes 81/83 of its
+only D3-C failure is `0496`; the current branch routes 82/83 of its
 connections (up from the v0.2.5 baseline 77/83) with no non-connectivity DRC
-errors, after automatic dense-bus layer planning, routing order and a local
-window repair. The
+errors, after automatic dense-bus layer planning, structured lane repair and a
+local window repair; the single remaining open connection, `/P3`, is blocked
+by the packed left escape corridor. The
 trapped-pad D3-A board is routed by the automatic pad-escape
 neckdown fallback without enabling via-in-pad. See
 [Benchmarks and performance](docs/benchmarks.md) for the four-split results,

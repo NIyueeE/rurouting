@@ -25,7 +25,17 @@ what is still open.
 - Remote: `https://github.com/NIyueeE/rurouting`; pushes to `main` run CI;
   releases are tag-driven.
 
-## Current state (2026-12-30)
+## Current state (2026-12-31)
+
+- Dense-bus last mile: the branch now routes `0496` at **82/83** (up from
+  77/83 at the fix-branch baseline, 81/83 before this change) with one open
+  connection `/P3` and no non-connectivity DRC; D3-C remains 9/10 and the
+  D3-C* placement rerun remains 9/10 with `0496` at 82/83. The
+  247-board base-split regression shows no Clean Pass, unconnected or DRC
+  regression (D2 128/128 and D3-B 10/10 field-identical, 98/99 D3-A
+  field-identical, only `0496` changes on D3-C). See the structured
+  dense-bus lane repair entry under Open and deferred threads for validation
+  directories and details.
 
 - Defect-fix batch after the `schema2pcb` routing investigation: class-local
   typed `smd_smd` clearance for same-class SMD-SMD pads (cross-class keeps
@@ -489,10 +499,10 @@ that still need a home there:
 - GPU work beyond base map rasterization, and wider validation on Windows DX12.
 - More ways to spend a large search budget only on the last few open
   connections.
-- D3-C 10-board subset is 9/10: `0496` leaves 2 of 83 connections open under
-  the default 45-degree rule (`/LCD_COM3`, `/LCD_SEG7`; 2 unconnected and 2
-  DRC records); it is the only open D3-C improvement target, not a
-  default-policy relaxation.
+- D3-C 10-board subset is 9/10: `0496` leaves 1 of 83 connections open under
+  the default 45-degree rule (`/P3`; 1 unconnected and 1 DRC record, both the
+  missing-connection record, with no non-connectivity DRC); it is the only
+  open D3-C improvement target, not a default-policy relaxation.
 - `0496` 10/10 investigation (2026-12-30): all 83 connections are pin-escape
   reachable on the final 19 um grid, so the 6 open connections are
   search/congestion failures, not package or clearance failures. Every
@@ -506,8 +516,10 @@ that still need a home there:
   repair stages (dense-bundle, window, LNS/pathfinder) plateau at 79/83; the
   remaining four there are U2->U1 LCD bus signals (`/LCD_SEG5`, `/LCD_COM3`,
   `/LCD_COM1`, `/LCD_SEG8`), and the failing subset shifts with routing order.
-- `0496` placement search / D3-C* (2026-12-30): the recorded D3-C* placement
-  run is 9/10 with `0496` at 0 moved components and 77/83 (fallback). D3-C*
+- `0496` placement search / D3-C* (2026-12-30; rerun on 2026-12-31, see the
+  structured dense-bus repair entry above: `0496` is 82/83 with 0 moved and
+  fallback, still 9/10): the recorded D3-C* placement run is 9/10 with `0496`
+  at 0 moved components and 77/83 (fallback). D3-C*
   locks U1 (QFN-64, 80 pads) and U2 (LCD, 27 pads); only 14 passive parts are
   movable. Full-route micro-move experiments on D3-C* (legal placements,
   default routing) cap at 79/83: single moves are 75-78/83 (`R1` left 500 um
@@ -624,7 +636,59 @@ that still need a home there:
   field-identical and Clean Pass counts unchanged except `0496` still
   non-clean. A `window_repair_recovers_a_blocked_connection` unit test covers
   the repair. Next: the two remaining connections (`/LCD_COM3`, `/LCD_SEG7`);
-  D3-C* placement search has still not been rerun.
+  D3-C* placement search was later rerun with the structured repair below.
+- Structured dense-bus lane repair (2026-12-31, implemented and committed on
+  `fix/schema2pcb-clearance-defects`): when the round loop and local window
+  repair still leave at most two connections open on a board with a crossing
+  dense bus, the router re-plans the bus as a unit on ordered lane guides
+  (pad-layer front lanes, opposite-layer trunk lanes and wrap fans, staggered
+  entry-via slots) and routes the group in lane order with strict layer locks,
+  trying both colourings and several phase orders. Foreign routes that still
+  clear the new bus keep their exact copper; the repair first re-routes the
+  group alone and then, if needed, the whole board with the bus claiming its
+  lanes first. Displaced foreign connections are re-routed around the bus,
+  then recovered by a protected window repair and soft-path retry (committed
+  bus links marked as hard obstacles), then by an unprotected re-negotiation;
+  a window commits once every group member routes, and the whole repair rolls
+  back unless the board ends with fewer open connections than before. The
+  repair is tracked as `dense_bus_recovered` (keeps the finer-grid refinement
+  path), and non-optimizer copper paths now drop collinear vertices (SES
+  segmentation only; geometry and clearance unchanged). `0496` goes from
+  81/83 to 82/83: `/LCD_COM3` and `/LCD_SEG7` close, `/Net-(C1-Pad1)` and
+  `/LCD_SEG13` move to longer paths, and `/P3` is displaced and remains the
+  single open connection. `/P3` (U1-19 to P3-1) is sealed in a pocket by the U1
+  pad row/EP, the bus entry-via rows, the `/Net-(P4-Pad1)` pad-layer diagonal
+  and `/B_LIGHT`; any pad-layer escape must cross the U2 pad/source-via row
+  through the narrow left band already occupied by `/Net-(P4-Pad1)`,
+  `/B_LIGHT`, `/LED_2`, `/B_MODE`, `/Net-(P10-Pad1)`, `/Net-(C1-Pad1)` and
+  `/LCD_SEG13`; closing it needs a coordinated re-route of that left-corridor
+  cluster (about 8-10 connections), which wider-window and thorough-retry
+  experiments did not achieve. Default harness run (`root0496/run_busfix`):
+  82/83, 612.244 mm, 78 vias, 476 tracks, 989 s, grid 140 um refinement, 2
+  refinements accepted, 1 sequential retry, unrouted `/P3`, 1
+  unconnected/DRC record (connectivity only). Full 247-board base-split rerun
+  (`rurouting_results_busfix_{d2,d3a,d3b,d3c}` vs `window2_*`): D2 128/128 and
+  D3-B 10/10 field-identical; D3-A 99/99 with 98 field-identical and `0024`
+  track_count 643 -> 59 (wirelength 22.121427 -> 22.121491 mm, vias
+  unchanged); D3-C 9/10 with only `0496` changed (81/83 -> 82/83, unconnected
+  2 -> 1, drc 2 -> 1, 627.864 -> 612.244 mm, 82 -> 78 vias, 411 -> 476
+  tracks); 245/247 boards field-identical and no regressions. D3-C* placement
+  rerun (`rurouting_results_busfix_d3c_placement`, merged from concurrent
+  parts, vs the recorded `rurouting_results_d3c_placement` baseline): Clean
+  Pass stays 9/10; `0496` routes 82/83 instead of 77/83 (unconnected/drc
+  6 -> 1, 612.244 mm, 78 vias, 0 moved, fallback to its now 82/83 baseline
+  route, 2191 s including placement trials); mean WL 1116.655 -> 1158.974 mm,
+  vias 77.700 -> 81.900, mean time 664.499 -> 346.642 s. Three boards
+  field-identical (`0423`, `0448`, `0571`); six others differ in
+  wirelength/vias/track counts or placement outcome because the branch's
+  routing defaults changed after the Dec-29 baseline was recorded (coarse-grid
+  defect-fix batch plus dense-bus planning/order/window), all keeping Clean
+  Pass. Against the current branch's default D3-C run, placement search
+  improves WL on six boards (`0400`, `0423`, `0473`, `0520`, `0546`, `0599`)
+  and falls back on four (`0448`, `0496`, `0571`, `0626`); 12 component moves
+  total, all translations <= 200 um, fixed/locked parts never moved. Unit test
+  `dense_bus_repair_plans_ordered_lanes_with_layer_locks` covers lane planning
+  and the layer locks.
 - Planned escape-via field (2026-12-30/31, attempted and reverted):
   pre-placing a pad-to-via stub for every back-preferred bus pin (source
   side, both sides, and reference-style lane-staggered rows) reduced `0496`
@@ -662,8 +726,9 @@ that still need a home there:
   parameter tuning is unlikely to close the last three. A different search
   (multi-commodity negotiation with per-connection via fields, or a structured
   dense-bus pre-router that plans lanes and vias jointly) is the next
-  direction. The local window repair above later broke this plateau to 81/83.
-  D3-C* placement has still not been rerun.
+  direction. The local window repair above later broke this plateau to 81/83,
+  and the structured dense-bus repair entry above then reached 82/83. D3-C*
+  placement was rerun with the structured repair; see that entry.
 - Structural router exploration (2026-12-30): conflict-directed negotiation
   history (soft-path cells plus blocking-route cells instead of the straight
   bounding band) gave 75/83 (conflict cells only) or 76/83 (both) at four

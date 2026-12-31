@@ -138,9 +138,27 @@ that routes completely. The repair is reported separately, so a board that
 only routes cleanly because of it is still refined at finer pitches; on
 `0496` it closes `/LCD_SEG11` and reaches 81/83.
 
-`0496` still leaves two connections open (`/LCD_COM3` and `/LCD_SEG7`). The
-remaining gap is search quality rather than a physical limit: the `0496`
-netlist is routable under the default 45-degree and via rules.
+When those stages still leave at most two connections open on a board with a
+crossing dense bus, a structured dense-bus repair re-plans the bus as ordered
+lanes with planned entry vias and wrap fans. The bus claims its lanes first:
+foreign routes that still clear the new bus keep their exact copper, the
+displaced ones are routed around it, and any that still fail are recovered
+with the committed bus links protected before a final unprotected
+re-negotiation. The repair only commits when the board ends with fewer open
+connections. On `0496` it closes `/LCD_COM3` and `/LCD_SEG7`, taking the board
+from 81/83 to 82/83. The cost is real: `/Net-(C1-Pad1)` and `/LCD_SEG13` move
+to longer paths, and `/P3`, which used the left corridor, is displaced and
+remains open.
+
+`0496` now leaves one connection open: `/P3` (U1-19 to P3-1). Its pin sits in
+a pocket sealed by the U1 pad row and exposed pad, the LCD bus entry-via rows,
+the `/Net-(P4-Pad1)` pad-layer diagonal and `/B_LIGHT`; any pad-layer escape
+must cross the U2 pad/source-via row through the narrow left band, which
+`/Net-(P4-Pad1)`, `/B_LIGHT`, `/LED_2`, `/B_MODE`, `/Net-(P10-Pad1)`,
+`/Net-(C1-Pad1)` and `/LCD_SEG13` already occupy. Closing it needs a
+coordinated re-route of that left-corridor cluster; the `0496` netlist remains
+routable under the default 45-degree and via rules, so the gap is search
+quality, not a physical or rule limit.
 
 ## Fine pitch is a resolution problem
 

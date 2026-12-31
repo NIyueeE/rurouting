@@ -229,6 +229,35 @@ is committed only when every connection in it routes, so the best route state
 is never regressed. On `0496` this recovers one more dense-bus link (81/83).
 Boards that route everything in the round loop never enter the repair.
 
+When the round loop and the local window repair still leave at most two
+connections open on a board with a crossing dense bus, the router runs a
+structured dense-bus repair. It plans ordered lane guides for the group's
+pad-layer front links, opposite-layer trunk links and wraps, including
+staggered entry-via slots and nested wrap fans, and routes the group in lane
+order with strict layer locks, trying both colourings of the crossing pair and
+several phase orders. A guided link pays a per-cell penalty for leaving its
+lane, and the geometric shortcut pass is skipped for guided links so a
+shortcut cannot cut across a lane routed later. The repair first re-routes the
+group alone; if that cannot close, it re-routes the whole board with the bus
+claiming its lanes first and the rest of the board settled around it. Foreign
+routes that still clear the new bus keep their exact paths, and the displaced
+ones are routed around it. Any that still fail are handed to a recovery pass:
+first a local window repair and a soft-path retry keep the committed bus links
+as hard obstacles, then an unprotected re-negotiation may move a bus link as
+well. A window commits once every member of the group routes, and the whole
+repair is rolled back unless the board ends with fewer open connections than
+before it started. It is reported as `dense_bus_recovered` and keeps the
+finer-grid refinement path. On `0496` it closes `/LCD_COM3` and `/LCD_SEG7`
+(two to one open), moving `/Net-(C1-Pad1)` and `/LCD_SEG13` to longer paths;
+`/P3` is displaced and remains the single open connection. The remaining
+`/P3` link (U1-19 to P3-1) sits in a pocket sealed by the U1 pad row and
+exposed pad, the bus entry-via rows, the `/Net-(P4-Pad1)` pad-layer diagonal
+and `/B_LIGHT`; a pad-layer escape must cross the U2 pad/source-via row
+through the narrow left band already occupied by `/Net-(P4-Pad1)`,
+`/B_LIGHT`, `/LED_2`, `/B_MODE`, `/Net-(P10-Pad1)`, `/Net-(C1-Pad1)` and
+`/LCD_SEG13`, so closing it needs a coordinated re-route of that left-corridor
+cluster rather than another local window.
+
 The step-cost model uses 10 for an orthogonal step and 14 for a diagonal step.
 A via adds `via_cost` (default 80), crossing a foreign net in a soft search
 adds `foreign_net_penalty` (default 200), and a failed connection deposits

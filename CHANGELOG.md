@@ -25,10 +25,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   negotiation rounds recovers a still-blocked connection by ripping the
   nearest foreign routes around its corridor and re-routing that window for up
   to three rounds; a window is committed only when it routes completely, and
-  the repair is tracked separately so repaired boards are still refined. In
-  the 247-board base-split regression D2 and D3-B are unchanged, four D3-A
-  boards change wirelength/vias with Clean Pass unchanged, and D3-C `0496`
-  routes 81/83 instead of 77/83.
+  the repair is tracked separately so repaired boards are still refined. When
+  at most two connections remain open on a board with a crossing dense bus, a
+  structured dense-bus repair re-plans the group on ordered lane guides
+  (pad-layer front lanes, opposite-layer trunk lanes and wrap fans with
+  staggered entry-via slots), keeps foreign routes that still clear the new
+  bus, re-routes the displaced ones around it, recovers them with protected
+  local repair and soft-path retries, and finally tries an unprotected
+  re-negotiation; the repair commits only when the board ends with fewer open
+  connections, is tracked as `dense_bus_recovered`, and keeps the finer-grid
+  refinement path. Non-optimizer copper paths now drop collinear vertices,
+  which changes only SES track segmentation, not geometry or clearance. In the
+  247-board base-split regression D2 128/128 and D3-B 10/10 are field-identical
+  to the previous dense-bus run and 98 of 99 D3-A boards are field-identical
+  (`0024` changes SES track segmentation only); D3-C `0496` routes 82/83
+  instead of 81/83, with unconnected and DRC records falling from 2 to 1 and
+  no non-connectivity DRC error, `/Net-(C1-Pad1)` and `/LCD_SEG13` moving to
+  longer paths, and `/P3` remaining the single open connection. A D3-C*
+  placement-search rerun keeps Clean Pass at 9/10 and routes `0496` at 82/83
+  instead of 77/83 (unconnected/DRC 6 -> 1); six other boards change
+  wirelength/vias or placement outcome because the branch's routing defaults
+  changed since the recorded baseline, and all ten keep their Clean Pass
+  result.
 - Routing intent for nets that are deliberately not routed:
   `routing-intent.json` (schema `easyeda-routing-intent/1`) or an inline MCP
   `routing_intent` object declares `pourNets` (closed later by top/bottom
