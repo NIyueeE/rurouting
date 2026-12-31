@@ -35,7 +35,8 @@ what is still open.
   regression (D2 128/128 and D3-B 10/10 field-identical, 98/99 D3-A
   field-identical, only `0496` changes on D3-C). See the structured
   dense-bus lane repair entry under Open and deferred threads for validation
-  directories and details.
+  directories and details; the P3 plateau entry there records four further
+  general repairs tried and reverted on 2026-12-31.
 
 - Defect-fix batch after the `schema2pcb` routing investigation: class-local
   typed `smd_smd` clearance for same-class SMD-SMD pads (cross-class keeps
@@ -689,6 +690,35 @@ that still need a home there:
   total, all translations <= 200 um, fixed/locked parts never moved. Unit test
   `dense_bus_repair_plans_ordered_lanes_with_layer_locks` covers lane planning
   and the layer locks.
+- Structured dense-bus repair plateau on `0496` `/P3` (2026-12-31, investigation
+  only; committed behaviour stays at 82/83, all experiment binaries/sources
+  live in `reference/scratch` and were never committed): instrumented the
+  committed binary at 14 um and traced why `/P3` stays open after the
+  structured repair. The group-only window fails; the full-board bus-first
+  window closes `/LCD_COM3` and `/LCD_SEG7` but reopens `/Net-(C1-Pad1)` and
+  `/P3`. Recovery (protected window repair for `VCC`/`P4`/`B_LIGHT`/`LED_2`,
+  protected soft retry, then the unprotected 2 mm/8 window and soft retry)
+  never reduces the open count: the unprotected soft path (934 cells) rips
+  `/LCD_SEG1` and `VCC`, and `VCC` cannot restore because `U1-18` (`VCC`) and
+  `U1-19` (`P3`) share the only left exit of the U1 left pad column; the
+  radius-1000 local rip-up routes `P3` but then `VCC` or `/LCD_SEG9` cannot
+  restore. Keeping `VCC` and `P4` hard leaves no route for `P3` at all: the
+  81/83-state `P3` path used a via at (52.84,-95.67) and a B.Cu trunk at
+  x=52.42, which fits only when `P4`'s elbow is at 52.34, `SEG7`/`SEG8`/`SEG9`
+  take lanes at 51.96 or further left, and `C1` keeps its short right-side
+  route instead of the long B.Cu detour at y=-89.27. Four general repairs
+  were tried and reverted: (1) foreign-first full-board window (all foreign
+  routes kept first) -- members fail to route; (2) planning the bus lanes
+  around fixed foreign copper (lane-range/polyline clearance against the
+  already-routed copper) -- both windows fail and the result regresses to
+  81/83; (3) retrying the full-board window with the displaced `C1`/`P3` old
+  routes pinned from `saved_routes` -- `SEG5`/`SEG6`/`SEG8`/`SEG9`/`SEG11`/
+  `SEG13` fail; (4) re-routing only the open members while treating the
+  already-routed bus members as foreign -- open count rises 2 -> 3 and the
+  guard rejects it. Closing `/P3` needs a more global multi-net search (joint
+  lane/escape reservation or an exhaustive order search over the 16-member
+  group), not another local window. Decision: keep 82/83 and the validated
+  247/D3-C* results; ask the human before investing further.
 - Planned escape-via field (2026-12-30/31, attempted and reverted):
   pre-placing a pad-to-via stub for every back-preferred bus pin (source
   side, both sides, and reference-style lane-staggered rows) reduced `0496`
