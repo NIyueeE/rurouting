@@ -750,7 +750,16 @@ that still need a home there:
   column (x~51.4..53.2) leaving x<51.2 free, and (c) only then routes the
   remaining wraps, with the whole set inside one window. Validate on the full
   247-board set and D3-C*; expect D3-A `0033`/`0048`/`0049`/`0098` and D3-C
-  `0546` to move again with Clean Pass unchanged.
+  `0546` to move again with Clean Pass unchanged. Sixth attempt
+  (2026-12-31, reverted): `dense_side_escape_order` ordered the U1 side-pin
+  connections sharing the open pin's edge in pin order (`GND`, `VCC`, `P3`,
+  `P4`, `B_LIGHT`, `LED_2`, `B_MODE`, `IR`) and a full-board window routed
+  those first on the empty board before the guided bus members; all 10
+  variants failed to place every early or member connection, so the bus-first
+  window still won and the result stayed 82/83. The remaining gap is the
+  target-via/lane placement against the U1 left pad column described above;
+  order-only changes cannot free the F.Cu side rows while the bus vias stay
+  in the left cluster.
 - Planned escape-via field (2026-12-30/31, attempted and reverted):
   pre-placing a pad-to-via stub for every back-preferred bus pin (source
   side, both sides, and reference-style lane-staggered rows) reduced `0496`
