@@ -759,7 +759,18 @@ that still need a home there:
   window still won and the result stayed 82/83. The remaining gap is the
   target-via/lane placement against the U1 left pad column described above;
   order-only changes cannot free the F.Cu side rows while the bus vias stay
-  in the left cluster.
+  in the left cluster. Follow-up field experiments from the same attempt:
+  with the early links limited to local side links (`VCC`, `P3`, `P4`,
+  `B_LIGHT`, `LED_2`, `B_MODE`, `IR`) and `PreferFront`, every early link
+  routes but the guided members still fail (`SEG11`, `SEG13`, `COM2`, `SEG6`,
+  `SEG8`); forcing `StrictFront` makes `B_LIGHT` unroutable in every variant.
+  With `PreferFront` some early links use vias/B.Cu near the bus channel, and
+  the members' facing-row lanes/target vias of the left-column targets sit in
+  the side-pin corridor. A side-escape-aware planner has to constrain the side
+  links to the left corridor (allowing vias) *and* move the crossing group's
+  left-column targets (`SEG2`-`SEG9`, `SEG1`) to wrap-style target slots at
+  the U1 left pad column, which is the same target-via/lane placement change
+  identified above.
 - Planned escape-via field (2026-12-30/31, attempted and reverted):
   pre-placing a pad-to-via stub for every back-preferred bus pin (source
   side, both sides, and reference-style lane-staggered rows) reduced `0496`
