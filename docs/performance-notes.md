@@ -106,6 +106,30 @@ its whole budget on a state cycle. Reverse reachability pruning shortens
 searches that cannot reach their target, without changing the set of legal
 paths.
 
+## Multi-pin branches attach to the nearest connected pad
+
+A multi-pin net is decomposed into two-pin spanning-tree connections, but the
+tree shape was decided before routing: every edge had to reach its declared
+parent pad even when another pin of the same net was already connected much
+closer. Main-round A* searches now add the pad cells of every pin in the
+connection's current connected component to the source set, so the new branch
+starts at the nearest connected pin pad and forms a T-junction on the routed
+tree. Each route records the pin its copper actually started from and
+component tracking follows that real endpoint, so a later foreign rip-up or
+optimizer re-route cannot strand a branch on removed copper.
+
+The extension stays away from topologies the structured planner owns: guided
+dense-bus links, the last-mile window and dense-bus repairs, and boards whose
+crossing dense bus has at least eight crossing links keep pin-only routing.
+On the 247-board base splits this shortens copper and removes vias without
+losing a Clean Pass: D2 stays effectively flat (342.029 -> 342.157 mm,
+3.766 -> 3.727 vias), D3-A moves 121.806 -> 121.011 mm and 2.949 -> 2.687
+vias, D3-B moves 430.600 -> 425.832 mm and 16.5 -> 15.5 vias, and D3-C moves
+1173.994 -> 1147.995 mm and 83.3 -> 78.8 vias; `0496` keeps its 83/83 dense-bus
+path under the wide-crossing-bus rule. Search nodes fall on D2 (-16.5%) and
+rise modestly on the other splits; recorded wall times and the D* placement
+rows are in [Benchmarks and performance](benchmarks.md).
+
 ## Dense buses need layer planning
 
 A dense component pair can fan out through a channel that is only a couple of

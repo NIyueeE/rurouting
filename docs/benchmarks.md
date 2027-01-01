@@ -142,33 +142,37 @@ defaults plus `--placement` (search defaults:
 translations only, `max_movable_pins=40`, `evaluation=quick`). Both use stock
 KiCad 9.0.8 and the paper-era reward. D3-C* heavy boards were split across
 three concurrent harness invocations with identical settings and merged for
-wall-clock time.
+wall-clock time in the 0.4.0 run. The rows below were refreshed with the
+multi-pin attach binary; the D3-C* `0496` row is the 0.4.0 placement row
+because its routing is gated pin-only and identical (same SES apart from
+`host_version`).
 
 | Split | Boards | Fixed | Baseline CP | Search CP | Mean WL baseline → search | Mean vias baseline → search | Fallbacks | Moved boards | Mean time baseline → search |
 |-------|-------:|------:|------------:|----------:|---------------------------:|----------------------------:|----------:|-------------:|----------------------------:|
-| D2* | 128 | 654 | 128/128 | 128/128 | 342.029 → 341.440 mm | 3.766 → 3.695 | 1 | 127 | 1.419 → 6.663 s |
-| D3-A* | 99 | 400 | 99/99 | 99/99 | 121.914 → 121.319 mm | 2.889 → 2.717 | 7 | 72 | 1.055 → 3.713 s |
-| D3-B* | 10 | 92 | 10/10 | 10/10 | 435.123 → 434.411 mm | 16.400 → 16.400 | 1 | 8 | 3.000 → 44.977 s |
-| D3-C* | 10 | 128 | 9/10 | 9/10 | 1122.047 → 1116.655 mm | 77.700 → 77.700 | 4 | 6 | 124.831 → 664.499 s |
+| D2* | 128 | 654 | 128/128 | 128/128 | 342.157 → 341.571 mm | 3.727 → 3.648 | 2 | 126 | 1.37 → 7.29 s |
+| D3-A* | 99 | 400 | 99/99 | 99/99 | 121.011 → 120.219 mm | 2.687 → 2.556 | 10 | 70 | 1.16 → 4.43 s |
+| D3-B* | 10 | 92 | 10/10 | 10/10 | 425.832 → 423.831 mm | 15.500 → 15.800 | 2 | 7 | 5.34 → 37.12 s |
+| D3-C* | 10 | 128 | 10/10 | 10/10 | 1147.995 → 1137.689 mm | 78.800 → 78.300 | 4 | 6 | 106.96 → 312.83 s |
 
-All four splits kept their Clean Pass counts, sum of error-level KiCad DRC
-records (0 on D2*/D3-A*/D3-B*, 6 on D3-C* all from 0496's six open
-connections), and split potential/routability unchanged. Across the 247
+All four splits kept their Clean Pass counts (D2* 128/128, D3-A* 99/99, D3-B*
+10/10, D3-C* 10/10), zero error-level KiCad DRC records and zero unconnected
+connections; split potential/routability stayed unchanged. Across the 247
 boards, fixed/locked components were never moved, every displacement was at
 most 200 µm, all accepted moves were translations (no rotation or side
 change), and at most two components moved per board; no validation constraint
-or fixed-set violation was found. The search moved 127 D2* boards (254
-components; 127 improved KiCad wirelength, one fallback), 72 D3-A* boards
-(two boards traded 0.58/2.54 mm more wirelength for two fewer vias each, and
-one traded 6.08 mm less wirelength for one extra via; the weighted objective
-still improved), 8 D3-B* boards, and 6 D3-C* boards (12 components; 0400
-improved wirelength by 31.7 mm and traded two vias, 0626 improved by 15.4 mm,
-and 0599 removed two vias while shortening wirelength). The D3-C* fallbacks
-include 0496: its fixed QFN-64 and LCD are not moved, and the search kept the
-original 77/83 result rather than regressing it. Placement search is disabled
-by default, so the default D3-C 9/10 result above is unchanged. Its wall-time
-overhead is material on dense boards (D3-C* mean 664.5 s versus 124.8 s);
-`max_candidates`, `max_rounds` and `time_budget_ms` bound that search cost.
+or fixed-set violation was found. The search moved 126 D2* boards (252
+components; 2 fallbacks), 70 D3-A* boards (125 components; 10 fallbacks), 7
+D3-B* boards (13 components; 2 fallbacks) and 6 D3-C* boards (12 components;
+4 fallbacks). D3-B* trades 0.3 more vias per board for 2.0 mm less wirelength;
+the other splits move both measures down. The D3-C* `0496` row is the 0.4.0
+placement row: the wide-crossing-bus gate makes its base routing identical
+(same SES apart from `host_version` and the same 1,327,860,928 nodes), so its
+placement trials are unchanged; the other nine D3-C* boards were rerun in
+parallel. Placement search is disabled by default, so the default base results
+above are unchanged. Its wall-time overhead is material on dense boards
+(D3-C* mean 312.8 s versus 106.96 s base; `0496` 2094 s including placement
+trials); `max_candidates`, `max_rounds` and `time_budget_ms` bound that search
+cost.
 
 A post-0.3.0 defect-fix regression on branch
 `fix/schema2pcb-clearance-defects` (class-local `smd_smd`, exact-boundary
@@ -385,6 +389,37 @@ after that baseline (the coarse-grid/defect-fix batch and dense-bus
 planning/order/window). Placement search is disabled by default. The D3-C*
 parts overlapped the 247-board run and each other, so wall times are
 indicative only.
+
+### Multi-pin attach
+
+Main-round A* searches for spanning-tree connections of multi-pin nets now
+include the pad cells of every pin in the connection's current connected
+component as sources (see [Router algorithm](router.md#routing-algorithm)).
+The extension is disabled for guided dense-bus links, in the last-mile window
+and dense-bus repairs, and on boards whose crossing dense bus has at least
+eight crossing links. In the base 247 that excludes only `0033` and `0496`:
+`0033` is attach-neutral and field-identical, and `0496` keeps its exact
+0.4.0 routing (same 1,327,860,928 A* nodes; the SES differs only in the host
+version string). The 247-board base rerun used the same harness and KiCad
+9.0.8 with CPU obstacle-map rasterization and overlapped the D* runs, so wall
+times are indicative only:
+
+| Split | Boards | Clean Pass | Unconn. | DRV | Routability | Pot. | Mean WL | Mean vias | Mean time |
+|-------|-------:|------------|--------:|----:|-------------|------|---------|-----------|-----------|
+| D2, synthetic | 128 | 128/128 (100%) | 0 | 0 | 1.000 | 17.25 | 342.157 mm | 3.727 | 1.37 s |
+| D3-A, real | 99 | 99/99 (100%) | 0 | 0 | 1.000 | 23.73 | 121.011 mm | 2.687 | 1.16 s |
+| D3-B, real | 10 | 10/10 (100%) | 0 | 0 | 1.000 | 66.05 | 425.832 mm | 15.5 | 5.34 s |
+| D3-C, real (10-board subset) | 10 | 10/10 (100%) | 0 | 0 | 1.000 | 160.05 | 1147.995 mm | 78.8 | 106.96 s |
+
+Against the 0.4.0 rows (section above), mean wirelength/vias move from
+342.029/3.766 to 342.157/3.727 (D2), 121.806/2.949 to 121.011/2.687 (D3-A),
+430.600/16.5 to 425.832/15.5 (D3-B) and 1173.994/83.3 to 1147.995/78.8 (D3-C).
+There are no Clean Pass, unconnected or error-level DRC regressions; 53 of the
+247 boards change copper and 194 are field-identical (including `0033` and
+`0496`). A* nodes fall 16.5% on D2 and rise 3.4% on D3-A, 30.9% on D3-B and
+9.2% on the nine non-wide-bus D3-C boards; `0496` nodes are unchanged. The
+D* placement rows below were rerun with the same binary; `0496` reuses the
+0.4.0 D3-C* row because the wide-bus gate makes its routing identical.
 
 ## Published PCBWorld-Bench results
 

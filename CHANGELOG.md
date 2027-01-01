@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Multi-pin A* attach. Main-round searches for spanning-tree connections of
+  multi-pin nets now add the pad cells of every pin in the connection's current
+  connected component to the A* source set, so a branch can start from the
+  nearest already-connected pin pad instead of always returning to its MST
+  parent pad. Each route records the pin its copper actually started from, and
+  component tracking follows that real endpoint so foreign rip-up and
+  optimizer re-routes cannot strand a branch on removed copper. The extension
+  is disabled for guided dense-bus links, in last-mile window and dense-bus
+  repairs (which stay pin-only), and on boards whose crossing dense bus has at
+  least eight crossing links (`0033` and `0496` in the base set; `0033` is
+  attach-neutral and `0496` keeps its exact 0.4.0 routing). Base 247 Clean Pass
+  is unchanged (D2 128/128, D3-A 99/99, D3-B 10/10, D3-C 10/10) with no new
+  unconnected or DRC findings; mean wirelength/vias move from 342.029/3.766 to
+  342.157/3.727 (D2), 121.806/2.949 to 121.011/2.687 (D3-A), 430.600/16.5 to
+  425.832/15.5 (D3-B) and 1173.994/83.3 to 1147.995/78.8 (D3-C). 53 of 247
+  boards change copper; 194 are field-identical. D* placement rows were rerun
+  with the same binary; Clean Pass stays 100% on all four D* splits.
+
 ## [0.4.0] - 2027-01-01
 
 ### Added

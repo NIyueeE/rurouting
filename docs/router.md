@@ -122,6 +122,20 @@ order. Each search counts popped states and stops at
 The router is deterministic: nets and pins are sorted and parallel batches
 merge in connection-index order.
 
+Multi-pin nets are decomposed by a minimum spanning tree over their copper
+groups. When a connection of such a net is routed in a main round, the A*
+source set also contains the pad cells of every pin already connected to the
+connection's `from` pin through committed routes of the same net, so a branch
+attaches to the nearest connected pin pad instead of always returning to its
+MST parent pad. Each route records the pin its copper actually starts from,
+and component tracking follows that real endpoint, so a later rip-up or
+optimizer re-route cannot strand a branch on removed copper. The extension is
+skipped for guided dense-bus links, for boards whose crossing dense bus has at
+least eight crossing links (the structured lane planner owns that channel),
+and in the last-mile window and dense-bus repairs, which keep the proven
+pin-to-pin routing. Two-pin nets, explicit `fromto` pairs and plane targets are
+unchanged.
+
 Via selection is per net class: a class's `(circuit (use_via ...))` padstack is
 used when it spans the transition layers, and the first spanning definition is
 the fallback when no class selection exists. Existing DSN copper marked
@@ -432,15 +446,12 @@ DRC, applies `checkpoint_interval_ms` as a minimum interval across passes
 final or graceful-stop output replaces the last checkpoint and records the
 final result round/pass in the sidecar.
 
-`(lock_type position)` is parsed into the placement model and written back by
-the SES writer; other lock types are ignored. This records which components
-are immovable and is the precondition for a future opt-in placement-adjust
-pass: translate only unlocked components by small grid offsets, reject
-pad-overlap, outline and keepout conflicts before routing, reroute the board
-and accept only a move that improves routed count, DRC and weighted route cost
-after a displacement penalty. Such a pass would also need to carry the moved
-pads and placement through routing, DRC and SES/MCP output. No placement
-adjustment is performed yet.
+`(lock_type position)` is parsed into the placement model, written back by
+the SES writer and enforced as a hard fixed part by the opt-in placement
+micro-adjustment search (see [Placement micro-adjustment
+search](#placement-micro-adjustment-search)); other lock types are ignored.
+Placement search is disabled by default and never moves locked or fixed
+components.
 
 ## GPU obstacle rasterization
 
