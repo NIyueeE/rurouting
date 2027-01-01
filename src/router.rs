@@ -572,7 +572,7 @@ impl Default for RouterOptions {
             foreign_net_penalty: 200,
             history_step: 10,
             history_band_pitches: 8,
-            reachability_budget_cells: 2048,
+            reachability_budget_cells: 100_000,
             optimizer_via_penalty_pitches: 10,
             optimizer_detour_threshold_percent: 50.0,
             optimizer_no_via_retry: true,
@@ -8934,7 +8934,7 @@ impl Searcher {
             search_steps: 0,
             via_cost: 80,
             foreign_penalty: 200,
-            reachability_budget: 2048,
+            reachability_budget: 100_000,
             angle_restriction: AngleRestriction::FortyFiveDegree,
             layer_penalty: vec![0; layers.max(1)],
             lane_guide: None,
@@ -10364,6 +10364,19 @@ mod tests {
         );
         assert_eq!(result.stats.routed, 0);
         assert_eq!(result.stats.unrouted, 1);
+    }
+
+    #[test]
+    fn default_reachability_budget_is_wide_enough_for_exact_pruning() {
+        assert_eq!(RouterOptions::default().reachability_budget_cells, 100_000);
+        assert_eq!(
+            Searcher::new(
+                crate::grid::build_grid(&two_pin_board(), &crate::grid::MapOptions::default()),
+                1
+            )
+            .reachability_budget,
+            100_000
+        );
     }
 
     #[test]
@@ -13756,6 +13769,10 @@ mod tests {
                 gpu_backend: crate::grid::GpuBackend::Auto,
                 gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                 gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                gpu_policy: crate::grid::GpuPolicy::Auto,
+                gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
             },
             max_threads: threads,
             negotiation_rounds: 1,

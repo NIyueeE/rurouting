@@ -244,7 +244,7 @@ rurouting profile -de <design.dsn> [options]
 - `--router.autorouter.history_band_pitches <n>`:历史走廊半宽,以网格间距
   为单位(默认 8)。
 - `--router.autorouter.reachability_budget_cells <n>`:反向可达性剪枝预算,
-  以单元为单位;0 表示关闭剪枝(默认 2048)。
+  以单元为单位;0 表示关闭剪枝(默认 100000)。
 - `--router.autorouter.priority_net_classes <a,b>`:优先布线的网类名,
   用逗号分隔。
 - `--router.optimizer.enabled <true|false>`:布线后优化器(路径拉直、减少

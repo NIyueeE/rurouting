@@ -47,6 +47,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attempts. GPU maps remain byte-identical to CPU maps, so routing output is
   unchanged.
 
+### Changed
+
+- Reverse-reachability pruning now uses a 100,000-cell budget per search
+  (previously 2,048). An unreachable target whose reverse component fits in the
+  budget is rejected before A* expands the open component; searches that
+  exceed the budget and plane targets keep their previous fallback behaviour,
+  so routed copper and Clean Pass are unchanged. On the base splits this cut
+  A* node totals by 42% on the nine non-wide-bus D3-C boards, 22% on D3-A and
+  D3-B, and 2% on D2, with lower wall time on boards dominated by failed
+  rescue or optimizer searches.
+  `--router.autorouter.reachability_budget_cells` still overrides the budget
+  (`0` disables pruning).
+- Parallel optimizer candidate search. The post-route optimizer now evaluates
+  up to four distinct-net candidates (normal and optional no-via searches) in
+  the existing worker pool against a batch-start map snapshot, then accepts
+  results sequentially in connection-index order with the existing cost and
+  conflict checks, retrying a conflicting candidate sequentially. Output is
+  byte-identical on 245 of 247 base boards; the two remaining boards differ by
+  at most 0.21% wirelength with the same vias and clean DRC. Optimizer stage
+  time falls 1.3-1.9x and total split wall time 1.08-1.33x on D2/D3-A/D3-B/D3-C;
+  `0496` is unchanged.
+
 ## [0.4.0] - 2027-01-01
 
 ### Added

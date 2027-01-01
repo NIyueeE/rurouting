@@ -104,7 +104,14 @@ The round loop also stops on a repeated route state or a pass that neither
 ripped copper nor deferred a conflict. This keeps a hard board from spending
 its whole budget on a state cycle. Reverse reachability pruning shortens
 searches that cannot reach their target, without changing the set of legal
-paths.
+paths. The precheck is exact up to its 100,000-cell budget: when the target's
+reverse component fits in that budget and reaches no source, the search is
+rejected before A* expands the open component. Searches that exceed the
+budget and plane targets keep the previous fallback, so every routed path is
+unchanged. Failed rescue and optimizer searches are a large
+share of A* work on hard boards, and the wider budget cut base-split A* nodes
+by 42% on the nine non-wide-bus D3-C boards, 22% on D3-A and D3-B and 2% on
+D2; recorded wall times are in [Benchmarks and performance](benchmarks.md).
 
 ## Multi-pin branches attach to the nearest connected pad
 
