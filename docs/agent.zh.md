@@ -202,7 +202,7 @@ BoardProfile 都包含 `layout_score`。既有的 route 与 DRC 语义(`status`�
     "tool": "route",
     "engine": {
       "name": "rurouting",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "agent_schema": "rurouting-agent/1",
       "profile_schema": "rurouting-profile/1"
     },
@@ -418,7 +418,8 @@ BoardProfile(`rurouting-profile/1`)是板级设计的确定性只读静态视图
 参考值:`0496_kitspace_f-91w` 在默认 900000 ms 预算下报告 27% 完成概率
 (`unlikely`),`optimization.priority: recommended`,并给出外部布局改进建议;
 干净的两引脚板报告 100%(`likely`,优先级 `none`)。本地记录的 `0496` review 仍返回
-`route_with_tuning`;见 [0496 指导](#0496-指导)与[验证](#验证)。
+`route_with_tuning`;但 0.4.0 默认基准以 83/83 布通 `0496` 且 DRC 干净(见
+[0496 指导](#0496-指导)、[验证](#验证)与[基准与性能](benchmarks.zh.md))。
 
 ## 工具
 
@@ -633,9 +634,10 @@ true,并建议在布局可改时改进外部输入布局。
 前重新运行布局反馈;否则调用方按评审计划布线,并接受 route 实际报告的结果。
 
 这是对现有选项的指导,而不是调参:代理层不改变默认策略。在默认 45 度规则与策略
-默认值下,`0496` 在基准记录中仍留下 83 条连接中的 6 条未布通(见
-[基准与性能](benchmarks.zh.md))。`layout_score` 是静态估计;按评审计划布线
-`0496` 仍是 partial(见[验证](#验证))。硬门槛失败会更早处理:`layout_score`
+默认值下,0.4.0 基准以 83/83 布通 `0496` 且 DRC 干净(见
+[基准与性能](benchmarks.zh.md));27% 的静态评分只是分诊依据,不是布线结果的
+预测。`layout_score` 仍是静态估计;route 与 DRC 结果才是事实依据(见
+[验证](#验证))。硬门槛失败会更早处理:`layout_score`
 为 `blocked`/`required`,`review` 不布线(布局或固定输入物理失败返回
 `fix_layout`,输入或网表完整性失败返回 `inspect_input`)。干净的两引脚板仍会得到
 `route_now` 这类低风险决策,评分 likely,且提示无需布局返工。
@@ -914,8 +916,9 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
   体禁布区、热/EMI 或制造签核。交叉估算基于直线飞线相交。连通性计数来自路由器
   连接模型,不是布线证明。
 - **不保证完成。** 即使建议改进外部布局,高细间距/逃逸风险指导后仍可能留下未
-  布通连接;`layout_score` 是估计而非承诺。按评审计划布线 `0496` 仍是 partial。
-  完整的 BGA 逃逸/fanout 与所有密集焊盘区域并不因该指导而解决;详见
+  布通连接;`layout_score` 是估计而非承诺。高静态风险并不等于必然失败:0.4.0
+  默认基准以 83/83 布通 `0496`,应把评分当作分诊而非判决。完整的 BGA 逃逸/
+  fanout 与所有密集焊盘区域并不因该指导而解决;详见
   [布线器限制](router.zh.md#限制)。
 - **路由器 DRC 不是制造签核。** 需在下游 KiCad 或制造流程中确认输出。缺少钻孔
   数据、未检查封装体以及固定输入发现都会限制路由器 DRC 的结论范围。
@@ -949,21 +952,22 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
 `0496` 参考用例。
 
 本地记录的 `0496` 检查报告高静态风险、默认 900000 ms 预算下 27% 完成评分
-(`unlikely`)并建议改进外部布局,且 `review` 返回 `route_with_tuning`;按评审计划
-布线产生 83 条连接中的 78 条,在 CPU 障碍图上耗时 595.1 s(5 条未布通、
-0 条路由器 DRC、`success: false`)。本仓库没有外部评估工具或 Python 运行脚本,
+(`unlikely`)并建议改进外部布局,且 `review` 返回 `route_with_tuning`;0.4.0
+默认基准在默认 harness、CPU 障碍图栅格化下以 83/83 布通 `0496` 且 DRC 干净,
+耗时 914.49 s(631.113 mm、90 个过孔、526 条走线;见
+[基准与性能](benchmarks.zh.md))。本仓库没有外部评估工具或 Python 运行脚本,
 也不维护布局基准表;布线器基准结果见[基准与性能](benchmarks.zh.md)。
 
-开发期验证还对全部 247 块 D* 板(D2 128、D3-A 99、D3-B 10、D3-C 10)连同其
-KiCad 工程/PCB 补充输入运行了 profile/review:重复调用 0 错误、0 非确定性;
-当时仅 `0045` 报告 `fix_layout`,`0496` 为 27%(`unlikely`、`route_with_tuning`)。
-后续的精确间距边界修复使 `0045` 唯一的固定输入发现变为合法,因此本地 `0045`
-参考用例现在以 97%(`likely`、优先级 `none`)通过硬门槛。修复后重跑全部 247
-块板:0 错误、0 非确定性;仅 `0045` 发生变化(`fix_layout` ->
-`route_with_tuning`,97% `likely`),其余 246 块的决策、评分、DRC 计数与推荐预算
-均与 `ecb671a` 一致。
-横跨 D2/D3-A/D3-B/D3-C 的 5 块板在默认 CLI 路由下的 SES 与 DRC 输出与 `main`
-基线逐字节一致。
+在 v0.3.0 基线上,开发期验证还对全部 247 块 D* 板(D2 128、D3-A 99、D3-B 10、
+D3-C 10)连同其 KiCad 工程/PCB 补充输入运行了 profile/review:重复调用 0 错误、
+0 非确定性;当时仅 `0045` 报告 `fix_layout`,`0496` 为 27%(`unlikely`、
+`route_with_tuning`)。后续的精确间距边界修复使 `0045` 唯一的固定输入发现变为
+合法,因此本地 `0045` 参考用例现在以 97%(`likely`、优先级 `none`)通过硬门槛。
+修复后重跑全部 247 块板:0 错误、0 非确定性;仅 `0045` 发生变化(`fix_layout`
+-> `route_with_tuning`,97% `likely`),其余 246 块的决策、评分、DRC 计数与推荐
+预算均与 `ecb671a` 一致。这些 profile/review 决策依赖静态模型与默认策略,
+0.4.0 的路由/密集总线工作没有改变它们;默认路由输出的变化记录在
+[基准与性能](benchmarks.zh.md)中(D3-C 10/10、D3-C* 10/10)。
 
 ## 相关页面
 

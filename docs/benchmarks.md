@@ -38,6 +38,12 @@ Routability is the routed share of required connections. Potential gain uses
 the paper-era `drc_dense_promoted` reward and the independent equivalent scorer
 in `bench/pcbworld/score.py`.
 
+**Current 0.4.0 result:** all four splits are 100% Clean Pass — D2 128/128,
+D3-A 99/99, D3-B 10/10 and D3-C 10/10 — with zero error-level KiCad DRC
+records. The table immediately below is the v0.2.5 baseline kept for
+comparison; the 0.4.0 runs, including the D3-C per-board split and the D3-C*
+placement rerun, follow in later sections.
+
 | Split | Boards | Clean Pass | Unconn. | DRV | Routability | Pot. | Mean WL | Mean vias | Mean time |
 |-------|--------|------------|---------|-----|-------------|------|---------|-----------|-----------|
 | D2, synthetic | 128 | 128/128 (100%) | 0 | 0 | 1.000 | 17.25 | 342.0 mm | 3.77 | 1.34 s |
@@ -50,9 +56,10 @@ error-level KiCad DRC records excluding missing-connection records (the
 scorer's combined `drc_errors` field counts both, so `drc_errors` is 6 for
 D3-C). All 237 D2/D3-A/D3-B boards route every connection with zero
 error-level KiCad DRC records; D3-C has one non-clean board with the
-breakdown below. This rerun used the v0.2.5 codebase (main after issues
-#40-#48; `Cargo.toml` was 0.2.5 at the rerun); v0.3.0 does not change routing
-defaults or SES geometry, so this table remains the v0.2.5/v0.3.0 measurement.
+breakdown below. This table is the v0.2.5 baseline (main after issues #40-#48; `Cargo.toml`
+was 0.2.5 at the rerun). v0.3.0 did not change routing defaults or SES
+geometry, so it also describes v0.3.0; the v0.4.0 dense-bus changes and the
+current D3-C 10/10 result are recorded in the later sections.
 The post-release defect-fix regression on the D* baseline (see below) keeps
 every Clean Pass, DRC and unconnected count unchanged; D2* geometry is
 identical, D3-A*/D3-B* change mean wirelength slightly, and D3-C* trades
@@ -104,9 +111,10 @@ The only D3-C failure is:
 For context, PCBRouteAgent (Opus 5.5) passes 4/10 of this subset, Freerouting
 3/10, the evaluated RL/PCBWorld-Haiku baselines 0/10, and the reference layouts
 9/10; self-reported post-PCBWorld runs appear in the cross-protocol table below.
-rurouting's 9/10 local result matches the local reference layouts and the 90%
-TraceMaker self-report and is above the 80% fluxpcb self-report and the
-paper-era methods on this subset. The 10-board subset's mean wirelength
+The v0.2.5 baseline's 9/10 local result matched the local reference layouts
+(9/10) and the 90% TraceMaker self-report and was above the 80% fluxpcb
+self-report and the paper-era methods on this subset; the 0.4.0 run reaches
+10/10 (see Nested facing-row fan below). The 10-board subset's mean wirelength
 (1122.0 mm) and via count (77.7) are not comparable with the 292-board full
 D3-C split.
 
@@ -213,7 +221,9 @@ because placement search is disabled by default and unchanged.
 
 ### Dense-bus layer planning
 
-The automatic layer planner, routing order and local window repair for
+This section records the v0.3.0-era layer-planning run; the structured repair
+and nested fan below supersede its `0496` result. The automatic layer planner,
+routing order and local window repair for
 dense-component buses (see
 [Router algorithm](router.md#routing-algorithm)) were validated with the same
 harness and a full 247-board base-split rerun into the
@@ -245,7 +255,9 @@ repeated because placement search is disabled by default and unchanged.
 
 ### Structured dense-bus lane repair
 
-When the negotiation rounds and the local window repair still leave at most two
+This section records the 82/83 state before the nested facing-row fan; the next
+section closes the last board. When the negotiation rounds and the local
+window repair still leave at most two
 connections open on a board with a crossing dense bus, the router re-plans the
 bus as a unit on ordered lane guides (see
 [Router algorithm](router.md#routing-algorithm)): pad-layer front lanes,
@@ -329,8 +341,10 @@ fence that previously sealed the corridor beside the package, so the protected
 recovery can route the side pins and the opposite-side links that used that
 corridor. The 247-board base-split rerun (`rurouting_results_fan_d2`,
 `rurouting_results_fan_d3a`, `rurouting_results_fan_d3b`,
-`rurouting_results_fan_d3c`) used the same harness and KiCad 9.0.8. Against
-the previous dense-bus run (`busfix_*`), 246 of 247 boards are field-identical,
+`rurouting_results_fan_d3c`) used the same harness and KiCad 9.0.8 with CPU
+obstacle-map rasterization (the GPU adapter was unavailable in the container);
+wall times are indicative only. Against the previous dense-bus run
+(`busfix_*`), 246 of 247 boards are field-identical,
 there are no Clean Pass, unconnected or DRC regressions, and only `0496`
 changes:
 
@@ -463,7 +477,7 @@ budget) and the stock KiCad 9.0.8 AppImage, not PCBWorld Engine.
 | ProtoFlow Studio (Claude Opus 5.5) | self-reported vendor report/page | 30 min/attempt cap; D3-A 1 attempt/board, D3-B 3 attempts/board | not reported | 1.000 | 1.000 | not reported |
 | TraceMaker | self-reported GitHub bench record | 120 s/board, 1 attempt; KiCad 10.0.6 referee, CPU-only | not reported | 0.980 | 1.000 | 0.900 |
 | fluxpcb | self-reported GitHub research | 900 s/cell, 3 runs/board; Freerouting 2.5.0 + rule-based repair, KiCad DRC | not reported | 1.000 | 1.000 | 0.800 |
-| **rurouting** | this repo, local | defaults: 20 threads, GPU maps, 45-degree rule, strict via DFM, pad-escape neckdown; stock KiCad 9.0.8 referee | **1.000** | **1.000** | **1.000** | **0.900** |
+| **rurouting** | this repo, local, 0.4.0 | defaults: 20 threads, CPU maps (GPU unavailable in the container), 45-degree rule, strict via DFM, pad-escape neckdown; stock KiCad 9.0.8 referee | **1.000** | **1.000** | **1.000** | **1.000** |
 
 `*` The D3-B PCBRouteAgent result includes retries of unscored model-response
 failures and up to five guarded angle-repair passes; the paper states it is not
@@ -514,13 +528,14 @@ Protocol notes for the non-paper rows:
   DRC error-level violations plus zero unconnected. D3-C 24/30 (every-run
   8/10); the two failing boards are `0496` (budget) and `0599` (27 errors +
   28 opens). D2 not reported.
-- **rurouting** (this repo): local default release build on this 20-logical-CPU
-  container, NVIDIA GeForce RTX 2060 Vulkan obstacle maps, 45-degree rule,
-  strict via DFM defaults (via-in-pad/touching off), optimizer, four
-  negotiation rounds, automatic grid refinement, and the automatic pad-escape
-  neckdown retry; scored with the stock KiCad 9.0.8 AppImage and this repo's
-  `score.py` (not PCBWorld Engine). D3-C neckdown/retry disclosure is in the
-  D3-C section above. D2/D3-A/D3-B rows are from the same rerun.
+- **rurouting** (this repo): 0.4.0 local default release build on this
+  20-logical-CPU container, CPU obstacle-map rasterization (the GPU adapter was
+  unavailable in the container), 45-degree rule, strict via DFM defaults
+  (via-in-pad/touching off), optimizer, four negotiation rounds, automatic grid
+  refinement, and the automatic pad-escape neckdown retry; scored with the
+  stock KiCad 9.0.8 AppImage and this repo's `score.py` (not PCBWorld Engine).
+  D3-C neckdown/retry disclosure is in the D3-C section above. D2/D3-A/D3-B
+  rows are from the same 0.4.0 rerun.
 
 ### D3-C (10-board subset) detailed comparison
 
@@ -542,11 +557,13 @@ time).
 | PCBWorld (PPO terminal) | 0.000 | 56.20 | 0.412 | 69.50 | 1072.0 | 1.50 |
 | PCBRouteAgent (Haiku 5.5) | 0.100 | 135.99 | 0.915 | 9.80 | 1352.4 | 17.30 |
 | PCBRouteAgent (Opus 5.5) | 0.400 | 141.80 | 0.949 | 6.30 | 1410.5 | 21.30 |
-| **rurouting (local)** | **0.900** | **158.38** | **0.993** | **0.00** | **1122.0** | **77.7** |
+| **rurouting (local, 0.4.0)** | **1.000** | **160.05** | **1.000** | **0.00** | **1173.994** | **83.3** |
 
 The rurouting DRV mean is the mean non-unconnected error-level DRC count
 (0 records over 10 boards); open connections are counted separately as
-`Unconn.` in the per-board table. Notice that the **Reference** CP on this 10-board subset is **0.900**
+`Unconn.` in the per-board table. The 0.4.0 run reaches **1.000** Clean Pass
+(10/10), above the local reference's **0.900**. Notice that the **Reference**
+CP on this 10-board subset is **0.900**
 (DRV 8.80; Rout. 0.938), not 1.00: the reference layouts themselves do not
 pass the strict zero-error Clean Pass criterion on all ten boards. The
 PCBRouteAgent paper's D3-B result uses retries/angle repair; its D3-C rows are
@@ -637,9 +654,9 @@ via counts slightly (342.0/121.9/435.1 mm and 3.77/2.89/16.4 vias) while split
 potentials and routabilities are unchanged. Mean wall time was 1.34 s (D2),
 1.00 s (D3-A), 2.93 s (D3-B) and 124.8 s (D3-C), with GPU obstacle maps on
 every board. D3-C is the fixed 10-board subset, not the full 292-board split;
-its per-board results and its single failure are in the D3-C section above. On
-the `fix/schema2pcb-clearance-defects` branch the nested facing-row fan
-closes that last board: the 247-board base-split rerun is D2 128/128, D3-A
+its per-board results and its single failure are in the D3-C section above. In
+0.4.0 the nested facing-row fan closes that last board: the 247-board
+base-split rerun is D2 128/128, D3-A
 99/99, D3-B 10/10 and D3-C 10/10 with zero error-level DRC, and the D3-C*
 placement rerun is 10/10; see Nested facing-row fan above.
 

@@ -20,12 +20,18 @@ what is still open.
 - Local loop: `just setup` once, then `just check` before a commit or push.
   `just verify`, `just build-release` and `just deps` are the CI and release
   gates.
-- Current release: `v0.3.0`; it includes the M0 agent workflow (#63, docs
-  #64) and the MCP job tools (#66). Releases are tag-driven.
+- Current release: `v0.4.0`; it includes the dense-bus layer planning,
+  structured lane repair and nested facing-row fan (`0496` 83/83, D3-C and
+  D3-C* 10/10), the M0 agent workflow (#63, docs #64) and the MCP job tools
+  (#66). Releases are tag-driven.
 - Remote: `https://github.com/NIyueeE/rurouting`; pushes to `main` run CI;
   releases are tag-driven.
 
 ## Current state (2027-01-01)
+
+The bullets below are chronological. The first bullet and the dense-bus/fan
+entries are authoritative for 0.4.0; earlier D3-C 9/10, 82/83, 77/83 and
+v0.2.5/v0.3.0 validation numbers record the state at the time of those changes.
 
 - Dense-bus last mile is closed: the branch routes `0496` at **83/83** with
   clean DRC (0 unconnected, 0 error-level DRC) after the nested facing-row fan
@@ -280,42 +286,39 @@ what is still open.
   separation, MCP job submit/status/stop/cancel/artifact tools over stdio and
   hosted MCP, and the optional 0496 reference case; local checks on `0496`
   report high risk + `route_with_tuning` and a 27% / unlikely score at the
-  default 900 s budget, while a release route with the review plan routed 78/83
-  in 595.1 s on CPU obstacle maps (5 open, 0 router DRC, `success: false`).
+  default 900 s budget, while a release route with the review plan
+  now routes `0496` 83/83 with clean DRC; the 0.4.0 default benchmark runs
+  `0496` in 914.49 s on CPU obstacle maps (631.113 mm, 90 vias, 526 tracks).
   Profile/review over all 247 D* boards with KiCad supplements was
   deterministic (0 errors, 0 nondeterminism; only 0045 `fix_layout`), and
   default CLI route SES/DRC on five boards across D2/D3-A/D3-B/D3-C were
   byte-identical to the main baseline.
   The agent product is DSN routing only; it exposes no schematic, text-to-PCB
   or placement-search capability.
-- PCBWorld-Bench local results (latest rerun on the v0.2.5 codebase; v0.3.0
-  does not change routing defaults or SES geometry; GPU maps restored):
-  D2 128/128, D3-A 99/99, D3-B 10/10 and D3-C
-  9/10 Clean Pass. All 237 D2/D3-A/D3-B boards and nine D3-C boards have zero
-  error-level KiCad DRC records. The only D3-C failure is `0496` (77/83; six
-  unrouted under the 45-degree rule; no non-connectivity DRC; the pad-escape
-  neckdown retry ran but did not improve it). `0473` now passes all 92
-  connections after local pad/footprint clearance import and the neckdown
-  retry (193 reduced-width traces); `0571` passes all 162 connections with
-  zero DRC errors after per-pin local clearances and the round-rect via
-  margin; `0599` passes after neckdown left 5 reduced-width traces. Mean D3-C
-  potential gain is 158.38, mean wirelength 1122.0 mm, mean vias 77.7 and mean
-  time 124.8 s. D2/D3-A/D3-B remain 100% Clean Pass; the dense-component
-  ordering and clearance import moved their mean wirelength/vias slightly
-  (342.0/121.9/435.1 mm; 3.77/2.89/16.4 vias). The harness and scoring
-  caveats are in [benchmarks](docs/benchmarks.md) and
-  [bench/pcbworld](bench/pcbworld/README.md).
-- D* placement-search validation (fixed key parts, default placement search):
+- PCBWorld-Bench local results (0.4.0, current): D2 128/128, D3-A 99/99,
+  D3-B 10/10 and D3-C 10/10 Clean Pass; all 247 boards have zero error-level
+  KiCad DRC records and zero unconnected connections. `0496` routes 83/83 in
+  914.49 s on the default harness (631.113 mm, 90 vias, 526 tracks); D3-C mean
+  potential gain 160.05, mean wirelength 1173.994 mm, mean vias 83.3 and mean
+  time 101.3 s. D2/D3-A/D3-B are field-identical to the v0.2.5 baseline
+  (342.029/121.806/430.600 mm; 3.766/2.949/16.5 vias). The v0.2.5 baseline's
+  D3-C was 9/10 (`0496` 77/83; 1122.0 mm, 77.7 vias, 124.8 s). The 0.4.0
+  reruns used CPU obstacle-map rasterization; the v0.2.5/v0.3.0 baseline used
+  GPU maps. The harness and scoring caveats are in
+  [benchmarks](docs/benchmarks.md) and [bench/pcbworld](bench/pcbworld/README.md).
+- D* placement-search validation (fixed key parts, opt-in placement search):
   D2* 128/128 Clean Pass with mean KiCad wirelength 342.029 -> 341.440 mm and
   vias 3.766 -> 3.695; D3-A* 99/99 Clean Pass with 121.914 -> 121.319 mm and
   2.889 -> 2.717 vias; D3-B* 10/10 Clean Pass with 435.123 -> 434.411 mm and
   unchanged 16.4 vias. Fixed/locked components were never moved; max
   displacement was 200 um, all moves were translations, and at most two
-  components moved per board. D3-C* is 9/10 (0496 still 77/83, no new DRC)
-  with mean KiCad wirelength 1122.047 -> 1116.655 mm and 4 fallbacks; its
-  fixed key components include the QFN-64 and LCD on 0496. D3-C* search took
-  a mean 664.5 s versus 124.8 s baseline, so the default result above is
-  unchanged and search cost is a documented tradeoff. Full results are in
+  components moved per board. D3-C* is 10/10 in 0.4.0 (`0496` 83/83 with 0
+  moved, fallback): mean KiCad wirelength 1160.861 mm, mean vias 83.100, 4
+  fallbacks and 12 components moved (all <= 200 um); mean time 341.9 s.
+  Against the recorded pre-branch baseline (1116.655 mm, 77.700 vias,
+  664.499 s) this trades longer copper and more vias for much lower wall time.
+  D2*/D3-A*/D3-B* rows are unchanged because those splits stayed
+  field-identical in the 0.4.0 base-split rerun. Full results are in
   [benchmarks](docs/benchmarks.md).
 - The formerly trapped-pad D3-A board `0024_memsarray_mems_modules` is routed
   by the automatic pad-escape neckdown fallback; no `via_in_pad` opt-in is
@@ -456,8 +459,9 @@ what is still open.
   text-to-PCB.
 - `0496` is a static-risk regression case, not a tuning target. High
   fine-pitch/escape risk yields `route_with_tuning` with fanout/escape/repair
-  emphasis and a 900 s budget; the default router policy and 45-degree/via-DFM
-  rules are unchanged.
+  emphasis and a 900 s budget; 0.4.0 closes it at 83/83 with clean DRC through
+  the generic nested facing-row fan, and the default router policy and
+  45-degree/via-DFM rules are unchanged.
 - Routing uses grid A* with rip-up/reroute and the optimizer; there is no
   geometric push-and-shove and no global auto-placement. Placement movement is
   limited to the opt-in, bounded, router-judged micro-adjustment search.
@@ -500,10 +504,57 @@ that still need a home there:
 - GPU work beyond base map rasterization, and wider validation on Windows DX12.
 - More ways to spend a large search budget only on the last few open
   connections.
-- D3-C 10-board subset is 9/10: `0496` leaves 1 of 83 connections open under
-  the default 45-degree rule (`/P3`; 1 unconnected and 1 DRC record, both the
-  missing-connection record, with no non-connectivity DRC); it is the only
-  open D3-C improvement target, not a default-policy relaxation.
+- `layout_score` calibration is intentionally lightweight; revisit its A*
+  corridor factor, throughput and pressure constants only with broader route
+  evidence, not by tuning on `0496`.
+- The 0.4.0 base-split PCBWorld rerun is complete (D2 128/128, D3-A 99/99,
+  D3-B 10/10, D3-C 10/10) and D3-C* was rerun (10/10). D2*/D3-A*/D3-B*
+  placement rows remain from the earlier D* baseline because those splits
+  stayed field-identical in the base-split rerun; D3-C* placement changed only
+  on `0496`. `0045` passes the hard gate; KiCad may still apply a net-class
+  floor above a class-local `smd_smd` exception to fixed pads, so benchmark
+  DRC remains the ground truth for any changed result.
+- The downstream `schema2pcb` v3 board (actual `routing-intent.json` with GND
+  pour-deferred and the no-connect sentinel; 738 routable connections, 1641
+  real fixed-input DRC findings and no ignored-class findings) remains
+  `fix_layout`: 975 findings are within one footprint (259 on two-pin parts),
+  654 are cross-footprint placement-fixable and 12 are edge findings. P0 now
+  surfaces that split and the pin-escape preflight. The layout owner should
+  resolve the intra-footprint/footprint-rule and edge findings and re-place
+  components for the 654 placement-fixable ones. A 300 s route still routes
+  146/738 with 0 new copper DRC; 583/738 connections are pin-escape
+  unreachable at the 152.4 um coarse grid, but the budget ends before the
+  fallback stages, so finer-grid refinement or neckdown may still recover some
+  (D3-A `0054` demonstrates recovery); raise the budget when fallbacks should
+  run or fix the layout/class rules. The earlier pre-intent numbers (308
+  scoped DRC, 139/738) are superseded by the intent run; the downstream
+  move's 348 new class-floor findings remain a warning that an external
+  optimiser must model class-to-class clearance, not only the global/smd_smd
+  value.
+- P1/P2 follow-ups: the configurable pad-escape neckdown width shipped in
+  0.4.0 (`pad_escape_width_um`); remaining items are a warning when an ignored
+  net class still has obstacle copper and an optional
+  `fixed_input_drc_policy` so callers can choose whether fixed-input findings
+  block route success.
+- The automatic same-grid retry, finer-grid refinement and pad-escape
+  neckdown still run only after the negotiation rounds complete; a
+  time-budget stop before them reports `fallback_skipped_time_budget`. On the
+  downstream DSN pass 1 takes ~114 s; a 116 um refinement run on the pre-fix
+  map took ~193 s for 133/738, so reserving budget for refinement was not a
+  clear win. Raise `time_budget_ms` when the fallback stages are needed.
+  Progress and elapsed reporting are now live during a pass.
+- The D3-C* quality tradeoff (0.4.0: 1160.861 mm / 83.1 vias / 341.9 s versus
+  the recorded pre-branch baseline 1116.655 mm / 77.7 vias / 664.5 s) should
+  be revisited if WL/via quality becomes a scored target rather than an
+  informational metric.
+
+### Resolved dense-bus work (provenance)
+
+These entries record the 2026-12-30/31 dense-bus investigation and its
+resolution. The nested facing-row fan (0.4.0) closed the remaining `/P3` gap;
+`0496` now routes 83/83 with clean DRC and D3-C/D3-C* are 10/10. They remain
+for provenance and for the reverted-experiment record.
+
 - `0496` 10/10 investigation (2026-12-30): all 83 connections are pin-escape
   reachable on the final 19 um grid, so the 6 open connections are
   search/congestion failures, not package or clearance failures. Every
@@ -517,10 +568,10 @@ that still need a home there:
   repair stages (dense-bundle, window, LNS/pathfinder) plateau at 79/83; the
   remaining four there are U2->U1 LCD bus signals (`/LCD_SEG5`, `/LCD_COM3`,
   `/LCD_COM1`, `/LCD_SEG8`), and the failing subset shifts with routing order.
-- `0496` placement search / D3-C* (2026-12-30; rerun on 2026-12-31, see the
-  structured dense-bus repair entry above: `0496` is 82/83 with 0 moved and
-  fallback, still 9/10): the recorded D3-C* placement run is 9/10 with `0496`
-  at 0 moved components and 77/83 (fallback). D3-C*
+- `0496` placement search / D3-C* (2026-12-30; the final 0.4.0 rerun is in
+  the nested facing-row fan entry below: D3-C* 10/10, `0496` 83/83 with 0
+  moved and fallback): the recorded pre-branch D3-C* placement run was 9/10
+  with `0496` at 0 moved components and 77/83 (fallback). D3-C*
   locks U1 (QFN-64, 80 pads) and U2 (LCD, 27 pads); only 14 passive parts are
   movable. Full-route micro-move experiments on D3-C* (legal placements,
   default routing) cap at 79/83: single moves are 75-78/83 (`R1` left 500 um
@@ -885,47 +936,6 @@ that still need a home there:
   The crossing-gated variant differs from the broad-gate experiment: broad
   gating (any dense pair) changed 38/99 D3-A boards, while crossing gating
   alone changes only 3 (4 with the window repair's `0098`).
-- `layout_score` calibration is intentionally lightweight; revisit its A*
-  corridor factor, throughput and pressure constants only with broader route
-  evidence, not by tuning on `0496`.
-- Base-split (non-D*) PCBWorld and placement-search benchmark reruns are
-  still pending; the D* baseline regression above covers the default route
-  output. `0045` now passes the hard gate; KiCad may still apply a net-class
-  floor above a class-local `smd_smd` exception to fixed pads, so benchmark
-  DRC remains the ground truth for any changed result.
-- The downstream `schema2pcb` v3 board (actual `routing-intent.json` with GND
-  pour-deferred and the no-connect sentinel; 738 routable connections, 1641
-  real fixed-input DRC findings and no ignored-class findings) remains
-  `fix_layout`: 975 findings are within one footprint (259 on two-pin parts),
-  654 are cross-footprint placement-fixable and 12 are edge findings. P0 now
-  surfaces that split and the pin-escape preflight. The layout owner should
-  resolve the intra-footprint/footprint-rule and edge findings and re-place
-  components for the 654 placement-fixable ones. A 300 s route still routes
-  146/738 with 0 new copper DRC; 583/738 connections are pin-escape
-  unreachable at the 152.4 um coarse grid, but the budget ends before the
-  fallback stages, so finer-grid refinement or neckdown may still recover some
-  (D3-A `0054` demonstrates recovery); raise the budget when fallbacks should
-  run or fix the layout/class rules. The earlier pre-intent numbers (308
-  scoped DRC, 139/738) are superseded by the intent run; the downstream
-  move's 348 new class-floor findings remain a warning that an external
-  optimiser must model class-to-class clearance, not only the global/smd_smd
-  value.
-- P1/P2 items deliberately not implemented in the P0 batch: a configurable
-  pad-escape neckdown width (currently a fixed 90% with the narrowest class
-  width as floor), a warning when an ignored net class still has obstacle
-  copper, and an optional `fixed_input_drc_policy` so callers can choose
-  whether fixed-input findings block route success.
-- The automatic same-grid retry, finer-grid refinement and pad-escape
-  neckdown still run only after the negotiation rounds complete; a
-  time-budget stop before them reports `fallback_skipped_time_budget`. On the
-  downstream DSN pass 1 takes ~114 s; a 116 um refinement run on the pre-fix
-  map took ~193 s for 133/738, so reserving budget for refinement was not a
-  clear win. Raise `time_budget_ms` when the fallback stages are needed.
-  Progress and elapsed reporting are now live during a pass.
-- The D3-C* quality tradeoff (more WL/vias, much less wall time) under the
-  crowded-pad margin should be revisited if WL/via quality becomes a scored
-  target rather than an informational metric.
-
 ### Deferred and closed backlog
 
 These items are not currently planned; the related issues are closed as not

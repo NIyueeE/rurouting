@@ -18,8 +18,8 @@ endpoint and hosted route jobs/artifacts. The agent product is DSN routing
 only; it does not generate schematics, synthesize boards from text, run global
 placement or perform internal placement search.
 
-**PCBWorld-Bench (local, v0.2.5 codebase; v0.3.0 keeps routing defaults and
-SES geometry unchanged):** D2 128/128, D3-A
+**PCBWorld-Bench (local, current v0.4.0 codebase; the v0.2.5/v0.3.0 baseline
+tables are kept in the benchmark notes):** D2 128/128, D3-A
 99/99, D3-B 10/10 and D3-C 10/10 Clean Pass with zero error-level KiCad DRC
 records on all 247 boards, exceeding the local reference layouts (9/10 on
 D3-C) and the self-reported TraceMaker 90% result, and above fluxpcb 80%, the

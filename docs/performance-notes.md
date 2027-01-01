@@ -20,11 +20,13 @@ comparison is:
 | D3-B | 0.78 | 61.06 | 1.00 | 66.05 |
 | D3-C (10-board subset) | 0.40 | 141.80 | 1.00 | 160.05 |
 
-The local row is the latest rerun on the v0.2.5 codebase (main after issues
-#40-#48; v0.3.0 keeps routing defaults and geometry unchanged); it used GPU
-obstacle maps on the container's
-NVIDIA GeForce RTX 2060. The earlier v0.2.3 record fell back to CPU obstacle
-maps, so the time columns are not directly comparable. The D2/D3-A/D3-B
+The local row combines the current 0.4.0 measurements: D2/D3-A/D3-B are
+field-identical to the v0.2.5 baseline, and D3-C is the 10/10 0.4.0 run with
+the nested facing-row fan (see [Benchmarks and performance](benchmarks.md) for
+the per-run tables). The 0.4.0 container runs used CPU obstacle-map
+rasterization because the GPU adapter was unavailable; the earlier v0.2.5 run
+used the container's NVIDIA GeForce RTX 2060, and the v0.2.3 record fell back
+to CPU, so the time columns are not directly comparable. The D2/D3-A/D3-B
 published rows come from PCBWorld v5 Table 3 (`@5`); the D3-C row uses
 PCBRouteAgent's local `@1` evaluation on the 10-board subset (best paper-era
 CP/Pot.; self-reported TraceMaker and fluxpcb reach 0.90 and 0.80 CP
@@ -33,12 +35,12 @@ PCBWorld's full 292-board D3-C split. The local potential uses the paper-era
 `drc_dense_promoted` reward and the independent scorer in
 `bench/pcbworld/score.py`.
 
-D3-C is now down to one comparison gap: `0496_kitspace_f-91w` left 6 of 83
-connections unrouted under the 45-degree rule (Rout. 0.928) with no
-non-unconnected DRC error. The two earlier failures now pass under the same
-defaults: `0473_data-manager_data-manager` routes all 92 connections in 309.2 s
-with local pad/footprint clearances and the pad-escape neckdown retry (193
-reduced-width traces, zero DRC errors), and
+D3-C now reaches 10/10 Clean Pass: the 0.4.0 default run routes
+`0496_kitspace_f-91w` at 83/83 with clean DRC under the 45-degree rule
+(914.49 s on CPU obstacle maps), closing the last gap. The earlier failures
+also pass under the same defaults: `0473_data-manager_data-manager` routes all
+92 connections in 309.2 s with local pad/footprint clearances and the
+pad-escape neckdown retry (193 reduced-width traces, zero DRC errors), and
 `0571_Brushless_ESC_Brushless_ESC` routes all 162 connections in 21.7 s with
 zero DRC errors after per-pin local clearances and the round-rect via margin.
 `0599` passed in 315.6 s after the pad-escape neckdown retry left five
@@ -126,11 +128,11 @@ links, so the bus claims its lanes before local power and signal stubs fill
 them. The A* cost carries a small per-step penalty for the non-preferred
 layer, so via costs still keep short local links on the pad layer. Boards
 without a crossing dense bus keep their previous layers and order: in the
-247-board regression D2 and D3-B are field-identical, four D3-A boards change
-wirelength/vias with Clean Pass unchanged, and `0496` rises from 77/83 to
-81/83.
+247-board regression (which also includes the local window repair below) D2
+and D3-B are field-identical, four D3-A boards change wirelength/vias with
+Clean Pass unchanged, and `0496` rises from 77/83 to 81/83.
 
-A local window repair then recovers the last blocked link: when an attempt
+A local window repair then recovers one more blocked link: when an attempt
 still leaves connections unrouted, the router removes the nearest foreign
 routes around each failed connection's corridor (up to eight within 2 mm) and
 re-negotiates that window for up to three rounds, committing only a window

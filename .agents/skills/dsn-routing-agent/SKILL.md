@@ -70,9 +70,10 @@ subset.
      estimated completion probability and that improving the input layout
      externally is recommended or worth considering. If the caller can edit
      the layout externally, have them do so and re-run layout feedback before
-     routing; otherwise continue with the reviewed plan and expect partial
-     results. Do not recommend internal placement search, schematic changes or
-     text-to-PCB.
+     routing; otherwise continue with the reviewed plan and report the actual
+     route outcome. A high static-risk score does not guarantee a partial
+     result: the 0.4.0 `0496` benchmark completes 83/83 with clean DRC. Do not
+     recommend internal placement search, schematic changes or text-to-PCB.
    - `likely`/`none`: no layout rework is indicated; continue.
 4. **Review.** Call `review` and follow its decision:
    - `route_now`: route with the recommended safe defaults.
@@ -81,7 +82,8 @@ subset.
      if the requested budget is below the recommendation, either raise it or
      expect a partial result. High static risk still returns
      `route_with_tuning` even when `layout_score` recommends external layout
-     improvement (`0496` is the reference case).
+     improvement (`0496` is the reference case); the decision is static, so the
+     route can still complete (the 0.4.0 `0496` benchmark does).
    - `inspect_input`: stop routing, report the input/netlist/integrity
      problems and actions, and ask for a corrected input.
    - `fix_layout`: stop routing, report the outline/pad/fixed-input physical
@@ -144,7 +146,8 @@ before fanout/escape and repair. Do not recommend or enable internal placement
 search, global placement or schematic changes; external layout rework is the
 caller's decision. The guidance does not change default policy rules or
 guarantee completion; report unrouted connections and DRC findings as they
-are.
+are. On `0496` the static score remains 27% while the 0.4.0 default benchmark
+routes 83/83 with clean DRC, so treat the score as triage rather than a verdict.
 
 ## Budgets, stop and cancellation
 

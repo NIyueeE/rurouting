@@ -249,7 +249,7 @@ A route result with its envelope and manifest:
     "tool": "route",
     "engine": {
       "name": "rurouting",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "agent_schema": "rurouting-agent/1",
       "profile_schema": "rurouting-profile/1"
     },
@@ -507,8 +507,10 @@ Reference values: `0496_kitspace_f-91w` reports 27% completion probability
 (`unlikely`) at the default 900000 ms budget with
 `optimization.priority: recommended` and external layout-improvement guidance;
 a clean two-pin board reports 100% (`likely`, priority `none`). A recorded
-local `0496` review still returns `route_with_tuning`; see
-[0496 guidance](#0496-guidance) and [Validation](#validation).
+local `0496` review still returns `route_with_tuning`; the 0.4.0 default
+benchmark nonetheless routes `0496` at 83/83 with clean DRC (see
+[0496 guidance](#0496-guidance), [Validation](#validation) and
+[Benchmarks and performance](benchmarks.md)).
 
 ## Tools
 
@@ -749,10 +751,11 @@ plan and expects the result the route actually reports.
 
 This is guidance about existing options, not tuning: the agent layer does not
 change the default policy. Under the default 45-degree rule and policy
-defaults, `0496` still leaves 6 of 83 connections unrouted in the benchmark
-record (see [Benchmarks and performance](benchmarks.md)). `layout_score` is a
-static estimate; routing with the reviewed plan is still partial for `0496`
-(see [Validation](#validation)). A hard-gate failure is handled earlier:
+defaults, the 0.4.0 benchmark routes `0496` at 83/83 with clean DRC (see
+[Benchmarks and performance](benchmarks.md)); the 27% static score is triage
+evidence, not a prediction of the route outcome. `layout_score` remains a
+static estimate; route and DRC results are ground truth (see
+[Validation](#validation)). A hard-gate failure is handled earlier:
 `layout_score` is `blocked`/`required`, and `review` does not route
 (`fix_layout` for layout or fixed-input physical failures, `inspect_input` for
 input or netlist integrity failures). A clean two-pin board still gets a
@@ -1101,9 +1104,10 @@ Limitations:
   Connectivity counts use the router connection model, not a routing proof.
 - **No completion guarantee.** High fine-pitch/escape risk guidance, even with
   external layout improvement, can still finish with unrouted connections;
-  `layout_score` is an estimate, not a promise. A route with the reviewed
-  `0496` plan is still partial. Full BGA escape/fanout and every dense pad
-  field are not solved by the guidance; see
+  `layout_score` is an estimate, not a promise. A high static-risk score does
+  not imply failure: the 0.4.0 default benchmark routes `0496` at 83/83, so
+  treat the score as triage rather than a verdict. Full BGA escape/fanout and
+  every dense pad field are not solved by the guidance; see
   [Router limitations](router.md#limitations).
 - **Router DRC is not manufacturing sign-off.** Confirm output with the
   downstream KiCad or fabrication workflow. Missing drill data, absent
@@ -1147,25 +1151,29 @@ optional local `0496` reference case when reference data is present.
 
 Recorded local checks on `0496` report high static risk, a 27% completion score
 (`unlikely`) at the default 900000 ms budget with external layout improvement
-recommended, and `review` returning `route_with_tuning`; routing with the
-reviewed plan produced 78/83 connections in 595.1 s on CPU obstacle maps
-(5 unrouted, 0 router DRC, `success: false`). There is no external evaluation
-harness or Python runner in this repository, and no layout benchmark tables are
-maintained here; router benchmark results are in
+recommended, and `review` returning `route_with_tuning`; the 0.4.0 default
+benchmark routes `0496` at 83/83 with clean DRC in 914.49 s on the default
+harness with CPU obstacle-map rasterization (631.113 mm, 90 vias, 526 tracks;
+see [Benchmarks and performance](benchmarks.md)). There is no external
+evaluation harness or Python runner in this repository, and no layout benchmark
+tables are maintained here; router benchmark results are in
 [Benchmarks and performance](benchmarks.md).
 
-Development validation also ran profile/review on all 247 D* boards (D2 128,
-D3-A 99, D3-B 10, D3-C 10) with their supplemental KiCad project/PCB inputs:
-0 errors and 0 nondeterministic results across repeated calls; at that time
-only `0045` reported `fix_layout`, and `0496` reported 27% (`unlikely`,
-`route_with_tuning`). The subsequent exact-clearance boundary fix makes
-`0045`'s only fixed-input finding legal, so the local `0045` reference now
-passes the hard gate at 97% (`likely`, priority `none`). Re-running all 247
-boards after the fix produced 0 errors and 0 nondeterminism; only `0045`
-changed (`fix_layout` -> `route_with_tuning`, 97% `likely`), while the other
-246 boards kept identical decisions, scores, DRC counts and recommended
-budgets against `ecb671a`. Default CLI route SES and DRC outputs on five
-boards spanning D2/D3-A/D3-B/D3-C were byte-identical to the `main` baseline.
+At the v0.3.0 baseline, development validation ran profile/review on all 247
+D* boards (D2 128, D3-A 99, D3-B 10, D3-C 10) with their supplemental KiCad
+project/PCB inputs: 0 errors and 0 nondeterministic results across repeated
+calls; at that time only `0045` reported `fix_layout`, and `0496` reported
+27% (`unlikely`, `route_with_tuning`). The subsequent exact-clearance
+boundary fix makes `0045`'s only fixed-input finding legal, so the local
+`0045` reference now passes the hard gate at 97% (`likely`, priority
+`none`). Re-running all 247 boards after the fix produced 0 errors and 0
+nondeterminism; only `0045` changed (`fix_layout` ->
+`route_with_tuning`, 97% `likely`), while the other 246 boards kept identical
+decisions, scores, DRC counts and recommended budgets against `ecb671a`.
+Those profile/review decisions depend on the static model and the default
+policy, which the 0.4.0 router/dense-bus work did not change; the default
+route output changed as recorded in
+[Benchmarks and performance](benchmarks.md) (D3-C 10/10 and D3-C* 10/10).
 
 ## Related pages
 
