@@ -69,13 +69,15 @@ D3-B* 10/10, D3-C* 10/10; fixed parts never moved).
   `rurouting profile` CLI summary of the BoardProfile and score. The agent
   product does not offer schematic generation, text-to-PCB, internal placement
   search or layout editing; see [Agent routing](docs/agent.md).
-- GPU obstacle-map rasterization is enabled by default in the `gpu` Cargo
-  feature, with automatic CPU fallback when no supported adapter is available.
+- GPU obstacle-map rasterization is available through the `gpu` Cargo feature
+  and uses an auto map policy by default: early map builds stay on the CPU and
+  the GPU is attempted only for later rebuilds in the size window, with
+  automatic CPU fallback when no supported adapter is available.
 - Route policy is configurable through the CLI, MCP and `rurouting-job/1`:
   round/pass guards, cost model, optimizer, adaptive grid/refinement, fanout
   and teardrop geometry, angle restriction, via DFM and drill mapping,
-  octilinear cleanup, GPU adapter/backend/limits, and server job-retention
-  limits, with structured diagnostics.
+  octilinear cleanup, GPU policy/adapter/backend/limits, and server
+  job-retention limits, with structured diagnostics.
 - Optional router-guided placement micro-adjustment refines the existing
   placement with bounded small moves (translations by default, rotations
   opt-in). It is an engine R&D option, not part of the agent workflow. Locked

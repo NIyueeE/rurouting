@@ -29,7 +29,7 @@ Each board was routed from its DSN with the matching unrouted `.kicad_pcb` and
 `.kicad_pro` supplements under default router settings: the `45_degree` angle
 rule, the strict via DFM defaults (`via_in_pad` and `via_touching_pad` off,
 250 um hole clearances), optimizer, four negotiation rounds, automatic grid
-refinement, 20 logical CPUs, and default GPU obstacle-map rasterization with
+refinement, 20 logical CPUs, and the default auto GPU obstacle-map policy with
 CPU fallback, plus the automatic pad-escape neckdown retry for any board left
 with unrouted connections. The SES was converted with PCBWorld's
 `ses_to_kicadpcb.py` and scored with the stock KiCad 9.0.8 AppImage. Clean Pass
@@ -671,14 +671,27 @@ at a 50 um pitch). These are spot measurements, not a formal benchmark suite;
 `just check` keeps the correctness gates green.
 
 On the validation container's NVIDIA GeForce RTX 2060 (driver 620.70.06,
-Vulkan 1.4.357), the default GPU path is attempted whenever the feature and a
-usable adapter are present; there is no size or timing cutoff. On the D3-B
-benchmark board `0004_MOD-MPU9150_mod-mpu9150`, two default-thread runs took
-15.34/15.51 s with the CPU-only build and 13.95/14.11 s with the GPU feature
-(26 obstacle maps rasterized), with byte-identical SES output. On small boards
-the one-time GPU device and pipeline initialization (about 0.23-0.30 s per
-process) can exceed the map work; in a 12-board sample the GPU was faster only
-on that large board. A* and DRC still run on the CPU.
+Vulkan 1.4.357), earlier GPU runs attempted the GPU on every eligible map. On
+the D3-B benchmark board `0004_MOD-MPU9150_mod-mpu9150`, two default-thread
+runs took 15.34/15.51 s with the CPU-only build and 13.95/14.11 s with the GPU
+feature (26 obstacle maps rasterized), with byte-identical SES output. On small
+boards the one-time GPU device and pipeline initialization (about 0.23-0.30 s
+per process) can exceed the map work; in a 12-board sample the GPU was faster
+only on that large board. A* and DRC still run on the CPU.
+
+The GPU map path now uses an `auto` policy by default: the first
+`gpu_min_builds` (default 8) map builds of a route stay on the CPU, and later
+rebuilds attempt the GPU only when the map has 1M-20M layer-cells and fits
+`gpu_max_elements`/`gpu_max_tiles`. `--router.gpu.policy always` restores the
+unconditional attempt for A/B runs, and `off` or `--router.gpu.enabled=false`
+keeps CPU always. On a paired 43-board sample across D2/D3-A/D3-B/D3-C, GPU map
+rasterization was a net loss (+5.2 s map time, slower on 39 boards and faster
+only on four repair-heavy boards with 86-177 rebuilds) while the optimizer
+candidate search, not map building, dominated routing time (76-81% of A* nodes
+on D2/D3-C). The auto policy keeps single-build boards on the CPU and limits
+GPU use to rebuild-heavy boards in the favorable size window; the
+`--router.gpu.min_builds`, `gpu_auto_min_elements` and
+`gpu_auto_max_elements` options override the thresholds.
 
 The v0.2.5 rerun (main after issues #40-#48; v0.3.0 keeps routing defaults and
 SES geometry unchanged) finished D2 128/128, D3-A 99/99, D3-B 10/10 and D3-C

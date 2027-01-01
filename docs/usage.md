@@ -22,9 +22,11 @@ cargo build --release
 ```
 
 The binary is `target/release/rurouting`. The default build enables the `gpu`
-Cargo feature and attempts GPU obstacle-map rasterization. If no supported
-adapter or driver is available it falls back to the CPU automatically. Build
-without GPU dependencies with:
+Cargo feature and uses the `auto` GPU obstacle-map policy: early map builds
+and maps outside the auto size window stay on the CPU, and a later rebuild
+attempts the GPU only when it is eligible. If no supported adapter or driver is
+available it falls back to the CPU automatically. Build without GPU
+dependencies with:
 
 ```bash
 cargo build --release --no-default-features
@@ -416,9 +418,20 @@ rurouting profile -de <design.dsn> [options]
 - `--adjusted_dsn <file>` / `--adjusted_pcb <file>`: write copies of the input
   DSN / KiCad PCB with accepted placement moves applied; they copy the inputs
   unchanged when the original placement is kept.
-- `--router.gpu.enabled <true|false>`: try GPU obstacle-map rasterization when
-  built with the `gpu` feature (default true in the default build; CPU
-  fallback when unavailable).
+- `--router.gpu.enabled <true|false>`: request GPU obstacle-map rasterization
+  when built with the `gpu` feature (default true in the default build;
+  `false` forces CPU). `true` follows `gpu.policy`.
+- `--router.gpu.policy <auto|always|off>`: map rasterization policy (default
+  `auto`). `auto` keeps the first `gpu_min_builds` map builds on the CPU and
+  attempts the GPU only for later rebuilds whose size is inside
+  `gpu_auto_min_elements..gpu_auto_max_elements`; `always` attempts every
+  eligible build for A/B comparison; `off` never uses the GPU.
+- `--router.gpu.min_builds <n>`: map builds kept on the CPU before the auto
+  policy may attempt the GPU (default 8; 0 makes the first build eligible).
+- `--router.gpu.auto_min_elements <n>` and
+  `--router.gpu.auto_max_elements <n>`: auto-policy size window in layer-cells
+  (defaults 1000000 and 20000000; the upper bound is also capped by
+  `gpu.max_elements`).
 - `--router.gpu.adapter <name>`: select an adapter whose name contains this
   text, or `auto` (default auto).
 - `--router.gpu.backend <auto|vulkan|dx12>`: GPU backend selection (default
@@ -682,6 +695,10 @@ do not belong in the file.
   "hole_clearance_um": 250,
   "gpu_backend": "auto",
   "gpu_max_elements": 40000000,
+  "gpu_policy": "auto",
+  "gpu_min_builds": 8,
+  "gpu_auto_min_elements": 1000000,
+  "gpu_auto_max_elements": 20000000,
   "optimizer_enabled": true,
   "fanout_enabled": false,
   "teardrops_enabled": false,
@@ -864,9 +881,16 @@ the best pass state even if a later rip-up regressed, and the optimizer runs
 on that retained state.
 
 `effective_options` reports `grid_pitch_reason` (`explicit`, `adaptive`,
-`coarsened`, `fallback` or `refinement`), the selected GPU
-`gpu_selected_adapter`, `gpu_selected_backend`, `gpu_device_type` and
-`gpu_driver`, plus `gpu_fallback_reason` whenever the CPU path was used.
+`coarsened`, `fallback` or `refinement`), the effective `gpu_policy` with
+`gpu_min_builds` and the auto window fields (`gpu_enabled` in
+`effective_options` is false when `gpu_enabled=false` or `gpu_policy=off`),
+`gpu_used`/`gpu_attempted` (`gpu_used` means at least one map build ran on the
+GPU, including intermediate repair/round rebuilds, while `routing.gpu_maps`
+counts the maps retained in the reported result), the
+selected GPU `gpu_selected_adapter`, `gpu_selected_backend`,
+`gpu_device_type` and `gpu_driver`, `gpu_fallback_reason` for a failed GPU
+attempt, and `gpu_policy_skips`/`gpu_policy_reason` when the auto policy keeps
+map builds on the CPU.
 It also echoes the resolved `angle_restriction`, `via_in_pad`,
 `via_touching_pad`, `via_dfm_fixed_copper`, fixed-copper map, hole clearances
 and drill mapping, and adds `fixed_non_octilinear_copper`,
@@ -1183,8 +1207,8 @@ MCP job tools (`job_submit`, `job_status`, `job_stop`, `job_cancel`,
 `job_artifacts`, `job_artifact`); see
 [Agent routing](agent.md). The CLI also exposes a read-only
 `rurouting profile -de <design>` summary of the BoardProfile and layout score
-without routing. GPU rasterization is enabled by default in the default build
-and covers obstacle maps only; CPU is the fallback.
+without routing. GPU rasterization uses the auto map policy by default in the
+default build and covers obstacle maps only; CPU is the fallback.
 
 Not implemented: a native GUI, a general-purpose REST API, schematic
 generation, text-to-PCB or netlist synthesis, geometric push-and-shove, global

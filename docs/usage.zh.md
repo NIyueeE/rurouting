@@ -20,8 +20,9 @@ cargo build --release
 ```
 
 二进制位于 `target/release/rurouting`。默认构建启用 `gpu` Cargo feature,
-并尝试 GPU 障碍图栅格化;没有受支持的适配器或驱动时自动回退 CPU。要构建
-不带 GPU 依赖的版本:
+并使用 `auto` GPU 障碍图策略:早期建图与不在 auto 尺寸窗口内的映射留在 CPU,
+后续重建只有在符合条件时才尝试 GPU;没有受支持的适配器或驱动时自动回退
+CPU。要构建不带 GPU 依赖的版本:
 
 ```bash
 cargo build --release --no-default-features
@@ -358,8 +359,18 @@ rurouting profile -de <design.dsn> [options]
 - `--placement_report <file>`:写出布局搜索 JSON 报告;需要先启用布局搜索。
 - `--adjusted_dsn <file>` / `--adjusted_pcb <file>`:写出应用已接受移动后的
   DSN / KiCad PCB 副本;保留原始布局时直接复制输入文件。
-- `--router.gpu.enabled <true|false>`:在带 `gpu` feature 的构建中尝试 GPU
-  障碍图栅格化(默认构建默认 true;不可用时回退 CPU)。
+- `--router.gpu.enabled <true|false>`:在带 `gpu` feature 的构建中请求 GPU
+  障碍图栅格化(默认构建默认 true;`false` 强制使用 CPU)。`true` 时遵循
+  `gpu.policy`。
+- `--router.gpu.policy <auto|always|off>`:障碍图栅格化策略(默认 `auto`)。
+  `auto` 让前 `gpu_min_builds` 次建图留在 CPU,后续重建只有在尺寸位于
+  `gpu_auto_min_elements..gpu_auto_max_elements` 内时才尝试 GPU;`always`
+  对每次符合条件的建图都尝试 GPU 以便 A/B 对比;`off` 完全不使用 GPU。
+- `--router.gpu.min_builds <n>`:auto 策略允许尝试 GPU 之前留在 CPU 的建图
+  次数(默认 8;0 表示首次建图即可尝试)。
+- `--router.gpu.auto_min_elements <n>` 与
+  `--router.gpu.auto_max_elements <n>`:auto 策略的层单元尺寸窗口(默认
+  1000000 与 20000000;上限同时受 `gpu.max_elements` 限制)。
 - `--router.gpu.adapter <name>`:选择名称包含该文本的适配器,或 `auto`
   (默认 auto)。
 - `--router.gpu.backend <auto|vulkan|dx12>`:GPU 后端选择(默认 auto)。
@@ -580,6 +591,10 @@ route 参数名,未知字段和不支持的 schema 版本会被拒绝,凭据不�
   "hole_clearance_um": 250,
   "gpu_backend": "auto",
   "gpu_max_elements": 40000000,
+  "gpu_policy": "auto",
+  "gpu_min_builds": 8,
+  "gpu_auto_min_elements": 1000000,
+  "gpu_auto_max_elements": 20000000,
   "optimizer_enabled": true,
   "fanout_enabled": false,
   "teardrops_enabled": false,
@@ -731,9 +746,13 @@ sidecar,其中记录最终结果的 round/pass。`GET /jobs/<id>` 报告
 pass 状态,优化器会在这个保留状态上运行。
 
 `effective_options` 还会报告 `grid_pitch_reason`(`explicit`、`adaptive`、
-`coarsened`、`fallback` 或 `refinement`)、选中的
+`coarsened`、`fallback` 或 `refinement`)、生效的 `gpu_policy` 以及
+`gpu_min_builds` 与 auto 窗口字段、`gpu_used`/`gpu_attempted`(`gpu_used` 表示
+至少一次建图在 GPU 上完成,含中间修复/轮次重建;`routing.gpu_maps` 统计报告结果
+中保留的映射数)、选中的
 `gpu_selected_adapter`/`gpu_selected_backend`/`gpu_device_type`/`gpu_driver`,
-以及使用 CPU 路径时的 `gpu_fallback_reason`。`memory_estimate_bytes` 给出
+真实 GPU 尝试失败时的 `gpu_fallback_reason`,以及 auto 策略把建图留在 CPU 时的
+`gpu_policy_skips`/`gpu_policy_reason`。`memory_estimate_bytes` 给出
 预检内存估算的分项。它还会回显解析后的 `angle_restriction`、
 `via_in_pad`、`via_touching_pad`、`via_dfm_fixed_copper`、固定铜网表、
 钻孔间距与钻孔映射,并增加 `fixed_non_octilinear_copper`、
@@ -999,7 +1018,7 @@ CLI 与 MCP 服务暴露同一引擎。MCP 服务还提供只读 DSN 布线代�
 `job_status`、`job_stop`、`job_cancel`、`job_artifacts`、`job_artifact`);
 见[代理布线指南](agent.zh.md)。CLI 还提供只读的 `rurouting profile -de
 <design>`,用于输出 BoardProfile 与
-布局评分的简短摘要且不布线。默认构建启用 GPU 栅格化且只覆盖障碍图;CPU 是
+布局评分的简短摘要且不布线。默认构建使用 auto GPU 策略且只覆盖障碍图;CPU 是
 回退路径。
 
 尚未实现:native GUI、通用 REST API、原理图生成、文本转 PCB 或网表综合、几何

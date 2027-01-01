@@ -105,6 +105,14 @@ pub struct RouteConfig {
     pub gpu_max_elements: u32,
     /// Maximum GPU work tiles per rasterization.
     pub gpu_max_tiles: usize,
+    /// GPU map rasterization policy: `auto`, `always` or `off`.
+    pub gpu_policy: String,
+    /// Map builds kept on the CPU before the auto policy may use the GPU.
+    pub gpu_min_builds: u32,
+    /// Lower bound of the auto-policy element window in layer-cells.
+    pub gpu_auto_min_elements: u32,
+    /// Upper bound of the auto-policy element window in layer-cells.
+    pub gpu_auto_max_elements: u32,
     /// Copper-to-edge clearance in micrometres.
     pub copper_to_edge_um: f64,
     /// Treat planes as obstacles for foreign nets.
@@ -215,6 +223,10 @@ impl Default for RouteConfig {
             gpu_backend: "auto".to_string(),
             gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
             gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+            gpu_policy: "auto".to_string(),
+            gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+            gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+            gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
             copper_to_edge_um: DEFAULT_COPPER_TO_EDGE_UM,
             plane_as_obstacle: false,
             optimizer: true,
@@ -365,6 +377,13 @@ impl RouteConfig {
         if self.gpu_max_tiles == 0 {
             return Err("gpu_max_tiles must be at least 1".to_string());
         }
+        crate::grid::GpuPolicy::parse(&self.gpu_policy)?;
+        if self.gpu_auto_max_elements == 0 {
+            return Err("gpu_auto_max_elements must be at least 1".to_string());
+        }
+        if self.gpu_auto_min_elements > self.gpu_auto_max_elements {
+            return Err("gpu_auto_min_elements must not exceed gpu_auto_max_elements".to_string());
+        }
         self.validate_dfm()?;
         self.validate_checkpoint_paths()?;
         self.placement.validate()?;
@@ -465,6 +484,11 @@ impl RouteConfig {
                     .unwrap_or(crate::grid::GpuBackend::Auto),
                 gpu_max_elements: self.gpu_max_elements,
                 gpu_max_tiles: self.gpu_max_tiles,
+                gpu_policy: crate::grid::GpuPolicy::parse(&self.gpu_policy)
+                    .unwrap_or(crate::grid::GpuPolicy::Auto),
+                gpu_min_builds: self.gpu_min_builds,
+                gpu_auto_min_elements: self.gpu_auto_min_elements,
+                gpu_auto_max_elements: self.gpu_auto_max_elements,
             },
             optimizer: self.optimizer,
             optimizer_passes: self.optimizer_passes,

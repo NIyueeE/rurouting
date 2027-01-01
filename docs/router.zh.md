@@ -327,8 +327,15 @@ pass 提升保留的最佳值,回调就会在该协商轮内部提供快照,轮�
 ## GPU 障碍图栅格化
 
 `gpu` Cargo feature 默认启用,为带间距的障碍图增加 `wgpu` 31 + WGSL compute
-路径。默认构建默认尝试 GPU 路径;`--router.gpu.enabled=false`(MCP 为
-`gpu_enabled: false`)让它留在 CPU。`cargo build --release
+路径。默认构建使用 `auto` GPU 障碍图策略:一次路由的前 `gpu_min_builds`
+(默认 8)次建图在 CPU 上完成,之后的重新建图只有在 `gpu_auto_min_elements`
+到 `gpu_auto_max_elements` 层单元之间(默认 1000000 与 20000000,上限同时受
+`gpu_max_elements` 限制)时才尝试 GPU。这样单次建图的板不必支付每进程 GPU
+初始化成本,GPU 工作只用于实测更有利的尺寸窗口内、会多次重建障碍图的板。
+建图次数按顶层路由的所有建图累计,包括修复试验、优化器重建、顺序重试、
+细化与焊盘逃逸降宽。`--router.gpu.policy always`(MCP `gpu_policy: always`)
+恢复无条件尝试以便 A/B 对比;`off` 或 `--router.gpu.enabled=false`(MCP
+`gpu_enabled: false`)完全不使用 GPU。`cargo build --release
 --no-default-features` 生成不带 `wgpu`/`pollster` 的 CPU-only 二进制。
 
 GPU 路径会枚举 Vulkan 与 DX12 适配器,忽略 CPU/软件适配器,要求
@@ -353,15 +360,23 @@ CPU 编码器与 GPU kernel 共用相同的膨胀量与阶段语义。CPU 把每
 在以下情况 GPU 路径会回退 CPU:未编译 feature、找不到支持 `SHADER_INT64`
 的硬件适配器、超出限制、坐标超出 ±2^29 板级单位安全范围、单个映射目标超过
 `gpu_max_elements`(默认 40M 层单元)或 `gpu_max_tiles`(默认 400 万 tile),
-或膨胀量为负。这里没有规模或耗时阈值:只要编译
-了 GPU 栅格化并启用它,每个符合资源条件的映射都会先尝试 GPU,只有不可用时
-才回退 CPU/rayon。请求 GPU 但没有实际栅格化时 CLI 会输出提示并报告 0 张
-GPU 障碍图。CLI 输出新增
-`gpu: N obstacle map(s) rasterized`;MCP route 结果包含 `gpu_maps`,
-`effective_options` 报告选中的适配器/后端/设备/驱动与
-`gpu_fallback_reason`。每种回退原因都会写入诊断,`GET /health` 报告最近
-一次 GPU 选择或失败以及 `retained_jobs`/`max_retained_jobs` 与配置大小
-限制。±2^29 板级单位范围仍是固定安全不变量。
+或膨胀量为负。在 `auto` 策略下,早期建图以及不在
+`gpu_auto_min_elements..gpu_auto_max_elements` 窗口内的映射会按设计留在
+CPU;这些是策略跳过,不是回退。`--router.gpu.min_builds 0` 与
+`--router.gpu.auto_min_elements`/`--router.gpu.auto_max_elements` 可覆盖策略
+窗口用于实验,`always` 会完全绕过该窗口(上面的硬限制仍然生效)。请求 GPU
+但没有实际栅格化时,CLI 提示会带上策略或回退原因并报告 0 张 GPU 障碍图。
+CLI 输出新增 `gpu: N obstacle map(s) rasterized`;MCP route 结果包含
+`gpu_maps`,`effective_options` 报告 `gpu_enabled`、生效的 `gpu_policy`、
+`gpu_min_builds`、auto 窗口字段、`gpu_used`、`gpu_attempted`、选中的
+适配器/后端/设备/驱动,真实 GPU 尝试失败时的 `gpu_fallback_reason`,以及
+auto 策略留在 CPU 的 `gpu_policy_skips`/`gpu_policy_reason`。`gpu_used` 表示
+至少一次建图在 GPU 上完成(含中间修复/轮次重建),而 `routing.gpu_maps` 与
+CLI `gpu:` 统计报告结果中保留的映射数。诊断会记录
+真实回退(`gpu_fallback`)、成功时的适配器(`gpu_adapter`)和有意使用 CPU
+(`gpu_policy_skipped`);`GET /health` 报告最近一次真实 GPU 尝试或失败以及
+`retained_jobs`/`max_retained_jobs` 与配置大小限制。±2^29 板级单位范围仍是
+固定安全不变量。
 
 只有基础障碍图栅格化在 GPU 上执行;A*、拆线重布、优化器、DRC 和 SES 写出仍为
 精确 CPU 代码。该 feature 不依赖 CUDA toolkit;每次路由选择一个适配器,
@@ -535,9 +550,10 @@ KiCad 原生流程。
   缩颈线宽支持(例如默认设置下 SMD demo 仍为 4/6、CONGFLOCK 为 5/10,而
   `Issue558` 经过两层细网格后达到 94/94,但在验证容器上单线程需要约一分钟)。
 - GPU 加速通过 `gpu` feature 进入默认构建,且需要支持
-  `SHADER_INT64` 的 Vulkan/DX12 适配器;GPU 栅格化只覆盖障碍图。A*、拆线
-  重布、优化器、DRC 与 SES 仍为 CPU 代码,平面在 GPU 栅格化之后由 CPU 应用;
-  只有 feature、适配器或 GPU 限制不可用时才回退 CPU/rayon。当前不支持
+  `SHADER_INT64` 的 Vulkan/DX12 适配器;GPU 栅格化只覆盖障碍图,且默认遵循
+  `auto` 建图策略(早期建图与窗口外映射留在 CPU;`always` 恢复无条件尝试)。
+  A*、拆线重布、优化器、DRC 与 SES 仍为 CPU 代码,平面在 GPU 栅格化之后由
+  CPU 应用;feature、适配器或 GPU 限制不可用时回退 CPU/rayon。当前不支持
   CUDA/OpenCL 后端或多 GPU 拆分。
 - MCP HTTP 是无状态且仅返回 JSON:没有 SSE 流、会话/断点续传、服务端发起请求、
   OAuth/OIDC 或内置 TLS。远程暴露应使用 TLS 反向代理并设置
