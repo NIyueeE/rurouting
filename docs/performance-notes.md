@@ -110,8 +110,40 @@ rejected before A* expands the open component. Searches that exceed the
 budget and plane targets keep the previous fallback, so every routed path is
 unchanged. Failed rescue and optimizer searches are a large
 share of A* work on hard boards, and the wider budget cut base-split A* nodes
-by 42% on the nine non-wide-bus D3-C boards, 22% on D3-A and D3-B and 2% on
-D2; recorded wall times are in [Benchmarks and performance](benchmarks.md).
+by 32% on `0496`, 42% on the nine non-wide-bus D3-C boards, 22% on D3-A and
+D3-B and 2% on D2; recorded wall times are in
+[Benchmarks and performance](benchmarks.md).
+
+## Optimizer parallelism and GPU map policy
+
+Stage profiling on the current router showed that the post-route optimizer, not
+obstacle-map rasterization, dominates wall time: on D2 boards it is about 78%
+of routing wall time (optimizer 3.37M A* nodes vs 0.63M in rounds), on
+`0599` 73%, on `0520` 93% and on `0083` 48%. The optimizer now evaluates up
+to four distinct-net candidates in the worker pool against a batch-start map
+snapshot and accepts candidates sequentially in connection-index order with
+the existing cost and conflict checks, retrying a conflicting candidate
+sequentially. Output is byte-identical on 245 of 247 base boards; the two
+remaining boards differ by at most 0.21% wirelength with the same vias and
+clean DRC. Measured optimizer-stage time falls 1.3-1.9x, and total split wall
+time 1.27x on D2, 1.19x on D3-A, 1.08x on D3-B and 1.33x on a D3-C sample;
+`0496` is unchanged.
+
+GPU obstacle-map rasterization computes byte-identical maps to the CPU path,
+but on this RTX 2060 it is not a speedup for small or medium maps: across a
+43-board paired sample the map stage cost 32.09 s on GPU versus 26.87 s on CPU
+(GPU slower on 39/43 boards), mainly from per-process `wgpu` initialization
+(about 0.18-0.26 s typical, up to 2.85 s under load) and map construction that
+is slower than CPU/rayon above roughly 20-30M layer-cells per build. The
+default `auto` GPU policy therefore keeps the first eight map builds of a
+route on the CPU and attempts the GPU only for later rebuilds whose size is in
+the 1M-20M layer-cell window. Single-build boards no longer pay GPU
+initialization (D2 128/128 byte-identical, mean wall 1.53 s versus 1.97 s with
+unconditional GPU), D3-C's nine boards match CPU (9.19 s versus 9.24 s, down
+from 12.99 s), and repair-heavy boards that rebuild maps dozens of times keep
+the GPU win (for example `0004` 21.02 -> 16.63 s and `0024` 14.69 -> 13.72 s).
+`--router.gpu.policy always` restores the old unconditional attempt, and
+`off` forces CPU.
 
 ## Multi-pin branches attach to the nearest connected pad
 
