@@ -135,8 +135,9 @@ Each output directory contains `ses/`, `routed/`, `results.json`,
 `placements/` and `adjusted/`. Routing time is the rurouting child-process
 wall time, excluding conversion and DRC scoring.
 
-The recorded v0.2.5 default run reports D2/D3-A/D3-B at 100% Clean Pass and
-D3-C at 9/10; all results are recorded in
+The current 0.4.0 default run reports D2 128/128, D3-A 99/99, D3-B 10/10 and
+D3-C 10/10 Clean Pass; the recorded v0.2.5 baseline (D3-C 9/10) and the
+0.4.0 per-run tables are in
 [Benchmarks and performance](../../docs/benchmarks.md). The
 formerly trapped-pad board `0024_memsarray_mems_modules` is routed by the
 automatic pad-escape neckdown fallback; no `via_in_pad` opt-in is required.

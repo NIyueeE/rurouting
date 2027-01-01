@@ -192,6 +192,7 @@ struct RawVia {
 struct RawClearanceRule {
     value: i64,
     names: Vec<String>,
+    class: Option<String>,
 }
 
 struct RawClassPair {
@@ -340,7 +341,11 @@ fn parse_rule(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), String
                     continue;
                 };
                 if let Some(names) = names {
-                    raw.clearance_rules.push(RawClearanceRule { value, names });
+                    raw.clearance_rules.push(RawClearanceRule {
+                        value,
+                        names,
+                        class: None,
+                    });
                 } else {
                     raw.default_clearance = value;
                 }
@@ -678,7 +683,11 @@ fn parse_class(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), Strin
                                 continue;
                             };
                             if let Some(names) = names {
-                                raw.clearance_rules.push(RawClearanceRule { value, names });
+                                raw.clearance_rules.push(RawClearanceRule {
+                                    value,
+                                    names,
+                                    class: Some(name.to_string()),
+                                });
                             } else {
                                 clearance = Some(value);
                             }
@@ -1638,8 +1647,16 @@ fn build_clearance_matrix(raw: &RawDsn, classes: &[NetClass]) -> ClearanceMatrix
         }
     }
     for rule in &raw.clearance_rules {
-        for (first, second) in clearance_pairs(&rule.names) {
-            matrix.set_by_name(&first, &second, rule.value);
+        if let Some(class) = &rule.class {
+            for name in &rule.names {
+                for (first, second) in clearance_pairs(std::slice::from_ref(name)) {
+                    matrix.set_class_typed(class, &first, &second, rule.value);
+                }
+            }
+        } else {
+            for (first, second) in clearance_pairs(&rule.names) {
+                matrix.set_by_name(&first, &second, rule.value);
+            }
         }
     }
     for pair in &raw.class_pair_rules {

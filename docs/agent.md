@@ -56,7 +56,15 @@ have changed the files.
    `inspect.layout` already carries the BoardProfile including `layout_score`
    at the default 900000 ms budget, so inspect may be enough when no other
    budget or output file is needed. Use the returned class names for
-   `ignore_net_classes` (and `priority_net_classes` on `route`).
+   `ignore_net_classes` (and `priority_net_classes` on `route`). Passing
+   `ignore_net_classes` to `inspect` scopes its residual connections, hard gate
+   and layout score to the routed classes. `routing-intent.json` (or the
+   inline `routing_intent` object) declares `pourNets` and
+   `fixedObstacleNets`: those nets are excluded from residual connections,
+   `routing.unrouted` and automatic routing targets, but their pads stay in the
+   obstacle map and real DRC. `inspect.layout.connectivity` reports
+   `pour_deferred_nets`, `fixed_obstacle_nets`, `do_not_route_nets` and the
+   full `routing_intent` object.
 2. **Layout feedback.** Call `layout_profile` (local stdio or hosted `/mcp`) or
    the hosted synchronous `POST /layout-feedback` endpoint. Pass the design and
    an optional `time_budget_ms` (default 900000) and read
@@ -70,6 +78,12 @@ have changed the files.
      re-run layout feedback. `review` also refuses to route and returns
      `fix_layout` for layout/physical hard-gate failures (or `inspect_input`
      for input/netlist integrity failures).
+     A routing-intent pour or fixed-obstacle net intentionally keeps its
+     fixed-input geometry in real DRC, so those findings still block the hard
+     gate even when the class is also listed in `ignore_net_classes`; the
+     `fix_layout` decision is therefore expected until the caller changes the
+     rules/footprint or accepts the fixed-input findings. The routing-intent
+     connection exclusion itself still takes effect.
    - `unlikely` with `optimization.priority: recommended`, or `possible` with
      `consider`: decide with the caller whether improving the input layout
      externally is worthwhile. The agent workflow does not move parts, rework
@@ -94,6 +108,33 @@ have changed the files.
    `completed`, `routing.unrouted` is empty and `drc.violations` is empty.
    Fixed-input via DFM findings stay in `drc.fixed_input_violations` under the
    default `via_dfm_fixed_copper: "warn"` policy and do not block success.
+   Fixed-input DRC findings that involve an ignored net class stay visible in
+   `drc.ignored_class_violations` and do not block; new-copper findings against
+   ignored copper remain in `drc.violations`. Nets declared by routing intent
+   (`pourNets`, `fixedObstacleNets`, and always
+   `__ROUTING_NO_NET_OBSTACLES__`) are the exception: their fixed-input
+   findings stay in real blocking `drc.violations` even when their class is
+   ignored. They are not in `routing.unrouted` and are not failed
+   connections.
+   The route result also reports `pin_escape`: connections whose source or
+   target pin has no passable grid cell on the grid that produced the returned
+   route. At that grid more negotiation time cannot start them; if they remain
+   after the configured refinement and pad-escape neckdown, fix the layout,
+   footprint or class rules instead. A preflight profile may list them at the
+   planned grid before routing; the route result reports what remains.
+   Ordinary fine-pitch or pad-escape limits belong to the router's controlled
+   pad-escape rule: `route`/`review` accept `pad_escape_width_um` for an
+   absolute local neckdown width, and profiles report a
+   `pin_escape.pad_escape` preview at that width. Do not send same-footprint
+   pad overlap, same-component class-floor or ordinary fine-pitch escape
+   findings to an external placement optimizer; only `placement_fixable`
+   cross-component pad pairs are placement candidates. Keep
+   unreachable connections distinct from routable
+   connections the router merely left unrouted, and check
+   `drc.new_copper_violations` separately from
+   `drc.fixed_input_clearance_violations`: a route that introduces no new
+   copper violations still leaves fixed-input SMT-pad DRC for the layout
+   owner.
    Report partial, stopped, cancelled, unrouted and DRC outcomes explicitly.
    For long-running work, submit the same arguments through `job_submit`
    (adding `artifacts: true` for an artifact job), poll `job_status`, and use
@@ -167,8 +208,11 @@ enumeration. Current examples:
 
 - route: `route_completed`, `route_partial`, `route_cancelled`,
   `route_failed`, `route_clean`, `route_unrouted_connections`,
-  `route_drc_violations`, `route_fixed_input_violations`;
+  `route_unreachable_connections`, `route_drc_violations`,
+  `route_fixed_input_drc`, `route_new_copper_drc`,
+  `route_fixed_input_violations`;
 - drc: `drc_clean`, `drc_violations`, `drc_fixed_input_violations`,
+  `drc_new_copper_violations`, `drc_fixed_input_clearance_violations`,
   `drc_via_dfm_checked`, `drc_via_dfm_unchecked`;
 - inspect: `inspect_ok` or `inspect_input_errors`, `inspect_input_warnings`,
   `inspect_locked_components`, `inspect_fixed_copper_converted`,
@@ -205,7 +249,7 @@ A route result with its envelope and manifest:
     "tool": "route",
     "engine": {
       "name": "rurouting",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "agent_schema": "rurouting-agent/1",
       "profile_schema": "rurouting-profile/1"
     },
@@ -315,7 +359,8 @@ writing files.
 |---------|------------|
 | `design` | `name`, `layers`, `signal_layers`, `nets`, `components`, `placements`, `physical_pads`, `connections`, `existing_traces`, `existing_vias`, `planes`, `keepouts`, `outline_present`, `board_area_mm2` |
 | `hard_gate` | `ok`, `reasons` (`code`, `severity`, `message`), `checked`, `not_checked` |
-| `connectivity` | `connections`, `pin_connections`, `plane_connections`, `nets_with_connections`, `dangling_pins`, `nets_with_dangling_pins`, `existing_copper_nets`, `ignored_classes`, `note` |
+| `connectivity` | `connections`, `pin_connections`, `plane_connections`, `nets_with_connections`, `dangling_pins`, `nets_with_dangling_pins`, `existing_copper_nets`, `ignored_classes`, `pour_deferred_nets`, `fixed_obstacle_nets`, `do_not_route_nets`, `routing_intent`, `note` |
+| `pin_escape` | `grid_pitch_um`, `grid_width`, `grid_height`, `connections`, `reachable_connections`, `unreachable_connections`, `unreachable_sources`, `unreachable_targets`, `unreachable_both`, `unreachable_pins`, `unreachable_pin_refs`, `pad_escape` (or `null`), `by_class`, `top_components`, `examples`, `note` |
 | `airwire` | `unit` (mm), `connections_measured`, `connections_without_airwire`, HPWL totals/p50/p95/max, `mst_total_mm`, `by_class`, `longest` |
 | `density` | `pin_pads`, pins and connections per 100 mm2, peak pins in a 10 mm window and its center, max pins per component, minimum pin pitch, minimum pad-to-edge distance, `largest_components` |
 | `escape` | `risk`, `fine_pitch_components`, `fine_pitch_component_count`, `high_risk_component_count` |
@@ -346,6 +391,35 @@ connection model; via feasibility (via-in-pad, touching-pad, hole spacing and
 drill coverage) is checked by the hard gate's `fixed_input_drc`/`dfm_coverage`
 checks rather than a separate `connectivity.via_feasibility` field.
 
+`pin_escape` is the routing preflight: it builds the same obstacle maps and
+passable-pin filter the router uses and counts connections that have no
+passable source or target pin cell at the selected class width/clearance and
+grid pitch. `unreachable_pin_refs` lists the distinct unreachable pins;
+`by_class` and `top_components` localize the problem, `examples`
+name the affected nets and pins, and a `pin_escape_unreachable` warning issue
+appears when any connection is unreachable. Unreachable connections are not a
+router budget problem at the planned grid: more negotiation time cannot start
+them, while finer-grid refinement or pad-escape neckdown may still recover
+some. When `pad_escape_width_um` is set, `pad_escape` reruns the filter at that
+reduced width and reports `width_um`, reachable/unreachable counts,
+`unreachable_pins`, `recoverable_connections` and `by_class`. A route result's
+`pin_escape` reports what remains unreachable on its final grid and effective
+width.
+
+The `hard_gate_fixed_input_drc` message and `drc` report classify pad-pair
+findings. Each blocking violation carries `fixed_input`, `component`/`pin`
+(and `component2`/`pin2` when two pads are involved), and `same_footprint` /
+`placement_fixable` flags, plus `class`/`class2` net-class names. Reports and summaries also expose
+`new_copper_violations`, `fixed_input_clearance_violations`,
+`same_footprint_violations` and `placement_fixable_violations` counts.
+Same-footprint findings are mostly differential-pair/footprint geometry;
+cross-footprint placement-fixable findings can be resolved by the layout
+owner. A warning issue `fixed_input_drc_intra_footprint` calls out the
+same-footprint share. The hard-gate and issue messages also account for the
+remaining "other" findings (for example board-edge clearance) that are neither
+intra-footprint nor placement-fixable, so the placement counts reconcile with
+the total.
+
 Deterministic ordering applies to every array, keyed by stable values.
 Issues are localized where possible with `component`, `net` and
 `location_mm`, and carry `code`, `severity`, `message` and `action`.
@@ -359,7 +433,10 @@ every BoardProfile: `inspect.layout`, `layout_profile.profile`,
 `review.profile` and the `POST /layout-feedback` response. `layout_profile`,
 `review` and `/layout-feedback` accept `time_budget_ms`; `inspect` always uses
 the default 900000 ms. In `review`, the requested `time_budget_ms` feeds both
-the layout score and `route_plan.budget`.
+the layout score and `route_plan.budget`. The estimate models the default 90%
+pad-escape neckdown; a configured `pad_escape_width_um` changes route results
+and the `pin_escape.pad_escape` preflight but is not modeled in the completion
+probability.
 
 | Field | Meaning |
 |-------|---------|
@@ -409,6 +486,16 @@ passing hard gate scores 1.0 (`likely`, priority `none`). Otherwise
 below 0.75 and `none` at 0.75 or above; `optimization.recommended` is true for
 `required` and `recommended`.
 
+Because a hard-gate failure already zeroes every budget sweep entry, the
+blocked summary does not list the requested time budget as another blocking
+reason: adding time cannot unlock routing until the gate is fixed. The
+`time_budget` factor is still reported for transparency. `review` recommends a
+practical risk-tier budget (120000, 300000 or 900000 ms by tier), not the
+larger `estimated_route_ms` value; for a long estimate the difference is
+visible in `estimated.estimated_route_ms` and the budget sweep. A request below
+the recommended tier budget is still reported with
+`budget_below_recommendation` when routing is actually recommended.
+
 `optimization.message` may advise improving the input layout externally and
 re-running layout feedback; it never recommends internal placement search,
 schematic generation or text-to-PCB. The `layout_score` is advisory only: it
@@ -420,8 +507,10 @@ Reference values: `0496_kitspace_f-91w` reports 27% completion probability
 (`unlikely`) at the default 900000 ms budget with
 `optimization.priority: recommended` and external layout-improvement guidance;
 a clean two-pin board reports 100% (`likely`, priority `none`). A recorded
-local `0496` review still returns `route_with_tuning`; see
-[0496 guidance](#0496-guidance) and [Validation](#validation).
+local `0496` review still returns `route_with_tuning`; the 0.4.0 default
+benchmark nonetheless routes `0496` at 83/83 with clean DRC (see
+[0496 guidance](#0496-guidance), [Validation](#validation) and
+[Benchmarks and performance](benchmarks.md)).
 
 ## Tools
 
@@ -437,19 +526,23 @@ and manage route-only jobs. `POST /layout-feedback` returns the
   copper, explicit counts, sorted `component_refs`, `locked_components`,
   `fixed_copper` conversion counts and input `diagnostics`. `layout` carries
   the BoardProfile including `layout_score` at the default 900000 ms budget.
-  It accepts `design`/`design_text`, optional `name` and fixed-copper options;
-  it writes no files.
+  It accepts `design`/`design_text`, optional `name`, fixed-copper options and
+  the via DFM/drill mapping options (`via_drills_um`, `default_via_drill_um`,
+  `via_in_pad`, `via_touching_pad`, hole clearances and
+  `via_dfm_fixed_copper`), plus `ignore_net_classes` to scope its embedded
+  profile; it writes no files.
 - `layout_profile`: read-only static BoardProfile with `layout_score`. Accepts
   `design`/`design_text`, optional `name`, `fixed_copper_nets`/
-  `fixed_copper_map`, `ignore_net_classes`, `time_budget_ms` (default 900000),
-  and optional `output`/`manifest_output`. `output` writes the full tool
-  result. It never routes, modifies the design or claims routability; its
-  `layout_score.optimization` advice is external-layout triage only.
+  `fixed_copper_map`, via DFM/drill mapping options, `ignore_net_classes`,
+  `time_budget_ms` (default 900000), and optional `output`/`manifest_output`.
+  `output` writes the full tool result. It never routes, modifies the design or
+  claims routability; its `layout_score.optimization` advice is external-layout
+  triage only.
 - `review`: read-only routing review. Accepts `design`/`design_text`, optional
-  `name`, fixed-copper options, `ignore_net_classes`, `time_budget_ms`,
-  `max_threads`, `memory_budget_mb`, `include_drc` (default true),
-  `copper_to_edge_um`, `via_dfm_fixed_copper`, optional `route_result` and
-  `drc_result` objects, and optional `output`, `profile_output` and
+  `name`, fixed-copper options, via DFM/drill mapping options,
+  `ignore_net_classes`, `time_budget_ms`, `max_threads`, `memory_budget_mb`,
+  `include_drc` (default true), `copper_to_edge_um`, optional `route_result`
+  and `drc_result` objects, and optional `output`, `profile_output` and
   `manifest_output`. Its `profile` includes `layout_score` at the requested
   `time_budget_ms`; the same budget is the requested route budget. See
   [Review decisions and guidance](#review-decisions-and-guidance).
@@ -458,9 +551,10 @@ and manage route-only jobs. `POST /layout-feedback` returns the
   the common envelope, manifest and optional `manifest_output`. For long runs,
   `job_submit` accepts the same arguments asynchronously.
 - `drc`: the existing DRC tool. It checks an input board (or a design with
-  fixed-copper mapping) without routing, adds the common envelope, manifest
-  and optional `manifest_output`, and writes its full result to `output` when
-  given.
+  fixed-copper mapping) without routing, accepts `ignore_net_classes` to move
+  fixed-input findings that involve an ignored class into
+  `ignored_class_violations`, adds the common envelope, manifest and optional
+  `manifest_output`, and writes its full result to `output` when given.
 - `job_submit`: submit a route-only asynchronous job with the same route
   arguments plus optional `artifacts` (default false). Returns the queued job
   snapshot. With `artifacts=true`, requires server `artifact_dir`, inline
@@ -550,6 +644,11 @@ A `review` result looks like this (abridged; `profile` also includes
     "clean": true,
     "violations": 0,
     "fixed_input_violations": 0,
+    "ignored_class_violations": 0,
+    "new_copper_violations": 0,
+    "fixed_input_clearance_violations": 0,
+    "same_footprint_violations": 0,
+    "placement_fixable_violations": 0,
     "via_dfm_checked": true
   },
   "route_summary": null,
@@ -565,6 +664,17 @@ A `review` result looks like this (abridged; `profile` also includes
 | `route_with_tuning` | Route with guidance: fanout/refinement/negotiation/repair options and a time budget. Used for moderate/high static risk, when the requested budget is below the recommendation, or when a supplied `route_result` is not clean. High static risk keeps this decision even when `layout_score` recommends external layout improvement. |
 | `inspect_input` | Hard-gate input, netlist or integrity problem to inspect or fix before routing. |
 | `fix_layout` | Hard-gate board outline, pad placement or fixed-input physical problem, or blocking DRC violations, to fix before routing. |
+
+Hard-gate classification uses error-severity reasons only. Warning reasons such
+as `hard_gate_dfm_coverage` remain in `hard_gate.reasons`, `reason_codes` and
+`issues`, but do not override a physical `hard_gate_fixed_input_drc` error (or
+turn it into `inspect_input`). With `ignore_net_classes`, fixed-input findings
+that involve an ignored class are reported as `ignored_class_violations` and a
+non-blocking `hard_gate_ignored_class_drc` warning instead of an error.
+Routing-intent physical nets (`pourNets`, `fixedObstacleNets`,
+`__ROUTING_NO_NET_OBSTACLES__`) stay in real `hard_gate_fixed_input_drc` error
+counts even when their class is also ignored; they are still absent from
+residual connections and `routing.unrouted`.
 
 Review decisions are DSN routing guidance only. They contain no internal
 placement search, schematic, text-to-PCB or global placement fields or
@@ -583,7 +693,7 @@ outside rurouting, and the review does not move parts.
 | Field | Meaning |
 |-------|---------|
 | `route` | Whether routing is recommended now. |
-| `recommended_options` | Route-arguments object to pass to `route` unchanged; covers budget, pass/rip-up guards, negotiation, grid refinement, fanout, optimizer and angle/via DFM fields as needed. |
+| `recommended_options` | For `route_now`/`route_with_tuning`: route-arguments object to pass to `route` unchanged; covers budget, pass/rip-up guards, negotiation, grid refinement, pad-escape width, fanout, optimizer and angle/via DFM fields as needed. Input `pad_escape_width_um`, via-DFM and intent fields are preserved. Empty for non-routing decisions. |
 | `budget` | `recommended_time_budget_ms`, `requested_time_budget_ms`, `max_threads` and `memory_budget_mb`. |
 | `stages` | Ordered stages the review recommends. `route_with_tuning` uses `inspect`, `drc`, `route`, `automatic_pad_escape_neckdown`, `drc`, `review`; other decisions use shorter stage lists such as `inspect`, `drc`, `route`, `drc`, `review` for `route_now`, or `inspect`, `fix_input`, `review` for `inspect_input`. |
 | `rationale` | `code`/`message` entries explaining the decision from the profile. |
@@ -598,12 +708,24 @@ design input and the supplied arguments. Current decisions point at `route`
 for `route_now`/`route_with_tuning`, `inspect` for `inspect_input` and `drc`
 for `fix_layout`. `drc_summary` is present when `include_drc` is true or
 `drc_result` was supplied; `source` is `computed` or `provided` and the summary
-reports `clean`, `violations`, `fixed_input_violations` and
-`via_dfm_checked`. Otherwise `drc_summary` is `null`. `route_summary` is
+reports `clean`, `violations`, `fixed_input_violations`,
+`ignored_class_violations`, `new_copper_violations`,
+`fixed_input_clearance_violations`, `same_footprint_violations`,
+`placement_fixable_violations` and `via_dfm_checked`; the four classification
+counts are omitted when a caller-supplied legacy DRC summary lacks them.
+Otherwise `drc_summary` is
+`null`. `route_summary` is
 present when `route_result` is supplied and summarizes `status`, `success`,
 connections/routed/unrouted, `drc_violations`, `fixed_input_violations`,
-`stop_reason` and an `assessment` of `clean`, `incomplete`, `drc_failed` or
-`failed`; otherwise it is `null`.
+`new_copper_violations`, `fixed_input_clearance_violations`,
+`new_copper_clean`, `unreachable_connections`, `stop_reason` and an
+`assessment` of `clean`, `incomplete`, `drc_failed` or `failed` (the new
+counts, `new_copper_clean` and `unreachable_connections` are omitted when a
+caller-supplied legacy route result lacks them); otherwise it
+is `null`. When `drc_failed` comes from fixed-input findings only
+(`new_copper_clean: true`), the summary and reason codes say that no new
+copper violations were introduced, and a `route_result_fixed_input_drc`
+reason code distinguishes it from a route that introduced new copper DRC.
 
 ### 0496 guidance
 
@@ -629,10 +751,11 @@ plan and expects the result the route actually reports.
 
 This is guidance about existing options, not tuning: the agent layer does not
 change the default policy. Under the default 45-degree rule and policy
-defaults, `0496` still leaves 6 of 83 connections unrouted in the benchmark
-record (see [Benchmarks and performance](benchmarks.md)). `layout_score` is a
-static estimate; routing with the reviewed plan is still partial for `0496`
-(see [Validation](#validation)). A hard-gate failure is handled earlier:
+defaults, the 0.4.0 benchmark routes `0496` at 83/83 with clean DRC (see
+[Benchmarks and performance](benchmarks.md)); the 27% static score is triage
+evidence, not a prediction of the route outcome. `layout_score` remains a
+static estimate; route and DRC results are ground truth (see
+[Validation](#validation)). A hard-gate failure is handled earlier:
 `layout_score` is `blocked`/`required`, and `review` does not route
 (`fix_layout` for layout or fixed-input physical failures, `inspect_input` for
 input or netlist integrity failures). A clean two-pin board still gets a
@@ -854,6 +977,11 @@ and the manifest itself are never listed as their own artifacts.
   "partial"` and `stop_reason: "time_budget"` with the best complete snapshot;
   the optimizer is skipped on partial results. The layout-feedback budget never
   schedules, starts or stops route execution.
+- **Fallback stages need a completed negotiation.** The same-grid sequential
+  retry, finer-grid refinement levels and pad-escape neckdown run only after
+  the negotiation rounds finish. A time-budget stop inside those rounds returns
+  before them and reports `fallback_skipped_time_budget`; raise
+  `time_budget_ms` if those stages should run.
 - **Review budget guidance.** For `review`, pass a requested budget to see
   whether it meets `route_plan.budget.recommended_time_budget_ms`; a lower
   request can yield `route_with_tuning` with budget guidance. The same budget
@@ -941,9 +1069,13 @@ Route defaults are unchanged by the agent layer:
 | adaptive grid refinement | up to 2 finer levels |
 
 `layout_score.time_budget_ms` defaults to `900000` for `layout_profile`,
-`/layout-feedback`, `review` and `inspect`. Missing drill data is reported as
-`via_drill_unknown` with `via_dfm_checked: false` rather than treated as a
-clean hole check. Fixed input copper is reported but never rewritten. Agent
+`/layout-feedback`, `review` and `inspect`. Missing drill data appears as a
+`hard_gate_dfm_coverage` warning in the BoardProfile hard gate
+(`via_drill_unknown` in `drc`/route diagnostics);
+`review.drc_summary.via_dfm_checked` and
+`drc.effective_options.via_dfm_checked` are false until drills are mapped.
+Supplying `via_drills_um`, `default_via_drill_um` or KiCad project/net-class
+drills clears that warning. Fixed input copper is reported but never rewritten. Agent
 guidance defaults are: inspect and run layout feedback before routing; use
 `layout_score` to decide whether external layout rework is worthwhile; pass
 reviewed options unchanged; request explicit outputs; bound long routes with a
@@ -972,9 +1104,10 @@ Limitations:
   Connectivity counts use the router connection model, not a routing proof.
 - **No completion guarantee.** High fine-pitch/escape risk guidance, even with
   external layout improvement, can still finish with unrouted connections;
-  `layout_score` is an estimate, not a promise. A route with the reviewed
-  `0496` plan is still partial. Full BGA escape/fanout and every dense pad
-  field are not solved by the guidance; see
+  `layout_score` is an estimate, not a promise. A high static-risk score does
+  not imply failure: the 0.4.0 default benchmark routes `0496` at 83/83, so
+  treat the score as triage rather than a verdict. Full BGA escape/fanout and
+  every dense pad field are not solved by the guidance; see
   [Router limitations](router.md#limitations).
 - **Router DRC is not manufacturing sign-off.** Confirm output with the
   downstream KiCad or fabrication workflow. Missing drill data, absent
@@ -1018,19 +1151,29 @@ optional local `0496` reference case when reference data is present.
 
 Recorded local checks on `0496` report high static risk, a 27% completion score
 (`unlikely`) at the default 900000 ms budget with external layout improvement
-recommended, and `review` returning `route_with_tuning`; routing with the
-reviewed plan produced 78/83 connections in 595.1 s on CPU obstacle maps
-(5 unrouted, 0 router DRC, `success: false`). There is no external evaluation
-harness or Python runner in this repository, and no layout benchmark tables are
-maintained here; router benchmark results are in
+recommended, and `review` returning `route_with_tuning`; the 0.4.0 default
+benchmark routes `0496` at 83/83 with clean DRC in 914.49 s on the default
+harness with CPU obstacle-map rasterization (631.113 mm, 90 vias, 526 tracks;
+see [Benchmarks and performance](benchmarks.md)). There is no external
+evaluation harness or Python runner in this repository, and no layout benchmark
+tables are maintained here; router benchmark results are in
 [Benchmarks and performance](benchmarks.md).
 
-Development validation also ran profile/review on all 247 D* boards (D2 128,
-D3-A 99, D3-B 10, D3-C 10) with their supplemental KiCad project/PCB inputs:
-0 errors and 0 nondeterministic results across repeated calls; only `0045`
-reported `fix_layout`, and `0496` reported 27% (`unlikely`,
-`route_with_tuning`). Default CLI route SES and DRC outputs on five boards
-spanning D2/D3-A/D3-B/D3-C were byte-identical to the `main` baseline.
+At the v0.3.0 baseline, development validation ran profile/review on all 247
+D* boards (D2 128, D3-A 99, D3-B 10, D3-C 10) with their supplemental KiCad
+project/PCB inputs: 0 errors and 0 nondeterministic results across repeated
+calls; at that time only `0045` reported `fix_layout`, and `0496` reported
+27% (`unlikely`, `route_with_tuning`). The subsequent exact-clearance
+boundary fix makes `0045`'s only fixed-input finding legal, so the local
+`0045` reference now passes the hard gate at 97% (`likely`, priority
+`none`). Re-running all 247 boards after the fix produced 0 errors and 0
+nondeterminism; only `0045` changed (`fix_layout` ->
+`route_with_tuning`, 97% `likely`), while the other 246 boards kept identical
+decisions, scores, DRC counts and recommended budgets against `ecb671a`.
+Those profile/review decisions depend on the static model and the default
+policy, which the 0.4.0 router/dense-bus work did not change; the default
+route output changed as recorded in
+[Benchmarks and performance](benchmarks.md) (D3-C 10/10 and D3-C* 10/10).
 
 ## Related pages
 

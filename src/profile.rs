@@ -14,7 +14,10 @@ use crate::drc::{self, Violation};
 use crate::engine::RouteConfig;
 use crate::geom::{BBox, Point, Shape, point_in_polygon, polygon_edges, segments_within};
 use crate::model::{Board, FixedCopperSummary, PinKey};
-use crate::router::{ConnectionSummary, RouterOptions, connection_summaries, planning_grid};
+use crate::router::{
+    ConnectionSummary, PinEscapeSummary, RouterOptions, connection_summaries, pin_escape_summary,
+    planning_grid,
+};
 
 /// Schema identifier emitted in every `BoardProfile`.
 pub const PROFILE_SCHEMA_VERSION: &str = "rurouting-profile/1";
@@ -238,7 +241,7 @@ impl BoardFacts {
         let physical_pins = physical_pin_points(board);
         let components = component_infos(&physical_pins, units_per_um);
         let outline = analyze_outline(board, units_per_um);
-        let connections = connection_summaries(board, &options.ignore_net_classes);
+        let connections = connection_summaries(board, options);
         let integrity = analyze_integrity(board, &physical_pins);
         let measured = measured_connections(board, &connections);
         Self {
@@ -304,6 +307,8 @@ fn build_board_profile_internal(
     time_budget_ms: Option<u64>,
 ) -> Value {
     let facts = BoardFacts::collect(board, options);
+    let pin_escape = pin_escape_summary(board, options);
+    let pin_escape_value = pin_escape.to_json();
     let connectivity = connectivity_json(board, options, &facts);
     let airwire = airwire_json(&facts, facts.connections.len());
     let crossing_info = crossing_info(&facts);
@@ -321,6 +326,7 @@ fn build_board_profile_internal(
         &escape,
         &crossing_info,
         board_scale,
+        &pin_escape,
     );
     let mut reason_codes = vec![
         if hard_gate["ok"].as_bool() == Some(true) {
@@ -344,6 +350,7 @@ fn build_board_profile_internal(
         "escape": escape_value,
         "crossings": crossings,
         "risk": risk,
+        "pin_escape": pin_escape_value,
         "layout_score": layout_score,
     })
 }
@@ -854,6 +861,9 @@ fn connectivity_json(board: &Board, options: &RouterOptions, facts: &BoardFacts)
     let mut ignored_classes = options.ignore_net_classes.clone();
     ignored_classes.sort();
     ignored_classes.dedup();
+    let pour_deferred_nets = options.routing_intent.pour_net_names();
+    let fixed_obstacle_nets = options.routing_intent.fixed_obstacle_net_names(board);
+    let do_not_route_nets = options.routing_intent.do_not_route_net_names(board);
     json!({
         "connections": facts.connections.len(),
         "pin_connections": pin_connections,
@@ -863,6 +873,10 @@ fn connectivity_json(board: &Board, options: &RouterOptions, facts: &BoardFacts)
         "nets_with_dangling_pins": facts.integrity.dangling_nets,
         "existing_copper_nets": existing_copper_nets.len(),
         "ignored_classes": ignored_classes,
+        "pour_deferred_nets": pour_deferred_nets,
+        "fixed_obstacle_nets": fixed_obstacle_nets,
+        "do_not_route_nets": do_not_route_nets,
+        "routing_intent": options.routing_intent.to_json(),
         "note": CONNECTIVITY_NOTE,
     })
 }
@@ -1421,13 +1435,36 @@ fn hard_gate_json(
         });
     }
 
-    let report =
+    let mut report =
         drc::check_board_with_options(board, &[], &[], options.map.copper_to_edge, &options.dfm);
+    report.scope_ignored_classes_with_intent(
+        board,
+        &options.ignore_net_classes,
+        &options.routing_intent,
+    );
     if !report.violations.is_empty() {
         let first = &report.violations[0];
+        let same_footprint = report.same_footprint_violations();
+        let placement_fixable = report.placement_fixable_violations();
+        let two_terminal = two_terminal_component_violations(board, &report);
+        let other = report
+            .violations
+            .len()
+            .saturating_sub(same_footprint)
+            .saturating_sub(placement_fixable);
+        let breakdown = if other > 0 {
+            format!(
+                "{same_footprint} are within one footprint ({two_terminal} on two-pin components), {placement_fixable} are cross-footprint placement-fixable and {other} other finding(s) are not placement-fixable"
+            )
+        } else {
+            format!(
+                "{same_footprint} are within one footprint ({two_terminal} on two-pin components) and {placement_fixable} are cross-footprint placement-fixable"
+            )
+        };
         let message = format!(
-            "{} fixed-input DRC violation(s) with empty routed copper; first: {}",
+            "{} fixed-input DRC violation(s) with empty routed copper; {}; first: {}",
             report.violations.len(),
+            breakdown,
             violation_summary(first, units_per_um)
         );
         reasons.push(HardGateReason {
@@ -1444,6 +1481,34 @@ fn hard_gate_json(
             message,
             action: "Fix fixed-input clearance or board-edge violations before routing.",
         });
+        if same_footprint > 0 {
+            issues.push(RiskIssue {
+                code: "fixed_input_drc_intra_footprint",
+                severity: "warning",
+                component: None,
+                net: None,
+                location: None,
+                message: if other > 0 {
+                    format!(
+                        "{} of {} fixed-input DRC finding(s) are within one footprint ({} on two-pin components); moving components cannot fix them. {} cross-footprint finding(s) are placement-fixable and {} other (for example board-edge) finding(s) are not placement-fixable.",
+                        same_footprint,
+                        report.violations.len(),
+                        two_terminal,
+                        placement_fixable,
+                        other,
+                    )
+                } else {
+                    format!(
+                        "{} of {} fixed-input DRC finding(s) are within one footprint ({} on two-pin components); moving components cannot fix them. Only {} cross-footprint finding(s) are placement-fixable.",
+                        same_footprint,
+                        report.violations.len(),
+                        two_terminal,
+                        placement_fixable,
+                    )
+                },
+                action: "Fix footprint/class rules for intra-footprint findings or accept them; restrict placement optimization to cross-footprint findings.",
+            });
+        }
     }
     if !report.fixed_input_violations.is_empty() {
         let first = &report.fixed_input_violations[0];
@@ -1466,6 +1531,28 @@ fn hard_gate_json(
             location: Some(Point::new(first.x, first.y)),
             message,
             action: "Resolve or explicitly accept the fixed-input via DFM findings before routing.",
+        });
+    }
+    if !report.ignored_class_violations.is_empty() {
+        let first = &report.ignored_class_violations[0];
+        let message = format!(
+            "{} fixed-input DRC violation(s) involve ignored net classes and do not block the routing hard gate; first: {}",
+            report.ignored_class_violations.len(),
+            violation_summary(first, units_per_um)
+        );
+        reasons.push(HardGateReason {
+            code: "hard_gate_ignored_class_drc",
+            severity: "warning",
+            message: message.clone(),
+        });
+        issues.push(RiskIssue {
+            code: "hard_gate_ignored_class_drc",
+            severity: "warning",
+            component: None,
+            net: first.net.clone(),
+            location: Some(Point::new(first.x, first.y)),
+            message,
+            action: "Review ignored-class fixed-input findings; they are outside the routing scope but remain visible in DRC.",
         });
     }
 
@@ -1553,6 +1640,27 @@ fn hard_gate_json(
     (hard_gate, issues)
 }
 
+fn two_terminal_component_violations(board: &Board, report: &drc::DrcReport) -> usize {
+    let mut pins: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for pad in &board.pads {
+        pins.entry(pad.pin.component.as_str())
+            .or_default()
+            .insert(pad.pin.pin.as_str());
+    }
+    report
+        .violations
+        .iter()
+        .filter(|violation| violation.same_footprint == Some(true))
+        .filter(|violation| {
+            violation
+                .component
+                .as_deref()
+                .and_then(|component| pins.get(component))
+                .is_some_and(|pins| pins.len() == 2)
+        })
+        .count()
+}
+
 fn severity_rank(severity: &str) -> u8 {
     u8::from(severity != "error")
 }
@@ -1616,6 +1724,47 @@ fn escape_issues(escape: &EscapeInfo) -> Vec<RiskIssue> {
         });
     }
     issues
+}
+
+fn pin_escape_risk_issue(pin_escape: &PinEscapeSummary) -> Option<RiskIssue> {
+    if pin_escape.unreachable_connections == 0 {
+        return None;
+    }
+    let top = pin_escape
+        .top_components
+        .first()
+        .map_or_else(String::new, |entry| {
+            format!(
+                "; top component {} has {} unreachable endpoint(s)",
+                entry.component, entry.unreachable_endpoints
+            )
+        });
+    let message = format!(
+        "{} of {} connection(s) have at least one endpoint with no passable pin cell at the planned {:.3} um grid ({} source-only, {} target-only, {} both; {} distinct pin(s)){top}.",
+        pin_escape.unreachable_connections,
+        pin_escape.connections,
+        pin_escape.grid_pitch_um,
+        pin_escape
+            .unreachable_sources
+            .saturating_sub(pin_escape.unreachable_both),
+        pin_escape
+            .unreachable_targets
+            .saturating_sub(pin_escape.unreachable_both),
+        pin_escape.unreachable_both,
+        pin_escape.unreachable_pins,
+    );
+    Some(RiskIssue {
+        code: "pin_escape_unreachable",
+        severity: "warning",
+        component: pin_escape
+            .top_components
+            .first()
+            .map(|entry| entry.component.clone()),
+        net: None,
+        location: None,
+        message,
+        action: "At the planned grid, more negotiation time cannot start them; finer-grid refinement and pad-escape neckdown may recover some. If the final route result still reports them unreachable, change the net-class width/clearance or footprint geometry, or accept these connections.",
+    })
 }
 
 fn density_issue(facts: &BoardFacts, density: &DensityInfo) -> Option<RiskIssue> {
@@ -1744,6 +1893,7 @@ fn risk_json(
     escape: &EscapeInfo,
     crossings: &CrossingInfo,
     board_scale: RiskSeverity,
+    pin_escape: &PinEscapeSummary,
 ) -> (Value, Vec<String>) {
     let hard_gate_ok = !hard_gate_issues
         .iter()
@@ -1767,9 +1917,16 @@ fn risk_json(
             RiskSeverity::Low => {}
         }
     }
+    let pin_escape_issue = pin_escape_risk_issue(pin_escape);
+    if pin_escape_issue.is_some() {
+        reason_codes.push("pin_escape_unreachable".to_string());
+    }
     reason_codes.sort();
     let mut issues = hard_gate_issues;
     issues.extend(escape_issues(escape));
+    if let Some(issue) = pin_escape_issue {
+        issues.push(issue);
+    }
     if let Some(issue) = density_issue(facts, density) {
         issues.push(issue);
     }
@@ -2015,7 +2172,10 @@ fn layout_score_json(
             reasons.push(format!("{level} {label}"));
         }
     }
-    if time_factor < 0.8 && estimated_route_ms > 0.0 {
+    // A hard-gate failure already zeroes the probability at every budget.
+    // Reporting the budget as another blocking reason would imply that more
+    // time could unlock routing, which is not true until the gate is fixed.
+    if hard_ok && time_factor < 0.8 && estimated_route_ms > 0.0 {
         reasons.push(format!("{time_level} {budget_ms} ms budget"));
     }
     let reason_text = if reasons.is_empty() {
@@ -2142,6 +2302,7 @@ mod tests {
     };
     use crate::engine::RouteConfig;
     use crate::geom::{Point, Shape};
+    use crate::intent::{IntentNet, RoutingIntent};
     use crate::model::{
         Board, ClearanceMatrix, ComponentPlacement, Layer, Net, NetClass, Pad, PinKey, Place,
         Plane, Resolution, Trace, Unit,
@@ -2591,6 +2752,30 @@ mod tests {
     }
 
     #[test]
+    fn blocked_layout_score_does_not_blame_budget() {
+        let mut board = clean_two_pin_board();
+        board.outlines.clear();
+        let profile =
+            build_board_profile_with_budget(&board, &RouteConfig::default(), None, Some(1));
+        let summary = profile
+            .pointer("/layout_score/summary")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(summary.contains("hard gate blocked"), "{summary}");
+        assert!(!summary.contains("ms budget"), "{summary}");
+        assert_eq!(
+            profile
+                .pointer("/layout_score/factors")
+                .and_then(Value::as_array)
+                .and_then(|factors| factors.last())
+                .and_then(|factor| factor.get("name"))
+                .and_then(Value::as_str),
+            Some("time_budget"),
+            "the time-budget factor should still be reported"
+        );
+    }
+
+    #[test]
     fn bad_net_pin_fails_hard_gate_and_counts_dangling_pins() {
         let mut board = clean_two_pin_board();
         board.nets[0].pins.push(pin("U3", "1"));
@@ -3024,6 +3209,263 @@ mod tests {
     }
 
     #[test]
+    fn profile_reports_pin_escape_preflight() {
+        let board = clean_two_pin_board();
+        let profile = build_board_profile(&board, &RouteConfig::default(), None);
+        assert_eq!(
+            profile
+                .pointer("/pin_escape/connections")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            profile
+                .pointer("/pin_escape/reachable_connections")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            profile
+                .pointer("/pin_escape/unreachable_connections")
+                .and_then(Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            profile
+                .pointer("/pin_escape/by_class/0/class")
+                .and_then(Value::as_str),
+            Some("default")
+        );
+        assert!(!has_issue(&profile, "pin_escape_unreachable", None));
+        assert_eq!(
+            profile
+                .pointer("/pin_escape/unreachable_pin_refs")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+        assert!(
+            profile
+                .pointer("/pin_escape/pad_escape")
+                .is_some_and(Value::is_null)
+        );
+        let escape = build_board_profile(
+            &board,
+            &RouteConfig {
+                pad_escape_width_um: Some(100.0),
+                ..RouteConfig::default()
+            },
+            None,
+        );
+        assert_eq!(
+            escape
+                .pointer("/pin_escape/pad_escape/width_um")
+                .and_then(Value::as_f64),
+            Some(100.0)
+        );
+        assert_eq!(
+            escape
+                .pointer("/pin_escape/pad_escape/recoverable_connections")
+                .and_then(Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            escape
+                .pointer("/pin_escape/pad_escape/reachable_connections")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn profile_accounts_for_edge_findings_in_placement_breakdown() {
+        let mut board = clean_two_pin_board();
+        board.pads[0].shape = Shape::Circle {
+            center: Point::new(200, 10_000),
+            radius: 500,
+        };
+        let profile = build_board_profile(&board, &RouteConfig::default(), None);
+        let message = profile
+            .pointer("/hard_gate/reasons/0/message")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            message.contains("1 other finding(s) are not placement-fixable"),
+            "edge findings must be accounted for: {message}"
+        );
+        assert!(
+            !has_issue(&profile, "fixed_input_drc_intra_footprint", None),
+            "an edge-only finding has no intra-footprint share"
+        );
+    }
+
+    #[test]
+    fn ignored_net_classes_scope_the_fixed_input_hard_gate() {
+        let mut board = blank_board();
+        board.pads = vec![
+            smd_pad(Some(0), "U1", "1", 8_000, 10_000, 500),
+            smd_pad(Some(0), "U2", "1", 12_000, 10_000, 500),
+            smd_pad(Some(1), "U3", "1", 8_900, 10_000, 500),
+            smd_pad(Some(1), "U4", "1", 15_000, 10_000, 500),
+        ];
+        board.nets = vec![
+            Net {
+                name: "SIG".to_string(),
+                class: 0,
+                pins: vec![pin("U1", "1"), pin("U2", "1")],
+                fromto: Vec::new(),
+            },
+            Net {
+                name: "GND".to_string(),
+                class: 1,
+                pins: vec![pin("U3", "1"), pin("U4", "1")],
+                fromto: Vec::new(),
+            },
+        ];
+        board.classes[0].nets = vec![0];
+        board.classes.push(NetClass {
+            name: "SKIP".to_string(),
+            width: 200,
+            clearance: 500,
+            nets: vec![1],
+            explicit_clearance: true,
+            use_via: None,
+            via_drill: None,
+        });
+        for (reference, x) in [("U1", 8_000), ("U2", 12_000), ("U3", 8_900), ("U4", 15_000)] {
+            add_placement(&mut board, reference, x, 10_000);
+        }
+
+        let default = build_board_profile(&board, &RouteConfig::default(), None);
+        assert_eq!(
+            default.pointer("/hard_gate/ok").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert!(has_hard_gate_reason(
+            &default,
+            "hard_gate_fixed_input_drc",
+            "error"
+        ));
+
+        let config = RouteConfig {
+            ignore_net_classes: vec!["SKIP".to_string()],
+            ..RouteConfig::default()
+        };
+        let scoped = build_board_profile(&board, &config, None);
+        assert_eq!(
+            scoped.pointer("/hard_gate/ok").and_then(Value::as_bool),
+            Some(true),
+            "ignored-class fixed DRC must not block the hard gate"
+        );
+        assert!(!has_hard_gate_reason(
+            &scoped,
+            "hard_gate_fixed_input_drc",
+            "error"
+        ));
+        assert!(has_hard_gate_reason(
+            &scoped,
+            "hard_gate_ignored_class_drc",
+            "warning"
+        ));
+        assert_eq!(
+            scoped
+                .pointer("/connectivity/connections")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn routing_intent_pour_net_stays_in_real_drc_and_out_of_connections() {
+        let mut board = blank_board();
+        board.pads = vec![
+            smd_pad(Some(0), "U1", "1", 8_000, 10_000, 500),
+            smd_pad(Some(0), "U2", "1", 12_000, 10_000, 500),
+            smd_pad(Some(1), "U3", "1", 8_900, 10_000, 500),
+            smd_pad(Some(1), "U4", "1", 15_000, 10_000, 500),
+        ];
+        board.nets = vec![
+            Net {
+                name: "SIG".to_string(),
+                class: 0,
+                pins: vec![pin("U1", "1"), pin("U2", "1")],
+                fromto: Vec::new(),
+            },
+            Net {
+                name: "GND".to_string(),
+                class: 1,
+                pins: vec![pin("U3", "1"), pin("U4", "1")],
+                fromto: Vec::new(),
+            },
+        ];
+        board.classes[0].nets = vec![0];
+        board.classes.push(NetClass {
+            name: "SKIP".to_string(),
+            width: 200,
+            clearance: 500,
+            nets: vec![1],
+            explicit_clearance: true,
+            use_via: None,
+            via_drill: None,
+        });
+        for (reference, x) in [("U1", 8_000), ("U2", 12_000), ("U3", 8_900), ("U4", 15_000)] {
+            add_placement(&mut board, reference, x, 10_000);
+        }
+        let config = RouteConfig {
+            ignore_net_classes: vec!["SKIP".to_string()],
+            routing_intent: RoutingIntent {
+                schema: Some("easyeda-routing-intent/1".to_string()),
+                pour_nets: vec![IntentNet {
+                    net: "GND".to_string(),
+                    router_action: "do-not-route".to_string(),
+                    connection: None,
+                    unrouted_status: None,
+                    drc: None,
+                }],
+                fixed_obstacle_nets: Vec::new(),
+            },
+            ..RouteConfig::default()
+        };
+        let profile = build_board_profile(&board, &config, None);
+        assert_eq!(
+            profile
+                .pointer("/connectivity/connections")
+                .and_then(Value::as_u64),
+            Some(1),
+            "the pour-deferred net must not be a routing connection target"
+        );
+        assert!(has_string(
+            profile
+                .pointer("/connectivity/pour_deferred_nets")
+                .unwrap_or(&Value::Null),
+            "GND"
+        ));
+        assert!(has_string(
+            profile
+                .pointer("/connectivity/do_not_route_nets")
+                .unwrap_or(&Value::Null),
+            "GND"
+        ));
+        assert_eq!(
+            profile
+                .pointer("/connectivity/routing_intent/schema")
+                .and_then(Value::as_str),
+            Some("easyeda-routing-intent/1")
+        );
+        // The ignored class no longer hides GND's real fixed-input DRC.
+        assert_eq!(
+            profile.pointer("/hard_gate/ok").and_then(Value::as_bool),
+            Some(false),
+            "pour-deferred copper must stay in real DRC"
+        );
+        assert!(has_hard_gate_reason(
+            &profile,
+            "hard_gate_fixed_input_drc",
+            "error"
+        ));
+    }
+
+    #[test]
     #[expect(
         clippy::too_many_lines,
         reason = "the reference-board test asserts every 0496 acceptance metric"
@@ -3289,7 +3731,7 @@ mod tests {
     }
 
     #[test]
-    fn local_d_star_0045_reports_blocked_layout_score_for_router_drc() {
+    fn local_d_star_0045_hard_gate_passes_after_exact_clearance_fix() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let dsn = root.join(
             "reference/pcbworld_data_d_star/d3a/dsn/0045_retroreflectors_TANGOFLOCK/processed_v9_guide_v3_unrouted.dsn",
@@ -3315,11 +3757,14 @@ mod tests {
             &RouteConfig::default(),
             Some(&loaded.fixed_copper),
         );
+        // 0045's only fixed-input DRC finding was a gap exactly equal to the
+        // required clearance. A positive clearance is a minimum, so the board
+        // now passes the hard gate instead of being reported as blocked.
         assert_eq!(
             profile.pointer("/hard_gate/ok").and_then(Value::as_bool),
-            Some(false)
+            Some(true)
         );
-        assert!(has_hard_gate_reason(
+        assert!(!has_hard_gate_reason(
             &profile,
             "hard_gate_fixed_input_drc",
             "error"
@@ -3328,19 +3773,19 @@ mod tests {
             profile
                 .pointer("/layout_score/band")
                 .and_then(Value::as_str),
-            Some("blocked")
+            Some("likely")
         );
         assert_eq!(
             profile
                 .pointer("/layout_score/probability")
                 .and_then(Value::as_f64),
-            Some(0.0)
+            Some(0.97)
         );
         assert_eq!(
             profile
                 .pointer("/layout_score/optimization/priority")
                 .and_then(Value::as_str),
-            Some("required")
+            Some("none")
         );
     }
 }

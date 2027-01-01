@@ -208,8 +208,13 @@ impl Shape {
     }
 
     /// Returns true when two shapes overlap or are closer than `clearance`.
+    ///
+    /// A positive clearance is a minimum: copper whose edge gap is exactly
+    /// `clearance` is legal. Zero clearance still treats touching copper as a
+    /// violation, as required for foreign-net overlap and same-net pad checks.
     #[must_use]
     pub fn violates(&self, other: &Self, clearance: i64) -> bool {
+        let strict = clearance > 0;
         if clearance >= 0 && !self.bbox().expanded(clearance).intersects(other.bbox()) {
             return false;
         }
@@ -228,11 +233,17 @@ impl Shape {
                 if reach < 0 {
                     return false;
                 }
-                first_center.distance_sq(*second_center) <= i128::from(reach) * i128::from(reach)
+                let distance_sq = first_center.distance_sq(*second_center);
+                let reach_sq = i128::from(reach) * i128::from(reach);
+                if strict {
+                    distance_sq < reach_sq
+                } else {
+                    distance_sq <= reach_sq
+                }
             }
             (Self::Circle { center, radius }, Self::Polygon { points })
             | (Self::Polygon { points }, Self::Circle { center, radius }) => {
-                circle_polygon_violates(*center, *radius, points, clearance)
+                circle_polygon_violates(*center, *radius, points, clearance, strict)
             }
             (
                 Self::Circle { center, radius },
@@ -252,10 +263,10 @@ impl Shape {
                 if reach < 0 {
                     return false;
                 }
-                path_within(points, *center, reach)
+                path_within(points, *center, reach, strict)
             }
             (Self::Polygon { points: first }, Self::Polygon { points: second }) => {
-                polygon_polygon_violates(first, second, clearance)
+                polygon_polygon_violates(first, second, clearance, strict)
             }
             (
                 Self::Polygon { points },
@@ -275,7 +286,7 @@ impl Shape {
                     return true;
                 }
                 let reach = *radius + clearance;
-                polygon_path_within(points, path, reach)
+                polygon_path_within(points, path, reach, strict)
             }
             (
                 Self::Path {
@@ -291,7 +302,7 @@ impl Shape {
                 if reach < 0 {
                     return false;
                 }
-                paths_within(first, second, reach)
+                paths_within(first, second, reach, strict)
             }
         }
     }
@@ -321,21 +332,49 @@ pub fn segments_within(
     second_end: Point,
     threshold: i64,
 ) -> bool {
+    segments_within_mode(
+        first_start,
+        first_end,
+        second_start,
+        second_end,
+        threshold,
+        false,
+    )
+}
+
+fn segments_within_mode(
+    first_start: Point,
+    first_end: Point,
+    second_start: Point,
+    second_end: Point,
+    threshold: i64,
+    strict: bool,
+) -> bool {
     if segments_intersect(first_start, first_end, second_start, second_end) {
         return true;
     }
     if threshold < 0 {
         return false;
     }
-    point_segment_within(first_start, second_start, second_end, threshold)
-        || point_segment_within(first_end, second_start, second_end, threshold)
-        || point_segment_within(second_start, first_start, first_end, threshold)
-        || point_segment_within(second_end, first_start, first_end, threshold)
+    point_segment_within_mode(first_start, second_start, second_end, threshold, strict)
+        || point_segment_within_mode(first_end, second_start, second_end, threshold, strict)
+        || point_segment_within_mode(second_start, first_start, first_end, threshold, strict)
+        || point_segment_within_mode(second_end, first_start, first_end, threshold, strict)
 }
 
 /// Returns true when `point` is within `threshold` of segment `start..end`.
 #[must_use]
 pub fn point_segment_within(point: Point, start: Point, end: Point, threshold: i64) -> bool {
+    point_segment_within_mode(point, start, end, threshold, false)
+}
+
+fn point_segment_within_mode(
+    point: Point,
+    start: Point,
+    end: Point,
+    threshold: i64,
+    strict: bool,
+) -> bool {
     if threshold < 0 {
         return false;
     }
@@ -346,19 +385,27 @@ pub fn point_segment_within(point: Point, start: Point, end: Point, threshold: i
     let wy = i128::from(point.y - start.y);
     let length_sq = vx * vx + vy * vy;
     if length_sq == 0 {
-        return wx * wx + wy * wy <= threshold_sq;
+        return within_sq(wx * wx + wy * wy, threshold_sq, strict);
     }
     let projection = wx * vx + wy * vy;
     if projection <= 0 {
-        return wx * wx + wy * wy <= threshold_sq;
+        return within_sq(wx * wx + wy * wy, threshold_sq, strict);
     }
     if projection >= length_sq {
         let dx = i128::from(point.x - end.x);
         let dy = i128::from(point.y - end.y);
-        return dx * dx + dy * dy <= threshold_sq;
+        return within_sq(dx * dx + dy * dy, threshold_sq, strict);
     }
     let cross = vx * wy - vy * wx;
-    cross * cross <= threshold_sq * length_sq
+    within_sq(cross * cross, threshold_sq * length_sq, strict)
+}
+
+const fn within_sq(value: i128, threshold_sq: i128, strict: bool) -> bool {
+    if strict {
+        value < threshold_sq
+    } else {
+        value <= threshold_sq
+    }
 }
 
 /// Returns true when the point is inside or on the polygon boundary.
@@ -413,7 +460,13 @@ pub fn rotate_point(point: Point, degrees: f64) -> Point {
     Point::new(round_to_i64(rotated_x), round_to_i64(rotated_y))
 }
 
-fn circle_polygon_violates(center: Point, radius: i64, polygon: &[Point], clearance: i64) -> bool {
+fn circle_polygon_violates(
+    center: Point,
+    radius: i64,
+    polygon: &[Point],
+    clearance: i64,
+    strict: bool,
+) -> bool {
     if point_in_polygon(center, polygon) {
         return true;
     }
@@ -421,10 +474,15 @@ fn circle_polygon_violates(center: Point, radius: i64, polygon: &[Point], cleara
     if reach < 0 {
         return false;
     }
-    polygon_edges(polygon).any(|(a, b)| point_segment_within(center, a, b, reach))
+    polygon_edges(polygon).any(|(a, b)| point_segment_within_mode(center, a, b, reach, strict))
 }
 
-fn polygon_polygon_violates(first: &[Point], second: &[Point], clearance: i64) -> bool {
+fn polygon_polygon_violates(
+    first: &[Point],
+    second: &[Point],
+    clearance: i64,
+    strict: bool,
+) -> bool {
     if first.iter().any(|&point| point_in_polygon(point, second))
         || second.iter().any(|&point| point_in_polygon(point, first))
     {
@@ -432,7 +490,14 @@ fn polygon_polygon_violates(first: &[Point], second: &[Point], clearance: i64) -
     }
     for (first_start, first_end) in polygon_edges(first) {
         for (second_start, second_end) in polygon_edges(second) {
-            if segments_within(first_start, first_end, second_start, second_end, clearance) {
+            if segments_within_mode(
+                first_start,
+                first_end,
+                second_start,
+                second_end,
+                clearance,
+                strict,
+            ) {
                 return true;
             }
         }
@@ -440,13 +505,20 @@ fn polygon_polygon_violates(first: &[Point], second: &[Point], clearance: i64) -
     false
 }
 
-fn polygon_path_within(polygon: &[Point], path: &[Point], threshold: i64) -> bool {
+fn polygon_path_within(polygon: &[Point], path: &[Point], threshold: i64, strict: bool) -> bool {
     for (polygon_start, polygon_end) in polygon_edges(polygon) {
         for path_pair in path.windows(2) {
             let (Some(&path_start), Some(&path_end)) = (path_pair.first(), path_pair.get(1)) else {
                 continue;
             };
-            if segments_within(polygon_start, polygon_end, path_start, path_end, threshold) {
+            if segments_within_mode(
+                polygon_start,
+                polygon_end,
+                path_start,
+                path_end,
+                threshold,
+                strict,
+            ) {
                 return true;
             }
         }
@@ -462,7 +534,7 @@ pub fn polygon_edges(points: &[Point]) -> impl Iterator<Item = (Point, Point)> +
         .zip(points.iter().copied().cycle().skip(1))
 }
 
-fn paths_within(first: &[Point], second: &[Point], threshold: i64) -> bool {
+fn paths_within(first: &[Point], second: &[Point], threshold: i64, strict: bool) -> bool {
     for first_pair in first.windows(2) {
         let (Some(&first_start), Some(&first_end)) = (first_pair.first(), first_pair.get(1)) else {
             continue;
@@ -473,7 +545,14 @@ fn paths_within(first: &[Point], second: &[Point], threshold: i64) -> bool {
             else {
                 continue;
             };
-            if segments_within(first_start, first_end, second_start, second_end, threshold) {
+            if segments_within_mode(
+                first_start,
+                first_end,
+                second_start,
+                second_end,
+                threshold,
+                strict,
+            ) {
                 return true;
             }
         }
@@ -481,12 +560,12 @@ fn paths_within(first: &[Point], second: &[Point], threshold: i64) -> bool {
     false
 }
 
-fn path_within(path: &[Point], point: Point, threshold: i64) -> bool {
+fn path_within(path: &[Point], point: Point, threshold: i64, strict: bool) -> bool {
     path.windows(2).any(|pair| {
         let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
             return false;
         };
-        point_segment_within(point, a, b, threshold)
+        point_segment_within_mode(point, a, b, threshold, strict)
     })
 }
 
@@ -588,8 +667,18 @@ mod tests {
                 Point::new(9, 5),
             ],
         };
-        assert!(circle.violates(&rectangle, 4));
+        assert!(!circle.violates(&rectangle, 4));
+        assert!(circle.violates(&rectangle, 5));
         assert!(!circle.violates(&rectangle, 3));
+        let touching = Shape::Polygon {
+            points: vec![
+                Point::new(5, -5),
+                Point::new(20, -5),
+                Point::new(20, 5),
+                Point::new(5, 5),
+            ],
+        };
+        assert!(circle.violates(&touching, 0));
     }
 
     #[test]

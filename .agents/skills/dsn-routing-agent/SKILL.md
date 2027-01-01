@@ -70,9 +70,10 @@ subset.
      estimated completion probability and that improving the input layout
      externally is recommended or worth considering. If the caller can edit
      the layout externally, have them do so and re-run layout feedback before
-     routing; otherwise continue with the reviewed plan and expect partial
-     results. Do not recommend internal placement search, schematic changes or
-     text-to-PCB.
+     routing; otherwise continue with the reviewed plan and report the actual
+     route outcome. A high static-risk score does not guarantee a partial
+     result: the 0.4.0 `0496` benchmark completes 83/83 with clean DRC. Do not
+     recommend internal placement search, schematic changes or text-to-PCB.
    - `likely`/`none`: no layout rework is indicated; continue.
 4. **Review.** Call `review` and follow its decision:
    - `route_now`: route with the recommended safe defaults.
@@ -81,7 +82,8 @@ subset.
      if the requested budget is below the recommendation, either raise it or
      expect a partial result. High static risk still returns
      `route_with_tuning` even when `layout_score` recommends external layout
-     improvement (`0496` is the reference case).
+     improvement (`0496` is the reference case); the decision is static, so the
+     route can still complete (the 0.4.0 `0496` benchmark does).
    - `inspect_input`: stop routing, report the input/netlist/integrity
      problems and actions, and ask for a corrected input.
    - `fix_layout`: stop routing, report the outline/pad/fixed-input physical
@@ -95,7 +97,21 @@ subset.
    `drc.violations` is empty. Fixed-input via DFM findings in
    `drc.fixed_input_violations` do not block success under the default
    `via_dfm_fixed_copper: "warn"` policy. Always report `partial`, `stopped`,
-   `cancelled`, unrouted connections and DRC counts explicitly. For long runs,
+   `cancelled`, unrouted connections and DRC counts explicitly. Read
+   `pin_escape` and `routing.unreachable_connections`: connections whose
+   source or target pin has no passable cell on the returned grid cannot be
+   started by more time at that configuration; when they remain after the
+   configured refinement and pad-escape neckdown, report them as
+   layout/footprint/class-rule problems instead of rerunning. A preflight
+   profile may list them at the planned grid before fallback stages run.
+   For ordinary fine-pitch or pad-escape limits, prefer the router's local
+   controlled escape rule (`pad_escape_width_um`) over external placement.
+   Only `placement_fixable` findings between two different components are
+   placement candidates; same-footprint findings, same-component class-floor
+   findings and board-edge findings are not.
+   Check `drc.new_copper_violations` and
+   `drc.fixed_input_clearance_violations` separately: routing with no new
+   copper violations can still leave fixed-input DRC for the layout owner. For long runs,
    use `job_submit` with the same options (and `artifacts: true` for an
    artifact job), poll `job_status`, and control it with `job_stop` or
    `job_cancel`.
@@ -130,7 +146,8 @@ before fanout/escape and repair. Do not recommend or enable internal placement
 search, global placement or schematic changes; external layout rework is the
 caller's decision. The guidance does not change default policy rules or
 guarantee completion; report unrouted connections and DRC findings as they
-are.
+are. On `0496` the static score remains 27% while the 0.4.0 default benchmark
+routes 83/83 with clean DRC, so treat the score as triage rather than a verdict.
 
 ## Budgets, stop and cancellation
 
@@ -195,8 +212,12 @@ Include in the final report:
 - profile risk tier and key `reason_codes`, plus the `review` decision and
   summary;
 - the exact route outcome: `status`, `stop_reason`, connections/routed/
-  unrouted, DRC `violations` and `fixed_input_violations`, and whether
-  `via_dfm_checked` was true;
+  unrouted, reachable/unreachable connections, DRC `violations`,
+  `fixed_input_violations`, `new_copper_violations` and
+  `fixed_input_clearance_violations` (plus the same-footprint/placement-fixable
+  split and net-class attribution when present), the pin-escape unreachable
+  count (and `pad_escape` preview when a pad-escape width was configured), and
+  whether `via_dfm_checked` was true;
 - artifact paths, artifact names/content used, or URLs with manifest digests;
 - any limitation that affects the claim: the profile and `layout_score` are
   static advisory estimates, not a routability guarantee or infeasibility

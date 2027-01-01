@@ -30,6 +30,13 @@ For installation, input formats, the CLI and the MCP server, see
 6. `src/drc.rs` checks clearances with a sweep line over each layer.
 7. `src/ses.rs` writes the routed session.
 
+`src/intent.rs` parses the optional `routing-intent.json` sidecar (schema
+`easyeda-routing-intent/1`): `pourNets` are deferred to a copper pour and
+`fixedObstacleNets` are fixed physical obstacles with no connection target.
+Both are removed from automatic routing targets and `unrouted` results, while
+their pads stay in every obstacle map and in real DRC. The sentinel net
+`__ROUTING_NO_NET_OBSTACLES__` is always treated as a fixed obstacle.
+
 Coordinates are exact integers: a DSN coordinate is multiplied by the file
 resolution, so a `(resolution um 10)` coordinate `100` becomes `1000` board
 units. `src/geom.rs` uses integer arithmetic for point, segment, polygon and
@@ -44,16 +51,56 @@ already exist. For a net with a plane, components not touching the plane are
 routed to the plane; layers whose `(type ...)` is not `signal` are only used
 for via landings, not for horizontal traces.
 
+`routing-intent.json` (`pourNets`, `fixedObstacleNets`) and
+`ignore_net_classes` both remove nets from this connection list, so those nets
+never appear in `routing.unrouted` or failed-connection results. They are not
+removed from the obstacle maps: their copper still blocks foreign traces and
+still participates in DRC.
+
 For every net class, `src/grid.rs` rasterizes board edges, keepouts, pads,
 existing traces, existing vias and the outline into a map. A cell stores `0`
 for free space, `1 + net` for copper of a known net, and a hard marker for
-blocked space. A board-edge clearance cell can be overridden by a pad, so pins
-placed near the outline remain reachable; a real copper conflict cannot be
-overridden. Obstacle inflation is `clearance + trace_width / 2` and adds one
-grid pitch to account for the segment between two cell centers. Path shapes
+blocked space. A board-edge clearance cell is never made passable by a pad: a
+pad halo that reaches the band promotes those cells to a hard block, so new
+copper cannot route through the edge clearance even when a pad itself sits
+inside it. Pins already inside the band therefore remain unreachable until the
+input is fixed (or the connection stays unrouted). A real copper conflict
+cannot be overridden either. Obstacle inflation is
+`clearance + trace_width / 2`; keepouts, existing copper, planes and board
+edges add one grid pitch to account for the segment between two cell centers,
+while pads whose center is already covered by a foreign pad's full-pitch halo
+add only half a grid pitch; other pads keep the full pitch. On a coarsened
+grid a full-pitch pad margin can close the narrow legal escape corridor along
+a fine-pitch pad row and turn the pad's own cells into hard blocks where
+adjacent halos meet; diagonal steps remain guarded by the side-cell
+passability checks. Path shapes
 are rasterized by scanning a row-wise corridor around each segment instead of
 its full bounding box, and per-class maps are built in parallel on the worker
 pool when multiple classes and workers are available.
+
+Before a hard search, a connection's source and target pin cells are filtered
+to cells that are passable for that net. A pad whose every pin cell lies
+inside a foreign clearance halo is therefore left unrouted (or recovered later
+by the pad-escape neckdown) instead of starting or ending copper on an illegal
+cell. Soft search used for rip-up probing still explores from the unfiltered
+pin cells; any final copper is re-routed through the passable-cell check. A
+via transition is allowed only when the destination layer's trace map is
+passable at that cell, so a trace leaving the via cannot start inside a pad
+halo that is smaller than the trace's own clearance.
+
+The same maps and passable-pin filter power a pin-escape preflight
+(`pin_escape` in profiles and route results). It counts connections whose
+source or target pin has no passable cell at the selected class width,
+clearance and grid pitch, grouped by net class and component with a few
+examples. At that grid those connections cannot be started by more search
+time, so they are reported separately from routable connections the router
+left unrouted. Finer-grid refinement and the pad-escape neckdown may still
+make some pin cells passable; a profile summary is computed at the planned
+grid, while a route result's summary is computed on the grid that produced
+the returned route. The summary lists distinct `unreachable_pin_refs`; when
+`pad_escape_width_um` is configured, the profile also reruns the passable-pin
+filter at that reduced class width and reports `pad_escape` counts and
+`recoverable_connections`.
 
 The A* search uses eight grid directions by default
 (`angle_restriction: 45_degree`), a via transition for every layer reachable
@@ -132,9 +179,12 @@ using the active angle restriction, then collinear points are removed.
 
 Before the first round, connections are ordered by priority net class, then
 by whether they touch a dense component (at least eight unique pins), then by
-direct pin distance. Connections attached to dense components are therefore
-routed before unrelated point-to-point nets and cannot lose their escape and
-bus lanes to long detours first. After a round leaves connections unrouted,
+direct pin distance. Connections with a planned layer preference (the
+dense-bus links described below) come before the other dense-component
+links, so the bus claims its lanes before local power and signal stubs fill
+them. Connections attached to dense components are therefore routed before
+unrelated point-to-point nets and cannot lose their escape and bus lanes to
+long detours first. After a round leaves connections unrouted,
 the router deposits an integer history cost on the grid cells along the
 Manhattan corridor between each failed connection's pins and starts another
 round from a fresh obstacle map. The next round orders failed connections
@@ -150,6 +200,67 @@ disables negotiation). When stagnation stops the loop, `negotiation_stopped`
 reports `"stagnation"` with the rounds used and best routed count.
 `--router.autorouter.priority_net_classes` lists net class names, matched
 case-insensitively, that are routed before other classes in every round.
+
+Before the first round, the router also plans layers for dense-component
+buses. Two components with at least eight pins that face each other form a
+bus: the connections between their facing rows are ordered along the row, and
+two of them cross when they reverse that order. When at least one crossing
+exists, the crossing graph is two-coloured so one colour stays on the pad
+layer while the other prefers the opposite signal layer as a trunk. A link
+between two dense components whose endpoint sits on the far half of its
+component from the other component is a wrap and prefers the opposite layer;
+a link whose endpoints both sit on the near half (the side facing the other
+component) stays on the pad layer, so links that fan out beside a package are
+not sent around the back. Long links from a dense component to a non-dense
+part of the board (6 mm or more) also prefer the opposite layer. The search
+adds 2 to each pad-layer step of a back-preferred connection and 1 to each
+back-layer step of a front-preferred connection; via costs still apply, so
+short local links stay on the pad layer. Boards without a crossing dense bus
+keep the default layer behaviour and routing order.
+
+When a completed round loop still leaves connections unrouted, the router
+tries one local window negotiation before optimizing. For each unrouted
+connection it ranks foreign routes by distance to the connection's pin
+corridor, takes the nearest eight within 2 mm, removes them and re-routes the
+window: the failed connection first, then the rest by pin distance, with the
+A* search and the existing local rip-up allowed; a connection that fails again
+is promoted to the front of the next window round (at most three). The window
+is committed only when every connection in it routes, so the best route state
+is never regressed. On `0496` this recovers one more dense-bus link (81/83).
+Boards that route everything in the round loop never enter the repair.
+
+When the round loop and the local window repair still leave at most two
+connections open on a board with a crossing dense bus, the router runs a
+structured dense-bus repair. It plans ordered lane guides for the group's
+pad-layer front links, opposite-layer trunk links and wraps, including
+staggered entry-via slots, nested wrap fans and a nested fan for four
+facing-row back links, and routes the group in lane order with strict layer
+locks, trying both colourings of the crossing pair and several phase orders. A guided link pays a per-cell penalty for leaving its
+lane, and the geometric shortcut pass is skipped for guided links so a
+shortcut cannot cut across a lane routed later. The repair first re-routes the
+group alone; if that cannot close, it re-routes the whole board with the bus
+claiming its lanes first and the rest of the board settled around it. Foreign
+routes that still clear the new bus keep their exact paths, and the displaced
+ones are routed around it. Any that still fail are handed to a recovery pass:
+first a local window repair and a soft-path retry keep the committed bus links
+as hard obstacles, then an unprotected re-negotiation may move a bus link as
+well. A window commits once every member of the group routes, and the whole
+repair is rolled back unless the board ends with fewer open connections than
+before it started. It is reported as `dense_bus_recovered` and keeps the
+finer-grid refinement path. When four facing-row back links share the narrow
+channel between two dense rows, the lane planner packs them as a nested fan:
+the outer source via drops onto its lane row, the innermost source via moves
+into the target row at the previous source column, and the middle lanes dip
+under the source-via row and the previous dip before settling on their lane.
+The outer lanes turn down left of the lanes inside them. This removes the
+source-via fence that used to seal the corridor beside the package, leaving
+room for the side-pin escapes and the opposite-side routes. On `0496` the
+window repair closes `/LCD_COM3` and `/LCD_SEG7`; the nested fan then lets the
+recovery close `/P3`, `/Net-(C1-Pad1)` and the displaced
+`/Net-(P4-Pad1)`, and the board ends at 83/83 with clean DRC. The final
+layout routes `/Net-(C1-Pad1)` directly under the QFN on B.Cu, while `/P3`
+and `/Net-(P4-Pad1)` use the left corridor with vias and `/LCD_SEG13` stays
+on its deep source via.
 
 The step-cost model uses 10 for an orthogonal step and 14 for a diagonal step.
 A via adds `via_cost` (default 80), crossing a foreign net in a soft search
@@ -259,12 +370,15 @@ grid pitch disables these finer-grid retries; the same-grid sequential retry
 still runs when a multithreaded attempt leaves connections unrouted.
 
 If a completed route, including its refinement levels, still leaves
-connections unrouted, the router makes one automatic pad-escape retry. It
-reroutes the board with the widths of the affected net classes reduced to 90%
-(floored by the narrowest class width in the board), then widens each trace
-segment back to the nominal class width wherever the grid cell remains legal at
-that width. Only segments that cannot use the nominal width, such as trapped
-SMD pad escapes or other locally tight spots, keep the reduced escape width.
+connections unrouted, the router makes one automatic pad-escape retry. By
+default it reroutes the board with the widths of the affected net classes
+reduced to 90% (floored by the narrowest class width in the board);
+`pad_escape_width_um` sets an absolute escape width instead and may go below
+the narrowest class and board default widths for controlled local escapes. It
+then widens each trace segment back to the nominal class width wherever the
+grid cell remains legal at that width. Only segments that cannot use the
+nominal width, such as trapped SMD pad escapes or other locally tight spots,
+keep the reduced escape width, so the reduction stays local to the escape.
 The retry uses the current angle restriction, via DFM and grid-refinement
 options; it skips fanout, teardrops, octilinear style cleanup and the
 optimizer, and keeps raw grid points so every segment can be checked cell by
@@ -274,6 +388,15 @@ retry determines the final status instead of silently keeping the earlier
 snapshot. CLI output adds a `neckdown: N trace(s) keep a reduced pad-escape
 width` line and MCP adds an `escape_width_neckdown` diagnostic; the traces
 themselves carry their reduced escape widths.
+
+The same-grid sequential retry, finer-grid refinement levels and pad-escape
+retry run only after the negotiation rounds finish. If `time_budget_ms`
+expires inside those rounds, the router returns the best snapshot before
+those fallback stages and reports a `fallback_skipped_time_budget` diagnostic;
+raise the budget if they should run. When the pin-escape preflight found
+unreachable connections, that diagnostic also reports their count, which the
+same-grid negotiation stages cannot reduce; the skipped same-grid retry,
+finer-grid refinement and pad-escape neckdown may still recover some.
 
 The default `45_degree` rule above already constructs strictly octilinear new
 copper, including partial and stopped snapshots. With
@@ -384,9 +507,37 @@ and touching-pad violations, every via pair's hole-to-hole spacing (including
 same-net pairs) and via-hole to foreign-copper clearance. Fixed-input via DFM
 findings are reported separately according to `via_dfm_fixed_copper`; both
 blocking `violations` and `fixed_input_violations` use the same JSON entry
-shape. The result is a JSON document with the layer, nets, item types,
-position and required clearance, plus diagnostics, fixed-copper counts and
-the DRC effective options when returned by the CLI or MCP tool.
+shape. Fixed-input findings that involve a net class listed in
+`ignore_net_classes` are reported in `ignored_class_violations`; new-copper
+findings against ignored copper remain blocking. The result is a JSON
+document with the layer, nets, item types,
+position and required clearance, pad `component`/`pin` references and
+`same_footprint`/`placement_fixable` classification flags for pad pairs,
+`class`/`class2` net-class names, plus
+diagnostics, fixed-copper counts and the DRC effective options when returned
+by the CLI or MCP tool. Blocking violations split into
+`new_copper_violations` and `fixed_input_clearance_violations`; fixed-input
+pad-pair findings further split into `same_footprint_violations` and
+`placement_fixable_violations`, so a route that adds no new copper DRC is not
+conflated with the fixed input's own placement defects. The hard-gate and
+profile issue messages also report remaining "other" findings (for example
+board-edge clearance) so the intra-footprint and placement-fixable counts
+reconcile with the total.
+
+Routing-intent physical nets (`pourNets`, `fixedObstacleNets`, and always
+`__ROUTING_NO_NET_OBSTACLES__`) override that ignored-class scoping: their
+fixed-input findings stay in real blocking `violations` even when their class
+is also listed in `ignore_net_classes`. Ignored classes without an intent role
+still move to `ignored_class_violations`.
+
+Pad-pair clearance honors a class-local typed rule such as
+`(clearance 0.2 (type smd_smd))` for same-class SMD-SMD pads; different net
+classes keep their class-to-class clearance. A positive clearance is a
+minimum: a gap exactly equal to the required clearance is legal, while shape
+overlap or touching at zero clearance is still a violation. This keeps
+datasheet-pitch pads that sit exactly on a clearance floor from being reported
+as errors; it is also why the geometry checks compare strict `<` for positive
+clearance rather than `<=`.
 
 Pads that intentionally sit on or near the board outline are reported as edge
 clearance violations, as they are in a full DRC. Pass
@@ -431,7 +582,8 @@ other pads, keepouts, fixed traces and fixed vias, plus same-net physical
 non-overlap between different components. Pad-pair checks take the larger of the
 modeled clearance and the net-class/default floor, so a DSN `smd_smd` exception
 smaller than the net-class clearance cannot produce a KiCad-visible clearance
-error. Footprint keepouts are not associated
+error. The modeled clearance uses the same class-local typed rule as DRC.
+Footprint keepouts are not associated
 with a movable component and remain fixed; a move that would overlap a keepout
 is rejected by the legality gate, so components whose image keepout overlaps
 their pads stay in place. Since existing copper is never moved,

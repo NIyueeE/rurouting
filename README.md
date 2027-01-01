@@ -18,20 +18,23 @@ endpoint and hosted route jobs/artifacts. The agent product is DSN routing
 only; it does not generate schematics, synthesize boards from text, run global
 placement or perform internal placement search.
 
-**PCBWorld-Bench (local, v0.2.5 codebase; v0.3.0 keeps routing defaults and
-SES geometry unchanged):** D2 128/128, D3-A
-99/99 and D3-B 10/10 Clean Pass with zero error-level KiCad DRC records on all
-237 boards, plus D3-C 9/10 on the fixed 10-board `hard.test` subset, matching
-the local reference layouts and the self-reported TraceMaker 90% result and
-above fluxpcb 80%, the paper-era PCBRouteAgent 4/10 and Freerouting 3/10. The
-only D3-C failure is `0496` (77/83 connections, no non-connectivity DRC
-errors). The trapped-pad D3-A board is routed by the automatic pad-escape
+**PCBWorld-Bench (local, current v0.4.0 codebase; the v0.2.5/v0.3.0 baseline
+tables are kept in the benchmark notes):** D2 128/128, D3-A
+99/99, D3-B 10/10 and D3-C 10/10 Clean Pass with zero error-level KiCad DRC
+records on all 247 boards, exceeding the local reference layouts (9/10 on
+D3-C) and the self-reported TraceMaker 90% result, and above fluxpcb 80%, the
+paper-era PCBRouteAgent 4/10 and Freerouting 3/10. The last D3-C gap, `0496`,
+routes 83/83 of its connections with no non-connectivity DRC error after the
+dense-bus lane planner packs its four facing-row back links as a nested fan;
+the fan keeps the corridor beside the package free, so the protected recovery
+closes `/P3`, `/Net-(C1-Pad1)` and the displaced `/Net-(P4-Pad1)`. The
+trapped-pad D3-A board is routed by the automatic pad-escape
 neckdown fallback without enabling via-in-pad. See
 [Benchmarks and performance](docs/benchmarks.md) for the four-split results,
 D3-C per-board breakdown, consolidated protocol-aware comparison and caveats.
 Placement-search validation on the derived D2*/D3-A*/D3-B*/D3-C* sets with
 key components fixed is recorded there as well (D2* 128/128, D3-A* 99/99,
-D3-B* 10/10, D3-C* 9/10; fixed parts never moved).
+D3-B* 10/10, D3-C* 10/10; fixed parts never moved).
 
 ## Features
 

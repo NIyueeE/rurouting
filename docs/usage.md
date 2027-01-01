@@ -60,12 +60,18 @@ rurouting profile -de tests/fixtures/two_pin.dsn
 | `.kicad_dru` | supplemental `KiCad` clearance and creepage rules |
 | `.kicad_pro` | minimum track/connection width, copper-to-edge clearance (including an explicit zero) and net-class `via_drill` |
 | `.kicad_pcb` | setup trace minima, zone clearance floors, copper `gr_text` keepouts and footprint/pad local clearances |
+| `routing-intent.json` | supplemental `easyeda-routing-intent/1` sidecar for pour-deferred nets and fixed physical obstacles |
 
 Join supplemental files with `+` after the primary input:
 
 ```text
 -de board.dsn+board.rules+board.kicad_dru+board.kicad_pro+board.kicad_pcb
 ```
+
+`routing-intent.json` (or `*.routing-intent.json`) is recognized by name as an
+intent sidecar, not as a primary board; join it with `+` or place it next to
+the primary design, where a sibling `routing-intent.json` is discovered
+automatically.
 
 An initial `.ses` session is not accepted as input. The `.json` reader expects
 the Freerouting `KiCad` JSON schema, not a `.kicad_pcb` file renamed to
@@ -83,9 +89,16 @@ the Freerouting `KiCad` JSON schema, not a `.kicad_pcb` file renamed to
 
 Typed rules such as `(clearance 50 (type smd_smd))` and `class_class` scopes
 populate the clearance matrix over trace, SMD, pin, via, area and boundary
-classes. The router and DRC query the matrix by item class. Planes take part
-in connectivity, and `--router.plane_as_obstacle` can treat them as obstacles
-for foreign nets.
+classes. A typed rule in the `structure` scope is a PCB-level default. A typed
+rule declared inside a net class is class-local: for pad pairs it applies to
+matching pad types on that same net class (for example same-class SMD-SMD
+pads) and takes precedence over the class's untyped clearance. Pads in
+different net classes keep the class-to-class clearance (the larger class
+clearance when no `class_class` rule exists). The router and DRC query the
+matrix by item class. A positive clearance is a minimum: a gap exactly equal
+to the required clearance is legal, while touching foreign copper at zero
+clearance is a violation. Planes take part in connectivity, and
+`--router.plane_as_obstacle` can treat them as obstacles for foreign nets.
 
 If a DSN omits its `(resolution <unit> <value>)` value, the parser reports a
 `default_resolution_used` warning and uses the default 100 units per declared
@@ -154,6 +167,64 @@ footprint/pad local clearances. A supplemental `.kicad_dru` translates
 `NetName` and `NetClass` clearance rules; other condition terms are applied
 conservatively.
 
+### Routing intent
+
+`routing-intent.json` (schema `easyeda-routing-intent/1`) declares nets that
+are deliberately not routed but stay physical copper. A sibling
+`routing-intent.json` next to the primary `.dsn`/`.json` is loaded
+automatically; `design` can also join it with `+`. MCP tools accept the same
+object inline as `routing_intent`; providing both inline and file/sibling
+intent is rejected. The format is:
+
+```json
+{
+  "schema": "easyeda-routing-intent/1",
+  "pourNets": [
+    {
+      "net": "GND",
+      "routerAction": "do-not-route",
+      "connection": "top-and-bottom-copper-pour-with-stitching-vias",
+      "unroutedStatus": "deferred-intentional-pour"
+    }
+  ],
+  "fixedObstacleNets": [
+    {
+      "net": "__ROUTING_NO_NET_OBSTACLES__",
+      "routerAction": "do-not-route",
+      "connection": "none",
+      "drc": "physical-copper-remains-visible"
+    }
+  ]
+}
+```
+
+- `pourNets` are pour-deferred: they create no routing connections, are not
+  listed in `routing.unrouted` or failed results and are not automatic
+  routing targets. Their pads remain in the obstacle map and take part in real
+  DRC.
+- `fixedObstacleNets` are fixed physical obstacles with no connection target.
+  They create no connections and are not reported as failed, but their
+  geometric DRC is reported. The net `__ROUTING_NO_NET_OBSTACLES__` is always
+  treated this way by name, with or without the file.
+- `routerAction` must be `do-not-route`; `connection`, `unroutedStatus` and
+  `drc` are echoed as metadata. A net with no matching design net produces
+  `routing_intent_net_unknown`; duplicate roles are rejected.
+- `ignore_net_classes` and routing intent are independent. An ignored class
+  still removes its nets from routing targets, and fixed-input findings that
+  involve it move to `ignored_class_violations`. A net declared in `pourNets`
+  or `fixedObstacleNets` (or `__ROUTING_NO_NET_OBSTACLES__`) instead stays in
+  real blocking `violations` even when its class is also ignored. New-copper
+  findings against ignored copper remain blocking.
+- `inspect`, `layout_profile` and `review` report the roles in
+  `layout.connectivity` (`pour_deferred_nets`, `fixed_obstacle_nets`,
+  `do_not_route_nets`, `routing_intent`); `route` and `drc` echo the intent in
+  `requested_options.routing_intent` / `effective_options.routing_intent`.
+  `routing_intent_loaded` and `routing_intent_builtin_no_connect` diagnostics
+  record the source and the automatic sentinel rule.
+- Via DFM is unchanged: `via_drills_um`, `default_via_drill_um` and
+  `via_dfm_fixed_copper` still apply, including fixed-input via findings under
+  `warn`/`error`/`ignore`.
+
 ## CLI
 
 ```text
@@ -165,7 +236,9 @@ rurouting profile -de <design.dsn> [options]
   plus optional `.rules`, `.kicad_dru`, `.kicad_pro` and `.kicad_pcb` files.
 - `rurouting profile -de <design> [options]`: read-only short summary of the
   BoardProfile and `layout_score` (hard gate, risk dimensions, connections,
-  airwire and completion score) printed to stdout. It accepts the same input,
+  pin escape, airwire and completion score) printed to stdout; with
+  `pad_escape_width_um` it also prints a `pad escape` preview line. It accepts the
+  same input,
   supplement and routing-policy options as `route`, but never routes and
   writes no route, DRC or placement outputs; the score uses the default
   900000 ms budget.
@@ -222,7 +295,11 @@ rurouting profile -de <design.dsn> [options]
 - `-mt`, `--router.max_threads <n>`: speculative routing worker threads; 0
   uses all available cores.
 - `-inc`, `--router.autorouter.ignore_net_classes <a,b>`: skip nets in these
-  classes.
+  classes. Fixed-input DRC findings that involve an ignored class are reported
+  as `ignored_class_violations` rather than blocking the routing hard gate;
+  new-copper findings against ignored copper still block. Nets declared
+  physical by routing intent keep their fixed-input findings in real
+  `violations` even when their class is also listed here.
 - `--router.grid_pitch_um <um>`: override the adaptive grid pitch and disable
   the automatic finer-grid retries; the same-grid sequential retry still runs
   when a multithreaded attempt leaves connections unrouted.
@@ -230,6 +307,10 @@ rurouting profile -de <design.dsn> [options]
   the pitch is coarsened (default 4000000).
 - `--router.autorouter.max_grid_refinements <n>`: maximum automatic finer-grid
   levels below the adaptive pitch; 0 disables them (default 2).
+- `--router.autorouter.pad_escape_width_um <um>`: absolute width used by the
+  automatic pad-escape neckdown retry. Unset keeps the 90% class-width
+  reduction; a set value may go below the narrowest class width and the board
+  default width. Profiles use it for the `pin_escape.pad_escape` preview.
 - `--router.adaptive_grid_pitch_divisor <n>`: divisor applied to the minimum
   clearance for the adaptive pitch (default 4).
 - `--router.adaptive_grid_pitch_min_um <um>`: lower adaptive pitch bound
@@ -362,8 +443,16 @@ Fixed input traces outside the active angle rule print a `fixed copper:`
 warning; missing DSN drill data prints a `via drill data is missing` warning.
 Fixed-copper map conversions print `fixed copper: ...`; unknown or unconvertible
 keys print a warning. `-drc` writes a JSON report containing `violations`,
-`fixed_input_violations`, `diagnostics`, `fixed_copper` and the DRC
-`effective_options`; only blocking `violations` make the command exit nonzero.
+`fixed_input_violations`, `ignored_class_violations`, `diagnostics`,
+`fixed_copper` and the DRC `effective_options`. Blocking `violations` entries
+carry `fixed_input`, `component`/`pin` (and `component2`/`pin2`),
+`same_footprint` and `placement_fixable`; the report also has top-level
+`new_copper_violations`, `fixed_input_clearance_violations`,
+`same_footprint_violations` and `placement_fixable_violations` counts over
+blocking `violations`. Only blocking `violations` make
+the command exit nonzero. With `-inc`, fixed-input findings that involve an
+ignored class move to `ignored_class_violations` instead of failing the
+command.
 
 Checkpoint files are written to a sibling temporary file, synced and renamed
 atomically; a `<output>.status.json` sidecar records status, round, pass,
@@ -626,6 +715,9 @@ and GPU policy fields, placement search, and angle and via DFM fields—are
 accepted with the same names in job files; the example shows a representative
 subset. `adjusted_dsn_output` and `adjusted_pcb_output` require a file-based
 `design` containing a `.dsn` and a supplemental `.kicad_pcb` respectively.
+`routing-intent.json` can be part of the `design` string or a sibling of the
+design; a `routing_intent` object in the job file is also accepted (but not
+combined with file/sibling intent).
 
 ### Execution lifecycle
 
@@ -675,17 +767,31 @@ and `effective_options.optimizer_applied: false`, while
 `effective_options.octilinear_applied` reflects whether cleanup ran.
 
 When a completed route still leaves connections unrouted, the router makes one
-automatic pad-escape retry. It reroutes with the widths of the affected net
-classes reduced by 10% (never below the narrowest class width), then widens
-every trace segment back to the nominal class width wherever that width remains
-legal. Only pad-escape or other locally unavoidable segments keep the reduced
-width. The retry uses the current angle, via-DFM and grid-refinement options
+automatic pad-escape retry. By default it reroutes with the widths of the
+affected net classes reduced by 10% (never below the narrowest class width);
+`pad_escape_width_um` sets an absolute escape width instead, which may go
+below the narrowest class width and the board default width for controlled
+local escapes. It then widens every trace segment back to the nominal class
+width wherever that width remains legal. Only pad-escape or other locally
+unavoidable segments keep the reduced width, so a reduced trace stays local
+to the escape instead of becoming a board-wide width policy. The retry uses
+the current angle, via-DFM and grid-refinement options
 without enabling via-in-pad; it skips fanout, teardrops and octilinear style
 cleanup, and keeps raw grid points for `any_angle`. It starts only from a
 completed route, and a stop, cancel or time budget during the retry sets the
 result status accordingly. The CLI prints
 `neckdown: N trace(s) keep a reduced pad-escape width`; the trace objects carry
 their individual widths.
+
+The same-grid sequential retry, finer-grid refinement levels and pad-escape
+retry run only after the negotiation rounds finish. If `time_budget_ms` expires
+inside those rounds, the router returns the best snapshot before those fallback
+stages and adds a `fallback_skipped_time_budget` diagnostic; raise the budget
+if they should run. When the pin-escape preflight finds connections with no
+passable source/target cell, that diagnostic also reports how many unrouted
+connections cannot be started at the current grid. The skipped same-grid
+retry, finer-grid refinement and pad-escape neckdown may still recover some,
+so raise the budget if those fallback stages should run.
 
 Via DFM defaults are `via_in_pad: false`, `via_touching_pad: false`,
 `hole_to_hole_clearance_um: 250` and `hole_clearance_um: 250`. With the first
@@ -788,17 +894,89 @@ and the `graceful_stop`/`checkpoints` capabilities.
 `locked_components` (DSN `(lock_type position)` or KiCad `(locked yes)`),
 `fixed_copper` conversion counts, input `diagnostics` and `layout` (the
 read-only `rurouting-profile/1` BoardProfile, including `layout_score` at the
-default 900000 ms budget). `drc` returns
-`violations`, `fixed_input_violations`,
+default 900000 ms budget). `layout` includes `pin_escape`: the same obstacle
+maps and passable-pin filter as routing report `connections`,
+`reachable_connections`, `unreachable_connections`, source/target/both
+counts, `unreachable_pins`, sorted `unreachable_pin_refs`, per-class and
+top-component counts and a few examples; an unreachable connection has no
+passable pin cell for its source
+or pin target at the planned class width/clearance and grid. A
+`pin_escape_unreachable` warning issue reports the counts and affected
+components and that more negotiation time at that grid cannot start those
+connections; finer-grid refinement or pad-escape neckdown may still recover
+some of them. When `pad_escape_width_um` is configured,
+`pin_escape.pad_escape` reports a preflight at that width: `width_um`,
+connections, reachable and unreachable counts, `unreachable_pins`,
+`recoverable_connections` (nominal unreachable connections that become
+startable) and `by_class`; otherwise it is `null`. A route result's
+`pin_escape` reflects the grid and effective width of the returned route, so
+it can be lower after the neckdown retry. `drc` returns
+`violations`, `fixed_input_violations`, `ignored_class_violations`,
+`new_copper_violations`, `fixed_input_clearance_violations`,
+`same_footprint_violations` and `placement_fixable_violations`; each
+blocking violation carries `fixed_input`, pad `component`/`pin` references and
+`same_footprint`/`placement_fixable` flags when it is a pad-pair finding,
+plus `class`/`class2` net-class names for the two items,
 the same `diagnostics` shape as `inspect`/`route`, `fixed_copper` and a compact
 `effective_options` object (`copper_to_edge_um`, `via_in_pad`,
 `via_touching_pad`, `hole_to_hole_clearance_um`, `hole_clearance_um`,
 `via_dfm_fixed_copper`, `fixed_copper_nets`, `via_drills_um`,
-`default_via_drill_um`, `via_drills_resolved`, `via_drills_total` and
+`default_via_drill_um`, `ignore_net_classes`, `routing_intent`,
+`pad_escape_width_um`,
+`via_drills_resolved`,
+`via_drills_total` and
 `via_dfm_checked`). If `output` is supplied, the tool writes exactly the JSON
 it returns. `drc` accepts `fixed_copper_nets` or `fixed_copper_map` and
 `via_dfm_fixed_copper` so DRC-only callers see the same input diagnostics,
 fixed-copper conversion and drill coverage as `inspect` and `route`.
+
+The hard-gate and profile issue messages account for every fixed-input finding:
+the intra-footprint share (with the two-pin-component subset), cross-footprint
+placement-fixable findings, and any remaining "other" findings such as
+board-edge clearance that placement cannot address.
+
+`inspect` and `drc` accept `ignore_net_classes` as well. Fixed-input DRC
+findings that involve an ignored net class move to `ignored_class_violations`
+and stop blocking; new-copper findings against ignored copper remain in
+`violations`. `inspect.layout` uses the same ignored classes for its residual
+connections and hard gate. `drc_summary.ignored_class_violations` reports the
+count when `review` computes or receives it.
+
+`route`, `drc`, `inspect`, `layout_profile`, `review` and job configs accept
+the inline `routing_intent` object (same schema as `routing-intent.json`).
+`inspect.layout.connectivity` adds `pour_deferred_nets`,
+`fixed_obstacle_nets`, `do_not_route_nets` and the full `routing_intent`
+object; those nets are absent from residual connections, `routing.unrouted`
+and failed results, but their fixed-input geometry stays in real DRC even when
+their class is also listed in `ignore_net_classes`.
+
+Route results include `pin_escape` (or `null` when routing stopped before maps)
+and `routing.reachable_connections` / `routing.unreachable_connections`. A route
+result's `pin_escape` is computed on the grid of the returned route: finer-grid
+refinement or the pad-escape neckdown can resolve a preflight finding, and
+connections that remain are ones the returned configuration could not start.
+`pin_escape_unreachable` is emitted only when the returned route still has
+unreachable connections; its message says whether the fallback stages may
+still recover them (partial, stopped or cancelled) or already ran (completed).
+`reason_codes` separate `route_unreachable_connections`,
+`route_fixed_input_drc` and `route_new_copper_drc` (and keep
+`route_fixed_input_violations` for fixed-input via DFM findings); a route that
+introduces no new copper violations is reported as such even when fixed-input
+DRC remains.
+
+`inspect`, `layout_profile`, `review` and `drc` accept the via DFM and drill
+mapping options (`via_in_pad`, `via_touching_pad`, `hole_to_hole_clearance_um`,
+`hole_clearance_um`, `via_drills_um`, `default_via_drill_um`,
+`via_dfm_fixed_copper`); the profile-producing tools apply them to the
+fixed-input DRC/DFM gate. Supplying `via_drills_um` or `default_via_drill_um`
+can therefore clear a `hard_gate_dfm_coverage` warning on a DSN without a
+`.kicad_pro` supplement.
+
+`inspect`, `layout_profile` and `review` also accept `pad_escape_width_um` for
+the `pin_escape.pad_escape` preflight; when the review recommends a route,
+`review.route_plan.recommended_options` preserves it when supplied. `route`
+accepts it for the actual neckdown retry
+and echoes it in requested/effective options.
 
 The five routing/review MCP tools carry the shared `rurouting-agent/1` fields
 (`schema_version`, `tool`, `reason_codes`, `input` and `manifest`); existing
@@ -817,8 +995,10 @@ manifest/artifact semantics are in [Agent routing](agent.md).
 
 Over stdio, `tools/call` accepts `_meta.progressToken` and emits standard
 `notifications/progress` for grid, routing passes, refinement, optimizer, DRC
-and output. Events are bounded to major phases and include phase/round/pass/
-routed/best_routed/elapsed data. A client can send `notifications/cancelled` with the
+and output. Routing emits pass-start and accepted-connection events, and job
+status refreshes `progress.elapsed_ms` between events; events include
+phase/round/pass/routed/best_routed/elapsed data. A client can send
+`notifications/cancelled` with the
 matching `requestId`; the worker stops at the next safe boundary. Route calls
 run in a worker thread so progress and cancellation are processed while
 routing.
@@ -989,6 +1169,9 @@ The router reads the input formats above, builds a clearance-aware grid and
 routes with deterministic A*, negotiated rip-up, configurable finer-grid
 refinement (two levels by default), an optional optimizer, a default
 45-degree angle rule, via DFM constraints and optional octilinear cleanup. It
+routes only automatic targets: `routing-intent.json` can declare pour-deferred
+nets and fixed physical obstacles that stay in the obstacle map and real DRC
+without being routed or reported as unrouted. It
 can optionally refine the existing placement with bounded router-guided moves
 (disabled by default; not a global placer). It writes SES and DRC JSON, and
 exposes the same engine through the CLI and MCP server. The MCP server also

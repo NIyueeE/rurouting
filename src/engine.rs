@@ -10,6 +10,7 @@ use crate::dfm::{DfmOptions, FixedInputDfmPolicy};
 use crate::drc::DrcReport;
 use crate::dsn::parse_dsn_with_fixed_copper_map;
 use crate::grid::{DEFAULT_MAX_CELLS_PER_LAYER, MapOptions, build_grid};
+use crate::intent::{ROUTING_INTENT_FILE_NAME, RoutingIntent, is_routing_intent_path};
 use crate::kicad;
 use crate::model::{Board, Diagnostic, FixedCopperSummary};
 use crate::placement::PlacementConfig;
@@ -46,6 +47,10 @@ pub struct RouteConfig {
     pub max_grid_cells_per_layer: usize,
     /// Maximum automatic finer-grid refinement levels.
     pub max_grid_refinements: u32,
+    /// Optional pad-escape neckdown width in micrometres. `None` keeps the
+    /// automatic 90% class-width neckdown; a set value is an absolute target
+    /// that may go below the narrowest class width.
+    pub pad_escape_width_um: Option<f64>,
     /// Step cost added for a via.
     pub via_cost: u32,
     /// Extra step cost for crossing a foreign net in a soft search.
@@ -114,6 +119,10 @@ pub struct RouteConfig {
     pub max_threads: usize,
     /// Net class names that should not be routed.
     pub ignore_net_classes: Vec<String>,
+    /// Nets declared pour-deferred or fixed physical obstacles by routing
+    /// intent; they are not routing targets but stay in the obstacle map and
+    /// real DRC.
+    pub routing_intent: crate::intent::RoutingIntent,
     /// Pre-place fanout vias for pads of high-pin-count components.
     pub fanout: bool,
     /// Minimum unique pins for a component to receive fanout vias.
@@ -178,6 +187,7 @@ impl Default for RouteConfig {
             grid_pitch_um: None,
             max_grid_cells_per_layer: DEFAULT_MAX_CELLS_PER_LAYER,
             max_grid_refinements: 2,
+            pad_escape_width_um: None,
             via_cost: 80,
             foreign_net_penalty: 200,
             history_step: 10,
@@ -212,6 +222,7 @@ impl Default for RouteConfig {
             optimizer_improvement_threshold: 2.5,
             max_threads: 0,
             ignore_net_classes: Vec::new(),
+            routing_intent: crate::intent::RoutingIntent::default(),
             fanout: false,
             fanout_min_pins: 12,
             teardrops: false,
@@ -259,6 +270,11 @@ impl RouteConfig {
         }
         if self.max_grid_cells_per_layer == 0 {
             return Err("max_grid_cells_per_layer must be at least 1".to_string());
+        }
+        if let Some(width) = self.pad_escape_width_um
+            && (!width.is_finite() || width <= 0.0)
+        {
+            return Err("pad_escape_width_um must be a finite positive number".to_string());
         }
         for (name, value) in [
             (
@@ -417,6 +433,9 @@ impl RouteConfig {
         let pitch = self
             .grid_pitch_um
             .map(|value| round_to_i64(value * units_per_micrometer).max(1));
+        let pad_escape_width = self
+            .pad_escape_width_um
+            .map(|value| round_to_i64(value * units_per_micrometer).max(1));
         let copper_to_edge = round_to_i64(self.copper_to_edge_um * units_per_micrometer).max(0);
         RouterOptions {
             max_passes: self.max_passes,
@@ -451,6 +470,7 @@ impl RouteConfig {
             optimizer_passes: self.optimizer_passes,
             optimizer_improvement_threshold_pct: self.optimizer_improvement_threshold,
             ignore_net_classes: self.ignore_net_classes.clone(),
+            routing_intent: self.routing_intent.clone(),
             max_threads: self.max_threads,
             fanout: self.fanout,
             fanout_min_pins: self.fanout_min_pins,
@@ -458,6 +478,7 @@ impl RouteConfig {
             negotiation_rounds: self.negotiation_rounds,
             stagnation_round_limit: self.stagnation_round_limit,
             max_grid_refinements: self.max_grid_refinements,
+            pad_escape_width,
             via_cost: self.via_cost,
             foreign_net_penalty: self.foreign_net_penalty,
             history_step: self.history_step,
@@ -570,6 +591,8 @@ pub struct LoadedDesign {
     pub diagnostics: Vec<Diagnostic>,
     /// Fixed-copper net map conversion counts and issues.
     pub fixed_copper: FixedCopperSummary,
+    /// Parsed `routing-intent.json` sidecar, when supplied or discovered.
+    pub routing_intent: RoutingIntent,
 }
 
 /// Loads a primary design and applies an optional fixed-copper net map.
@@ -578,6 +601,10 @@ pub struct LoadedDesign {
 ///
 /// Returns a human-readable error when a file cannot be read, parsed or
 /// applied.
+#[expect(
+    clippy::too_many_lines,
+    reason = "loading keeps the primary design, supplemental files, sibling intent discovery and diagnostics in one ordered flow"
+)]
 pub fn load_design_with_fixed_copper(
     paths: &[PathBuf],
     fixed_copper_nets: &BTreeMap<String, String>,
@@ -587,8 +614,12 @@ pub fn load_design_with_fixed_copper(
     }
     let primary_index = paths
         .iter()
-        .position(|path| extension(path) == "dsn")
-        .or_else(|| paths.iter().position(|path| extension(path) == "json"))
+        .position(|path| !is_routing_intent_path(path) && extension(path) == "dsn")
+        .or_else(|| {
+            paths
+                .iter()
+                .position(|path| !is_routing_intent_path(path) && extension(path) == "json")
+        })
         .ok_or_else(|| "no .dsn or KiCad .json design input specified".to_string())?;
     let primary = &paths[primary_index];
     let text = fs::read_to_string(primary)
@@ -622,8 +653,23 @@ pub fn load_design_with_fixed_copper(
         board
     };
     let mut copper_to_edge_um = None;
+    let mut routing_intent: Option<RoutingIntent> = None;
     for (index, path) in paths.iter().enumerate() {
         if index == primary_index {
+            continue;
+        }
+        if is_routing_intent_path(path) {
+            if routing_intent.is_some() {
+                return Err(format!(
+                    "multiple routing-intent inputs supplied; provide one ({})",
+                    path.display()
+                ));
+            }
+            let text = fs::read_to_string(path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+            let intent = RoutingIntent::parse_str(&text, &path.display().to_string())?;
+            diagnostics.push(intent.loaded_diagnostic(&path.display().to_string()));
+            routing_intent = Some(intent);
             continue;
         }
         let supplemental = fs::read_to_string(path)
@@ -650,12 +696,28 @@ pub fn load_design_with_fixed_copper(
             }
         }
     }
+    if routing_intent.is_none() {
+        let sibling = primary
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(ROUTING_INTENT_FILE_NAME);
+        if sibling.is_file() {
+            let text = fs::read_to_string(&sibling)
+                .map_err(|error| format!("cannot read {}: {error}", sibling.display()))?;
+            let intent = RoutingIntent::parse_str(&text, &sibling.display().to_string())?;
+            diagnostics.push(intent.loaded_diagnostic(&sibling.display().to_string()));
+            routing_intent = Some(intent);
+        }
+    }
+    let routing_intent = routing_intent.unwrap_or_default();
+    diagnostics.extend(routing_intent.diagnostics_for_board(&board));
     Ok(LoadedDesign {
         board,
         session_name,
         copper_to_edge_um,
         diagnostics,
         fixed_copper,
+        routing_intent,
     })
 }
 
@@ -791,6 +853,8 @@ pub fn drc_effective_options_json(board: &Board, config: &RouteConfig) -> Value 
         "hole_clearance_um": config.hole_clearance_um,
         "via_dfm_fixed_copper": policy.as_str(),
         "fixed_copper_nets": config.fixed_copper_nets,
+        "ignore_net_classes": config.ignore_net_classes,
+        "routing_intent": config.routing_intent.to_json(),
         "via_drills_um": config.via_drills_um,
         "default_via_drill_um": config.default_via_drill_um,
         "via_drills_resolved": resolved,

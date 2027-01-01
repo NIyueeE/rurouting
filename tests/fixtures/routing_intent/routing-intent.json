@@ -1,0 +1,19 @@
+{
+  "schema": "easyeda-routing-intent/1",
+  "pourNets": [
+    {
+      "net": "GND",
+      "routerAction": "do-not-route",
+      "connection": "top-and-bottom-copper-pour-with-stitching-vias",
+      "unroutedStatus": "deferred-intentional-pour"
+    }
+  ],
+  "fixedObstacleNets": [
+    {
+      "net": "__ROUTING_NO_NET_OBSTACLES__",
+      "routerAction": "do-not-route",
+      "connection": "none",
+      "drc": "physical-copper-remains-visible"
+    }
+  ]
+}

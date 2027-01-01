@@ -7,20 +7,23 @@
 //! and rerouted in later passes.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
+
 use crate::connectivity::analyze_net;
 use crate::dfm::DfmOptions;
 use crate::drc;
-use crate::geom::{BBox, Point, Shape, point_segment_within};
+use crate::geom::{BBox, Point, Shape, point_segment_within, segments_within};
 use crate::grid::{
     EDGE_BLOCK, GpuStatus, GridPitchReason, HARD_BLOCK, MapOptions, MapSet, ObstacleMap,
     build_grid, build_grid_with_reason, build_mapset, build_mapset_parallel, net_value,
     pitch_fits_cell_limit, value_net,
 };
+use crate::intent::RoutingIntent;
 use crate::model::{Board, ClearanceItem, PinKey, Trace, Via};
 use radix_heap::RadixHeapMap;
 use rayon::ThreadPool;
@@ -450,6 +453,10 @@ pub struct RouterOptions {
     pub optimizer_improvement_threshold_pct: f64,
     /// Net class names that should not be routed.
     pub ignore_net_classes: Vec<String>,
+    /// Nets declared pour-deferred or fixed physical obstacles by routing
+    /// intent; they are not routing targets but stay in the obstacle map and
+    /// real DRC.
+    pub routing_intent: RoutingIntent,
     /// Worker threads for speculative route searches; 0 uses all available.
     pub max_threads: usize,
     /// Pre-place fanout vias for pads of high-pin-count components.
@@ -468,6 +475,9 @@ pub struct RouterOptions {
     pub priority_net_classes: Vec<String>,
     /// Maximum automatic finer-grid refinement levels.
     pub max_grid_refinements: u32,
+    /// Optional target width for the pad-escape neckdown retry, in board
+    /// units. `None` keeps the automatic 90% class-width neckdown.
+    pub pad_escape_width: Option<i64>,
     /// Step cost added for a via, in the same unit as orthogonal steps.
     pub via_cost: u32,
     /// Extra step cost for crossing a foreign net in a soft search.
@@ -545,6 +555,7 @@ impl Default for RouterOptions {
             optimizer_passes: 2,
             optimizer_improvement_threshold_pct: 2.5,
             ignore_net_classes: Vec::new(),
+            routing_intent: RoutingIntent::default(),
             max_threads: 0,
             fanout: false,
             fanout_min_pins: 12,
@@ -552,6 +563,7 @@ impl Default for RouterOptions {
             negotiation_rounds: 4,
             stagnation_round_limit: 2,
             max_grid_refinements: DEFAULT_GRID_REFINEMENTS,
+            pad_escape_width: None,
             via_cost: 80,
             foreign_net_penalty: 200,
             history_step: 10,
@@ -606,6 +618,10 @@ pub struct RouteStats {
     pub optimizer_cost_after: i64,
     /// Vias inserted by the fanout stage.
     pub fanout_vias: usize,
+    /// Connections recovered by the last-mile window repair.
+    pub window_repair_recovered: usize,
+    /// Connections recovered by the structured dense-bus last-mile repair.
+    pub dense_bus_recovered: usize,
     /// Fanout candidate pads considered.
     pub fanout_candidates: usize,
     /// Fanout candidates that produced no via.
@@ -642,6 +658,16 @@ pub struct RouteStats {
     pub style_traces: usize,
     /// Per-round outcome summaries in execution order.
     pub rounds: Vec<RoundStats>,
+}
+
+impl RouteStats {
+    /// Connections recovered only by a last-mile repair stage. A board that
+    /// needed such a repair still gets finer-grid refinement even when the
+    /// repaired attempt finishes every connection.
+    fn repair_recovered(&self) -> usize {
+        self.window_repair_recovered
+            .saturating_add(self.dense_bus_recovered)
+    }
 }
 
 /// Why one negotiation round ended.
@@ -714,6 +740,163 @@ pub struct Unrouted {
     pub from: PinKey,
     /// Target pin reference or `plane`.
     pub to: String,
+}
+
+/// Per-class counts in the pin-escape preflight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinEscapeClass {
+    /// Net class name.
+    pub class: String,
+    /// Connections in this class.
+    pub connections: usize,
+    /// Connections with passable source and target cells.
+    pub reachable: usize,
+    /// Connections with at least one endpoint without a passable pin cell.
+    pub unreachable: usize,
+}
+
+/// Component with at least one unreachable connection endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinEscapeComponent {
+    /// Component reference.
+    pub component: String,
+    /// Number of connection endpoints on this component that have no
+    /// passable pin cell.
+    pub unreachable_endpoints: usize,
+}
+
+/// One example connection that cannot start or end at the current grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinEscapeExample {
+    /// Net name.
+    pub net: String,
+    /// Net class name.
+    pub class: String,
+    /// Source pin rendered as `component-pin`.
+    pub from: String,
+    /// Target pin rendered as `component-pin`, or `plane`.
+    pub to: String,
+    /// Stable reason code.
+    pub reason: &'static str,
+}
+
+/// Pin-escape preflight at a configured pad-escape width.
+///
+/// The preflight reruns the passable-pin filter after reducing every net
+/// class wider than the escape width to that width. It shows how many
+/// connections a local pad-escape rule could start without changing the
+/// nominal class widths.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinEscapePadEscape {
+    /// Pad-escape width in micrometres.
+    pub width_um: f64,
+    /// Connections considered.
+    pub connections: usize,
+    /// Connections startable at the escape width.
+    pub reachable_connections: usize,
+    /// Connections with at least one endpoint still without a passable cell.
+    pub unreachable_connections: usize,
+    /// Distinct pins still without a passable cell at the escape width.
+    pub unreachable_pins: usize,
+    /// Nominal unreachable connections that become startable at the escape
+    /// width.
+    pub recoverable_connections: usize,
+    /// Per-class counts at the escape width.
+    pub by_class: Vec<PinEscapeClass>,
+}
+
+/// Result of the pin-escape preflight that uses the same obstacle maps and
+/// passable-pin filter as routing.
+///
+/// A connection whose source or target has no passable pin cell cannot be
+/// started at the current class width/clearance and grid. Finer-grid
+/// refinement and the pad-escape neckdown may still make some pin cells
+/// passable, so a profile summary is advisory before routing; the route
+/// result's summary is computed on the grid that produced the returned route.
+#[derive(Debug, Clone, Default)]
+pub struct PinEscapeSummary {
+    /// Selected grid pitch in micrometres.
+    pub grid_pitch_um: f64,
+    /// Grid width in cells.
+    pub grid_width: usize,
+    /// Grid height in cells.
+    pub grid_height: usize,
+    /// Number of residual connections considered.
+    pub connections: usize,
+    /// Connections with passable source and target cells (or a plane target).
+    pub reachable_connections: usize,
+    /// Connections with at least one unreachable endpoint.
+    pub unreachable_connections: usize,
+    /// Connections whose source pin has no passable cell.
+    pub unreachable_sources: usize,
+    /// Connections whose pin target has no passable cell.
+    pub unreachable_targets: usize,
+    /// Connections whose source and pin target are both unreachable.
+    pub unreachable_both: usize,
+    /// Distinct pins with no passable cell.
+    pub unreachable_pins: usize,
+    /// Counts per net class.
+    pub by_class: Vec<PinEscapeClass>,
+    /// Components with the most unreachable endpoints.
+    pub top_components: Vec<PinEscapeComponent>,
+    /// First few unreachable connections, for quick inspection.
+    pub examples: Vec<PinEscapeExample>,
+    /// Sorted `component-pin` references of distinct unreachable pins.
+    pub unreachable_pin_refs: Vec<String>,
+    /// Optional preflight at a configured pad-escape width.
+    pub pad_escape: Option<PinEscapePadEscape>,
+}
+
+impl PinEscapeSummary {
+    /// Returns the stable JSON document used by profile and route results.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({
+            "grid_pitch_um": self.grid_pitch_um,
+            "grid_width": self.grid_width,
+            "grid_height": self.grid_height,
+            "connections": self.connections,
+            "reachable_connections": self.reachable_connections,
+            "unreachable_connections": self.unreachable_connections,
+            "unreachable_sources": self.unreachable_sources,
+            "unreachable_targets": self.unreachable_targets,
+            "unreachable_both": self.unreachable_both,
+            "unreachable_pins": self.unreachable_pins,
+            "by_class": self.by_class.iter().map(|entry| json!({
+                "class": entry.class,
+                "connections": entry.connections,
+                "reachable": entry.reachable,
+                "unreachable": entry.unreachable,
+            })).collect::<Vec<_>>(),
+            "top_components": self.top_components.iter().map(|entry| json!({
+                "component": entry.component,
+                "unreachable_endpoints": entry.unreachable_endpoints,
+            })).collect::<Vec<_>>(),
+            "examples": self.examples.iter().map(|entry| json!({
+                "net": entry.net,
+                "class": entry.class,
+                "from": entry.from,
+                "to": entry.to,
+                "reason": entry.reason,
+            })).collect::<Vec<_>>(),
+            "unreachable_pin_refs": self.unreachable_pin_refs,
+            "pad_escape": self.pad_escape.as_ref().map(|preview| json!({
+                "width_um": preview.width_um,
+                "connections": preview.connections,
+                "reachable_connections": preview.reachable_connections,
+                "unreachable_connections": preview.unreachable_connections,
+                "unreachable_pins": preview.unreachable_pins,
+                "recoverable_connections": preview.recoverable_connections,
+                "by_class": preview.by_class.iter().map(|entry| json!({
+                    "class": entry.class,
+                    "connections": entry.connections,
+                    "reachable": entry.reachable,
+                    "unreachable": entry.unreachable,
+                })).collect::<Vec<_>>(),
+            })),
+            "note": "Passable pin cells use the same obstacle maps and passable_pin_states filter as routing. A connection with no passable source or target cell cannot be started at the current class width/clearance and grid; finer-grid refinement and pad-escape neckdown may still recover some of them, so use a route result's summary to see what remains unreachable under the configured fallback stages. A configured pad_escape preview reruns the filter at that reduced class width.",
+        })
+    }
 }
 
 struct ParallelWorkers {
@@ -796,6 +979,9 @@ pub struct RoutingResult {
     pub unrouted: Vec<Unrouted>,
     /// Whether the run completed or stopped early.
     pub status: RouteStatus,
+    /// Pin-escape preflight for the reported run. `None` when routing stopped
+    /// before obstacle maps were built.
+    pub pin_escape: Option<PinEscapeSummary>,
 }
 
 /// Routes a board with the grid maze router, retrying on a finer grid once when
@@ -875,7 +1061,7 @@ fn route_board_with_control_impl(
     if best.status != RouteStatus::Completed {
         return best;
     }
-    if best.stats.unrouted == 0 {
+    if best.stats.unrouted == 0 && best.stats.repair_recovered() == 0 {
         return best;
     }
     let base_pitch = build_grid(board, &options.map).pitch;
@@ -942,10 +1128,14 @@ fn route_board_with_control_impl(
         candidate.stats.grid_pitch_reason = GridPitchReason::Refinement;
         let candidate_status = candidate.status;
         totals.add(&candidate);
-        if candidate.stats.routed > best.stats.routed {
+        let better = candidate.stats.routed > best.stats.routed
+            || (candidate.stats.routed == best.stats.routed
+                && best.stats.repair_recovered() > 0
+                && candidate.stats.repair_recovered() == 0);
+        if better {
             best = candidate;
             totals.accepted = totals.accepted.saturating_add(1);
-            if best.stats.unrouted == 0 {
+            if best.stats.unrouted == 0 && best.stats.repair_recovered() == 0 {
                 break;
             }
         }
@@ -1000,17 +1190,32 @@ fn apply_neckdown_fallback(
         .min()
         .unwrap_or(recovery_board.default_width)
         .max(1);
+    let configured_width = options.pad_escape_width.filter(|width| *width > 0);
+    if let Some(width) = configured_width {
+        // Trace creation floors widths at `default_width`. Lower that floor
+        // for the recovery attempt so an explicit escape width below the
+        // board default can actually be routed.
+        recovery_board.default_width = recovery_board.default_width.min(width).max(1);
+    }
     let mut reduced = false;
     for (index, class) in recovery_board.classes.iter_mut().enumerate() {
         if !classes.contains(&index) {
             continue;
         }
-        let target = class
-            .width
-            .saturating_mul(9)
-            .saturating_div(10)
-            .max(floor)
-            .max(1);
+        // Without an explicit escape width, keep the historical 90% reduction
+        // floored by the narrowest class. A configured width is an absolute
+        // pad-escape target and may go below that floor.
+        let target = configured_width.map_or_else(
+            || {
+                class
+                    .width
+                    .saturating_mul(9)
+                    .saturating_div(10)
+                    .max(floor)
+                    .max(1)
+            },
+            |width| class.width.min(width).max(1),
+        );
         if target < class.width {
             class.width = target;
             reduced = true;
@@ -1324,6 +1529,8 @@ fn stopped_before_maps(
             optimizer_cost_before: 0,
             optimizer_cost_after: 0,
             fanout_vias: 0,
+            window_repair_recovered: 0,
+            dense_bus_recovered: 0,
             fanout_candidates: 0,
             fanout_skipped: 0,
             teardrops: 0,
@@ -1352,6 +1559,7 @@ fn stopped_before_maps(
         },
         unrouted,
         status,
+        pin_escape: None,
     }
 }
 
@@ -1387,7 +1595,7 @@ fn route_board_once(
     control: &RouteControl,
 ) -> RoutingResult {
     let pin_pads = board.pin_pads();
-    let connections = build_connections(board, &pin_pads, &options.ignore_net_classes);
+    let connections = build_connections(board, &pin_pads, options);
     if let Some(stop) = control.check_stop() {
         return stopped_before_maps(board, options, &connections, stop);
     }
@@ -1418,13 +1626,6 @@ fn route_board_once(
         (None, Vec::new(), Vec::new(), 0, 0)
     };
     let mut pending_maps = initial_maps;
-    let mut gpu_status = pending_maps.as_ref().map_or_else(
-        || GpuStatus {
-            attempted: options.map.gpu,
-            ..GpuStatus::default()
-        },
-        |maps| maps.gpu_status.clone(),
-    );
     let mut searcher = Searcher::new(grid, board.layers.len().max(1));
     searcher.max_steps = options.max_steps;
     searcher.via_cost = options.via_cost;
@@ -1432,17 +1633,25 @@ fn route_board_once(
     searcher.reachability_budget = options.reachability_budget_cells;
     searcher.angle_restriction = options.angle_restriction;
     searcher.control = Some(control.clone());
-    let mut pin_states: HashMap<PinKey, Vec<usize>> = HashMap::new();
-    for connection in &connections {
-        pin_states
-            .entry(connection.from.clone())
-            .or_insert_with(|| pin_cells(board, &pin_pads, grid, &connection.from));
-        if let ConnectionTarget::Pin(pin) = &connection.to {
-            pin_states
-                .entry(pin.clone())
-                .or_insert_with(|| pin_cells(board, &pin_pads, grid, pin));
-        }
+    let pin_states = build_pin_states(board, &pin_pads, grid, &connections);
+    if pending_maps.is_none() {
+        pending_maps = Some(build_maps(
+            board,
+            &options.map,
+            workers.as_ref(),
+            &options.dfm,
+        ));
     }
+    let mut gpu_status = pending_maps.as_ref().map_or_else(
+        || GpuStatus {
+            attempted: options.map.gpu,
+            ..GpuStatus::default()
+        },
+        |maps| maps.gpu_status.clone(),
+    );
+    let pin_escape = pending_maps
+        .as_ref()
+        .map(|maps| pin_escape_summary_from_maps(board, &connections, &pin_states, maps, grid));
     let priority_flags: Vec<bool> = connections
         .iter()
         .map(|connection| connection_priority(board, options, connection))
@@ -1464,6 +1673,9 @@ fn route_board_once(
     // pins) first, shortest direct pin distance first. Those links share the
     // component's escape and bus lanes; routing them before unrelated
     // point-to-point nets keeps long detours from consuming those lanes.
+    // Connections with a planned layer preference (the dense-bus links) come
+    // before the remaining dense-component links, so the bus claims its
+    // lanes before local power and signal stubs fill them.
     let mut order: Vec<usize> = (0..connections.len()).collect();
     order.sort_by_key(|&index| {
         let connection = &connections[index];
@@ -1472,8 +1684,10 @@ fn route_board_once(
             ConnectionTarget::Plane => false,
         };
         let dense = is_dense(&connection.from) || to_dense;
+        let bus = connection.layer_bias != LayerBias::None;
         (
             u8::from(!priority_flags[index]),
+            u8::from(!bus),
             u8::from(!dense),
             direct_lengths
                 .get(index)
@@ -1619,6 +1833,45 @@ fn route_board_once(
     }
     let mut routes = best_routes.unwrap_or_else(|| vec![None; connections.len()]);
     let mut style_maps = best_maps;
+    let unrouted_before_repair = routes.iter().filter(|route| route.is_none()).count();
+    let mut window_repair_recovered = 0_usize;
+    let mut dense_bus_recovered = 0_usize;
+    if status == RouteStatus::Completed
+        && routes.iter().any(Option::is_none)
+        && let Some(maps) = style_maps.as_mut()
+    {
+        let args = RipupArgs {
+            board,
+            options,
+            connections: &connections,
+            via_links: &via_links,
+            pin_states: &pin_states,
+            planes_by_net: &planes_by_net,
+            extra_traces: &fanout_traces,
+            extra_vias: &fanout_vias,
+            history: &history,
+            workers: workers.as_ref(),
+        };
+        repair_unrouted_window(
+            &args,
+            maps,
+            &mut routes,
+            &mut searcher,
+            control,
+            &[],
+            2_000.0,
+            8,
+        );
+        let open_after_window = routes.iter().filter(|route| route.is_none()).count();
+        window_repair_recovered = unrouted_before_repair.saturating_sub(open_after_window);
+        if open_after_window > 0
+            && open_after_window <= DENSE_BUS_REPAIR_MAX_OPEN
+            && repair_unrouted_dense_bus(&args, maps, &mut routes, &mut searcher, control)
+        {
+            dense_bus_recovered = open_after_window
+                .saturating_sub(routes.iter().filter(|route| route.is_none()).count());
+        }
+    }
     let optimizer_summary =
         if status == RouteStatus::Completed && options.optimizer && options.optimizer_passes > 0 {
             let context = OptimizerContext {
@@ -1696,6 +1949,8 @@ fn route_board_once(
         optimizer_cost_before: optimizer_summary.cost_before,
         optimizer_cost_after: optimizer_summary.cost_after,
         fanout_vias: fanout_vias.len(),
+        window_repair_recovered,
+        dense_bus_recovered,
         fanout_candidates,
         fanout_skipped,
         teardrops: teardrop_traces.len(),
@@ -1721,6 +1976,7 @@ fn route_board_once(
         stats: routing_stats,
         unrouted,
         status,
+        pin_escape,
     }
 }
 
@@ -1878,6 +2134,27 @@ impl RoundContext<'_> {
         });
     }
 
+    /// Reports live pass progress so clients do not stay at `phase=grid`
+    /// (or at the previous pass's routed count) until a pass finishes.
+    fn report_routing_progress(
+        &self,
+        round: u32,
+        pass: u32,
+        routes: &[Option<RouteCopper>],
+        best_routed: usize,
+    ) {
+        let pass_routed = routes.iter().filter(|route| route.is_some()).count();
+        self.control.report(
+            RoutePhase::Routing,
+            Some(round.saturating_add(1)),
+            Some(pass),
+            None,
+            Some(pass_routed),
+            Some(best_routed.max(pass_routed)),
+            Some(self.connections.len()),
+        );
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one routing round keeps the rip-up state machine in one place"
@@ -1942,6 +2219,7 @@ impl RoundContext<'_> {
                 break;
             }
             passes += 1;
+            self.report_routing_progress(round, passes, &routes, best_routed);
             let ripups_before = ripups;
             let mut next_pending = Vec::new();
             let mut progress = false;
@@ -1992,6 +2270,7 @@ impl RoundContext<'_> {
                                 maps.add_copper(board, &copper.traces, &copper.vias);
                                 routes[connection_index] = Some(copper);
                                 progress = true;
+                                self.report_routing_progress(round, passes, &routes, best_routed);
                             }
                         } else {
                             retry.push(connection_index);
@@ -2038,6 +2317,7 @@ impl RoundContext<'_> {
                             retry.push(connection_index);
                         }
                     }
+                    self.report_routing_progress(round, passes, &routes, best_routed);
                     if let Some(reason) = self.control.check_stop() {
                         stop = Some(reason);
                         break;
@@ -2091,6 +2371,7 @@ impl RoundContext<'_> {
                         maps.add_copper(board, &copper.traces, &copper.vias);
                         routes[connection_index] = Some(copper);
                         progress = true;
+                        self.report_routing_progress(round, passes, &routes, best_routed);
                     } else {
                         blocked.push(connection_index);
                     }
@@ -2112,6 +2393,7 @@ impl RoundContext<'_> {
                         &mut ripups,
                     ) {
                         progress = true;
+                        self.report_routing_progress(round, passes, &routes, best_routed);
                     } else {
                         next_pending.push(connection_index);
                     }
@@ -2144,6 +2426,7 @@ impl RoundContext<'_> {
                         maps.add_copper(board, &copper.traces, &copper.vias);
                         routes[connection_index] = Some(copper);
                         progress = true;
+                        self.report_routing_progress(round, passes, &routes, best_routed);
                     } else if soft_retry(
                         &ripup_args,
                         connection_index,
@@ -2153,6 +2436,7 @@ impl RoundContext<'_> {
                         &mut ripups,
                     ) {
                         progress = true;
+                        self.report_routing_progress(round, passes, &routes, best_routed);
                     } else {
                         next_pending.push(connection_index);
                     }
@@ -2322,10 +2606,78 @@ fn deposit_history(
     }
 }
 
+#[derive(Clone)]
 struct Connection {
     net: usize,
     from: PinKey,
     to: ConnectionTarget,
+    layer_bias: LayerBias,
+    /// Dense-bus group this connection belongs to when the board has a
+    /// crossing dense bus.
+    bus_group: Option<u16>,
+    /// Lane coordinate along the facing row, used to order the group's links.
+    bus_lane: i64,
+    /// True when the link wraps from a dense component to a pin that is not on
+    /// the facing row of the dense pair.
+    bus_wrap: bool,
+    /// True when the link takes part in a crossing of the facing rows (or is a
+    /// far-side wrap that uses the opposite layer); these links are re-planned
+    /// by the structured dense-bus last-mile repair.
+    bus_crossing: bool,
+    /// Soft lane guide used by the structured dense-bus repair.
+    lane_guide: Option<LaneGuide>,
+    /// Soft via-slot guide used by the structured dense-bus repair.
+    via_guide: Option<ViaGuide>,
+}
+
+/// Soft lane guide for one dense-bus link: a polyline from the source-side
+/// escape, along the planned lane, to the target via or target pad edge.
+#[derive(Debug, Clone)]
+struct LaneGuide {
+    points: Vec<Point>,
+    layer: usize,
+    weight: u32,
+}
+
+/// Soft via-slot guide for one dense-bus link: a via placed far from either
+/// planned slot pays a per-cell penalty, so the staggered via rows of a dense
+/// bus are filled in the planned order instead of greedily.
+#[derive(Debug, Clone, Copy)]
+struct ViaGuide {
+    slots: [Point; 2],
+    weight: u32,
+}
+
+/// Preferred layer for a dense-component bus connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LayerBias {
+    /// No preference.
+    #[default]
+    None,
+    /// The connection wraps around the dense component: prefer the opposite
+    /// signal layer as a trunk.
+    PreferBack,
+    /// The connection stays in the local fan-out: keep it on the pad layer.
+    PreferFront,
+    /// Structured dense-bus lock: leave the pad layer at the nearest legal via
+    /// and carry the connection on the opposite signal layer as a trunk.
+    StrictBack,
+    /// Structured dense-bus lock: stay on the pad layer without layer changes.
+    StrictFront,
+}
+
+type DenseBusPair = (String, String);
+type DenseBusGroup = Vec<(usize, f64, f64)>;
+
+struct BusPairFrame {
+    facing_a: HashSet<String>,
+    facing_b: HashSet<String>,
+    perp_x: f64,
+    perp_y: f64,
+    origin_x: f64,
+    origin_y: f64,
+    centroid_a: (f64, f64),
+    centroid_b: (f64, f64),
 }
 
 #[derive(Debug, Clone)]
@@ -2498,15 +2850,45 @@ fn soft_retry(
     searcher: &mut Searcher,
     ripups: &mut u32,
 ) -> bool {
+    soft_retry_protected(args, connection_index, routes, maps, searcher, ripups, &[])
+}
+
+/// Soft-path retry that never rips the connections in `protect`. The dense-bus
+/// recovery uses it to free room for a foreign connection while keeping the
+/// guided bus routes fixed.
+fn soft_retry_protected(
+    args: &RipupArgs<'_>,
+    connection_index: usize,
+    routes: &mut [Option<RouteCopper>],
+    maps: &mut MapSet,
+    searcher: &mut Searcher,
+    ripups: &mut u32,
+    protect: &[usize],
+) -> bool {
     if args.options.max_passes == 1
         || (args.options.max_ripups > 0 && *ripups >= args.options.max_ripups)
     {
         return false;
     }
+    // Protected routes stay fixed for the soft path as well: marking their
+    // copper as hard obstacles makes the soft detour search around them
+    // instead of cutting straight through them and finding nothing to rip.
+    let scratch = if protect.is_empty() {
+        None
+    } else {
+        let mut scratch = maps.clone();
+        for &index in protect {
+            if let Some(route) = routes.get(index).and_then(Option::as_ref) {
+                scratch.add_blocked_copper(args.board, &route.traces, &route.vias);
+            }
+        }
+        Some(scratch)
+    };
+    let soft_maps = scratch.as_ref().unwrap_or(&*maps);
     let soft_route = {
         let env = RouteEnv {
             board: args.board,
-            maps: &*maps,
+            maps: soft_maps,
             via_links: args.via_links,
             pin_states: args.pin_states,
             planes_by_net: args.planes_by_net,
@@ -2522,8 +2904,12 @@ fn soft_retry(
     if let Some(path) = soft_route {
         let failed_net = args.connections[connection_index].net;
         let failed_class = args.board.nets.get(failed_net).map_or(0, |net| net.class);
-        let map = maps.for_class(failed_class);
-        let rip = soft_blocking_connections(args, map, &maps.grid, connection_index, &path, routes);
+        let map = soft_maps.for_class(failed_class);
+        let rip: HashSet<usize> =
+            soft_blocking_connections(args, map, &maps.grid, connection_index, &path, routes)
+                .into_iter()
+                .filter(|index| !protect.contains(index))
+                .collect();
         if !rip.is_empty()
             && apply_ripup_and_route(args, connection_index, &rip, routes, maps, searcher, ripups)
         {
@@ -2536,7 +2922,11 @@ fn soft_retry(
     let units_per_micrometer = args.board.resolution.units_per_micrometer();
     for radius_um in [500.0_f64, 1_000.0_f64] {
         let radius = i64_from_f64(radius_um * units_per_micrometer);
-        let rip = local_foreign_connections(args, connection_index, routes, &maps.grid, radius);
+        let rip: HashSet<usize> =
+            local_foreign_connections(args, connection_index, routes, &maps.grid, radius)
+                .into_iter()
+                .filter(|index| !protect.contains(index))
+                .collect();
         if rip.is_empty() {
             continue;
         }
@@ -2672,7 +3062,6 @@ fn attempt_ripup_and_route(
     routes[connection_index] = Some(copper);
     true
 }
-
 fn route_copper_length(route: &RouteCopper) -> i64 {
     route
         .traces
@@ -2810,6 +3199,2563 @@ fn direct_lengths(
             Some((from.x - to.x).abs() + (from.y - to.y).abs())
         })
         .collect()
+}
+
+/// Returns foreign routes nearest to a connection's pin corridor first.
+fn ranked_foreign_connections(
+    args: &RipupArgs<'_>,
+    connection_index: usize,
+    routes: &[Option<RouteCopper>],
+    grid: &crate::grid::Grid,
+    radius: i64,
+) -> Vec<usize> {
+    let Some(connection) = args.connections.get(connection_index) else {
+        return Vec::new();
+    };
+    let cells = grid.cells();
+    let mut centers = Vec::new();
+    if let Some(states) = args.pin_states.get(&connection.from)
+        && let Some(center) = pin_center_from_states(grid, states, cells)
+    {
+        centers.push(center);
+    }
+    if let ConnectionTarget::Pin(pin) = &connection.to
+        && let Some(states) = args.pin_states.get(pin)
+        && let Some(center) = pin_center_from_states(grid, states, cells)
+    {
+        centers.push(center);
+    }
+    if centers.is_empty() {
+        return Vec::new();
+    }
+    if centers.len() >= 2 {
+        let first = centers[0];
+        let last = centers[centers.len() - 1];
+        for step in 1..8_i64 {
+            centers.push(Point::new(
+                first.x + (last.x - first.x) * step / 8,
+                first.y + (last.y - first.y) * step / 8,
+            ));
+        }
+    }
+    let mut ranked: Vec<(i128, usize)> = Vec::new();
+    for (index, route) in routes.iter().enumerate() {
+        let Some(route) = route else {
+            continue;
+        };
+        let Some(entry) = args.connections.get(index) else {
+            continue;
+        };
+        if entry.net == connection.net {
+            continue;
+        }
+        let mut distance = i128::MAX;
+        for trace in &route.traces {
+            let reach = i128::from(radius + trace.width / 2);
+            for point in &trace.points {
+                for center in &centers {
+                    let dx = i128::from(point.x - center.x);
+                    let dy = i128::from(point.y - center.y);
+                    let value = dx * dx + dy * dy;
+                    if value < distance && value <= reach * reach {
+                        distance = value;
+                    }
+                }
+            }
+        }
+        for via in &route.vias {
+            let reach = i128::from(radius);
+            for center in &centers {
+                let dx = i128::from(via.center.x - center.x);
+                let dy = i128::from(via.center.y - center.y);
+                let value = dx * dx + dy * dy;
+                if value < distance && value <= reach * reach {
+                    distance = value;
+                }
+            }
+        }
+        if distance < i128::MAX {
+            ranked.push((distance, index));
+        }
+    }
+    ranked.sort_unstable();
+    ranked.into_iter().map(|(_, index)| index).collect()
+}
+
+/// Tries a local window negotiation for connections still unrouted after the
+/// negotiation rounds. The nearest foreign routes around the failed
+/// connection's corridor are removed, then the window is re-routed with the
+/// failed connection first and any connection that fails again promoted to
+/// the front of the next window round. Only a window that routes completely is
+/// committed, so the best route state is never regressed.
+#[expect(
+    clippy::too_many_lines,
+    reason = "window negotiation keeps window selection, re-routing and commit in one pass"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a corridor window repair threads the routing state and its search bounds"
+)]
+fn repair_unrouted_window(
+    args: &RipupArgs<'_>,
+    maps: &mut MapSet,
+    routes: &mut [Option<RouteCopper>],
+    searcher: &mut Searcher,
+    control: &RouteControl,
+    protect: &[usize],
+    radius_um: f64,
+    max_window: usize,
+) -> bool {
+    // A corridor window of the nearest routes, re-negotiated for up to three
+    // rounds, recovers the last blocked dense-bus links.
+    let max_rounds = 3_u32;
+    let units_per_micrometer = args.board.resolution.units_per_micrometer();
+    let radius = i64_from_f64(radius_um * units_per_micrometer);
+    let grid = maps.grid;
+    let cells = grid.cells();
+    let pin_states_center = |pin: &PinKey| -> Option<Point> {
+        let states = args.pin_states.get(pin)?;
+        pin_center_from_states(&grid, states, cells)
+    };
+    let direct_length = |connection: &Connection| -> i64 {
+        let Some(from) = pin_states_center(&connection.from) else {
+            return i64::MAX;
+        };
+        let to = match &connection.to {
+            ConnectionTarget::Pin(pin) => pin_states_center(pin),
+            ConnectionTarget::Plane => None,
+        };
+        to.map_or(i64::MAX, |to| (from.x - to.x).abs() + (from.y - to.y).abs())
+    };
+    let protected = |index: usize| -> bool { protect.contains(&index) };
+    let failed: Vec<usize> = routes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, route)| route.is_none().then_some(index))
+        .filter(|&index| !protected(index))
+        .collect();
+    let mut repaired = false;
+    for index in failed {
+        if routes.get(index).is_some_and(Option::is_some) {
+            continue;
+        }
+        if control.check_stop().is_some() {
+            break;
+        }
+        let mut window = ranked_foreign_connections(args, index, routes, &maps.grid, radius);
+        window.retain(|&other| !protected(other));
+        window.truncate(max_window.max(1));
+        if window.is_empty() {
+            continue;
+        }
+        let window_all: Vec<usize> = std::iter::once(index)
+            .chain(window.iter().copied())
+            .collect();
+        let mut fixed_traces = args.extra_traces.to_vec();
+        let mut fixed_vias = args.extra_vias.to_vec();
+        for (i, route) in routes.iter().enumerate() {
+            if window_all.contains(&i) {
+                continue;
+            }
+            if let Some(route) = route {
+                fixed_traces.extend(route.traces.iter().cloned());
+                fixed_vias.extend(route.vias.iter().cloned());
+            }
+        }
+        let mut base_maps = build_maps(
+            args.board,
+            &args.options.map,
+            args.workers,
+            &args.options.dfm,
+        );
+        base_maps.add_copper(args.board, &fixed_traces, &fixed_vias);
+        let trial_connections: Vec<Connection> = args.connections.to_vec();
+        let trial_args = RipupArgs {
+            board: args.board,
+            options: args.options,
+            connections: &trial_connections,
+            via_links: args.via_links,
+            pin_states: args.pin_states,
+            planes_by_net: args.planes_by_net,
+            extra_traces: &fixed_traces,
+            extra_vias: &fixed_vias,
+            history: args.history,
+            workers: args.workers,
+        };
+        let mut order = window_all.clone();
+        order.sort_by_key(|&i| (u8::from(i != index), direct_length(&trial_connections[i])));
+        let mut round_routes: Vec<Option<RouteCopper>> = vec![None; args.connections.len()];
+        let mut round_maps = base_maps.clone();
+        let mut succeeded = false;
+        for _ in 0..max_rounds.max(1) {
+            if control.check_stop().is_some() {
+                break;
+            }
+            round_maps = base_maps.clone();
+            round_routes = vec![None; args.connections.len()];
+            let mut failed_this: Vec<usize> = Vec::new();
+            for &i in &order {
+                let env = RouteEnv {
+                    board: args.board,
+                    maps: &round_maps,
+                    via_links: args.via_links,
+                    pin_states: args.pin_states,
+                    planes_by_net: args.planes_by_net,
+                    history: args.history,
+                    max_steps: args.options.max_steps,
+                    via_cost: args.options.via_cost,
+                    foreign_penalty: args.options.foreign_net_penalty,
+                    reachability_budget: args.options.reachability_budget_cells,
+                    angle_restriction: args.options.angle_restriction,
+                };
+                if let Some(copper) = route_connection(
+                    &env,
+                    searcher,
+                    &trial_connections[i],
+                    args.options.optimizer,
+                ) {
+                    round_maps.add_copper(args.board, &copper.traces, &copper.vias);
+                    round_routes[i] = Some(copper);
+                    continue;
+                }
+                let mut ripups = 0_u32;
+                if soft_retry(
+                    &trial_args,
+                    i,
+                    &mut round_routes,
+                    &mut round_maps,
+                    searcher,
+                    &mut ripups,
+                ) {
+                    continue;
+                }
+                failed_this.push(i);
+            }
+            if failed_this.is_empty() {
+                succeeded = true;
+                break;
+            }
+            let mut rest: Vec<usize> = order
+                .iter()
+                .copied()
+                .filter(|i| !failed_this.contains(i))
+                .collect();
+            rest.sort_by_key(|&i| direct_length(&trial_connections[i]));
+            failed_this
+                .sort_by_key(|&i| (u8::from(i != index), direct_length(&trial_connections[i])));
+            order = failed_this;
+            order.extend(rest);
+        }
+        if succeeded {
+            for &i in &window_all {
+                routes[i] = round_routes[i].take();
+            }
+            *maps = round_maps;
+            repaired = true;
+        }
+    }
+    repaired
+}
+
+/// How many connections may still be open when the structured dense-bus
+/// last-mile repair runs. It re-plans a whole bus group, so it is reserved for
+/// the end of a routing attempt rather than spent on every intermediate pass.
+const DENSE_BUS_REPAIR_MAX_OPEN: usize = 2;
+
+/// Phase of one link in a structured dense-bus repair order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BusOrderPhase {
+    /// Facing-row link kept on the pad layer.
+    LocalFront,
+    /// Facing-row link carried on the opposite layer as a trunk.
+    LocalBack,
+    /// Wrap link carried on the opposite layer as a trunk.
+    WrapBack,
+    /// Wrap link kept on the pad layer around the side of the component.
+    WrapFront,
+}
+
+/// Orders one dense-bus repair window for a variant: the group's own links come
+/// first in lane order grouped by bus phase, and any foreign routes ripped up
+/// with the window are re-routed afterwards so the bus claims its lanes first.
+fn dense_bus_plan_order(
+    connections: &[Connection],
+    window: &[usize],
+    members: &[usize],
+    ascending_x: bool,
+    phases: [BusOrderPhase; 4],
+    direct_lengths: &[i64],
+) -> Vec<usize> {
+    let mut ordered: Vec<(usize, i64, usize)> = Vec::new();
+    let mut foreign = Vec::new();
+    for &index in window {
+        let Some(connection) = connections.get(index) else {
+            continue;
+        };
+        // Only this group's own links are lane-ordered; connections of other
+        // dense buses (or foreign routes) must follow the bus, never precede
+        // it and consume the corridor it needs.
+        if !members.contains(&index) || connection.bus_group.is_none() {
+            foreign.push(index);
+            continue;
+        }
+        let phase = match (connection.bus_wrap, connection.layer_bias) {
+            (true, LayerBias::PreferFront | LayerBias::StrictFront) => BusOrderPhase::WrapFront,
+            (true, _) => BusOrderPhase::WrapBack,
+            (false, LayerBias::PreferFront | LayerBias::StrictFront) => BusOrderPhase::LocalFront,
+            (false, _) => BusOrderPhase::LocalBack,
+        };
+        let rank = phases
+            .iter()
+            .position(|entry| *entry == phase)
+            .unwrap_or(phases.len());
+        // Ascending source/target x order gives the reference nesting: the
+        // leftmost source lane is routed first and later lanes pass above it.
+        let lane = if ascending_x {
+            connection.bus_lane.saturating_neg()
+        } else {
+            connection.bus_lane
+        };
+        ordered.push((rank, lane, index));
+    }
+    ordered.sort_unstable();
+    foreign.sort_by_key(|&index| {
+        (
+            direct_lengths.get(index).copied().unwrap_or(i64::MAX),
+            index,
+        )
+    });
+    let mut result: Vec<usize> = ordered.into_iter().map(|(_, _, index)| index).collect();
+    result.extend(foreign);
+    result
+}
+
+/// Layer lock applied to one dense-bus link for a repair variant.
+fn bus_repair_bias(connection: &Connection, strict: bool) -> LayerBias {
+    if !strict || connection.bus_group.is_none() {
+        return connection.layer_bias;
+    }
+    if matches!(
+        connection.layer_bias,
+        LayerBias::PreferFront | LayerBias::StrictFront
+    ) {
+        LayerBias::StrictFront
+    } else {
+        LayerBias::StrictBack
+    }
+}
+
+/// Returns foreign routes nearest to the planned dense-bus corridor: a route
+/// enters the corridor when one of its trace segments or vias passes near a
+/// member pin, a planned lane guide, or a planned via slot. Traces are only
+/// compared with features on their own copper layer; vias are compared with
+/// every layer. Routes are ordered nearest first and limited to `limit`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "corridor feature collection and segment distance ranking stay in one deterministic pass"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the ranking threads the group, its planned geometry and the current routes"
+)]
+fn ranked_foreign_for_bus(
+    args: &RipupArgs<'_>,
+    members: &[usize],
+    routes: &[Option<RouteCopper>],
+    grid: &crate::grid::Grid,
+    guides: &[Option<LaneGuide>],
+    via_guides: &[Option<ViaGuide>],
+    radius: i64,
+    limit: usize,
+) -> Vec<usize> {
+    let cells = grid.cells();
+    let mut points_any: Vec<Point> = Vec::new();
+    let mut points_on_layer: Vec<(usize, Point)> = Vec::new();
+    let segments_any: Vec<(Point, Point)> = Vec::new();
+    let mut segments_on_layer: Vec<(usize, Point, Point)> = Vec::new();
+    for &index in members {
+        let Some(connection) = args.connections.get(index) else {
+            continue;
+        };
+        for pin in [
+            Some(&connection.from),
+            match &connection.to {
+                ConnectionTarget::Pin(pin) => Some(pin),
+                ConnectionTarget::Plane => None,
+            },
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let Some(states) = args.pin_states.get(pin) else {
+                continue;
+            };
+            let Some(center) = pin_center_from_states(grid, states, cells) else {
+                continue;
+            };
+            let layer = states.first().map_or(0, |state| state / cells);
+            points_on_layer.push((layer, center));
+        }
+        if let Some(guide) = guides.get(index).and_then(Option::as_ref) {
+            for pair in guide.points.windows(2) {
+                segments_on_layer.push((guide.layer, pair[0], pair[1]));
+            }
+            for point in &guide.points {
+                points_on_layer.push((guide.layer, *point));
+            }
+        }
+        if let Some(guide) = via_guides.get(index).and_then(Option::as_ref) {
+            for slot in &guide.slots {
+                points_any.push(*slot);
+            }
+        }
+    }
+    if points_any.is_empty()
+        && points_on_layer.is_empty()
+        && segments_any.is_empty()
+        && segments_on_layer.is_empty()
+    {
+        return Vec::new();
+    }
+    let point_nearest = |point: Point, layer: Option<usize>, reach: i128| -> i128 {
+        let limit = reach * reach;
+        let mut best = i128::MAX;
+        for feature in &points_any {
+            let dx = i128::from(point.x - feature.x);
+            let dy = i128::from(point.y - feature.y);
+            let value = dx * dx + dy * dy;
+            if value < best && value <= limit {
+                best = value;
+            }
+        }
+        for &(feature_layer, feature) in &points_on_layer {
+            if let Some(layer) = layer
+                && layer != feature_layer
+            {
+                continue;
+            }
+            let dx = i128::from(point.x - feature.x);
+            let dy = i128::from(point.y - feature.y);
+            let value = dx * dx + dy * dy;
+            if value < best && value <= limit {
+                best = value;
+            }
+        }
+        for &(start, end) in &segments_any {
+            let value = point_segment_distance_sq(point, start, end);
+            if value < best && value <= limit {
+                best = value;
+            }
+        }
+        for &(feature_layer, start, end) in &segments_on_layer {
+            if let Some(layer) = layer
+                && layer != feature_layer
+            {
+                continue;
+            }
+            let value = point_segment_distance_sq(point, start, end);
+            if value < best && value <= limit {
+                best = value;
+            }
+        }
+        best
+    };
+    let segment_nearest = |start: Point, end: Point, layer: Option<usize>, reach: i128| -> i128 {
+        let limit = reach * reach;
+        let mut best = i128::MAX;
+        for feature in &points_any {
+            let value = point_segment_distance_sq(*feature, start, end);
+            if value < best && value <= limit {
+                best = value;
+            }
+        }
+        for &(feature_layer, feature) in &points_on_layer {
+            if let Some(layer) = layer
+                && layer != feature_layer
+            {
+                continue;
+            }
+            let value = point_segment_distance_sq(feature, start, end);
+            if value < best && value <= limit {
+                best = value;
+            }
+        }
+        for &(first, second) in &segments_any {
+            let value = segment_segment_distance_sq(start, end, first, second);
+            if value < best && value <= limit {
+                best = value;
+            }
+        }
+        for &(feature_layer, first, second) in &segments_on_layer {
+            if let Some(layer) = layer
+                && layer != feature_layer
+            {
+                continue;
+            }
+            let value = segment_segment_distance_sq(start, end, first, second);
+            if value < best && value <= limit {
+                best = value;
+            }
+        }
+        best
+    };
+    let base_reach = i128::from(radius.max(0));
+    let mut ranked: Vec<(i128, usize)> = Vec::new();
+    for (index, route) in routes.iter().enumerate() {
+        if members.contains(&index) {
+            continue;
+        }
+        let Some(route) = route else {
+            continue;
+        };
+        let mut nearest = i128::MAX;
+        for trace in &route.traces {
+            let reach = base_reach + i128::from(trace.width / 2);
+            for pair in trace.points.windows(2) {
+                nearest = nearest.min(segment_nearest(pair[0], pair[1], Some(trace.layer), reach));
+            }
+            for point in &trace.points {
+                nearest = nearest.min(point_nearest(*point, Some(trace.layer), reach));
+            }
+        }
+        for via in &route.vias {
+            nearest = nearest.min(point_nearest(via.center, None, base_reach));
+        }
+        if nearest < i128::MAX {
+            ranked.push((nearest, index));
+        }
+    }
+    ranked.sort_unstable();
+    ranked.truncate(limit);
+    ranked.into_iter().map(|(_, index)| index).collect()
+}
+
+/// Squared distance between the segments `first_start..first_end` and
+/// `second_start..second_end`.
+fn segment_segment_distance_sq(
+    first_start: Point,
+    first_end: Point,
+    second_start: Point,
+    second_end: Point,
+) -> i128 {
+    if segments_intersect(first_start, first_end, second_start, second_end) {
+        return 0;
+    }
+    let mut best = point_segment_distance_sq(first_start, second_start, second_end);
+    best = best.min(point_segment_distance_sq(
+        first_end,
+        second_start,
+        second_end,
+    ));
+    best = best.min(point_segment_distance_sq(
+        second_start,
+        first_start,
+        first_end,
+    ));
+    best = best.min(point_segment_distance_sq(
+        second_end,
+        first_start,
+        first_end,
+    ));
+    best
+}
+
+/// Returns whether two closed segments intersect or touch.
+fn segments_intersect(
+    first_start: Point,
+    first_end: Point,
+    second_start: Point,
+    second_end: Point,
+) -> bool {
+    let orientation = |a: Point, b: Point, c: Point| -> i128 {
+        i128::from(b.x - a.x) * i128::from(c.y - a.y)
+            - i128::from(b.y - a.y) * i128::from(c.x - a.x)
+    };
+    let first_a = orientation(first_start, first_end, second_start);
+    let first_b = orientation(first_start, first_end, second_end);
+    let second_a = orientation(second_start, second_end, first_start);
+    let second_b = orientation(second_start, second_end, first_end);
+    let straddles = |first: i128, second: i128| -> bool {
+        (first <= 0 && second >= 0) || (first >= 0 && second <= 0)
+    };
+    let on_segment = |a: Point, b: Point, point: Point| -> bool {
+        point.x >= a.x.min(b.x)
+            && point.x <= a.x.max(b.x)
+            && point.y >= a.y.min(b.y)
+            && point.y <= a.y.max(b.y)
+    };
+    if straddles(first_a, first_b) && straddles(second_a, second_b) {
+        return true;
+    }
+    (first_a == 0 && on_segment(first_start, first_end, second_start))
+        || (first_b == 0 && on_segment(first_start, first_end, second_end))
+        || (second_a == 0 && on_segment(second_start, second_end, first_start))
+        || (second_b == 0 && on_segment(second_start, second_end, first_end))
+}
+
+/// Squared distance from `point` to the segment `start..end`.
+fn point_segment_distance_sq(point: Point, start: Point, end: Point) -> i128 {
+    let dx = i128::from(end.x - start.x);
+    let dy = i128::from(end.y - start.y);
+    let px = i128::from(point.x - start.x);
+    let py = i128::from(point.y - start.y);
+    let length_sq = dx * dx + dy * dy;
+    if length_sq == 0 {
+        return px * px + py * py;
+    }
+    let dot = px * dx + py * dy;
+    if dot <= 0 {
+        return px * px + py * py;
+    }
+    if dot >= length_sq {
+        let qx = i128::from(point.x - end.x);
+        let qy = i128::from(point.y - end.y);
+        return qx * qx + qy * qy;
+    }
+    let cross = px * dy - py * dx;
+    (cross * cross) / length_sq
+}
+
+/// One opposite-layer link of a dense-bus group whose trunk lane wraps
+/// around the target component.
+struct WrapLink {
+    index: usize,
+    source_point: Option<Point>,
+    target_point: Option<Point>,
+    source_slot: Point,
+    target_slot: Point,
+    near_source: bool,
+    layer: usize,
+    lane_x: i64,
+}
+
+/// Plans soft lane guides for the local (facing-row) links and the wraps of
+/// one dense-bus group. The facing-row channel is measured along the pair
+/// axis, perpendicular to the facing rows; pad-layer lanes are assigned from
+/// the target row towards the source row in target-coordinate order, while
+/// trunk lanes are assigned from the source row downwards in source-coordinate
+/// order. Each link measures the channel against its own pins, so a slightly
+/// tilted row does not shift the lanes off the channel. When the crossings
+/// include opposite-layer links, the target side of the channel reserves a via
+/// row, so the lowest pad-layer lane clears those vias.
+#[expect(
+    clippy::too_many_lines,
+    reason = "lane geometry derives axis, row edges, via rows and lane ranks in one deterministic pass"
+)]
+fn plan_dense_bus_lane_guides(
+    args: &RipupArgs<'_>,
+    members: &[usize],
+    grid: &crate::grid::Grid,
+    via_guides: &[Option<ViaGuide>],
+) -> Vec<Option<LaneGuide>> {
+    // A guided link follows its planned lane exactly: the corridors leave only
+    // one grid row of clearance between neighbouring lanes, so a cheap
+    // one-cell detour is enough to collide with the next lane. Each cell pays
+    // for every pitch it deviates from the guide, and the weight makes the
+    // planned path cheaper than any off-lane shortcut.
+    const LANE_GUIDE_WEIGHT: u32 = 30;
+    // Every 45 degree diagonal of the pad-layer front links runs along the
+    // lattice diagonal `x + y = c`; the diagonals are spread by this step.
+    const FRONT_DIAGONAL_STEP: i64 = 5600;
+    // Wrap fan steps: the outer wrap fans are nested 45 degree diagonals
+    // offset from the near fan, and each outer source via raises the next
+    // diagonal by WRAP_VIA_STEP; near wraps leave their source via downward
+    // by NEAR_FAN_DROP pitches.
+    const WRAP_FAN_STEP: i64 = 5600;
+    const WRAP_VIA_STEP: i64 = 7560;
+    const NEAR_FAN_DROP: i64 = 14;
+    let mut guides: Vec<Option<LaneGuide>> = vec![None; args.connections.len()];
+    let cells = grid.cells();
+    let pin_pads = args.board.pin_pads();
+    let pin_center = |pin: &PinKey| -> Option<Point> {
+        let states = args.pin_states.get(pin)?;
+        pin_center_from_states(grid, states, cells)
+    };
+    let pin_layer = |pin: &PinKey| -> Option<usize> {
+        let states = args.pin_states.get(pin)?;
+        states.first().map(|state| state / cells)
+    };
+    let mut component_a = String::new();
+    let mut component_b = String::new();
+    // (connection index, source center, target center, source pin, target pin)
+    let mut local: Vec<(usize, Point, Point, PinKey, PinKey)> = Vec::new();
+    for &index in members {
+        let Some(connection) = args.connections.get(index) else {
+            continue;
+        };
+        if connection.bus_wrap || connection.bus_group.is_none() {
+            continue;
+        }
+        let ConnectionTarget::Pin(to_pin) = &connection.to else {
+            continue;
+        };
+        let from = &connection.from;
+        if from.component == to_pin.component {
+            continue;
+        }
+        if component_a.is_empty() {
+            let (a, b) = if from.component <= to_pin.component {
+                (from.component.clone(), to_pin.component.clone())
+            } else {
+                (to_pin.component.clone(), from.component.clone())
+            };
+            component_a = a;
+            component_b = b;
+        }
+        let (Some(from_center), Some(to_center)) = (pin_center(from), pin_center(to_pin)) else {
+            continue;
+        };
+        let (source_pin, source_center, target_pin, target_center) =
+            if from.component == component_b {
+                (from, from_center, to_pin, to_center)
+            } else if to_pin.component == component_b {
+                (to_pin, to_center, from, from_center)
+            } else {
+                continue;
+            };
+        local.push((
+            index,
+            source_center,
+            target_center,
+            source_pin.clone(),
+            target_pin.clone(),
+        ));
+    }
+    if local.len() < 2 {
+        return guides;
+    }
+    // Row axis from the centred pin clouds (the two facing rows are parallel);
+    // the pair axis is its perpendicular, oriented from the target row towards
+    // the source row. The centroid difference alone would tilt the axis
+    // whenever the two rows carry different pin distributions.
+    let count = f64_from_i64(i64::try_from(local.len()).unwrap_or(1));
+    let inv = 1.0 / count;
+    let mut sum_source = (0.0_f64, 0.0_f64);
+    let mut sum_target = (0.0_f64, 0.0_f64);
+    for &(_, source, target, _, _) in &local {
+        sum_source.0 += f64_from_i64(source.x);
+        sum_source.1 += f64_from_i64(source.y);
+        sum_target.0 += f64_from_i64(target.x);
+        sum_target.1 += f64_from_i64(target.y);
+    }
+    let mean_source = (sum_source.0 * inv, sum_source.1 * inv);
+    let mean_target = (sum_target.0 * inv, sum_target.1 * inv);
+    let (mut cxx, mut cyy, mut cxy) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for &(_, source, target, _, _) in &local {
+        for (point, mean) in [(source, mean_source), (target, mean_target)] {
+            let dx = f64_from_i64(point.x) - mean.0;
+            let dy = f64_from_i64(point.y) - mean.1;
+            cxx += dx * dx;
+            cyy += dy * dy;
+            cxy += dx * dy;
+        }
+    }
+    if cxx + cyy <= 0.0 {
+        return guides;
+    }
+    let angle = 0.5 * (2.0 * cxy).atan2(cxx - cyy);
+    let (rx, ry) = (angle.cos(), angle.sin());
+    let mut ux = -ry;
+    let mut uy = rx;
+    if (mean_source.0 - mean_target.0) * ux + (mean_source.1 - mean_target.1) * uy < 0.0 {
+        ux = -ux;
+        uy = -uy;
+    }
+    let (px, py) = (rx, ry);
+    let project_u =
+        |point: Point| -> f64 { f64_from_i64(point.x) * ux + f64_from_i64(point.y) * uy };
+    let project_p =
+        |point: Point| -> f64 { f64_from_i64(point.x) * px + f64_from_i64(point.y) * py };
+    let pad_corners = |pad_index: usize| -> Vec<Point> {
+        let Some(pad) = args.board.pads.get(pad_index) else {
+            return Vec::new();
+        };
+        let bbox = pad.shape.bbox();
+        vec![
+            Point::new(bbox.min.x, bbox.min.y),
+            Point::new(bbox.max.x, bbox.min.y),
+            Point::new(bbox.min.x, bbox.max.y),
+            Point::new(bbox.max.x, bbox.max.y),
+        ]
+    };
+    // Projected channel-side pad edge of one pin: the minimum for the source
+    // row (edge facing the target) and the maximum for the target row.
+    let pin_edge_u = |pin: &PinKey, source_side: bool| -> f64 {
+        let mut edge = if source_side {
+            f64::INFINITY
+        } else {
+            f64::NEG_INFINITY
+        };
+        if let Some(indices) = pin_pads.get(pin) {
+            for &pad_index in indices {
+                for corner in pad_corners(pad_index) {
+                    let value = project_u(corner);
+                    if source_side {
+                        edge = edge.min(value);
+                    } else {
+                        edge = edge.max(value);
+                    }
+                }
+            }
+        }
+        edge
+    };
+    let Some(first_connection) = local
+        .first()
+        .and_then(|&(index, _, _, _, _)| args.connections.get(index))
+    else {
+        return guides;
+    };
+    let Some(first_net) = args.board.nets.get(first_connection.net) else {
+        return guides;
+    };
+    let class = first_net.class;
+    let width = args
+        .board
+        .class_width(class)
+        .max(args.board.default_width)
+        .max(1);
+    let clearance = args.board.clearance(class, class);
+    let pitch = grid.pitch.max(1);
+    let halo = width / 2 + clearance + pitch;
+    let via_radius = if args.board.layers.len() >= 2 {
+        selected_via(args.board, class, 0, 1)
+            .and_then(|definition| args.board.vias.get(definition))
+            .map_or(0, |via| via.radius)
+    } else {
+        0
+    };
+    let via_clear = via_radius + clearance + 3 * pitch;
+    let via_trace = via_radius + clearance + width / 2 + pitch;
+    let lane_pitch = ((width + clearance + pitch + pitch - 1) / pitch) * pitch;
+    let lane_pitch_f = f64_from_i64(lane_pitch);
+    let halo_f = f64_from_i64(halo);
+    let via_clear_f = f64_from_i64(via_clear);
+    let via_trace_f = f64_from_i64(via_trace);
+    let trace_margin_f = f64_from_i64(width + clearance + pitch);
+    let pad_layer = pin_layer(&local[0].3).unwrap_or(0);
+    let trunk_layer = args
+        .board
+        .layers
+        .iter()
+        .enumerate()
+        .find(|(index, layer)| *index != pad_layer && layer.signal)
+        .map_or(pad_layer, |(index, _)| index);
+    let frame_point = |u_coord: f64, perp_coord: f64| -> Point {
+        Point::new(
+            i64_from_f64(ux * u_coord + px * perp_coord),
+            i64_from_f64(uy * u_coord + py * perp_coord),
+        )
+    };
+    let mut front: Vec<(usize, f64, f64, f64, f64)> = Vec::new();
+    let mut back: Vec<(usize, f64, f64, f64, f64)> = Vec::new();
+    for &(index, source, target, ref source_pin, ref target_pin) in &local {
+        let Some(connection) = args.connections.get(index) else {
+            continue;
+        };
+        let entry = (
+            index,
+            project_p(source),
+            project_p(target),
+            pin_edge_u(source_pin, true),
+            pin_edge_u(target_pin, false),
+        );
+        if matches!(
+            connection.layer_bias,
+            LayerBias::PreferFront | LayerBias::StrictFront
+        ) {
+            front.push(entry);
+        } else {
+            back.push(entry);
+        }
+    }
+    let reserve_via = !back.is_empty();
+    // Pad-layer lanes: from the target row towards the source row in target
+    // order. Each lane runs from the source pad down to its lane row, turns 45
+    // degrees down onto its own drop column (clearing the source-via row and
+    // the target-via row), descends and finally steps sideways into the target
+    // pad. Lane rows, drop columns and diagonals sit on the grid so the search
+    // can follow the guide exactly.
+    front.sort_by(|first, second| first.2.total_cmp(&second.2));
+    let local_entry = |index: usize| -> Option<&(usize, Point, Point, PinKey, PinKey)> {
+        local.iter().find(|entry| entry.0 == index)
+    };
+    let mut back_target_x = i64::MIN;
+    for &(index, _, _, _, _) in &back {
+        if let Some(guide) = via_guides.get(index).and_then(Option::as_ref) {
+            back_target_x = back_target_x.max(guide.slots[1].x);
+        }
+    }
+    let mut next_drop_x = if back_target_x > i64::MIN {
+        back_target_x + via_trace + 2 * pitch
+    } else {
+        i64::MIN / 2
+    };
+    let drop_step = i64_from_f64(trace_margin_f) + 2 * pitch;
+    let mut front_drops: Vec<i64> = Vec::with_capacity(front.len());
+    for &(index, _, _, _, _) in &front {
+        let target_x = local_entry(index).map_or(back_target_x, |entry| entry.2.x);
+        let drop_x = grid_ceil_x(grid, target_x.max(next_drop_x));
+        front_drops.push(drop_x);
+        next_drop_x = drop_x + drop_step;
+    }
+    let lane_source_x = front
+        .first()
+        .and_then(|entry| local_entry(entry.0))
+        .map_or(0, |entry| entry.1.x);
+    let mut c_max: Option<i64> = None;
+    for source_slot in via_guides.iter().flatten().map(|guide| guide.slots[0]) {
+        if source_slot.x <= lane_source_x {
+            continue;
+        }
+        let sum = source_slot.x + source_slot.y;
+        let bound = f64_from_i64(sum)
+            - (via_trace_f + 2.0 * f64_from_i64(pitch)) * std::f64::consts::SQRT_2;
+        let steps = ((bound - f64_from_i64(sum)) / f64_from_i64(pitch)).floor();
+        let candidate = sum + i64_from_f64(steps) * pitch;
+        c_max = Some(c_max.map_or(candidate, |current: i64| current.min(candidate)));
+    }
+    let front_last = front.len().saturating_sub(1);
+    for (slot, &(index, source_perp, _target_perp, source_edge, target_edge)) in
+        front.iter().enumerate()
+    {
+        let Some(entry) = local_entry(index) else {
+            continue;
+        };
+        let (source_point, target_point, target_pin) = (entry.1, entry.2, &entry.4);
+        let rank = i64::try_from(slot).unwrap_or(0);
+        let lowest = if reserve_via {
+            target_edge + via_clear_f + via_trace_f
+        } else {
+            target_edge + halo_f
+        };
+        let mut lane = lowest + f64_from_i64(rank) * lane_pitch_f;
+        let limit = source_edge - halo_f;
+        if lane > limit {
+            lane = limit;
+        }
+        let lane_y = grid_snap_y(grid, frame_point(lane, source_perp).y);
+        let drop_x = front_drops[slot];
+        // Target pad geometry: top edge, right edge and the left edge of the
+        // next pad in the same row (the halo wall the drop must not enter).
+        let mut target_top = i64::MIN;
+        let mut target_bottom = i64::MAX;
+        let mut target_right = i64::MIN;
+        let mut target_layer = pad_layer;
+        if let Some(indices) = pin_pads.get(target_pin) {
+            for &pad_index in indices {
+                if let Some(pad) = args.board.pads.get(pad_index) {
+                    let bbox = pad.shape.bbox();
+                    target_top = target_top.max(bbox.max.y);
+                    target_bottom = target_bottom.min(bbox.min.y);
+                    target_right = target_right.max(bbox.max.x);
+                    target_layer = pad.layer;
+                }
+            }
+        }
+        let mut adjacent_left = i64::MAX;
+        for pad in &args.board.pads {
+            if pad.layer != target_layer {
+                continue;
+            }
+            let bbox = pad.shape.bbox();
+            if bbox.min.y > target_top || bbox.max.y < target_bottom {
+                continue;
+            }
+            if bbox.min.x > target_right && bbox.min.x - target_right <= 3000 {
+                adjacent_left = adjacent_left.min(bbox.min.x);
+            }
+        }
+        let delta = drop_x - target_point.x;
+        let exclusive = if adjacent_left < i64::MAX {
+            adjacent_left - halo - target_point.x
+        } else {
+            i64::MAX / 4
+        };
+        let mut points: Vec<Point> = vec![
+            Point::new(source_point.x, source_point.y),
+            Point::new(source_point.x, lane_y),
+        ];
+        let mut placed_diagonal = false;
+        if let Some(c_max) = c_max {
+            let step = i64::try_from(front_last.saturating_sub(slot)).unwrap_or(0);
+            let c = c_max - step * FRONT_DIAGONAL_STEP;
+            let p_turn = c - lane_y;
+            if p_turn > source_point.x {
+                points.push(Point::new(p_turn, lane_y));
+                points.push(Point::new(drop_x, c - drop_x));
+                placed_diagonal = true;
+            }
+        }
+        if !placed_diagonal {
+            points.push(Point::new(drop_x, lane_y));
+        }
+        // Approach the target pad: a straight drop into the pad centre while
+        // the column stays outside the neighbouring pad's halo, otherwise a 45
+        // degree step to the pad centre above the pad row.
+        let jog = adjacent_left < i64::MAX && delta > exclusive - 3 * pitch;
+        if jog && target_top > i64::MIN {
+            let gap_offset = f64_from_i64(adjacent_left - target_point.x);
+            let d = f64_from_i64(delta);
+            let mut h = if d <= gap_offset {
+                (halo_f * std::f64::consts::SQRT_2 - (gap_offset - d)).max(0.0)
+            } else {
+                (d - gap_offset + halo_f * std::f64::consts::SQRT_2).max(halo_f)
+            };
+            h += 3.0 * f64_from_i64(pitch);
+            let u_app = i64_from_f64(f64_from_i64(target_top) + h);
+            points.push(Point::new(drop_x, u_app));
+            points.push(Point::new(target_point.x, u_app - delta));
+            points.push(Point::new(target_point.x, target_point.y));
+        } else {
+            points.push(Point::new(drop_x, target_point.y));
+            if drop_x != target_point.x {
+                points.push(Point::new(target_point.x, target_point.y));
+            }
+        }
+        guides[index] = Some(LaneGuide {
+            points,
+            layer: pad_layer,
+            weight: LANE_GUIDE_WEIGHT,
+        });
+    }
+    // Trunk lanes: from the source row towards the target row in source order.
+    // A lane that passes over a foreign source via is jogged down (with a 45
+    // degree step) past the via row before continuing on its base lane; the
+    // jog positions are staggered so the diagonals keep lane clearance.
+    // Four facing-row back links pack as a nested fan: the two outer lanes
+    // turn down left of the lanes inside them, and the middle lanes dip under
+    // the source-via row and the previous dip before settling on their row.
+    // This keeps the corridor beside the component free for the side-pin
+    // escapes and the opposite-side routes.
+    let mut local_fan_done = false;
+    if trunk_layer != pad_layer && back.len() == 4 {
+        let mut sorted: Vec<(usize, f64, f64, f64, f64)> = Vec::new();
+        for &(index, _, _, _, _) in &back {
+            let Some(guide) = via_guides.get(index).and_then(Option::as_ref) else {
+                continue;
+            };
+            let source = guide.slots[0];
+            let target = guide.slots[1];
+            sorted.push((
+                index,
+                project_u(source),
+                project_p(source),
+                project_u(target),
+                project_p(target),
+            ));
+        }
+        sorted.sort_by(|first, second| first.2.total_cmp(&second.2));
+        let monotone = sorted.len() == 4
+            && sorted
+                .windows(2)
+                .all(|pair| pair[0].2 < pair[1].2 && pair[0].4 < pair[1].4);
+        if monotone {
+            let (i0, u0, p0, tgt0_u, t0) = sorted[0];
+            let (i1, src1_u, p1, tgt1_u, t1) = sorted[1];
+            let (i2, src2_u, p2, tgt2_u, t2) = sorted[2];
+            let (i3, u3, p3, tgt3_u, t3) = sorted[3];
+            let lane1_u = u0 - lane_pitch_f;
+            let lane2_u = u0 - 2.0 * lane_pitch_f;
+            let dip1 = u0 - via_trace_f - f64_from_i64(pitch);
+            let dip2 = dip1 - trace_margin_f - f64_from_i64(pitch);
+            let p_end1 = p0 - via_trace_f - f64_from_i64(pitch);
+            let p_end2 = p_end1 - trace_margin_f - f64_from_i64(pitch);
+            let turn3 = t3;
+            let turn2 = (t2 + 2500.0).min(turn3 - trace_margin_f);
+            let turn1 = (t1 + 2500.0).min(turn2 - trace_margin_f);
+            let turn0 = (t0 + 2500.0).min(turn1 - trace_margin_f);
+            let pad = |index: usize| -> Option<(Point, Point)> {
+                local
+                    .iter()
+                    .find(|entry| entry.0 == index)
+                    .map(|entry| (entry.1, entry.2))
+            };
+            let push_descent =
+                |points: &mut Vec<Point>, lane_u: f64, turn: f64, target_u: f64, target_p: f64| {
+                    let drop = lane_u - target_u;
+                    if drop > 0.0 {
+                        let reach = turn - target_p;
+                        if reach >= drop {
+                            points.push(frame_point(target_u, turn - drop));
+                            if turn - drop - target_p > 1.0 {
+                                points.push(frame_point(target_u, target_p));
+                            }
+                        } else {
+                            points.push(frame_point(lane_u - reach, target_p));
+                            if lane_u - reach - target_u > 1.0 {
+                                points.push(frame_point(target_u, target_p));
+                            }
+                        }
+                    } else {
+                        points.push(frame_point(lane_u, target_p));
+                    }
+                };
+            let place = |index: usize, points: Vec<Point>, guides: &mut Vec<Option<LaneGuide>>| {
+                guides[index] = Some(LaneGuide {
+                    points,
+                    layer: trunk_layer,
+                    weight: LANE_GUIDE_WEIGHT,
+                });
+            };
+            if let (Some((s0, tpad0)), Some(guide)) =
+                (pad(i0), via_guides.get(i0).and_then(Option::as_ref))
+            {
+                let mut points = vec![s0, guide.slots[0], frame_point(u0, turn0)];
+                push_descent(&mut points, u0, turn0, tgt0_u, t0);
+                points.push(guide.slots[1]);
+                points.push(tpad0);
+                place(i0, points, &mut guides);
+            }
+            if let (Some((s1, tpad1)), Some(guide)) =
+                (pad(i1), via_guides.get(i1).and_then(Option::as_ref))
+            {
+                let drop = src1_u - dip1;
+                let rise = dip1 - lane1_u;
+                let mut points = vec![
+                    s1,
+                    guide.slots[0],
+                    frame_point(dip1, p1 - drop),
+                    frame_point(dip1, p_end1),
+                    frame_point(lane1_u, p_end1 - rise),
+                    frame_point(lane1_u, turn1),
+                ];
+                push_descent(&mut points, lane1_u, turn1, tgt1_u, t1);
+                points.push(guide.slots[1]);
+                points.push(tpad1);
+                place(i1, points, &mut guides);
+            }
+            if let (Some((s2, tpad2)), Some(guide)) =
+                (pad(i2), via_guides.get(i2).and_then(Option::as_ref))
+            {
+                let drop = src2_u - dip2;
+                let rise = dip2 - lane2_u;
+                let mut points = vec![
+                    s2,
+                    guide.slots[0],
+                    frame_point(dip2, p2 - drop),
+                    frame_point(dip2, p_end2),
+                    frame_point(lane2_u, p_end2 - rise),
+                    frame_point(lane2_u, turn2),
+                ];
+                push_descent(&mut points, lane2_u, turn2, tgt2_u, t2);
+                points.push(guide.slots[1]);
+                points.push(tpad2);
+                place(i2, points, &mut guides);
+            }
+            if let (Some((s3, tpad3)), Some(guide)) =
+                (pad(i3), via_guides.get(i3).and_then(Option::as_ref))
+            {
+                let mut points = vec![
+                    s3,
+                    frame_point(src1_u, p3),
+                    guide.slots[0],
+                    frame_point(u3, turn3),
+                ];
+                if (u3 - tgt3_u).abs() > 1.0 {
+                    points.push(frame_point(tgt3_u, turn3));
+                }
+                points.push(guide.slots[1]);
+                points.push(tpad3);
+                place(i3, points, &mut guides);
+            }
+            local_fan_done = true;
+        }
+    }
+    if trunk_layer != pad_layer && !local_fan_done {
+        back.sort_by(|first, second| first.1.total_cmp(&second.1));
+        let mut lanes: Vec<(usize, f64)> = Vec::new();
+        for (rank, &(index, _, _, source_edge, target_edge)) in back.iter().enumerate() {
+            let lane = source_edge
+                - halo_f
+                - f64_from_i64(i64::try_from(rank).unwrap_or(0)) * lane_pitch_f;
+            if lane < target_edge + halo_f - 0.001 {
+                continue;
+            }
+            lanes.push((index, lane));
+        }
+        let mut back_sources: Vec<(usize, f64, f64)> = Vec::new();
+        for &(index, _, _, _, _) in &back {
+            if let Some(guide) = via_guides.get(index).and_then(Option::as_ref) {
+                let slot = guide.slots[0];
+                back_sources.push((index, project_p(slot), project_u(slot)));
+            }
+        }
+        let source_clear = via_trace_f + f64_from_i64(pitch);
+        let mut first_jog: Option<usize> = None;
+        let mut shift = 0.0_f64;
+        for (rank, &(index, lane)) in lanes.iter().enumerate() {
+            let Some(guide) = via_guides.get(index).and_then(Option::as_ref) else {
+                continue;
+            };
+            let source_perp = project_p(guide.slots[0]);
+            let target_perp = project_p(guide.slots[1]);
+            let low = source_perp.min(target_perp);
+            let high = source_perp.max(target_perp);
+            let mut needed = 0.0_f64;
+            for &(other, perp, u) in &back_sources {
+                if other == index || perp <= low || perp >= high {
+                    continue;
+                }
+                let bound = u - source_clear;
+                if lane > bound {
+                    needed = needed.max(lane - bound);
+                }
+            }
+            if needed > 0.0 {
+                if first_jog.is_none() {
+                    first_jog = Some(rank);
+                }
+                shift = shift.max(needed);
+            }
+        }
+        let mut jog_base = 0.0_f64;
+        if let Some(first) = first_jog {
+            let index = lanes[first].0;
+            if let Some(guide) = via_guides.get(index).and_then(Option::as_ref) {
+                let source_perp = project_p(guide.slots[0]);
+                let target_perp = project_p(guide.slots[1]);
+                let low = source_perp.min(target_perp);
+                let high = source_perp.max(target_perp);
+                let mut leftmost = f64::INFINITY;
+                for &(other, perp, u) in &back_sources {
+                    if other == index || perp <= low || perp >= high {
+                        continue;
+                    }
+                    if u - source_clear <= lanes[first].1 + 0.01 {
+                        leftmost = leftmost.min(perp);
+                    }
+                }
+                if leftmost.is_finite() {
+                    jog_base = leftmost - 5000.0;
+                }
+            }
+        }
+        for (rank, &(index, lane)) in lanes.iter().enumerate() {
+            let Some(guide) = via_guides.get(index).and_then(Option::as_ref) else {
+                continue;
+            };
+            let source_perp = project_p(guide.slots[0]);
+            let target_perp = project_p(guide.slots[1]);
+            let target_slot = guide.slots[1];
+            // Inset the target end of the trunk: leave the target via
+            // vertically and then turn 45 degrees onto the lane. The lane's
+            // left end therefore starts to the right of the target via column,
+            // leaving room for the outer wrap fans to run parallel to it.
+            let lane_y = grid_snap_y(grid, frame_point(lane, target_perp).y);
+            let reach = target_slot.y - lane_y;
+            let vertical = (14 * pitch).min(reach.max(0));
+            let inset_y = target_slot.y - vertical;
+            let inset_x = target_slot.x + (inset_y - lane_y);
+            let mut points = if let Some(first) = first_jog
+                && rank >= first
+                && source_perp > target_perp
+            {
+                let shifted = lane - shift;
+                let steps = f64_from_i64(i64::try_from(rank - first).unwrap_or(0));
+                let x0 = jog_base - 1600.0 * steps;
+                vec![
+                    guide.slots[0],
+                    frame_point(shifted, source_perp),
+                    frame_point(shifted, x0 + shift),
+                    frame_point(lane, x0),
+                    Point::new(inset_x, lane_y),
+                    Point::new(target_slot.x, inset_y),
+                    target_slot,
+                ]
+            } else {
+                vec![
+                    guide.slots[0],
+                    frame_point(lane, source_perp),
+                    Point::new(inset_x, lane_y),
+                    Point::new(target_slot.x, inset_y),
+                    target_slot,
+                ]
+            };
+            // Keep the short pad escapes on the guide too: the source pad
+            // centre above the source via and the target pad centre below the
+            // target via.
+            if let Some(entry) = local.iter().find(|entry| entry.0 == index) {
+                points.insert(0, entry.1);
+                points.push(entry.2);
+            }
+            guides[index] = Some(LaneGuide {
+                points,
+                layer: trunk_layer,
+                weight: LANE_GUIDE_WEIGHT,
+            });
+        }
+    }
+    // Wrap lanes: straight columns beside the target component, ordered from
+    // the deepest target outwards and packed into the corridor cells that are
+    // free of board cutouts; each lane turns into its target via on the target
+    // row. Source via clearance and outer-source fan staggering set the lane
+    // start rows.
+    let mut a_min_x = i64::MAX;
+    let mut a_max_x = i64::MIN;
+    for pad in &args.board.pads {
+        if pad.pin.component != component_a {
+            continue;
+        }
+        let bbox = pad.shape.bbox();
+        a_min_x = a_min_x.min(bbox.min.x);
+        a_max_x = a_max_x.max(bbox.max.x);
+    }
+    let mut wraps: Vec<WrapLink> = Vec::new();
+    for &index in members {
+        let Some(connection) = args.connections.get(index) else {
+            continue;
+        };
+        if !connection.bus_wrap || connection.bus_group.is_none() {
+            continue;
+        }
+        let ConnectionTarget::Pin(to_pin) = &connection.to else {
+            continue;
+        };
+        let from = &connection.from;
+        if from.component == to_pin.component {
+            continue;
+        }
+        let (source_pin, target_pin) = if from.component == component_b {
+            (from, to_pin)
+        } else if to_pin.component == component_b {
+            (to_pin, from)
+        } else {
+            continue;
+        };
+        let Some(guide) = via_guides.get(index).and_then(Option::as_ref) else {
+            continue;
+        };
+        let source_slot = guide.slots[0];
+        let target_slot = guide.slots[1];
+        let source_edge = pin_edge_u(source_pin, true);
+        let layer = match connection.layer_bias {
+            LayerBias::PreferFront | LayerBias::StrictFront => pad_layer,
+            _ => trunk_layer,
+        };
+        wraps.push(WrapLink {
+            index,
+            source_point: pin_center(source_pin),
+            target_point: pin_center(target_pin),
+            source_slot,
+            target_slot,
+            near_source: project_u(source_slot) <= source_edge,
+            layer,
+            lane_x: 0,
+        });
+    }
+    if !wraps.is_empty() && a_min_x <= a_max_x {
+        let obstacle_maps = build_maps(
+            args.board,
+            &args.options.map,
+            args.workers,
+            &args.options.dfm,
+        );
+        let obstacle_map = obstacle_maps.for_class(class);
+        let midpoint_x = a_min_x.saturating_add(a_max_x) / 2;
+        let near_row_y = wraps
+            .iter()
+            .filter(|wrap| wrap.near_source)
+            .map(|wrap| wrap.source_slot.y)
+            .max();
+        let near_row_y = near_row_y.unwrap_or_else(|| {
+            wraps
+                .iter()
+                .map(|wrap| wrap.source_slot.y)
+                .max()
+                .unwrap_or(0)
+        });
+        let initial_start = |wrap: &WrapLink| -> i64 {
+            if wrap.near_source {
+                wrap.source_slot.y
+            } else {
+                near_row_y - 5000
+            }
+        };
+        let mut left: Vec<WrapLink> = Vec::new();
+        let mut right: Vec<WrapLink> = Vec::new();
+        for wrap in wraps {
+            if wrap.target_slot.x < midpoint_x {
+                left.push(wrap);
+            } else {
+                right.push(wrap);
+            }
+        }
+        left.sort_by_key(|wrap| wrap.target_slot.y);
+        right.sort_by_key(|wrap| wrap.target_slot.y);
+        let via_trace_clear = via_trace + pitch;
+        let trace_clear = width + clearance + pitch + pitch;
+        for (side, mut list) in [(-1_i64, left), (1_i64, right)] {
+            let count = list.len();
+            if count == 0 {
+                continue;
+            }
+            let layer = list[0].layer;
+            let scan_top = list.iter().map(initial_start).max().unwrap_or(0);
+            let scan_bottom = list
+                .iter()
+                .map(|wrap| wrap.target_slot.y)
+                .min()
+                .unwrap_or(0);
+            let column_clear = |x: i64| -> bool {
+                let Some(x_cell) = grid.cell_of(Point::new(x, scan_bottom)) else {
+                    return false;
+                };
+                let Some(top_cell) = grid.cell_of(Point::new(x, scan_top)) else {
+                    return false;
+                };
+                let column = x_cell % grid.width;
+                let row_bottom = x_cell / grid.width;
+                let row_top = top_cell / grid.width;
+                for row in row_bottom..=row_top {
+                    let cell = row * grid.width + column;
+                    if obstacle_map.value(layer, cell) != 0 {
+                        return false;
+                    }
+                }
+                true
+            };
+            let source_min = list
+                .iter()
+                .map(|wrap| wrap.source_slot.x.min(wrap.target_slot.x))
+                .min()
+                .unwrap_or(0);
+            let target_min = list
+                .iter()
+                .map(|wrap| wrap.target_slot.x)
+                .min()
+                .unwrap_or(0);
+            let target_max = list
+                .iter()
+                .map(|wrap| wrap.target_slot.x)
+                .max()
+                .unwrap_or(0);
+            let source_max = list
+                .iter()
+                .map(|wrap| wrap.source_slot.x.max(wrap.target_slot.x))
+                .max()
+                .unwrap_or(0);
+            let (outer_bound, inner_bound) = if side < 0 {
+                (source_min - 6000, target_max + 6000)
+            } else {
+                (target_min - 6000, source_max + 6000)
+            };
+            let target_xs: Vec<i64> = list.iter().map(|wrap| wrap.target_slot.x).collect();
+            let mut previous_x: Option<i64> = None;
+            for (k, wrap) in list.iter_mut().enumerate() {
+                let min_x = previous_x.map_or(outer_bound, |previous| {
+                    if side < 0 {
+                        previous + lane_pitch
+                    } else {
+                        previous - lane_pitch
+                    }
+                });
+                let mut x = if side < 0 {
+                    grid_ceil_x(grid, min_x)
+                } else {
+                    grid_floor_x(grid, min_x)
+                };
+                let mut chosen: Option<i64> = None;
+                loop {
+                    if side < 0 && x > inner_bound || side > 0 && x < inner_bound {
+                        break;
+                    }
+                    let mut ok = column_clear(x);
+                    if ok {
+                        for &target_x in target_xs.iter().skip(k + 1) {
+                            if (x - target_x).abs() < via_trace_clear {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok
+                        && side < 0
+                        && x > wrap.target_slot.x
+                        && let Some(previous) = previous_x
+                        && previous > wrap.target_slot.x - trace_clear
+                    {
+                        ok = false;
+                    }
+                    if ok
+                        && side > 0
+                        && x < wrap.target_slot.x
+                        && let Some(previous) = previous_x
+                        && previous < wrap.target_slot.x + trace_clear
+                    {
+                        ok = false;
+                    }
+                    if ok {
+                        chosen = Some(x);
+                        break;
+                    }
+                    x += if side < 0 { pitch } else { -pitch };
+                }
+                let Some(x) = chosen else {
+                    continue;
+                };
+                wrap.lane_x = x;
+                previous_x = Some(x);
+            }
+            // Near wraps leave their source via downward, turn 45 degrees onto
+            // their lane and run down it; the short diagonal keeps the right end
+            // of the fan well above the outer fans. Outer wraps source from vias
+            // above the source component and come down on the trunk layer under
+            // its pads; their fans are nested 45 degree diagonals (x + y = c) on
+            // the lattice that clear every near fan and the other outer source
+            // vias, and they turn into their lanes in order.
+            let near_sum_max = list
+                .iter()
+                .filter(|wrap| wrap.near_source)
+                .map(|wrap| wrap.source_slot.x - wrap.source_slot.y)
+                .max()
+                .unwrap_or(0);
+            let anchor = near_sum_max;
+            let near_c = near_sum_max + NEAR_FAN_DROP * pitch + WRAP_FAN_STEP;
+            let mut outer_c = near_c - WRAP_FAN_STEP;
+            let outer_slots: Vec<(i64, i64)> = list
+                .iter()
+                .filter(|wrap| !wrap.near_source && wrap.lane_x != 0)
+                .map(|wrap| (wrap.source_slot.x, wrap.source_slot.y))
+                .collect();
+            let mut previous_outer: Option<i64> = None;
+            for wrap in &list {
+                if wrap.lane_x == 0 {
+                    continue;
+                }
+                let mut y_start = initial_start(wrap);
+                if !wrap.near_source
+                    && side > 0
+                    && let Some(previous) = previous_outer
+                {
+                    y_start = y_start.min(previous - 1500);
+                }
+                for other in &list {
+                    if other.index == wrap.index {
+                        continue;
+                    }
+                    let dx = (wrap.lane_x - other.source_slot.x).abs();
+                    if dx < 5800 {
+                        let extent = i64_from_f64(f64_from_i64(5800_i64 * 5800 - dx * dx).sqrt());
+                        y_start = y_start.min(other.source_slot.y - extent - 500);
+                    }
+                }
+                let mut fan_y: Option<i64> = None;
+                let mut fan_diag: Option<i64> = None;
+                if wrap.near_source && side < 0 {
+                    let drop = wrap.source_slot.y - NEAR_FAN_DROP * pitch;
+                    let reach = (wrap.source_slot.x - wrap.lane_x).abs();
+                    let diag_end = drop - reach;
+                    fan_y = Some(drop);
+                    fan_diag = Some(diag_end);
+                    y_start = y_start.min(diag_end);
+                } else if !wrap.near_source && side < 0 {
+                    let mut k = outer_c + WRAP_FAN_STEP;
+                    loop {
+                        let steps = (f64_from_i64(k - anchor) / f64_from_i64(pitch)).ceil();
+                        k = anchor + i64_from_f64(steps) * pitch;
+                        let mut raised = false;
+                        for &(vx, vy) in &outer_slots {
+                            if vx == wrap.source_slot.x || vx <= wrap.lane_x {
+                                continue;
+                            }
+                            if vx >= wrap.source_slot.x {
+                                continue;
+                            }
+                            let need = vx - vy + WRAP_VIA_STEP;
+                            if k < need {
+                                k = need;
+                                raised = true;
+                            }
+                        }
+                        if !raised {
+                            break;
+                        }
+                    }
+                    outer_c = k;
+                    y_start = (wrap.lane_x - k).min(y_start);
+                } else {
+                    y_start = grid_snap_y(grid, y_start);
+                }
+                if !wrap.near_source {
+                    previous_outer = Some(y_start);
+                }
+                let mut points: Vec<Point> = Vec::new();
+                if let Some(point) = wrap.source_point {
+                    points.push(point);
+                }
+                points.push(wrap.source_slot);
+                if let (Some(row), Some(diag)) = (fan_y, fan_diag) {
+                    points.push(Point::new(wrap.source_slot.x, row));
+                    points.push(Point::new(wrap.lane_x, diag));
+                    if y_start < diag {
+                        points.push(Point::new(wrap.lane_x, y_start));
+                    }
+                } else if !wrap.near_source && side < 0 {
+                    let k = outer_c;
+                    points.push(Point::new(wrap.source_slot.x, wrap.source_slot.x - k));
+                    points.push(Point::new(wrap.lane_x, wrap.lane_x - k));
+                }
+                points.push(Point::new(wrap.lane_x, wrap.target_slot.y));
+                points.push(wrap.target_slot);
+                if let Some(point) = wrap.target_point {
+                    points.push(point);
+                }
+                guides[wrap.index] = Some(LaneGuide {
+                    points,
+                    layer,
+                    weight: LANE_GUIDE_WEIGHT,
+                });
+            }
+        }
+    }
+    guides
+}
+
+/// Returns the largest grid cell centre on the x axis that is <= `x`.
+fn grid_floor_x(grid: &crate::grid::Grid, x: i64) -> i64 {
+    let pitch = grid.pitch.max(1);
+    let center = grid.origin.x + pitch / 2;
+    center + (x - center).div_euclid(pitch) * pitch
+}
+
+/// Returns the smallest grid cell centre on the x axis that is >= `x`.
+fn grid_ceil_x(grid: &crate::grid::Grid, x: i64) -> i64 {
+    let pitch = grid.pitch.max(1);
+    let center = grid.origin.x + pitch / 2;
+    let mut k = (x - center).div_euclid(pitch);
+    let mut value = center + k * pitch;
+    if value < x {
+        k += 1;
+        value = center + k * pitch;
+    }
+    value
+}
+
+/// Returns the nearest grid cell centre on the y axis to `y`.
+fn grid_snap_y(grid: &crate::grid::Grid, y: i64) -> i64 {
+    let pitch = grid.pitch.max(1);
+    let center = grid.origin.y + pitch / 2;
+    let low = center + (y - center).div_euclid(pitch) * pitch;
+    if y - low <= low + pitch - y {
+        low
+    } else {
+        low + pitch
+    }
+}
+
+/// Snaps a board point to the nearest grid cell center.
+fn snap_to_cell(grid: &crate::grid::Grid, point: Point) -> Option<Point> {
+    let pitch = grid.pitch.max(1);
+    let base_x = (point.x - grid.origin.x - pitch / 2).div_euclid(pitch);
+    let base_y = (point.y - grid.origin.y - pitch / 2).div_euclid(pitch);
+    let mut best: Option<(i128, Point)> = None;
+    for dx in 0..=1_i64 {
+        for dy in 0..=1_i64 {
+            let Ok(ix) = usize::try_from(base_x + dx) else {
+                continue;
+            };
+            let Ok(iy) = usize::try_from(base_y + dy) else {
+                continue;
+            };
+            if ix >= grid.width || iy >= grid.height {
+                continue;
+            }
+            let center = grid.center(iy * grid.width + ix);
+            let ddx = i128::from(center.x - point.x);
+            let ddy = i128::from(center.y - point.y);
+            let distance = ddx * ddx + ddy * ddy;
+            if best.is_none_or(|(current, _)| distance < current) {
+                best = Some((distance, center));
+            }
+        }
+    }
+    best.map(|(_, center)| center)
+}
+
+/// Plans staggered via slots for the opposite-layer links of one dense-bus
+/// group. Source-side vias sit just outside their source pad row (wraps whose
+/// source lies over the target component leave on the far side of the row);
+/// target-side vias of facing-row links form a staggered row just above the
+/// target pads; wrap vias alternate two columns along the wrapped side.
+#[expect(
+    clippy::too_many_lines,
+    reason = "source, target and wrap stagger rules stay in one deterministic pass"
+)]
+fn plan_dense_bus_via_guides(
+    args: &RipupArgs<'_>,
+    members: &[usize],
+    grid: &crate::grid::Grid,
+) -> Vec<Option<ViaGuide>> {
+    const VIA_GUIDE_WEIGHT: u32 = 40;
+    let mut guides: Vec<Option<ViaGuide>> = vec![None; args.connections.len()];
+    let cells = grid.cells();
+    let pin_pads = args.board.pin_pads();
+    let pin_center = |pin: &PinKey| -> Option<Point> {
+        let states = args.pin_states.get(pin)?;
+        pin_center_from_states(grid, states, cells)
+    };
+    let mut component_a = String::new();
+    let mut component_b = String::new();
+    for &index in members {
+        let Some(connection) = args.connections.get(index) else {
+            continue;
+        };
+        let ConnectionTarget::Pin(to_pin) = &connection.to else {
+            continue;
+        };
+        if connection.from.component == to_pin.component {
+            continue;
+        }
+        let (a, b) = if connection.from.component <= to_pin.component {
+            (connection.from.component.clone(), to_pin.component.clone())
+        } else {
+            (to_pin.component.clone(), connection.from.component.clone())
+        };
+        component_a = a;
+        component_b = b;
+        break;
+    }
+    if component_a.is_empty() {
+        return guides;
+    }
+    let Some(first_net) = members.iter().find_map(|&index| {
+        args.connections
+            .get(index)
+            .and_then(|connection| args.board.nets.get(connection.net))
+    }) else {
+        return guides;
+    };
+    let class = first_net.class;
+    let clearance = args.board.clearance(class, class);
+    let pitch = grid.pitch.max(1);
+    let via_radius = if args.board.layers.len() >= 2 {
+        selected_via(args.board, class, 0, 1)
+            .and_then(|definition| args.board.vias.get(definition))
+            .map_or(0, |via| via.radius)
+    } else {
+        0
+    };
+    let via_clear = via_radius + clearance + pitch;
+    let width = args
+        .board
+        .class_width(class)
+        .max(args.board.default_width)
+        .max(1);
+    // One grid step of slack over the exact via-to-via minimum keeps a slot
+    // usable when the previous via snapped one cell towards it.
+    let min_spacing = ((2 * via_radius + clearance + 2 * pitch - 1) / pitch) * pitch;
+    let mut a_min_x = i64::MAX;
+    let mut a_max_x = i64::MIN;
+    for pad in &args.board.pads {
+        if pad.pin.component != component_a {
+            continue;
+        }
+        let bbox = pad.shape.bbox();
+        a_min_x = a_min_x.min(bbox.min.x);
+        a_max_x = a_max_x.max(bbox.max.x);
+    }
+    if a_min_x > a_max_x {
+        return guides;
+    }
+    let pad_extents = |pin: &PinKey| -> Option<(i64, i64)> {
+        let indices = pin_pads.get(pin)?;
+        let mut bottom = i64::MAX;
+        let mut top = i64::MIN;
+        for &pad_index in indices {
+            let pad = args.board.pads.get(pad_index)?;
+            let bbox = pad.shape.bbox();
+            bottom = bottom.min(bbox.min.y);
+            top = top.max(bbox.max.y);
+        }
+        (bottom <= top).then_some((bottom, top))
+    };
+    // Collect back links: (index, source pin, target pin, wrap)
+    let mut back: Vec<(usize, PinKey, PinKey, bool)> = Vec::new();
+    for &index in members {
+        let Some(connection) = args.connections.get(index) else {
+            continue;
+        };
+        if !matches!(
+            connection.layer_bias,
+            LayerBias::PreferBack | LayerBias::StrictBack
+        ) {
+            continue;
+        }
+        let ConnectionTarget::Pin(to_pin) = &connection.to else {
+            continue;
+        };
+        let from = &connection.from;
+        if from.component == to_pin.component {
+            continue;
+        }
+        let (source_pin, target_pin) = if from.component == component_b {
+            (from, to_pin)
+        } else if to_pin.component == component_b {
+            (to_pin, from)
+        } else {
+            continue;
+        };
+        back.push((
+            index,
+            source_pin.clone(),
+            target_pin.clone(),
+            connection.bus_wrap,
+        ));
+    }
+    if back.is_empty() {
+        return guides;
+    }
+    // Facing-row target slots, staggered from the first target outwards.
+    let mut facing: Vec<(usize, i64, i64)> = Vec::new();
+    // Wrap targets grouped by side, ranked by target y for column alternation.
+    let mut left: Vec<(usize, i64)> = Vec::new();
+    let mut right: Vec<(usize, i64)> = Vec::new();
+    let mut source_slots: Vec<Option<Point>> = vec![None; args.connections.len()];
+    for &(index, ref source_pin, ref target_pin, wrap) in &back {
+        let (Some(source_center), Some(target_center)) =
+            (pin_center(source_pin), pin_center(target_pin))
+        else {
+            continue;
+        };
+        let (Some((source_bottom, source_top)), Some((_, target_top))) =
+            (pad_extents(source_pin), pad_extents(target_pin))
+        else {
+            continue;
+        };
+        let over_target = source_center.x >= a_min_x && source_center.x <= a_max_x;
+        let source_y = if wrap && over_target {
+            source_top + via_clear
+        } else {
+            source_bottom - via_clear
+        };
+        let source_point = snap_to_cell(grid, Point::new(source_center.x, source_y));
+        source_slots[index] = source_point;
+        if wrap {
+            let target_x = target_center.x;
+            let target_y = target_center.y;
+            if target_x < i64::midpoint(a_min_x, a_max_x) {
+                left.push((index, target_y));
+            } else {
+                right.push((index, target_y));
+            }
+        } else {
+            facing.push((index, target_center.x, target_top + via_clear));
+        }
+    }
+    // Four facing-row back links share a narrow channel between the two
+    // dense rows. Move the outer source via down onto its lane row and the
+    // innermost source via into the target row so the lanes can fan out
+    // without a source-via fence sealing the corridor beside the component.
+    {
+        let mut facing_links: Vec<(i64, i64, i64, usize, i64)> = Vec::new();
+        for &(index, ref source_pin, ref target_pin, wrap) in &back {
+            if wrap {
+                continue;
+            }
+            let (Some(source_center), Some(target_center)) =
+                (pin_center(source_pin), pin_center(target_pin))
+            else {
+                continue;
+            };
+            let (Some((source_bottom, _)), Some((_, target_top))) =
+                (pad_extents(source_pin), pad_extents(target_pin))
+            else {
+                continue;
+            };
+            facing_links.push((
+                source_center.x,
+                target_center.x,
+                target_top + via_clear,
+                index,
+                source_bottom,
+            ));
+        }
+        facing_links.sort_by_key(|entry| entry.0);
+        if facing_links.len() == 4
+            && facing_links.windows(2).all(|pair| pair[0].1 < pair[1].1)
+            && let Some(first) = facing_links.first()
+            && let Some(last) = facing_links.last()
+        {
+            let halo = width / 2 + clearance + pitch;
+            let outer_y = first.4 - halo;
+            if let Some(slot) = snap_to_cell(grid, Point::new(first.0, outer_y)) {
+                source_slots[first.3] = Some(slot);
+            }
+            let deep_x = facing_links[2].0;
+            let deep_y = last.2;
+            if let Some(slot) = snap_to_cell(grid, Point::new(deep_x, deep_y)) {
+                source_slots[last.3] = Some(slot);
+            }
+        }
+    }
+    // Facing-row target slots: distribute along x with the minimum via spacing.
+    facing.sort_by_key(|&(_, target_x, _)| target_x);
+    let mut previous_x = i64::MIN;
+    for (index, target_x, row_y) in facing {
+        let mut slot_x = target_x - 2600;
+        if previous_x != i64::MIN {
+            slot_x = slot_x.max(previous_x + min_spacing);
+        }
+        previous_x = slot_x;
+        let Some(source_slot) = source_slots[index] else {
+            continue;
+        };
+        let Some(target_slot) = snap_to_cell(grid, Point::new(slot_x, row_y)) else {
+            continue;
+        };
+        guides[index] = Some(ViaGuide {
+            slots: [source_slot, target_slot],
+            weight: VIA_GUIDE_WEIGHT,
+        });
+    }
+    // Wrap target slots alternate two columns along the wrapped side. The
+    // inner column sits just outside the target component's pad edge (leaving
+    // room for the own-pad via-touch rule); the outer column is offset by a
+    // little over 0.35 mm so staggered rows stay clear of each other.
+    let column_gap = ((3600 + pitch - 1) / pitch) * pitch;
+    for (side, mut list) in [(-1_i64, left), (1_i64, right)] {
+        list.sort_by_key(|&(_, target_y)| target_y);
+        let outer_column = if side < 0 {
+            grid_floor_x(grid, a_min_x - via_radius - pitch)
+        } else {
+            grid_ceil_x(grid, a_max_x + via_radius + pitch)
+        };
+        for (slot, &(index, target_y)) in list.iter().enumerate() {
+            let Some(source_slot) = source_slots[index] else {
+                continue;
+            };
+            let column = if slot % 2 == 0 { 1 } else { 2 };
+            let slot_x = if column == 1 {
+                outer_column
+            } else {
+                outer_column + side * column_gap
+            };
+            let Some(target_slot) = snap_to_cell(grid, Point::new(slot_x, target_y)) else {
+                continue;
+            };
+            guides[index] = Some(ViaGuide {
+                slots: [source_slot, target_slot],
+                weight: VIA_GUIDE_WEIGHT,
+            });
+        }
+    }
+    guides
+}
+
+/// Phase orders tried by the structured dense-bus repair.
+const DENSE_BUS_PHASE_ORDERS: [[BusOrderPhase; 4]; 6] = [
+    [
+        BusOrderPhase::LocalFront,
+        BusOrderPhase::LocalBack,
+        BusOrderPhase::WrapBack,
+        BusOrderPhase::WrapFront,
+    ],
+    [
+        BusOrderPhase::LocalFront,
+        BusOrderPhase::WrapBack,
+        BusOrderPhase::WrapFront,
+        BusOrderPhase::LocalBack,
+    ],
+    [
+        BusOrderPhase::WrapBack,
+        BusOrderPhase::LocalFront,
+        BusOrderPhase::LocalBack,
+        BusOrderPhase::WrapFront,
+    ],
+    [
+        BusOrderPhase::WrapFront,
+        BusOrderPhase::WrapBack,
+        BusOrderPhase::LocalFront,
+        BusOrderPhase::LocalBack,
+    ],
+    [
+        BusOrderPhase::LocalBack,
+        BusOrderPhase::LocalFront,
+        BusOrderPhase::WrapBack,
+        BusOrderPhase::WrapFront,
+    ],
+    [
+        BusOrderPhase::LocalBack,
+        BusOrderPhase::WrapBack,
+        BusOrderPhase::LocalFront,
+        BusOrderPhase::WrapFront,
+    ],
+];
+
+/// Routes one connection of a dense-bus window against the window's running
+/// maps. Bus members are mandatory (a failure fails the window); foreign
+/// connections may fall back to a protected soft path and end up open.
+/// Routes one connection of a dense-bus window against the window's running
+/// maps. Bus members are mandatory (a failure fails the window); foreign
+/// connections that cannot be placed directly stay open for the recovery pass
+/// after the window, so re-routing them can never disturb the committed routes.
+fn route_window_connection(
+    args: &RipupArgs<'_>,
+    index: usize,
+    members: &[usize],
+    trial_connections: &[Connection],
+    round_routes: &mut [Option<RouteCopper>],
+    round_maps: &mut MapSet,
+    searcher: &mut Searcher,
+) -> bool {
+    let member = members.contains(&index);
+    let env = RouteEnv {
+        board: args.board,
+        maps: &*round_maps,
+        via_links: args.via_links,
+        pin_states: args.pin_states,
+        planes_by_net: args.planes_by_net,
+        history: args.history,
+        max_steps: args.options.max_steps,
+        via_cost: args.options.via_cost,
+        foreign_penalty: args.options.foreign_net_penalty,
+        reachability_budget: args.options.reachability_budget_cells,
+        angle_restriction: args.options.angle_restriction,
+    };
+    if let Some(copper) = route_connection(
+        &env,
+        searcher,
+        &trial_connections[index],
+        args.options.optimizer,
+    ) {
+        round_maps.add_copper(args.board, &copper.traces, &copper.vias);
+        round_routes[index] = Some(copper);
+        return true;
+    }
+    !member
+}
+
+/// True when `route` keeps the board's clearance to the routes already
+/// committed in the dense-bus window. The old route was routed alongside the
+/// fixed copper before the window, so only the window's own routes can newly
+/// conflict; checking exact clearance instead of the rasterized map accepts a
+/// route that was originally laid down before its neighbours (the map adds one
+/// pitch of slack, which makes re-checking an old route order dependent).
+fn route_stays_clear(
+    args: &RipupArgs<'_>,
+    round_routes: &[Option<RouteCopper>],
+    skip: usize,
+    net: usize,
+    route: &RouteCopper,
+) -> bool {
+    let board = args.board;
+    let Some(own_net) = board.nets.get(net) else {
+        return false;
+    };
+    let own_item = board.via_clearance_item(net);
+    let own_class = own_net.class;
+    for (index, other) in round_routes.iter().enumerate() {
+        if index == skip {
+            continue;
+        }
+        let Some(other) = other else {
+            continue;
+        };
+        let Some(other_connection) = args.connections.get(index) else {
+            continue;
+        };
+        if other_connection.net == net {
+            continue;
+        }
+        let Some(other_net) = board.nets.get(other_connection.net) else {
+            continue;
+        };
+        let other_via_item = board.via_clearance_item(other_connection.net);
+        let trace_via = board.clearance_to_item(own_class, other_via_item);
+        let via_trace = board.clearance_to_item(other_net.class, own_item);
+        let via_via = board.clearance_between(own_item, other_via_item);
+        let trace_trace = board.clearance(own_class, other_net.class);
+        for trace in &route.traces {
+            for other_via in &other.vias {
+                let Some(definition) = board.vias.get(other_via.def) else {
+                    continue;
+                };
+                let reach = trace.width / 2 + trace_via + definition.radius;
+                for pair in trace.points.windows(2) {
+                    if let [start, end] = pair
+                        && point_segment_within(other_via.center, *start, *end, reach)
+                    {
+                        return false;
+                    }
+                }
+            }
+            for other_trace in &other.traces {
+                if other_trace.layer != trace.layer {
+                    continue;
+                }
+                let reach = i64::midpoint(trace.width, other_trace.width) + trace_trace;
+                for pair in trace.points.windows(2) {
+                    let [start, end] = pair else {
+                        continue;
+                    };
+                    for other_pair in other_trace.points.windows(2) {
+                        let [other_start, other_end] = other_pair else {
+                            continue;
+                        };
+                        if segments_within(*start, *end, *other_start, *other_end, reach) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        for via in &route.vias {
+            let Some(definition) = board.vias.get(via.def) else {
+                return false;
+            };
+            for other_via in &other.vias {
+                let Some(other_definition) = board.vias.get(other_via.def) else {
+                    continue;
+                };
+                let reach = definition.radius + other_definition.radius + via_via;
+                if via.center.distance_sq(other_via.center) < i128::from(reach) * i128::from(reach)
+                {
+                    return false;
+                }
+                if args
+                    .options
+                    .dfm
+                    .vias_conflict_hole_spacing(board, via, other_via)
+                {
+                    return false;
+                }
+            }
+            for other_trace in &other.traces {
+                let reach = definition.radius + other_trace.width / 2 + via_trace;
+                for pair in other_trace.points.windows(2) {
+                    if let [start, end] = pair
+                        && point_segment_within(via.center, *start, *end, reach)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+/// Tries one dense-bus re-routing window over the structured variants. A
+/// window commits once every member of the bus group routed; foreign
+/// connections that already fit keep their old routes, and those that cannot
+/// be placed stay open for the recovery pass, so a foreign detour can never
+/// keep the bus from closing and the committed state never loses a member.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "one trial threads the window state and keeps variant setup, lane ordering and commit in a single deterministic pass"
+)]
+fn try_dense_bus_window(
+    args: &RipupArgs<'_>,
+    window: &[usize],
+    members: &[usize],
+    routes: &[Option<RouteCopper>],
+    searcher: &mut Searcher,
+    control: &RouteControl,
+    guides: &[Option<LaneGuide>],
+    via_guides: &[Option<ViaGuide>],
+) -> Option<(Vec<Option<RouteCopper>>, MapSet)> {
+    let mut fixed_traces = args.extra_traces.to_vec();
+    let mut fixed_vias = args.extra_vias.to_vec();
+    for (index, route) in routes.iter().enumerate() {
+        if window.contains(&index) {
+            continue;
+        }
+        if let Some(route) = route {
+            fixed_traces.extend(route.traces.iter().cloned());
+            fixed_vias.extend(route.vias.iter().cloned());
+        }
+    }
+    let mut base_maps = build_maps(
+        args.board,
+        &args.options.map,
+        args.workers,
+        &args.options.dfm,
+    );
+    base_maps.add_copper(args.board, &fixed_traces, &fixed_vias);
+    let grid = base_maps.grid;
+    let cells = grid.cells();
+    let direct_lengths: Vec<i64> = args
+        .connections
+        .iter()
+        .map(|connection| {
+            let from = args
+                .pin_states
+                .get(&connection.from)
+                .and_then(|states| pin_center_from_states(&grid, states, cells));
+            let to = match &connection.to {
+                ConnectionTarget::Pin(pin) => args
+                    .pin_states
+                    .get(pin)
+                    .and_then(|states| pin_center_from_states(&grid, states, cells)),
+                ConnectionTarget::Plane => None,
+            };
+            match (from, to) {
+                (Some(first), Some(second)) => {
+                    (first.x - second.x).abs() + (first.y - second.y).abs()
+                }
+                _ => i64::MAX,
+            }
+        })
+        .collect();
+    // Structured variants first: strict layer lanes with the reference-like
+    // colouring, several phase orders (back crossing lanes first, so the
+    // pad-layer links cannot consume the channel first) and both lane-sort
+    // directions. A non-strict ordering is kept last as a fallback for buses
+    // whose geometry rejects the locks.
+    let variants: [(bool, bool, usize); 10] = [
+        (true, true, 4),
+        (false, true, 4),
+        (true, true, 0),
+        (false, true, 0),
+        (true, true, 5),
+        (false, true, 5),
+        (true, true, 2),
+        (false, true, 2),
+        (true, false, 4),
+        (true, false, 0),
+    ];
+    let mut trial_connections = args.connections.to_vec();
+    for (ascending_x, strict, order_index) in variants {
+        if control.check_stop().is_some() {
+            return None;
+        }
+        for &index in window {
+            let member = members.contains(&index);
+            if let (Some(connection), Some(source)) = (
+                trial_connections.get_mut(index),
+                args.connections.get(index),
+            ) {
+                connection.layer_bias = if member {
+                    bus_repair_bias(source, strict)
+                } else {
+                    source.layer_bias
+                };
+                connection.lane_guide = if strict && member {
+                    guides.get(index).cloned().flatten()
+                } else {
+                    None
+                };
+                connection.via_guide = if strict && member {
+                    via_guides.get(index).copied().flatten()
+                } else {
+                    None
+                };
+            }
+        }
+        let order = dense_bus_plan_order(
+            args.connections,
+            window,
+            members,
+            ascending_x,
+            DENSE_BUS_PHASE_ORDERS[order_index],
+            &direct_lengths,
+        );
+        let mut round_maps = base_maps.clone();
+        let mut round_routes: Vec<Option<RouteCopper>> = vec![None; args.connections.len()];
+        let mut members_ok = true;
+        // Route the bus members first. Foreign routes that already exist and
+        // are still clear of the bus keep their old path; the foreign routes
+        // whose old path crosses the new bus are deferred and re-routed after
+        // them, so a displaced detour cannot take the corridor an existing
+        // neighbouring route depends on.
+        let mut deferred: Vec<usize> = Vec::new();
+        for &index in &order {
+            if !members.contains(&index) {
+                if let Some(old) = routes.get(index).and_then(Option::as_ref)
+                    && route_stays_clear(
+                        args,
+                        &round_routes,
+                        index,
+                        trial_connections[index].net,
+                        old,
+                    )
+                {
+                    round_maps.add_copper(args.board, &old.traces, &old.vias);
+                    round_routes[index] = Some(old.clone());
+                    continue;
+                }
+                deferred.push(index);
+                continue;
+            }
+            if !route_window_connection(
+                args,
+                index,
+                members,
+                &trial_connections,
+                &mut round_routes,
+                &mut round_maps,
+                searcher,
+            ) {
+                members_ok = false;
+                break;
+            }
+        }
+        if members_ok {
+            for index in deferred {
+                route_window_connection(
+                    args,
+                    index,
+                    members,
+                    &trial_connections,
+                    &mut round_routes,
+                    &mut round_maps,
+                    searcher,
+                );
+            }
+        }
+        if members_ok {
+            return Some((round_routes, round_maps));
+        }
+    }
+    None
+}
+
+/// Re-plans a dense-bus group as ordered lanes when the negotiation rounds and
+/// the local window repair still leave connections open.
+///
+/// The group is ripped up and routed on planned lane guides (pad-layer front
+/// links, opposite-layer trunk links and wraps, staggered via slots) in lane
+/// order with strict layer locks, trying both colourings of the crossing pair
+/// and several phase orders. Foreign routes that still clear the new bus keep
+/// their exact routes; the displaced ones are routed around it, and any that
+/// still fail are left open and handed to a recovery pass: first a protected
+/// window repair and soft-path retry that treat the committed bus links as
+/// hard obstacles, then an unprotected re-negotiation that may move a bus link
+/// too. A group window commits once every member of the group routed; the
+/// whole repair is rolled back unless the board ends with fewer open
+/// connections than before it started.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one repair keeps group planning, window selection, recovery and the regression guard together"
+)]
+fn repair_unrouted_dense_bus(
+    args: &RipupArgs<'_>,
+    maps: &mut MapSet,
+    routes: &mut [Option<RouteCopper>],
+    searcher: &mut Searcher,
+    control: &RouteControl,
+) -> bool {
+    let mut groups: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
+    for (index, connection) in args.connections.iter().enumerate() {
+        if let Some(group) = connection.bus_group
+            && connection.bus_crossing
+        {
+            groups.entry(group).or_default().push(index);
+        }
+    }
+    if groups.is_empty() {
+        return false;
+    }
+    let units_per_micrometer = args.board.resolution.units_per_micrometer();
+    let grid = maps.grid;
+    let saved_max_steps = searcher.max_steps;
+    searcher.max_steps = 0;
+    // Window expansion: the bus group alone first, then the nearest foreign
+    // routes that may be blocking its lanes.
+    // A foreign route only has to be ripped up when its copper enters the
+    // planned corridor; the ranking below already measures that, so the
+    // window takes every route inside the radius instead of an arbitrary
+    // nearest-N cut (a truncated list leaves the (N+1)-th crossing route
+    // fixed on top of a lane and can never commit).
+    // The first attempt keeps every foreign route fixed and only re-plans the
+    // bus; if that cannot close, the second attempt takes every routed
+    // connection into the window. The bus claims its lanes first, then the
+    // rest of the board re-routes around it from a clean map: a partial
+    // window leaves the corridor-adjacent foreign nets boxed in by fixed
+    // copper, while a full window lets them move out of the way.
+    let expansions: [(f64, usize); 2] = [(0.0, 0), (50_000.0, 512)];
+    let open_before = routes.iter().filter(|route| route.is_none()).count();
+    let saved_routes = routes.to_vec();
+    let saved_maps = maps.clone();
+    let mut repaired = false;
+    let mut protected: Vec<usize> = Vec::new();
+    for mut members in groups.into_values() {
+        members.sort_unstable();
+        if control.check_stop().is_some() {
+            break;
+        }
+        let open_total = routes.iter().filter(|route| route.is_none()).count();
+        if open_total == 0 || open_total > DENSE_BUS_REPAIR_MAX_OPEN {
+            continue;
+        }
+        if members
+            .iter()
+            .all(|&index| routes.get(index).is_some_and(Option::is_some))
+        {
+            continue;
+        }
+        let via_guides = plan_dense_bus_via_guides(args, &members, &grid);
+        let guides = plan_dense_bus_lane_guides(args, &members, &grid, &via_guides);
+        for (radius_um, foreign_limit) in expansions {
+            if control.check_stop().is_some() {
+                break;
+            }
+            let mut window = members.clone();
+            if foreign_limit > 0 {
+                let radius = i64_from_f64(radius_um * units_per_micrometer);
+                window.extend(ranked_foreign_for_bus(
+                    args,
+                    &members,
+                    routes,
+                    &grid,
+                    &guides,
+                    &via_guides,
+                    radius,
+                    foreign_limit,
+                ));
+            }
+            window.sort_unstable();
+            window.dedup();
+            if let Some((trial_routes, trial_maps)) = try_dense_bus_window(
+                args,
+                &window,
+                &members,
+                routes,
+                searcher,
+                control,
+                &guides,
+                &via_guides,
+            ) {
+                for &index in &window {
+                    routes[index].clone_from(&trial_routes[index]);
+                }
+                *maps = trial_maps;
+                repaired = true;
+                protected.extend(members.iter().copied());
+                break;
+            }
+        }
+    }
+    if repaired {
+        // Recover the foreign connections the bus window displaced. The first
+        // rounds keep the committed bus members fixed: the local window repair
+        // re-negotiates the failed pins' corridors and a soft path rips the
+        // foreign routes it crosses, so a corridor net can claim the space it
+        // needs while the shorter routes settle around it. A last unprotected
+        // round lets the re-negotiation move a bus member as well.
+        let direct = |index: usize| -> i64 {
+            let Some(connection) = args.connections.get(index) else {
+                return i64::MAX;
+            };
+            let cells = grid.cells();
+            let center = |pin: &PinKey| -> Option<Point> {
+                args.pin_states
+                    .get(pin)
+                    .and_then(|states| pin_center_from_states(&grid, states, cells))
+            };
+            let from = center(&connection.from);
+            let to = match &connection.to {
+                ConnectionTarget::Pin(pin) => center(pin),
+                ConnectionTarget::Plane => None,
+            };
+            match (from, to) {
+                (Some(first), Some(second)) => {
+                    (first.x - second.x).abs() + (first.y - second.y).abs()
+                }
+                _ => i64::MAX,
+            }
+        };
+        let mut ripups = 0_u32;
+        for _ in 0..6 {
+            let open_before_recovery = routes.iter().filter(|route| route.is_none()).count();
+            if open_before_recovery == 0 {
+                break;
+            }
+            repair_unrouted_window(
+                args, maps, routes, searcher, control, &protected, 2_000.0, 8,
+            );
+            for _ in 0..3 {
+                let mut failed: Vec<usize> = routes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, route)| route.is_none().then_some(index))
+                    .filter(|index| !protected.contains(index))
+                    .collect();
+                failed.sort_by_key(|&index| (std::cmp::Reverse(direct(index)), index));
+                if failed.is_empty() {
+                    break;
+                }
+                let mut progress = false;
+                for index in failed {
+                    if control.check_stop().is_some() {
+                        break;
+                    }
+                    if routes.get(index).is_some_and(Option::is_some) {
+                        continue;
+                    }
+                    if soft_retry_protected(
+                        args,
+                        index,
+                        routes,
+                        maps,
+                        searcher,
+                        &mut ripups,
+                        &protected,
+                    ) {
+                        progress = true;
+                    }
+                }
+                if !progress {
+                    break;
+                }
+            }
+            let open_now = routes.iter().filter(|route| route.is_none()).count();
+            if open_now >= open_before_recovery {
+                break;
+            }
+        }
+        // Last resort: allow the re-negotiation to move committed bus members
+        // too. The regression guard below still decides whether the result
+        // commits, so this only runs when it can improve the routed count.
+        for _ in 0..2 {
+            let open = routes.iter().filter(|route| route.is_none()).count();
+            if open == 0 {
+                break;
+            }
+            repair_unrouted_window(args, maps, routes, searcher, control, &[], 2_000.0, 8);
+            let mut ripups = 0_u32;
+            for _ in 0..2 {
+                let failed: Vec<usize> = routes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, route)| route.is_none().then_some(index))
+                    .collect();
+                if failed.is_empty() {
+                    break;
+                }
+                let mut progress = false;
+                for index in failed {
+                    if control.check_stop().is_some() {
+                        break;
+                    }
+                    if routes.get(index).is_some_and(Option::is_some) {
+                        continue;
+                    }
+                    if soft_retry(args, index, routes, maps, searcher, &mut ripups) {
+                        progress = true;
+                    }
+                }
+                if !progress {
+                    break;
+                }
+            }
+            let open_now = routes.iter().filter(|route| route.is_none()).count();
+            if open_now >= open {
+                break;
+            }
+        }
+        // Never regress the routed count: the window is only worth it when the
+        // board ends with fewer open connections than before the repair.
+        let open_after = routes.iter().filter(|route| route.is_none()).count();
+        if open_after >= open_before {
+            routes.clone_from_slice(&saved_routes);
+            *maps = saved_maps;
+            repaired = false;
+        }
+    }
+    searcher.max_steps = saved_max_steps;
+    repaired
 }
 
 struct OptimizerContext<'a> {
@@ -3147,8 +6093,10 @@ struct RouteCopper {
 fn build_connections(
     board: &Board,
     pin_pads: &HashMap<PinKey, Vec<usize>>,
-    ignore_classes: &[String],
+    options: &RouterOptions,
 ) -> Vec<Connection> {
+    let ignore_classes = &options.ignore_net_classes;
+    let routing_intent = &options.routing_intent;
     let mut result = Vec::new();
     for (net_index, net) in board.nets.iter().enumerate() {
         let class_name = board
@@ -3159,6 +6107,9 @@ fn build_connections(
             .iter()
             .any(|name| name.eq_ignore_ascii_case(class_name))
         {
+            continue;
+        }
+        if routing_intent.is_do_not_route(net.name.as_str()) {
             continue;
         }
         let mut pins: Vec<PinKey> = net
@@ -3191,7 +6142,282 @@ fn build_connections(
         }
         result.extend(mst_connections(board, net_index, pin_pads, &analysis, pins));
     }
+    assign_bus_layer_biases(board, &mut result);
     result
+}
+
+fn build_pin_states(
+    board: &Board,
+    pin_pads: &HashMap<PinKey, Vec<usize>>,
+    grid: crate::grid::Grid,
+    connections: &[Connection],
+) -> HashMap<PinKey, Vec<usize>> {
+    let mut pin_states = HashMap::new();
+    for connection in connections {
+        pin_states
+            .entry(connection.from.clone())
+            .or_insert_with(|| pin_cells(board, pin_pads, grid, &connection.from));
+        if let ConnectionTarget::Pin(pin) = &connection.to {
+            pin_states
+                .entry(pin.clone())
+                .or_insert_with(|| pin_cells(board, pin_pads, grid, pin));
+        }
+    }
+    pin_states
+}
+
+/// Builds the pin-escape preflight summary using the same obstacle maps and
+/// passable-pin filter as routing.
+///
+/// This is used by `inspect`/`layout_profile`/`review` to explain connections
+/// that cannot start or end at the current class rules. It does not route and
+/// does not change any default policy.
+#[must_use]
+pub(crate) fn pin_escape_summary(board: &Board, options: &RouterOptions) -> PinEscapeSummary {
+    let pin_pads = board.pin_pads();
+    let connections = build_connections(board, &pin_pads, options);
+    let (grid, _) = build_grid_with_reason(board, &options.map);
+    let units_per_um = board.resolution.units_per_micrometer();
+    let grid_pitch_um = if units_per_um.is_finite() && units_per_um > 0.0 {
+        f64_from_i64(grid.pitch) / units_per_um
+    } else {
+        0.0
+    };
+    let mut summary = PinEscapeSummary {
+        grid_pitch_um,
+        grid_width: grid.width,
+        grid_height: grid.height,
+        connections: connections.len(),
+        ..PinEscapeSummary::default()
+    };
+    let escape_width_um = options
+        .pad_escape_width
+        .filter(|width| *width > 0)
+        .map(|width| {
+            if units_per_um.is_finite() && units_per_um > 0.0 {
+                f64_from_i64(width) / units_per_um
+            } else {
+                0.0
+            }
+        });
+    if connections.is_empty() {
+        if let Some(width_um) = escape_width_um {
+            summary.pad_escape = Some(PinEscapePadEscape {
+                width_um,
+                connections: 0,
+                reachable_connections: 0,
+                unreachable_connections: 0,
+                unreachable_pins: 0,
+                recoverable_connections: 0,
+                by_class: Vec::new(),
+            });
+        }
+        return summary;
+    }
+    let maps = build_maps(board, &options.map, None, &options.dfm);
+    let pin_states = build_pin_states(board, &pin_pads, grid, &connections);
+    fill_pin_escape_summary(&mut summary, board, &connections, &pin_states, &maps, &grid);
+    if let (Some(escape_width), Some(width_um)) = (options.pad_escape_width, escape_width_um)
+        && escape_width > 0
+    {
+        let mut escape_board = board.clone();
+        escape_board.default_width = escape_board.default_width.min(escape_width).max(1);
+        let mut changed = false;
+        for class in &mut escape_board.classes {
+            let target = class.width.min(escape_width).max(1);
+            if target < class.width {
+                class.width = target;
+                changed = true;
+            }
+        }
+        let preview = if changed {
+            let escape_maps = build_maps(&escape_board, &options.map, None, &options.dfm);
+            let mut preview = PinEscapeSummary {
+                grid_pitch_um,
+                grid_width: grid.width,
+                grid_height: grid.height,
+                connections: connections.len(),
+                ..PinEscapeSummary::default()
+            };
+            fill_pin_escape_summary(
+                &mut preview,
+                &escape_board,
+                &connections,
+                &pin_states,
+                &escape_maps,
+                &grid,
+            );
+            preview
+        } else {
+            summary.clone()
+        };
+        summary.pad_escape = Some(PinEscapePadEscape {
+            width_um,
+            connections: preview.connections,
+            reachable_connections: preview.reachable_connections,
+            unreachable_connections: preview.unreachable_connections,
+            unreachable_pins: preview.unreachable_pins,
+            recoverable_connections: summary
+                .unreachable_connections
+                .saturating_sub(preview.unreachable_connections),
+            by_class: preview.by_class,
+        });
+    }
+    summary
+}
+
+fn pin_escape_summary_from_maps(
+    board: &Board,
+    connections: &[Connection],
+    pin_states: &HashMap<PinKey, Vec<usize>>,
+    maps: &MapSet,
+    grid: crate::grid::Grid,
+) -> PinEscapeSummary {
+    let units_per_um = board.resolution.units_per_micrometer();
+    let grid_pitch_um = if units_per_um.is_finite() && units_per_um > 0.0 {
+        f64_from_i64(grid.pitch) / units_per_um
+    } else {
+        0.0
+    };
+    let mut summary = PinEscapeSummary {
+        grid_pitch_um,
+        grid_width: grid.width,
+        grid_height: grid.height,
+        connections: connections.len(),
+        ..PinEscapeSummary::default()
+    };
+    fill_pin_escape_summary(&mut summary, board, connections, pin_states, maps, &grid);
+    summary
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the pin-escape preflight aggregates per-class, per-component and per-connection failures in one pass"
+)]
+fn fill_pin_escape_summary(
+    summary: &mut PinEscapeSummary,
+    board: &Board,
+    connections: &[Connection],
+    pin_states: &HashMap<PinKey, Vec<usize>>,
+    maps: &MapSet,
+    grid: &crate::grid::Grid,
+) {
+    const EXAMPLE_LIMIT: usize = 16;
+    const COMPONENT_LIMIT: usize = 16;
+    let mut by_class: BTreeMap<String, PinEscapeClass> = BTreeMap::new();
+    let mut components: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unreachable_pins: BTreeSet<PinKey> = BTreeSet::new();
+    let mut unreachable_connections = 0_usize;
+    let mut reachable_connections = 0_usize;
+    let mut unreachable_sources = 0_usize;
+    let mut unreachable_targets = 0_usize;
+    let mut unreachable_both = 0_usize;
+    let mut examples = Vec::new();
+    for connection in connections {
+        let Some(net) = board.nets.get(connection.net) else {
+            continue;
+        };
+        let class_name = board
+            .classes
+            .get(net.class)
+            .map_or("default", |class| class.name.as_str());
+        let map = maps.for_class(net.class);
+        let source_states = pin_states
+            .get(&connection.from)
+            .map_or(&[][..], Vec::as_slice);
+        let source_ok = !passable_pin_states(map, grid, connection.net, source_states).is_empty();
+        let (target_ok, target_pin) = match &connection.to {
+            ConnectionTarget::Pin(pin) => {
+                let states = pin_states.get(pin).map_or(&[][..], Vec::as_slice);
+                (
+                    !passable_pin_states(map, grid, connection.net, states).is_empty(),
+                    Some(pin),
+                )
+            }
+            ConnectionTarget::Plane => (true, None),
+        };
+        let entry = by_class
+            .entry(class_name.to_string())
+            .or_insert_with(|| PinEscapeClass {
+                class: class_name.to_string(),
+                connections: 0,
+                reachable: 0,
+                unreachable: 0,
+            });
+        entry.connections += 1;
+        if source_ok && target_ok {
+            entry.reachable += 1;
+            reachable_connections += 1;
+            continue;
+        }
+        entry.unreachable += 1;
+        unreachable_connections += 1;
+        let source_bad = !source_ok;
+        let target_bad = target_pin.is_some() && !target_ok;
+        if source_bad {
+            unreachable_sources += 1;
+            *components
+                .entry(connection.from.component.clone())
+                .or_default() += 1;
+            unreachable_pins.insert(connection.from.clone());
+        }
+        if let Some(pin) = target_pin
+            && target_bad
+        {
+            unreachable_targets += 1;
+            *components.entry(pin.component.clone()).or_default() += 1;
+            unreachable_pins.insert(pin.clone());
+        }
+        if source_bad && target_bad {
+            unreachable_both += 1;
+        }
+        if examples.len() < EXAMPLE_LIMIT {
+            let reason = match (source_bad, target_bad) {
+                (true, true) => "both_endpoints_no_passable_pin_cell",
+                (true, false) => "source_no_passable_pin_cell",
+                (false, true) => "target_no_passable_pin_cell",
+                (false, false) => "unreachable",
+            };
+            examples.push(PinEscapeExample {
+                net: net.name.clone(),
+                class: class_name.to_string(),
+                from: format!("{}-{}", connection.from.component, connection.from.pin),
+                to: match &connection.to {
+                    ConnectionTarget::Pin(pin) => format!("{}-{}", pin.component, pin.pin),
+                    ConnectionTarget::Plane => "plane".to_string(),
+                },
+                reason,
+            });
+        }
+    }
+    let mut top_components: Vec<PinEscapeComponent> = components
+        .into_iter()
+        .map(|(component, unreachable_endpoints)| PinEscapeComponent {
+            component,
+            unreachable_endpoints,
+        })
+        .collect();
+    top_components.sort_by(|first, second| {
+        second
+            .unreachable_endpoints
+            .cmp(&first.unreachable_endpoints)
+            .then_with(|| first.component.cmp(&second.component))
+    });
+    top_components.truncate(COMPONENT_LIMIT);
+    summary.reachable_connections = reachable_connections;
+    summary.unreachable_connections = unreachable_connections;
+    summary.unreachable_sources = unreachable_sources;
+    summary.unreachable_targets = unreachable_targets;
+    summary.unreachable_both = unreachable_both;
+    summary.unreachable_pins = unreachable_pins.len();
+    summary.unreachable_pin_refs = unreachable_pins
+        .iter()
+        .map(|pin| format!("{}-{}", pin.component, pin.pin))
+        .collect();
+    summary.unreachable_pin_refs.sort();
+    summary.by_class = by_class.into_values().collect();
+    summary.top_components = top_components;
+    summary.examples = examples;
 }
 
 fn plane_connections(
@@ -3215,6 +6441,13 @@ fn plane_connections(
                 net: net_index,
                 from,
                 to: ConnectionTarget::Plane,
+                layer_bias: LayerBias::None,
+                bus_group: None,
+                bus_lane: 0,
+                bus_wrap: false,
+                bus_crossing: false,
+                lane_guide: None,
+                via_guide: None,
             });
         }
     }
@@ -3241,6 +6474,13 @@ fn fromto_connections(
                 net: net_index,
                 from: from.clone(),
                 to: ConnectionTarget::Pin(to.clone()),
+                layer_bias: LayerBias::None,
+                bus_group: None,
+                bus_lane: 0,
+                bus_wrap: false,
+                bus_crossing: false,
+                lane_guide: None,
+                via_guide: None,
             });
         }
     }
@@ -3304,6 +6544,13 @@ fn mst_connections(
             net: net_index,
             from: representatives[to_index].clone(),
             to: ConnectionTarget::Pin(representatives[from_index].clone()),
+            layer_bias: LayerBias::None,
+            bus_group: None,
+            bus_lane: 0,
+            bus_wrap: false,
+            bus_crossing: false,
+            lane_guide: None,
+            via_guide: None,
         });
     }
     result
@@ -3341,14 +6588,16 @@ pub(crate) struct ConnectionSummary {
 /// Returns the residual connections of `board` using the same connection model
 /// as routing: existing copper and planes are honored, `fromto` pairs are
 /// preserved and multi-pin nets use a minimum spanning tree over copper
-/// groups. `ignore_classes` matches net class names case-insensitively.
+/// groups. `options.ignore_net_classes` matches net class names
+/// case-insensitively, and `options.routing_intent` removes pour-deferred and
+/// fixed-obstacle nets from the targets.
 #[must_use]
 pub(crate) fn connection_summaries(
     board: &Board,
-    ignore_classes: &[String],
+    options: &RouterOptions,
 ) -> Vec<ConnectionSummary> {
     let pin_pads = board.pin_pads();
-    build_connections(board, &pin_pads, ignore_classes)
+    build_connections(board, &pin_pads, options)
         .into_iter()
         .map(|connection| {
             let from_center = pin_center(board, &pin_pads, &connection.from);
@@ -3759,6 +7008,480 @@ fn interpolate(delta: i64, length: i64, distance: i64) -> i64 {
     i64::try_from(value).unwrap_or(0)
 }
 
+/// Assigns layer biases to dense-component bus connections.
+///
+/// Two dense components (at least eight pins each) that face each other fan
+/// out through a narrow channel. Connections whose endpoints are on the facing
+/// rows but whose order is reversed cross each other; a two-colouring of that
+/// crossing graph splits them between the pad layer and the opposite layer,
+/// the way a bus is routed in parallel lanes. When such a crossing dense bus
+/// is present, a connection between two dense components whose endpoint sits
+/// on the far half of its component from the other component is a wrap on the
+/// opposite layer; an endpoint on the near half stays on the pad layer, so
+/// links that fan out beside the package are not sent around the back. Long
+/// links from a dense component to a non-dense part of the board (6 mm or
+/// more) still prefer the opposite layer. Boards without a crossing dense bus
+/// are left unchanged.
+#[expect(
+    clippy::too_many_lines,
+    reason = "bus detection, crossing colouring and bias assignment stay in one ordered pass"
+)]
+fn assign_bus_layer_biases(board: &Board, connections: &mut [Connection]) {
+    let units_per_um = board.resolution.units_per_micrometer();
+    let wrap_min_um = 6000.0_f64;
+    let wrap_min = i64_from_f64(wrap_min_um * units_per_um);
+    let wrap_min_sq = i128::from(wrap_min) * i128::from(wrap_min);
+    let tolerance = i64_from_f64(1200.0 * units_per_um);
+    let min_pins = 8_usize;
+
+    for connection in connections.iter_mut() {
+        connection.bus_group = None;
+        connection.bus_lane = 0;
+        connection.bus_wrap = false;
+        connection.bus_crossing = false;
+    }
+
+    let mut component_pins: HashMap<&str, HashMap<&str, Point>> = HashMap::new();
+    for pad in &board.pads {
+        component_pins
+            .entry(pad.pin.component.as_str())
+            .or_default()
+            .entry(pad.pin.pin.as_str())
+            .or_insert_with(|| pad.shape.report_center());
+    }
+    let dense = |component: &str| {
+        component_pins
+            .get(component)
+            .is_some_and(|pins| pins.len() >= min_pins)
+    };
+    let pin_center = |component: &str, pin: &str| -> Option<Point> {
+        component_pins
+            .get(component)
+            .and_then(|pins| pins.get(pin))
+            .copied()
+    };
+
+    let build_frame = |a: &str, b: &str| -> Option<BusPairFrame> {
+        let pins_a = component_pins.get(a)?;
+        let pins_b = component_pins.get(b)?;
+        let centroid = |pins: &HashMap<&str, Point>| -> (f64, f64) {
+            let count = f64_from_i64(i64::try_from(pins.len()).unwrap_or(0)).max(1.0);
+            let mut x = 0.0_f64;
+            let mut y = 0.0_f64;
+            for point in pins.values() {
+                x += f64_from_i64(point.x);
+                y += f64_from_i64(point.y);
+            }
+            (x / count, y / count)
+        };
+        let pa = centroid(pins_a);
+        let pb = centroid(pins_b);
+        let dx = pb.0 - pa.0;
+        let dy = pb.1 - pa.1;
+        let length = (dx * dx + dy * dy).sqrt();
+        if length <= 0.0 {
+            return None;
+        }
+        let (ux, uy) = (dx / length, dy / length);
+        let (px, py) = (-uy, ux);
+        let facing = |pins: &HashMap<&str, Point>, dir_x: f64, dir_y: f64, origin: (f64, f64)| {
+            let mut best = f64::NEG_INFINITY;
+            let mut projections: Vec<(String, f64)> = Vec::with_capacity(pins.len());
+            for (name, point) in pins {
+                let projection = (f64_from_i64(point.x) - origin.0) * dir_x
+                    + (f64_from_i64(point.y) - origin.1) * dir_y;
+                if projection > best {
+                    best = projection;
+                }
+                projections.push(((*name).to_string(), projection));
+            }
+            let tolerance = f64_from_i64(tolerance);
+            projections
+                .into_iter()
+                .filter(|(_, projection)| best - *projection <= tolerance)
+                .map(|(name, _)| name)
+                .collect::<HashSet<String>>()
+        };
+        Some(BusPairFrame {
+            facing_a: facing(pins_a, ux, uy, pa),
+            facing_b: facing(pins_b, -ux, -uy, pb),
+            perp_x: px,
+            perp_y: py,
+            origin_x: pa.0,
+            origin_y: pa.1,
+            centroid_a: pa,
+            centroid_b: pb,
+        })
+    };
+
+    let mut frames: HashMap<DenseBusPair, BusPairFrame> = HashMap::new();
+    let mut local_groups: HashMap<DenseBusPair, DenseBusGroup> = HashMap::new();
+    for (index, connection) in connections.iter().enumerate() {
+        let from = connection.from.clone();
+        let ConnectionTarget::Pin(to_pin) = &connection.to else {
+            continue;
+        };
+        let to_pin = to_pin.clone();
+        if from.component == to_pin.component
+            || !dense(from.component.as_str())
+            || !dense(to_pin.component.as_str())
+        {
+            continue;
+        }
+        let (Some(from_center), Some(to_center)) = (
+            pin_center(&from.component, &from.pin),
+            pin_center(&to_pin.component, &to_pin.pin),
+        ) else {
+            continue;
+        };
+        let (a, b, from_is_a) = if from.component <= to_pin.component {
+            (from.component.clone(), to_pin.component.clone(), true)
+        } else {
+            (to_pin.component.clone(), from.component.clone(), false)
+        };
+        let frame_key = (a.clone(), b.clone());
+        if !frames.contains_key(&frame_key) {
+            let Some(frame) = build_frame(&a, &b) else {
+                continue;
+            };
+            frames.insert(frame_key.clone(), frame);
+        }
+        let Some(frame) = frames.get(&frame_key) else {
+            continue;
+        };
+        let local = if from_is_a {
+            frame.facing_a.contains(&from.pin) && frame.facing_b.contains(&to_pin.pin)
+        } else {
+            frame.facing_b.contains(&from.pin) && frame.facing_a.contains(&to_pin.pin)
+        };
+        if local {
+            let (source_pin, target_pin) = if from_is_a {
+                (&from_center, &to_center)
+            } else {
+                (&to_center, &from_center)
+            };
+            let s = (f64_from_i64(source_pin.x) - frame.origin_x) * frame.perp_x
+                + (f64_from_i64(source_pin.y) - frame.origin_y) * frame.perp_y;
+            let t = (f64_from_i64(target_pin.x) - frame.origin_x) * frame.perp_x
+                + (f64_from_i64(target_pin.y) - frame.origin_y) * frame.perp_y;
+            local_groups
+                .entry(frame_key)
+                .or_default()
+                .push((index, s, t));
+        }
+    }
+
+    let mut has_crossing = false;
+    for group in local_groups.values() {
+        for (first, &(_, first_s, first_t)) in group.iter().enumerate() {
+            for &(_, second_s, second_t) in group.iter().skip(first + 1) {
+                if (first_s - second_s) * (first_t - second_t) < 0.0 {
+                    has_crossing = true;
+                }
+            }
+        }
+    }
+    if !has_crossing {
+        return;
+    }
+
+    // Deterministic group ids for the dense pairs that own facing-row links.
+    let mut group_keys: Vec<DenseBusPair> = local_groups.keys().cloned().collect();
+    group_keys.sort();
+    let mut group_ids: HashMap<DenseBusPair, u16> = HashMap::new();
+    for (slot, key) in group_keys.iter().enumerate() {
+        group_ids.insert(key.clone(), u16::try_from(slot).unwrap_or(u16::MAX));
+    }
+    // Lane coordinate of a link: projection of the endpoint on the
+    // higher-named component onto the facing axis when that pin is on its
+    // facing row, otherwise the endpoint on the lower-named component.
+    let lane_coordinate = |frame: &BusPairFrame,
+                           from: &PinKey,
+                           to: &PinKey,
+                           from_center: Point,
+                           to_center: Point|
+     -> i64 {
+        let from_is_a = from.component <= to.component;
+        let (b_point, b_pin) = if from_is_a {
+            (to_center, to.pin.as_str())
+        } else {
+            (from_center, from.pin.as_str())
+        };
+        let point = if frame.facing_b.contains(b_pin) {
+            b_point
+        } else if from_is_a {
+            from_center
+        } else {
+            to_center
+        };
+        let value = (f64_from_i64(point.x) - frame.origin_x) * frame.perp_x
+            + (f64_from_i64(point.y) - frame.origin_y) * frame.perp_y;
+        i64_from_f64(value)
+    };
+
+    let mut assigned: Vec<Option<LayerBias>> = vec![None; connections.len()];
+    for key in &group_keys {
+        let Some(mut group) = local_groups.remove(key) else {
+            continue;
+        };
+        let group_id = group_ids.get(key).copied();
+        group.sort_by(|first, second| {
+            first
+                .1
+                .total_cmp(&second.1)
+                .then_with(|| first.2.total_cmp(&second.2))
+                .then_with(|| first.0.cmp(&second.0))
+        });
+        let mut crossing = vec![false; group.len()];
+        for first in 0..group.len() {
+            for second in first + 1..group.len() {
+                let (first_s, first_t) = (group[first].1, group[first].2);
+                let (second_s, second_t) = (group[second].1, group[second].2);
+                if (first_s - second_s) * (first_t - second_t) < 0.0 {
+                    crossing[first] = true;
+                    crossing[second] = true;
+                }
+            }
+        }
+        let mut colored: Vec<(bool, f64, f64)> = Vec::with_capacity(group.len());
+        for (slot, (index, s, t)) in group.into_iter().enumerate() {
+            let mut conflicts_front = 0_usize;
+            let mut conflicts_back = 0_usize;
+            for &(prefer_back, other_s, other_t) in &colored {
+                if (s - other_s) * (t - other_t) < 0.0 {
+                    if prefer_back {
+                        conflicts_back += 1;
+                    } else {
+                        conflicts_front += 1;
+                    }
+                }
+            }
+            let prefer_back = if conflicts_front == 0 {
+                false
+            } else if conflicts_back == 0 {
+                true
+            } else {
+                conflicts_front > conflicts_back
+            };
+            assigned[index] = Some(if prefer_back {
+                LayerBias::PreferBack
+            } else {
+                LayerBias::PreferFront
+            });
+            if let Some(connection) = connections.get_mut(index) {
+                connection.bus_group = group_id;
+                connection.bus_lane = i64_from_f64(t);
+                connection.bus_wrap = false;
+                connection.bus_crossing = crossing.get(slot).copied().unwrap_or(false);
+            }
+            colored.push((prefer_back, s, t));
+        }
+    }
+
+    for (index, connection) in connections.iter_mut().enumerate() {
+        if let Some(bias) = assigned[index] {
+            connection.layer_bias = bias;
+            continue;
+        }
+        let from = connection.from.clone();
+        let ConnectionTarget::Pin(to_pin) = &connection.to else {
+            continue;
+        };
+        let to_pin = to_pin.clone();
+        if from.component == to_pin.component {
+            continue;
+        }
+        let from_dense = dense(from.component.as_str());
+        let to_dense = dense(to_pin.component.as_str());
+        if from_dense && to_dense {
+            let (a, b) = if from.component <= to_pin.component {
+                (from.component.clone(), to_pin.component.clone())
+            } else {
+                (to_pin.component.clone(), from.component.clone())
+            };
+            let frame = frames.get(&(a.clone(), b.clone()));
+            let from_center = pin_center(&from.component, &from.pin);
+            let to_center = pin_center(&to_pin.component, &to_pin.pin);
+            let group_id = group_ids.get(&(a.clone(), b)).copied();
+            if let Some(group_id) = group_id {
+                connection.bus_group = Some(group_id);
+                connection.bus_wrap = true;
+                if let (Some(frame), Some(from_center), Some(to_center)) =
+                    (frame, from_center, to_center)
+                {
+                    connection.bus_lane =
+                        lane_coordinate(frame, &from, &to_pin, from_center, to_center);
+                }
+            }
+            let far = match (frame, from_center, to_center) {
+                (Some(frame), Some(from_center), Some(to_center)) => {
+                    let pin_far = |point: Point, own: &str| -> bool {
+                        let (own_centroid, other_centroid) = if own == a.as_str() {
+                            (frame.centroid_a, frame.centroid_b)
+                        } else {
+                            (frame.centroid_b, frame.centroid_a)
+                        };
+                        let dx = other_centroid.0 - own_centroid.0;
+                        let dy = other_centroid.1 - own_centroid.1;
+                        let px = f64_from_i64(point.x) - own_centroid.0;
+                        let py = f64_from_i64(point.y) - own_centroid.1;
+                        px * dx + py * dy < 0.0
+                    };
+                    pin_far(from_center, from.component.as_str())
+                        || pin_far(to_center, to_pin.component.as_str())
+                }
+                _ => true,
+            };
+            connection.layer_bias = if far {
+                LayerBias::PreferBack
+            } else {
+                LayerBias::PreferFront
+            };
+            connection.bus_crossing = group_id.is_some() && far;
+            continue;
+        }
+        if !from_dense && !to_dense {
+            continue;
+        }
+        let (Some(from_center), Some(to_center)) = (
+            pin_center(&from.component, &from.pin),
+            pin_center(&to_pin.component, &to_pin.pin),
+        ) else {
+            continue;
+        };
+        if from_center.distance_sq(to_center) >= wrap_min_sq {
+            connection.layer_bias = LayerBias::PreferBack;
+        }
+    }
+}
+
+/// Applies the connection's layer bias to the search's per-layer step cost.
+fn apply_bus_layer_penalty(env: &RouteEnv<'_>, connection: &Connection, searcher: &mut Searcher) {
+    // Structured dense-bus locks trade a bounded amount of extra search cost
+    // for a clean escape: pad-layer links stay planar and wrap links leave the
+    // pad layer at the nearest legal via. The penalties stay finite, so an
+    // impossible planar route can still fall back to a via instead of failing.
+    const STRICT_PAD_STEP_PENALTY: u32 = 400;
+    const STRICT_LAYER_STEP_PENALTY: u32 = 40;
+    const STRICT_VIA_EXTRA: u32 = 20_000;
+    searcher.layer_penalty.fill(0);
+    searcher.lane_guide.clone_from(&connection.lane_guide);
+    searcher.via_guide = connection.via_guide;
+    searcher.forbid_vias = false;
+    if connection.layer_bias == LayerBias::None {
+        return;
+    }
+    let cells = env.maps.grid.cells();
+    let mut pad_layers: Vec<usize> = Vec::new();
+    let pins: [Option<&PinKey>; 2] = [
+        Some(&connection.from),
+        match &connection.to {
+            ConnectionTarget::Pin(pin) => Some(pin),
+            ConnectionTarget::Plane => None,
+        },
+    ];
+    for pin in pins.into_iter().flatten() {
+        if let Some(states) = env.pin_states.get(pin) {
+            for state in states {
+                let layer = state / cells;
+                if !pad_layers.contains(&layer) {
+                    pad_layers.push(layer);
+                }
+            }
+        }
+    }
+    match connection.layer_bias {
+        LayerBias::None => {}
+        LayerBias::PreferBack => {
+            let penalty = 2_u32;
+            for layer in pad_layers {
+                if let Some(slot) = searcher.layer_penalty.get_mut(layer) {
+                    *slot = penalty;
+                }
+            }
+        }
+        LayerBias::PreferFront => {
+            let penalty = 1_u32;
+            for (layer, entry) in env.board.layers.iter().enumerate() {
+                if entry.signal
+                    && !pad_layers.contains(&layer)
+                    && let Some(slot) = searcher.layer_penalty.get_mut(layer)
+                {
+                    *slot = penalty;
+                }
+            }
+        }
+        LayerBias::StrictBack => {
+            for layer in pad_layers {
+                if let Some(slot) = searcher.layer_penalty.get_mut(layer) {
+                    *slot = STRICT_PAD_STEP_PENALTY;
+                }
+            }
+        }
+        LayerBias::StrictFront => {
+            searcher.via_cost = env.via_cost.saturating_add(STRICT_VIA_EXTRA);
+            searcher.forbid_vias = true;
+            for (layer, entry) in env.board.layers.iter().enumerate() {
+                if entry.signal
+                    && !pad_layers.contains(&layer)
+                    && let Some(slot) = searcher.layer_penalty.get_mut(layer)
+                {
+                    *slot = STRICT_LAYER_STEP_PENALTY;
+                }
+            }
+        }
+    }
+}
+
+/// Penalty for a cell that lies off its link's guided lane. Cells before or
+/// after the guide's longitudinal span are free, so the pad escape and the
+/// drop into the target pad are not pulled onto the lane.
+/// Soft lane guide for one dense-bus link: a polyline from the source-side
+/// escape, along the planned lane, to the target via or target pad edge.
+/// Cells deviating perpendicularly from the guide pay a per-cell penalty, so
+/// the A* path follows its assigned lane and turns at its planned drop column;
+/// points before the first point or past the last are free, which keeps the
+/// short source and target escapes unconstrained.
+fn lane_guide_penalty(guide: &LaneGuide, point: Point, pitch: i64) -> u32 {
+    if pitch <= 0 || guide.points.len() < 2 {
+        return 0;
+    }
+    let pitch_f = f64_from_i64(pitch);
+    let mut best: Option<f64> = None;
+    for pair in guide.points.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        let dx = f64_from_i64(end.x - start.x);
+        let dy = f64_from_i64(end.y - start.y);
+        let length_sq = dx * dx + dy * dy;
+        if length_sq <= 0.0 {
+            continue;
+        }
+        let px = f64_from_i64(point.x - start.x);
+        let py = f64_from_i64(point.y - start.y);
+        let along = px * dx + py * dy;
+        let distance = if along <= 0.0 {
+            (px * px + py * py).sqrt()
+        } else if along >= length_sq {
+            let qx = f64_from_i64(point.x - end.x);
+            let qy = f64_from_i64(point.y - end.y);
+            (qx * qx + qy * qy).sqrt()
+        } else {
+            (px * dy - py * dx).abs() / length_sq.sqrt()
+        };
+        best = Some(best.map_or(distance, |current: f64| current.min(distance)));
+    }
+    let Some(distance) = best else {
+        return 0;
+    };
+    // Only the single nearest grid row is free (within half a pitch); the next
+    // row over already pays one deviation cell, so a lane stays on its row
+    // instead of drifting a pitch toward its neighbour.
+    let deviation_cells = i64_from_f64((distance / pitch_f + 0.5 - 1e-9).floor());
+    u32::try_from(deviation_cells.max(0))
+        .unwrap_or(u32::MAX)
+        .saturating_mul(guide.weight)
+}
+
 fn route_connection(
     env: &RouteEnv<'_>,
     searcher: &mut Searcher,
@@ -3768,15 +7491,35 @@ fn route_connection(
     searcher.via_cost = env.via_cost;
     searcher.foreign_penalty = env.foreign_penalty;
     searcher.reachability_budget = env.reachability_budget;
+    apply_bus_layer_penalty(env, connection, searcher);
     let board = env.board;
     let net = board.nets.get(connection.net)?;
     let map = env.maps.for_class(net.class);
-    let sources = env.pin_states.get(&connection.from)?;
+    let sources = passable_pin_states(
+        map,
+        &env.maps.grid,
+        connection.net,
+        env.pin_states.get(&connection.from)?,
+    );
+    if sources.is_empty() {
+        // Every cell of the source pad is inside a foreign clearance halo.
+        // Starting a trace there would create a DRC violation, so leave the
+        // connection unrouted instead of exiting from an illegal cell.
+        return None;
+    }
     let empty: [usize; 0] = [];
-    let (target_cells, target_planes): (&[usize], &[usize]) = match &connection.to {
-        ConnectionTarget::Pin(pin) => (env.pin_states.get(pin)?, &empty),
-        ConnectionTarget::Plane => (
+    let (target_cells, target_planes): (Vec<usize>, &[usize]) = match &connection.to {
+        ConnectionTarget::Pin(pin) => (
+            passable_pin_states(
+                map,
+                &env.maps.grid,
+                connection.net,
+                env.pin_states.get(pin)?,
+            ),
             &empty,
+        ),
+        ConnectionTarget::Plane => (
+            Vec::new(),
             env.planes_by_net
                 .get(&connection.net)
                 .map_or(&empty, Vec::as_slice),
@@ -3787,20 +7530,25 @@ fn route_connection(
         map,
         board,
         connection.net,
-        sources,
-        target_cells,
+        &sources,
+        &target_cells,
         target_planes,
         env.history,
         false,
         via_links,
     )?;
+    // Guided dense-bus links keep their grid path: the geometric shortcut pass
+    // knows nothing about the planned lanes, so simplifying would cut across
+    // lanes that are routed later. Collinear reduction is still applied inside
+    // `path_to_copper`, so the wire stays compact without leaving the lane.
+    let optimize = optimizer && connection.lane_guide.is_none() && connection.via_guide.is_none();
     let copper = path_to_copper(
         board,
         &env.maps.grid,
         &path,
         connection.net,
         map,
-        optimizer,
+        optimize,
         env.angle_restriction,
     )?;
     for (index, first) in copper.vias.iter().enumerate() {
@@ -3817,6 +7565,20 @@ fn route_connection(
     Some(copper)
 }
 
+fn passable_pin_states(
+    map: &crate::grid::ObstacleMap,
+    grid: &crate::grid::Grid,
+    net: usize,
+    states: &[usize],
+) -> Vec<usize> {
+    let cells = grid.cells();
+    states
+        .iter()
+        .copied()
+        .filter(|state| map.trace_passable(state / cells, state % cells, net))
+        .collect()
+}
+
 fn soft_path(
     env: &RouteEnv<'_>,
     searcher: &mut Searcher,
@@ -3825,6 +7587,7 @@ fn soft_path(
     searcher.via_cost = env.via_cost;
     searcher.foreign_penalty = env.foreign_penalty;
     searcher.reachability_budget = env.reachability_budget;
+    apply_bus_layer_penalty(env, connection, searcher);
     let board = env.board;
     let net = board.nets.get(connection.net)?;
     let map = env.maps.for_class(net.class);
@@ -4030,7 +7793,7 @@ fn path_to_copper(
                 }
             }
         } else {
-            deduplicate_points(points)
+            remove_collinear(deduplicate_points(points))
         };
         if points.len() >= 2 {
             traces.push(Trace {
@@ -4394,6 +8157,10 @@ struct Searcher {
     foreign_penalty: u32,
     reachability_budget: usize,
     angle_restriction: AngleRestriction,
+    layer_penalty: Vec<u32>,
+    lane_guide: Option<LaneGuide>,
+    via_guide: Option<ViaGuide>,
+    forbid_vias: bool,
     control: Option<RouteControl>,
 }
 
@@ -4415,6 +8182,10 @@ impl Searcher {
             foreign_penalty: 200,
             reachability_budget: 2048,
             angle_restriction: AngleRestriction::FortyFiveDegree,
+            layer_penalty: vec![0; layers.max(1)],
+            lane_guide: None,
+            via_guide: None,
+            forbid_vias: false,
             control: None,
         }
     }
@@ -4543,7 +8314,8 @@ impl Searcher {
             if targets.binary_search(&state).is_ok()
                 || plane_target_hit(&self.grid, &plane_targets, layer, cell)
             {
-                return Some(self.reconstruct(state));
+                let path = self.reconstruct(state);
+                return Some(path);
             }
             let (cell_x, cell_y) = self.grid.cell_xy(cell);
             let layer_base = layer * self.cells;
@@ -4610,8 +8382,19 @@ impl Searcher {
                     } else {
                         0
                     };
+                    let layer_extra = self.layer_penalty.get(layer).copied().unwrap_or(0);
+                    // The guide is followed in plan view: a path that leaves
+                    // the planned lane for another layer (for example a wrap
+                    // escaping on the pad layer around the whole board) still
+                    // pays the perpendicular distance, so the lane lock cannot
+                    // be bypassed by dropping or keeping the wrong layer.
+                    let lane_extra = self.lane_guide.as_ref().map_or(0, |guide| {
+                        lane_guide_penalty(guide, self.grid.center(next_cell), self.grid.pitch)
+                    });
                     let next_g = g_cost
                         .saturating_add(step_cost)
+                        .saturating_add(layer_extra)
+                        .saturating_add(lane_extra)
                         .saturating_add(extra)
                         .saturating_add(history_cost);
                     let next_state = layer_base + next_cell;
@@ -4620,15 +8403,42 @@ impl Searcher {
                 }
             }
             let layer_vias = via_links.get(layer).map_or(&[][..], Vec::as_slice);
-            if !layer_vias.is_empty() {
+            // A dense-bus link with planned via slots may only change layers at
+            // those slots: a via anywhere else seals the narrow escape corridor
+            // of a neighbouring target pad.
+            let slot_ok = self.via_guide.is_none_or(|guide| {
+                let center = self.grid.center(cell);
+                let tolerance = self.grid.pitch.max(1);
+                guide.slots.iter().any(|slot| {
+                    (slot.x - center.x).abs() <= tolerance && (slot.y - center.y).abs() <= tolerance
+                })
+            });
+            if !layer_vias.is_empty() && slot_ok && !self.forbid_vias {
                 let history_cost = if history_active {
                     history.get(cell).copied().unwrap_or(0)
                 } else {
                     0
                 };
+                let via_guide_extra = self.via_guide.map_or(0, |guide| {
+                    let center = self.grid.center(cell);
+                    let nearest = guide
+                        .slots
+                        .iter()
+                        .map(|slot| slot.distance_sq(center))
+                        .min()
+                        .unwrap_or(i128::MAX);
+                    let squared = i64::try_from(nearest).unwrap_or(i64::MAX);
+                    let distance_cells = i64_from_f64(
+                        f64_from_i64(squared).sqrt() / f64_from_i64(self.grid.pitch.max(1)),
+                    );
+                    u32::try_from(distance_cells.max(0))
+                        .unwrap_or(u32::MAX)
+                        .saturating_mul(guide.weight)
+                });
                 let via_g = g_cost
                     .saturating_add(self.via_cost)
-                    .saturating_add(history_cost);
+                    .saturating_add(history_cost)
+                    .saturating_add(via_guide_extra);
                 let via_heuristic = heuristic(cell_x, cell_y, &target_boxes);
                 for link in layer_vias {
                     let Some(definition) = board.vias.get(link.definition) else {
@@ -4640,6 +8450,13 @@ impl Searcher {
                         continue;
                     }
                     for &other_layer in &link.other_layers {
+                        // The trace on the destination layer starts at this
+                        // cell. If it is blocked for the trace map (a pad
+                        // halo larger than the via's own clearance), leaving
+                        // the via there would start an illegal segment.
+                        if !map.trace_passable(other_layer, cell, net) {
+                            continue;
+                        }
                         let next_state = other_layer * self.cells + cell;
                         self.relax(heap, next_state, via_g, via_heuristic, state);
                     }
@@ -4918,6 +8735,7 @@ fn i64_from_f64(value: f64) -> i64 {
 mod tests {
     use crate::dfm::DfmOptions;
     use crate::geom::{Point, Shape};
+    use crate::intent::{IntentNet, NO_CONNECT_OBSTACLE_NET, RoutingIntent};
     use crate::model::{
         Board, Keepout, Layer, Net, NetClass, Pad, PinKey, Plane, Resolution, Trace, Unit, ViaDef,
     };
@@ -4927,12 +8745,15 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        AngleRestriction, Connection, ConnectionTarget, RoundGuardCounters, RoundStats,
-        RoundStopReason, RouteControl, RouteCopper, RoutePhase, RouteProgress, RouteSnapshot,
-        RouteStatus, RouterOptions, adopt_best_pass, connection_priority, create_teardrops,
-        fanout_offsets, non_compliant_fixed_trace_count, octilinear, round_guard_reason,
-        round_state_seen, route_board, route_board_with_control, route_exceeds_detour_threshold,
-        route_state_hash,
+        AngleRestriction, Connection, ConnectionTarget, LayerBias, RipupArgs, RoundGuardCounters,
+        RoundStats, RoundStopReason, RouteControl, RouteCopper, RoutePhase, RouteProgress,
+        RouteSnapshot, RouteStatus, RouterOptions, Searcher, adopt_best_pass,
+        assign_bus_layer_biases, build_connections, build_maps, build_pin_states, build_via_links,
+        connection_priority, create_teardrops, fanout_offsets, non_compliant_fixed_trace_count,
+        octilinear, pin_center, plan_dense_bus_lane_guides, plan_dense_bus_via_guides,
+        plane_indices_by_net, repair_unrouted_dense_bus, repair_unrouted_window,
+        round_guard_reason, round_state_seen, route_board, route_board_with_control,
+        route_exceeds_detour_threshold, route_state_hash,
     };
 
     fn two_pin_board() -> Board {
@@ -6173,7 +9994,7 @@ mod tests {
         options.max_threads = 1;
         options.negotiation_rounds = 1;
         let pin_pads = board.pin_pads();
-        let connections = super::build_connections(&board, &pin_pads, &[]);
+        let connections = super::build_connections(&board, &pin_pads, &options);
         assert_eq!(connections.len(), 1_000);
         let via_links = super::build_via_links(&board);
         let planes_by_net = super::plane_indices_by_net(&board);
@@ -6212,6 +10033,36 @@ mod tests {
             outcome.best_routed,
             outcome.end_routed
         );
+    }
+
+    #[test]
+    fn routing_intent_excludes_pour_and_no_connect_nets_from_targets() {
+        let mut board = many_net_board(3);
+        board.nets[0].name = "GND".to_string();
+        board.nets[1].name = NO_CONNECT_OBSTACLE_NET.to_string();
+        board.nets[2].name = "SIG".to_string();
+        let intent = RoutingIntent {
+            schema: Some("easyeda-routing-intent/1".to_string()),
+            pour_nets: vec![IntentNet {
+                net: "GND".to_string(),
+                router_action: "do-not-route".to_string(),
+                connection: None,
+                unrouted_status: None,
+                drc: None,
+            }],
+            fixed_obstacle_nets: Vec::new(),
+        };
+        let options = RouterOptions {
+            routing_intent: intent,
+            ..RouterOptions::default()
+        };
+        let pin_pads = board.pin_pads();
+        let connections = super::build_connections(&board, &pin_pads, &options);
+        assert_eq!(connections.len(), 1);
+        assert_eq!(connections[0].net, 2);
+        let summaries = super::connection_summaries(&board, &options);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].net, 2);
     }
 
     #[test]
@@ -6612,6 +10463,211 @@ mod tests {
     }
 
     #[test]
+    fn configured_pad_escape_width_caps_the_neckdown_trace() {
+        let board = neckdown_board();
+        let mut options = RouterOptions::default();
+        options.map.gpu = false;
+        options.map.pitch = Some(90);
+        options.max_threads = 1;
+        options.negotiation_rounds = 4;
+        options.pad_escape_width = Some(1_000);
+        let result = route_board(&board, &options);
+        assert_eq!(result.stats.unrouted, 0, "unrouted: {:?}", result.unrouted);
+        assert_eq!(result.stats.routed, 1);
+        assert!(
+            result
+                .traces
+                .iter()
+                .filter(|trace| trace.net == 0)
+                .any(|trace| trace.width <= 1_000),
+            "expected a trace at the configured escape width: {:?}",
+            result.traces
+        );
+        let report = crate::drc::check_board_with_options(
+            &board,
+            &result.traces,
+            &result.vias,
+            0,
+            &options.dfm,
+        );
+        assert!(report.is_clean(), "violations: {:?}", report.violations);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture builds the edge geometry, options and assertions for the trapped wide trace"
+    )]
+    fn wide_trace_does_not_start_from_a_pin_cell_inside_a_foreign_halo() {
+        let source = PinKey {
+            component: "R1".to_string(),
+            pin: "1".to_string(),
+        };
+        let target = PinKey {
+            component: "R2".to_string(),
+            pin: "1".to_string(),
+        };
+        let neighbour = PinKey {
+            component: "R1".to_string(),
+            pin: "0".to_string(),
+        };
+        let board = Board {
+            name: "wide-escape".to_string(),
+            resolution: Resolution {
+                unit: Unit::Um,
+                value: 10,
+            },
+            layers: vec![Layer {
+                name: "F.Cu".to_string(),
+                signal: true,
+            }],
+            outlines: vec![vec![
+                Point::new(0, 0),
+                Point::new(60_000, 0),
+                Point::new(60_000, 60_000),
+                Point::new(0, 60_000),
+            ]],
+            pads: vec![
+                smd_pad(
+                    0,
+                    neighbour.clone(),
+                    rect_shape(27_460, 27_460, 32_540, 32_540),
+                ),
+                smd_pad(
+                    1,
+                    source.clone(),
+                    rect_shape(27_460, 37_620, 32_540, 42_700),
+                ),
+                smd_pad(
+                    1,
+                    target.clone(),
+                    rect_shape(42_460, 42_460, 47_540, 47_540),
+                ),
+            ],
+            nets: vec![
+                Net {
+                    name: "SIG".to_string(),
+                    class: 0,
+                    pins: vec![neighbour],
+                    fromto: Vec::new(),
+                },
+                Net {
+                    name: "PWR".to_string(),
+                    class: 1,
+                    pins: vec![source, target],
+                    fromto: Vec::new(),
+                },
+            ],
+            classes: vec![
+                NetClass {
+                    name: "default".to_string(),
+                    width: 2_540,
+                    clearance: 5_080,
+                    nets: vec![0],
+                    explicit_clearance: false,
+                    use_via: None,
+                    via_drill: None,
+                },
+                NetClass {
+                    name: "PWR".to_string(),
+                    width: 10_160,
+                    clearance: 5_080,
+                    nets: vec![1],
+                    explicit_clearance: true,
+                    use_via: None,
+                    via_drill: None,
+                },
+            ],
+            clearance_matrix: crate::model::ClearanceMatrix::default(),
+            vias: Vec::new(),
+            keepouts: Vec::new(),
+            planes: Vec::new(),
+            traces: Vec::new(),
+            placed_vias: Vec::new(),
+            components: Vec::new(),
+            default_width: 2_540,
+            default_clearance: 5_080,
+            pad_local_clearances: std::collections::HashMap::new(),
+        };
+        let options = RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: false,
+                pitch: Some(100),
+                copper_to_edge: 0,
+                plane_as_obstacle: false,
+                max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                gpu_adapter: None,
+                gpu_backend: crate::grid::GpuBackend::Auto,
+                gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+            },
+            max_threads: 1,
+            max_grid_refinements: 0,
+            sequential_retry_enabled: false,
+            optimizer: false,
+            negotiation_rounds: 1,
+            ..RouterOptions::default()
+        };
+        let result = route_board(&board, &options);
+        assert_eq!(result.stats.routed, 1, "traces: {:?}", result.traces);
+        assert_eq!(result.stats.unrouted, 0);
+        let summary = super::pin_escape_summary(&board, &options);
+        assert_eq!(summary.connections, 1);
+        assert_eq!(summary.reachable_connections, 0);
+        assert_eq!(summary.unreachable_connections, 1);
+        assert_eq!(summary.unreachable_sources, 1);
+        assert_eq!(summary.unreachable_targets, 0);
+        assert_eq!(summary.unreachable_both, 0);
+        assert_eq!(summary.unreachable_pins, 1);
+        assert_eq!(
+            summary
+                .top_components
+                .first()
+                .map(|entry| (entry.component.as_str(), entry.unreachable_endpoints)),
+            Some(("R1", 1))
+        );
+        assert_eq!(
+            summary.examples.first().map(|entry| entry.reason),
+            Some("source_no_passable_pin_cell")
+        );
+        assert_eq!(summary.unreachable_pin_refs, vec!["R1-1".to_string()]);
+        let mut escape_options = options.clone();
+        escape_options.pad_escape_width = Some(2_540);
+        let escape_summary = super::pin_escape_summary(&board, &escape_options);
+        let Some(preview) = escape_summary.pad_escape.as_ref() else {
+            panic!("configured pad-escape width must add a preview");
+        };
+        assert_eq!(preview.width_um, 254.0);
+        assert_eq!(preview.reachable_connections, 1);
+        assert_eq!(preview.unreachable_connections, 0);
+        assert_eq!(preview.recoverable_connections, 1);
+        assert_eq!(
+            result
+                .pin_escape
+                .as_ref()
+                .map(|entry| entry.unreachable_connections),
+            Some(0),
+            "the accepted escape-width recovery map should be passable"
+        );
+        assert!(
+            super::reduced_width_trace_count(&board, &result.traces) > 0,
+            "full-width routing must not start from an illegal pin cell; only a narrower escape is legal: {:?}",
+            result.traces
+        );
+        let report = crate::drc::check_board_with_options(
+            &board,
+            &result.traces,
+            &result.vias,
+            0,
+            &options.dfm,
+        );
+        assert!(report.is_clean(), "violations: {:?}", report.violations);
+    }
+
+    #[test]
     fn refined_options_tries_two_adaptive_finer_levels() -> Result<(), String> {
         let board = two_pin_board();
         let options = RouterOptions::default();
@@ -6924,6 +10980,13 @@ mod tests {
                 component: "B".to_string(),
                 pin: "1".to_string(),
             }),
+            layer_bias: LayerBias::None,
+            bus_group: None,
+            bus_lane: 0,
+            bus_wrap: false,
+            bus_crossing: false,
+            lane_guide: None,
+            via_guide: None,
         };
         let priority = RouterOptions {
             priority_net_classes: vec!["power".to_string()],
@@ -7098,6 +11161,870 @@ mod tests {
             expensive.vias.len(),
             0,
             "expensive vias should make the detour preferable"
+        );
+    }
+    fn bus_test_board() -> Board {
+        let mut pads = Vec::new();
+        let mut push = |component: &str, pin: &str, x: i64, y: i64| {
+            pads.push(smd_pad(
+                0,
+                PinKey {
+                    component: component.to_string(),
+                    pin: pin.to_string(),
+                },
+                rect_shape(x, y, x + 3_000, y + 3_000),
+            ));
+        };
+        for index in 0..8 {
+            push(
+                "A",
+                &(index + 1).to_string(),
+                10_000 + index * 5_000,
+                10_000,
+            );
+            push(
+                "B",
+                &(index + 1).to_string(),
+                10_000 + index * 5_000,
+                40_000,
+            );
+        }
+        push("B", "9", 10_000, 60_000);
+        for index in 0..2 {
+            push(
+                "C",
+                &(index + 1).to_string(),
+                10_000 + index * 5_000,
+                100_000,
+            );
+            push(
+                "D",
+                &(index + 1).to_string(),
+                10_000 + index * 5_000,
+                180_000,
+            );
+        }
+        Board {
+            name: "bus-layers".to_string(),
+            resolution: Resolution {
+                unit: Unit::Um,
+                value: 10,
+            },
+            layers: vec![
+                Layer {
+                    name: "F.Cu".to_string(),
+                    signal: true,
+                },
+                Layer {
+                    name: "B.Cu".to_string(),
+                    signal: true,
+                },
+            ],
+            outlines: vec![vec![
+                Point::new(0, 0),
+                Point::new(200_000, 0),
+                Point::new(200_000, 200_000),
+                Point::new(0, 200_000),
+            ]],
+            pads,
+            nets: Vec::new(),
+            classes: Vec::new(),
+            clearance_matrix: crate::model::ClearanceMatrix::default(),
+            vias: Vec::new(),
+            keepouts: Vec::new(),
+            planes: Vec::new(),
+            traces: Vec::new(),
+            placed_vias: Vec::new(),
+            components: Vec::new(),
+            default_width: 1_524,
+            default_clearance: 1_524,
+            pad_local_clearances: std::collections::HashMap::new(),
+        }
+    }
+
+    fn bus_connection(from: (&str, &str), to: (&str, &str)) -> Connection {
+        Connection {
+            net: 0,
+            from: PinKey {
+                component: from.0.to_string(),
+                pin: from.1.to_string(),
+            },
+            to: ConnectionTarget::Pin(PinKey {
+                component: to.0.to_string(),
+                pin: to.1.to_string(),
+            }),
+            layer_bias: LayerBias::None,
+            bus_group: None,
+            bus_lane: 0,
+            bus_wrap: false,
+            bus_crossing: false,
+            lane_guide: None,
+            via_guide: None,
+        }
+    }
+
+    #[test]
+    fn crossing_dense_bus_splits_connections_between_layers() {
+        let board = bus_test_board();
+        let mut connections = vec![
+            bus_connection(("A", "1"), ("B", "2")),
+            bus_connection(("A", "2"), ("B", "1")),
+            bus_connection(("A", "3"), ("B", "3")),
+            bus_connection(("A", "4"), ("B", "9")),
+            bus_connection(("C", "1"), ("D", "1")),
+        ];
+        assign_bus_layer_biases(&board, &mut connections);
+        assert_ne!(
+            connections[0].layer_bias, connections[1].layer_bias,
+            "crossing connections must use opposite layers"
+        );
+        for connection in &connections[..2] {
+            assert_ne!(connection.layer_bias, LayerBias::None);
+        }
+        assert_eq!(connections[2].layer_bias, LayerBias::PreferFront);
+        assert!(
+            connections
+                .iter()
+                .take(4)
+                .filter(|connection| connection.layer_bias == LayerBias::PreferBack)
+                .count()
+                >= 1,
+            "the bus must keep a back-layer trunk"
+        );
+        assert_eq!(connections[3].layer_bias, LayerBias::PreferBack);
+        assert_eq!(connections[4].layer_bias, LayerBias::None);
+        assert_eq!(
+            connections[0].bus_group, connections[1].bus_group,
+            "crossing links share one dense-bus group"
+        );
+        assert!(connections[0].bus_group.is_some());
+        assert!(!connections[0].bus_wrap, "a facing-row link is local");
+        assert!(
+            connections[3].bus_wrap,
+            "a link to a non-facing pin is a wrap of the same group"
+        );
+        assert_eq!(connections[3].bus_group, connections[0].bus_group);
+        assert!(
+            connections[4].bus_group.is_none(),
+            "unrelated connections stay out of the bus group"
+        );
+    }
+
+    #[test]
+    fn dense_bus_without_crossing_keeps_layer_defaults() {
+        let board = bus_test_board();
+        let mut connections = vec![
+            bus_connection(("A", "1"), ("B", "2")),
+            bus_connection(("A", "3"), ("B", "3")),
+            bus_connection(("A", "4"), ("B", "9")),
+            bus_connection(("C", "1"), ("D", "1")),
+        ];
+        assign_bus_layer_biases(&board, &mut connections);
+        for connection in &connections {
+            assert_eq!(
+                connection.layer_bias,
+                LayerBias::None,
+                "a board without a crossing dense bus keeps the default layers"
+            );
+        }
+    }
+    fn near_far_bus_board() -> Board {
+        let mut pads = Vec::new();
+        let mut push = |component: &str, pin: &str, x: i64, y: i64| {
+            pads.push(smd_pad(
+                0,
+                PinKey {
+                    component: component.to_string(),
+                    pin: pin.to_string(),
+                },
+                rect_shape(x, y, x + 3_000, y + 3_000),
+            ));
+        };
+        for index in 0..8 {
+            push(
+                "A",
+                &(index + 1).to_string(),
+                10_000 + index * 5_000,
+                10_000,
+            );
+        }
+        for index in 0..4 {
+            push(
+                "B",
+                &(index + 1).to_string(),
+                20_000 + index * 5_000,
+                40_000,
+            );
+            // Column pins sit more than the facing-row tolerance below the
+            // row; the first one is still on the near half towards component A.
+            push(
+                "B",
+                &(index + 5).to_string(),
+                35_000,
+                53_000 + index * 11_000,
+            );
+        }
+        Board {
+            name: "near-far-bus".to_string(),
+            resolution: Resolution {
+                unit: Unit::Um,
+                value: 10,
+            },
+            layers: vec![
+                Layer {
+                    name: "F.Cu".to_string(),
+                    signal: true,
+                },
+                Layer {
+                    name: "B.Cu".to_string(),
+                    signal: true,
+                },
+            ],
+            outlines: vec![vec![
+                Point::new(0, 0),
+                Point::new(200_000, 0),
+                Point::new(200_000, 200_000),
+                Point::new(0, 200_000),
+            ]],
+            pads,
+            nets: Vec::new(),
+            classes: Vec::new(),
+            clearance_matrix: crate::model::ClearanceMatrix::default(),
+            vias: Vec::new(),
+            keepouts: Vec::new(),
+            planes: Vec::new(),
+            traces: Vec::new(),
+            placed_vias: Vec::new(),
+            components: Vec::new(),
+            default_width: 1_524,
+            default_clearance: 1_524,
+            pad_local_clearances: std::collections::HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn dense_bus_routes_far_pins_on_the_back_layer_only() {
+        let board = near_far_bus_board();
+        let mut connections = vec![
+            bus_connection(("A", "1"), ("B", "2")),
+            bus_connection(("A", "2"), ("B", "1")),
+            bus_connection(("A", "3"), ("B", "3")),
+            bus_connection(("A", "4"), ("B", "4")),
+            bus_connection(("A", "5"), ("B", "5")),
+            bus_connection(("A", "6"), ("B", "8")),
+        ];
+        assign_bus_layer_biases(&board, &mut connections);
+        assert_ne!(
+            connections[0].layer_bias, connections[1].layer_bias,
+            "crossing connections must use opposite layers"
+        );
+        assert_eq!(connections[2].layer_bias, LayerBias::PreferFront);
+        assert_eq!(connections[3].layer_bias, LayerBias::PreferFront);
+        assert_eq!(
+            connections[4].layer_bias,
+            LayerBias::PreferFront,
+            "a link to the near half of the facing component stays on the pad layer"
+        );
+        assert_eq!(
+            connections[5].layer_bias,
+            LayerBias::PreferBack,
+            "a link to the far half of the facing component wraps on the back layer"
+        );
+    }
+    /// A board with two dense eight-pin components facing each other and two
+    /// crossing links (A1-B2 and A2-B1). The remaining pads belong to
+    /// single-pin nets, so only the crossing pair is routed. Via definitions
+    /// make a back-layer trunk available.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the synthetic dense-bus board spells out every pad, net and via definition"
+    )]
+    fn dense_bus_repair_board() -> Board {
+        let mut pads = Vec::new();
+        let mut pins_by_net: Vec<Vec<PinKey>> = vec![Vec::new(); 18];
+        let mut push = |component: &str, pin: &str, net: usize, x: i64, y: i64| {
+            pads.push(smd_pad(
+                net,
+                PinKey {
+                    component: component.to_string(),
+                    pin: pin.to_string(),
+                },
+                rect_shape(x - 1_000, y - 1_000, x + 1_000, y + 1_000),
+            ));
+            pins_by_net[net].push(PinKey {
+                component: component.to_string(),
+                pin: pin.to_string(),
+            });
+        };
+        for index in 0..8 {
+            let x = 20_000 + i64::try_from(index).unwrap_or(0) * 10_000;
+            let name = (index + 1).to_string();
+            let (net_a, net_b) = match index {
+                0 => (0, 1),
+                1 => (1, 0),
+                other => (other * 2, other * 2 + 1),
+            };
+            push("A", &name, net_a, x, 20_000);
+            push("B", &name, net_b, x, 60_000);
+        }
+        let nets = pins_by_net
+            .into_iter()
+            .enumerate()
+            .map(|(net, pins)| Net {
+                name: format!("N{net}"),
+                class: 0,
+                pins,
+                fromto: Vec::new(),
+            })
+            .collect();
+        Board {
+            name: "dense-bus-repair".to_string(),
+            resolution: Resolution {
+                unit: Unit::Um,
+                value: 10,
+            },
+            layers: vec![
+                Layer {
+                    name: "F.Cu".to_string(),
+                    signal: true,
+                },
+                Layer {
+                    name: "B.Cu".to_string(),
+                    signal: true,
+                },
+            ],
+            outlines: vec![vec![
+                Point::new(0, 0),
+                Point::new(200_000, 0),
+                Point::new(200_000, 100_000),
+                Point::new(0, 100_000),
+            ]],
+            pads,
+            nets,
+            classes: vec![NetClass {
+                name: "default".to_string(),
+                width: 2_000,
+                clearance: 1_524,
+                nets: (0..18).collect(),
+                explicit_clearance: false,
+                use_via: None,
+                via_drill: None,
+            }],
+            clearance_matrix: crate::model::ClearanceMatrix::default(),
+            vias: vec![ViaDef {
+                name: "Via[0-1]_460:300_um".to_string(),
+                shapes: vec![
+                    (
+                        0,
+                        Shape::Circle {
+                            center: Point::new(0, 0),
+                            radius: 2_300,
+                        },
+                    ),
+                    (
+                        1,
+                        Shape::Circle {
+                            center: Point::new(0, 0),
+                            radius: 2_300,
+                        },
+                    ),
+                ],
+                radius: 2_300,
+                drill: None,
+            }],
+            keepouts: Vec::new(),
+            planes: Vec::new(),
+            traces: Vec::new(),
+            placed_vias: Vec::new(),
+            components: Vec::new(),
+            default_width: 2_000,
+            default_clearance: 1_524,
+            pad_local_clearances: std::collections::HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn dense_bus_repair_plans_ordered_lanes_with_layer_locks() {
+        let board = dense_bus_repair_board();
+        let options = RouterOptions {
+            negotiation_rounds: 1,
+            max_grid_refinements: 0,
+            sequential_retry_enabled: false,
+            optimizer: false,
+            ..RouterOptions::default()
+        };
+        let pin_pads = board.pin_pads();
+        let connections = build_connections(&board, &pin_pads, &options);
+        assert_eq!(connections.len(), 2);
+        assert!(
+            connections
+                .iter()
+                .all(|connection| connection.bus_group.is_some()),
+            "both crossing links belong to the dense-bus group"
+        );
+        assert!(
+            connections
+                .iter()
+                .any(|connection| connection.layer_bias == LayerBias::PreferFront)
+                && connections
+                    .iter()
+                    .any(|connection| connection.layer_bias == LayerBias::PreferBack),
+            "the crossing pair must split between the pad layer and the back layer"
+        );
+        let via_links = build_via_links(&board);
+        let planes_by_net = plane_indices_by_net(&board);
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let pin_states = build_pin_states(&board, &pin_pads, grid, &connections);
+        let history = vec![0_u32; grid.cells()];
+        let mut maps = build_maps(&board, &options.map, None, &options.dfm);
+        let mut routes: Vec<Option<RouteCopper>> = vec![None; connections.len()];
+        let args = RipupArgs {
+            board: &board,
+            options: &options,
+            connections: &connections,
+            via_links: &via_links,
+            pin_states: &pin_states,
+            planes_by_net: &planes_by_net,
+            extra_traces: &[],
+            extra_vias: &[],
+            history: &history,
+            workers: None,
+        };
+        let control = RouteControl::unlimited();
+        let mut searcher = Searcher::new(grid, board.layers.len());
+        searcher.max_steps = options.max_steps;
+        searcher.via_cost = options.via_cost;
+        searcher.foreign_penalty = options.foreign_net_penalty;
+        searcher.reachability_budget = options.reachability_budget_cells;
+        searcher.angle_restriction = options.angle_restriction;
+        searcher.control = Some(control.clone());
+        let repaired =
+            repair_unrouted_dense_bus(&args, &mut maps, &mut routes, &mut searcher, &control);
+        assert!(repaired, "dense-bus repair should route the crossing pair");
+        assert!(routes.iter().all(Option::is_some));
+        let mut front = 0_usize;
+        let mut back = 0_usize;
+        for (index, connection) in connections.iter().enumerate() {
+            let Some(route) = routes[index].as_ref() else {
+                panic!("connection {index} was not routed");
+            };
+            match connection.layer_bias {
+                LayerBias::PreferFront => {
+                    front += 1;
+                    assert!(
+                        route.vias.is_empty(),
+                        "front-biased lane must stay on the pad layer"
+                    );
+                    assert!(route.traces.iter().all(|trace| trace.layer == 0));
+                }
+                LayerBias::PreferBack => {
+                    back += 1;
+                    assert!(
+                        !route.vias.is_empty(),
+                        "back-biased lane must change layers at a via"
+                    );
+                    assert!(route.traces.iter().any(|trace| trace.layer == 1));
+                }
+                other => panic!("unexpected dense-bus bias {other:?}"),
+            }
+        }
+        assert_eq!((front, back), (1, 1));
+        let mut traces = Vec::new();
+        let mut vias = Vec::new();
+        for route in routes.iter().flatten() {
+            traces.extend(route.traces.clone());
+            vias.extend(route.vias.clone());
+        }
+        let report = crate::drc::check_board_with_options(&board, &traces, &vias, 0, &options.dfm);
+        assert!(report.is_clean(), "violations: {:?}", report.violations);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the synthetic fan board spells out every pad, net and via definition"
+    )]
+    fn dense_bus_fan_board() -> Board {
+        let mut pads = Vec::new();
+        let mut pins_by_net: Vec<Vec<PinKey>> = vec![Vec::new(); 9];
+        let mut push = |component: &str, pin: &str, net: usize, x: i64, y: i64| {
+            pads.push(smd_pad(
+                net,
+                PinKey {
+                    component: component.to_string(),
+                    pin: pin.to_string(),
+                },
+                rect_shape(x - 1_000, y - 1_000, x + 1_000, y + 1_000),
+            ));
+            pins_by_net[net].push(PinKey {
+                component: component.to_string(),
+                pin: pin.to_string(),
+            });
+        };
+        // Three links run from the left of the lower row to the right of the
+        // upper row; four run straight through the right half. The crossing
+        // colouring makes the four straight links back-biased.
+        for (slot, offset) in [(0_i64, 70_000_i64), (1, 80_000), (2, 90_000)] {
+            let pin = format!("c{}", slot + 1);
+            let net = usize::try_from(slot).unwrap_or(0);
+            push("A", &pin, net, offset, 40_000);
+            push("B", &pin, net, 30_000 + slot * 10_000, 80_000);
+        }
+        for slot in 0..4_i64 {
+            let pin = format!("s{}", slot + 1);
+            let net = usize::try_from(3 + slot).unwrap_or(3);
+            push("A", &pin, net, 30_000 + slot * 10_000, 40_000);
+            push("B", &pin, net, 60_000 + slot * 10_000, 80_000);
+        }
+        // One unconnected pin per row keeps both components at eight pins so
+        // the dense-component layer planner treats the pair as a bus.
+        push("A", "d0", 7, 10_000, 40_000);
+        push("B", "d1", 8, 10_000, 80_000);
+        let nets = pins_by_net
+            .into_iter()
+            .enumerate()
+            .map(|(net, pins)| Net {
+                name: format!("N{net}"),
+                class: 0,
+                pins,
+                fromto: Vec::new(),
+            })
+            .collect();
+        Board {
+            name: "dense-bus-fan".to_string(),
+            resolution: Resolution {
+                unit: Unit::Um,
+                value: 10,
+            },
+            layers: vec![
+                Layer {
+                    name: "F.Cu".to_string(),
+                    signal: true,
+                },
+                Layer {
+                    name: "B.Cu".to_string(),
+                    signal: true,
+                },
+            ],
+            outlines: vec![vec![
+                Point::new(0, 0),
+                Point::new(200_000, 0),
+                Point::new(200_000, 100_000),
+                Point::new(0, 100_000),
+            ]],
+            pads,
+            nets,
+            classes: vec![NetClass {
+                name: "default".to_string(),
+                width: 2_000,
+                clearance: 1_524,
+                nets: (0..9).collect(),
+                explicit_clearance: false,
+                use_via: None,
+                via_drill: None,
+            }],
+            clearance_matrix: crate::model::ClearanceMatrix::default(),
+            vias: vec![ViaDef {
+                name: "Via[0-1]_460:300_um".to_string(),
+                shapes: vec![
+                    (
+                        0,
+                        Shape::Circle {
+                            center: Point::new(0, 0),
+                            radius: 2_300,
+                        },
+                    ),
+                    (
+                        1,
+                        Shape::Circle {
+                            center: Point::new(0, 0),
+                            radius: 2_300,
+                        },
+                    ),
+                ],
+                radius: 2_300,
+                drill: None,
+            }],
+            keepouts: Vec::new(),
+            planes: Vec::new(),
+            traces: Vec::new(),
+            placed_vias: Vec::new(),
+            components: Vec::new(),
+            default_width: 2_000,
+            default_clearance: 1_524,
+            pad_local_clearances: std::collections::HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn dense_bus_four_facing_back_links_pack_as_a_nested_fan() {
+        let board = dense_bus_fan_board();
+        let options = RouterOptions {
+            negotiation_rounds: 1,
+            max_grid_refinements: 0,
+            sequential_retry_enabled: false,
+            optimizer: false,
+            ..RouterOptions::default()
+        };
+        let pin_pads = board.pin_pads();
+        let connections = build_connections(&board, &pin_pads, &options);
+        assert_eq!(connections.len(), 7);
+        let back: Vec<usize> = connections
+            .iter()
+            .enumerate()
+            .filter(|(_, connection)| {
+                connection.layer_bias == LayerBias::PreferBack && !connection.bus_wrap
+            })
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(back.len(), 4, "four facing-row back links");
+        let members: Vec<usize> = connections
+            .iter()
+            .enumerate()
+            .filter(|(_, connection)| connection.bus_group.is_some() && connection.bus_crossing)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(members.len(), 7);
+        let via_links = build_via_links(&board);
+        let planes_by_net = plane_indices_by_net(&board);
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let pin_states = build_pin_states(&board, &pin_pads, grid, &connections);
+        let history = vec![0_u32; grid.cells()];
+        let args = RipupArgs {
+            board: &board,
+            options: &options,
+            connections: &connections,
+            via_links: &via_links,
+            pin_states: &pin_states,
+            planes_by_net: &planes_by_net,
+            extra_traces: &[],
+            extra_vias: &[],
+            history: &history,
+            workers: None,
+        };
+        let via_guides = plan_dense_bus_via_guides(&args, &members, &grid);
+        let guides = plan_dense_bus_lane_guides(&args, &members, &grid, &via_guides);
+        let source_x = |index: usize| -> i64 {
+            let connection = &connections[index];
+            let pin = if connection.from.component == "B" {
+                &connection.from
+            } else {
+                match &connection.to {
+                    ConnectionTarget::Pin(pin) => pin,
+                    ConnectionTarget::Plane => panic!("fan link must end on a pin"),
+                }
+            };
+            let Some(center) = pin_center(&board, &pin_pads, pin) else {
+                panic!("fan link pin has a centre");
+            };
+            center.x
+        };
+        let mut back = back;
+        back.sort_by_key(|&index| source_x(index));
+        let via_at = |index: usize| -> Point {
+            match via_guides[index] {
+                Some(guide) => guide.slots[0],
+                None => panic!("back link has a via guide"),
+            }
+        };
+        let outer = via_at(back[0]);
+        let middle = via_at(back[1]);
+        let inner = via_at(back[3]);
+        assert!(
+            outer.y > middle.y,
+            "the outer source via drops toward its lane row"
+        );
+        assert_eq!(
+            middle.y,
+            via_at(back[2]).y,
+            "the middle links share the source-via row"
+        );
+        assert!(
+            inner.y < middle.y,
+            "the innermost source via moves into the target row"
+        );
+        assert!(
+            inner.x < source_x(back[3]),
+            "the innermost source via sits left of its pin"
+        );
+        for &index in &back {
+            let Some(guide) = guides[index].as_ref() else {
+                panic!("back link has a lane guide");
+            };
+            assert_eq!(guide.layer, 1, "the fan runs on the opposite layer");
+            assert!(
+                guide.points.len() > 4,
+                "the fan guide carries its lane and dips"
+            );
+        }
+    }
+    fn window_repair_board() -> Board {
+        let mut pads = Vec::new();
+        let mut push = |component: &str, pin: &str, net: usize, cx: i64, cy: i64| {
+            pads.push(Pad {
+                net: Some(net),
+                pin: PinKey {
+                    component: component.to_string(),
+                    pin: pin.to_string(),
+                },
+                layer: 0,
+                is_smd: true,
+                shape: rect_shape(cx - 1_500, cy - 1_500, cx + 1_500, cy + 1_500),
+            });
+        };
+        push("U1", "1", 0, 20_000, 45_000);
+        push("U1", "2", 0, 20_000, 55_000);
+        push("U2", "1", 1, 15_000, 66_000);
+        push("U2", "2", 1, 25_000, 66_000);
+        Board {
+            name: "window-repair".to_string(),
+            resolution: Resolution {
+                unit: Unit::Um,
+                value: 10,
+            },
+            layers: vec![
+                Layer {
+                    name: "F.Cu".to_string(),
+                    signal: true,
+                },
+                Layer {
+                    name: "B.Cu".to_string(),
+                    signal: true,
+                },
+            ],
+            outlines: vec![vec![
+                Point::new(0, 0),
+                Point::new(40_000, 0),
+                Point::new(40_000, 68_000),
+                Point::new(0, 68_000),
+            ]],
+            pads,
+            nets: vec![
+                Net {
+                    name: "A".to_string(),
+                    class: 0,
+                    pins: vec![
+                        PinKey {
+                            component: "U1".to_string(),
+                            pin: "1".to_string(),
+                        },
+                        PinKey {
+                            component: "U1".to_string(),
+                            pin: "2".to_string(),
+                        },
+                    ],
+                    fromto: Vec::new(),
+                },
+                Net {
+                    name: "B".to_string(),
+                    class: 0,
+                    pins: vec![
+                        PinKey {
+                            component: "U2".to_string(),
+                            pin: "1".to_string(),
+                        },
+                        PinKey {
+                            component: "U2".to_string(),
+                            pin: "2".to_string(),
+                        },
+                    ],
+                    fromto: Vec::new(),
+                },
+            ],
+            classes: vec![NetClass {
+                name: "default".to_string(),
+                width: 2_000,
+                clearance: 1_524,
+                nets: vec![0, 1],
+                explicit_clearance: false,
+                use_via: None,
+                via_drill: None,
+            }],
+            clearance_matrix: crate::model::ClearanceMatrix::default(),
+            vias: Vec::new(),
+            keepouts: Vec::new(),
+            planes: Vec::new(),
+            traces: Vec::new(),
+            placed_vias: Vec::new(),
+            components: Vec::new(),
+            default_width: 2_000,
+            default_clearance: 1_524,
+            pad_local_clearances: std::collections::HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn window_repair_recovers_a_blocked_connection() {
+        let board = window_repair_board();
+        let options = RouterOptions {
+            negotiation_rounds: 1,
+            max_grid_refinements: 0,
+            sequential_retry_enabled: false,
+            optimizer: false,
+            ..RouterOptions::default()
+        };
+        let pin_pads = board.pin_pads();
+        let connections = build_connections(&board, &pin_pads, &options);
+        assert_eq!(connections.len(), 2);
+        let via_links = build_via_links(&board);
+        let planes_by_net = plane_indices_by_net(&board);
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let pin_states = build_pin_states(&board, &pin_pads, grid, &connections);
+        let history = vec![0_u32; grid.cells()];
+        let blocking = Trace {
+            net: 1,
+            layer: 0,
+            width: 2_000,
+            points: vec![
+                Point::new(15_000, 66_000),
+                Point::new(15_000, 50_000),
+                Point::new(25_000, 50_000),
+                Point::new(25_000, 66_000),
+            ],
+            protected: false,
+        };
+        let mut maps = build_maps(&board, &options.map, None, &options.dfm);
+        maps.add_trace(&board, &blocking);
+        let mut routes: Vec<Option<RouteCopper>> = vec![
+            None,
+            Some(RouteCopper {
+                traces: vec![blocking],
+                vias: Vec::new(),
+            }),
+        ];
+        let args = RipupArgs {
+            board: &board,
+            options: &options,
+            connections: &connections,
+            via_links: &via_links,
+            pin_states: &pin_states,
+            planes_by_net: &planes_by_net,
+            extra_traces: &[],
+            extra_vias: &[],
+            history: &history,
+            workers: None,
+        };
+        let control = RouteControl::unlimited();
+        let mut searcher = Searcher::new(grid, board.layers.len());
+        searcher.max_steps = options.max_steps;
+        searcher.via_cost = options.via_cost;
+        searcher.foreign_penalty = options.foreign_net_penalty;
+        searcher.reachability_budget = options.reachability_budget_cells;
+        searcher.angle_restriction = options.angle_restriction;
+        searcher.control = Some(control.clone());
+        let repaired = repair_unrouted_window(
+            &args,
+            &mut maps,
+            &mut routes,
+            &mut searcher,
+            &control,
+            &[],
+            2_000.0,
+            8,
+        );
+        assert!(repaired, "window repair should recover net A");
+        assert!(
+            routes.iter().all(Option::is_some),
+            "window repair must leave both connections routed"
         );
     }
 }

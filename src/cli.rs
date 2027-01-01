@@ -38,6 +38,7 @@ struct Cli {
     grid_pitch_um: Option<f64>,
     max_grid_cells_per_layer: Option<usize>,
     max_grid_refinements: Option<u32>,
+    pad_escape_width_um: Option<f64>,
     copper_to_edge_um: Option<f64>,
     plane_as_obstacle: Option<bool>,
     fanout: Option<bool>,
@@ -186,10 +187,17 @@ pub fn run(args: &[String]) -> ExitCode {
             } else {
                 eprintln!("warning: {}", diagnostic.message);
             }
+        } else if diagnostic.code.starts_with("routing_intent") {
+            if diagnostic.severity == "info" {
+                println!("routing intent: {}", diagnostic.message);
+            } else {
+                eprintln!("warning: {}", diagnostic.message);
+            }
         }
     }
     let board = loaded.board;
     let session_name = loaded.session_name;
+    let routing_intent = loaded.routing_intent.clone();
     println!(
         "board: {} ({} layers, {} nets, {} pads, {} existing traces)",
         board.name,
@@ -219,6 +227,7 @@ pub fn run(args: &[String]) -> ExitCode {
         grid_pitch_um: cli.grid_pitch_um,
         max_grid_cells_per_layer: cli.max_grid_cells_per_layer.unwrap_or(4_000_000),
         max_grid_refinements: cli.max_grid_refinements.unwrap_or(2),
+        pad_escape_width_um: cli.pad_escape_width_um,
         copper_to_edge_um: cli
             .copper_to_edge_um
             .or(loaded.copper_to_edge_um)
@@ -228,6 +237,7 @@ pub fn run(args: &[String]) -> ExitCode {
         optimizer_passes: cli.optimizer_passes.unwrap_or(2),
         optimizer_improvement_threshold: cli.optimizer_threshold_pct.unwrap_or(2.5),
         ignore_net_classes: cli.ignore_classes.clone(),
+        routing_intent,
         max_threads: cli.max_threads.unwrap_or(0),
         fanout: cli.fanout.unwrap_or(false),
         fanout_min_pins: cli.fanout_min_pins.unwrap_or(12),
@@ -415,6 +425,8 @@ pub fn run(args: &[String]) -> ExitCode {
                     drc_output: checkpoint_drc_output.clone(),
                     job_id: None,
                     dfm: router_options.dfm.clone(),
+                    ignore_net_classes: config.ignore_net_classes.clone(),
+                    routing_intent: config.routing_intent.clone(),
                 },
             ))
         });
@@ -639,12 +651,17 @@ pub fn run(args: &[String]) -> ExitCode {
         println!("wrote {}", output.display());
     }
     if let Some(report_path) = cli.drc.as_deref() {
-        let report = drc::check_board_with_options(
+        let mut report = drc::check_board_with_options(
             &board,
             traces,
             vias,
             copper_to_edge,
             &router_options.dfm,
+        );
+        report.scope_ignored_classes_with_intent(
+            &board,
+            &router_options.ignore_net_classes,
+            &router_options.routing_intent,
         );
         let mut report_diagnostics = loaded.diagnostics.clone();
         engine::append_drc_diagnostics(&board, &config, &report, &mut report_diagnostics);
@@ -746,6 +763,33 @@ fn profile_text<'a>(profile: &'a Value, pointer: &str) -> &'a str {
         .unwrap_or("?")
 }
 
+fn pad_escape_summary_line(profile: &Value, connections: u64) -> String {
+    profile
+        .pointer("/pin_escape/pad_escape")
+        .filter(|value| !value.is_null())
+        .map_or_else(String::new, |escape| {
+            let width = escape
+                .get("width_um")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let unreachable = escape
+                .get("unreachable_connections")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let reachable = escape
+                .get("reachable_connections")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let recoverable = escape
+                .get("recoverable_connections")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            format!(
+                "\npad escape ({width:.3} um): {unreachable} unreachable of {connections} ({reachable} reachable, {recoverable} recoverable)"
+            )
+        })
+}
+
 fn profile_summary(profile: &Value) -> String {
     let name = profile_text(profile, "/design/name");
     let hard_ok = profile
@@ -800,6 +844,19 @@ fn profile_summary(profile: &Value) -> String {
         .pointer("/connectivity/dangling_pins")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let pin_escape_connections = profile
+        .pointer("/pin_escape/connections")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let pin_escape_reachable = profile
+        .pointer("/pin_escape/reachable_connections")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let pin_escape_unreachable = profile
+        .pointer("/pin_escape/unreachable_connections")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let pad_escape_line = pad_escape_summary_line(profile, pin_escape_connections);
     let hpwl = profile
         .pointer("/airwire/hpwl_total_mm")
         .and_then(Value::as_f64)
@@ -823,7 +880,7 @@ fn profile_summary(profile: &Value) -> String {
         .unwrap_or(0);
     let priority = profile_text(profile, "/layout_score/optimization/priority");
     format!(
-        "profile: {name}\n{gate_line}\nrisk: {tier} (fine_pitch_escape={fine}, local_density={density}, airwire_crossings={crossings}, board_scale={scale})\nconnections: {connections} (pin {pin_connections}, plane {plane_connections}), dangling pins: {dangling}\nairwire: HPWL {hpwl:.3} mm, MST {mst:.3} mm, estimated foreign crossings: {foreign_crossings}\nlayout score: {percent}% ({band}) at {budget} ms; optimization priority {priority}"
+        "profile: {name}\n{gate_line}\nrisk: {tier} (fine_pitch_escape={fine}, local_density={density}, airwire_crossings={crossings}, board_scale={scale})\nconnections: {connections} (pin {pin_connections}, plane {plane_connections}), dangling pins: {dangling}\npin escape: {pin_escape_unreachable} unreachable of {pin_escape_connections} connection(s) ({pin_escape_reachable} reachable){pad_escape_line}\nairwire: HPWL {hpwl:.3} mm, MST {mst:.3} mm, estimated foreign crossings: {foreign_crossings}\nlayout score: {percent}% ({band}) at {budget} ms; optimization priority {priority}"
     )
 }
 
@@ -924,6 +981,10 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 "router.autorouter.max_grid_refinements" => {
                     cli.max_grid_refinements =
                         Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.pad_escape_width_um" => {
+                    cli.pad_escape_width_um =
+                        Some(parse_f64(&take_value(args, &mut index, inline, name)?)?);
                 }
                 "router.copper_to_edge_clearance_um" => {
                     cli.copper_to_edge_um =
@@ -1388,6 +1449,9 @@ OPTIONS:
   --router.max_grid_cells_per_layer <n>     max cells per layer before coarsening (default 4000000)
   --router.autorouter.max_grid_refinements <n>
                                             max automatic finer-grid levels (default 2)
+  --router.autorouter.pad_escape_width_um <um>
+                                            absolute pad-escape neckdown width
+                                            (default: 90% of each affected class width)
   --router.copper_to_edge_clearance_um <um> board-edge clearance (default 250 um)
   --router.plane_as_obstacle <true|false>   treat planes as obstacles (default false)
   --router.fanout.enabled <true|false>      fanout vias for high-pin-count parts (default false)

@@ -1675,10 +1675,7 @@ fn is_legal_move(
 /// not introduce a KiCad-visible clearance error.
 fn pad_pair_clearance(board: &Board, pad: &Pad, other: &Pad) -> i64 {
     let mut required = board
-        .clearance_between(
-            board.pad_clearance_item(pad),
-            board.pad_clearance_item(other),
-        )
+        .pad_pair_clearance(pad, other)
         .max(board.pad_local_clearance(pad))
         .max(board.pad_local_clearance(other));
     let first_class = pad

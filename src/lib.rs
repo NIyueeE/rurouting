@@ -19,6 +19,7 @@ mod geom;
 #[cfg(feature = "gpu")]
 mod gpu;
 mod grid;
+mod intent;
 mod kicad;
 mod mcp;
 mod mcp_config;

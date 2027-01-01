@@ -7,6 +7,176 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+### Added
+
+- Automatic layer planning and routing order for dense-component buses. When
+  two components with at least eight pins each face each other and their
+  facing-row connections cross, the router two-colours the crossing graph: one
+  colour stays on the pad layer while the other prefers the opposite signal
+  layer as a trunk. A link between two dense components wraps on the opposite
+  layer only when an endpoint sits on the far half of its component, away from
+  the other component; links fanning out on the near half stay on the pad
+  layer, and long links (6 mm or more) from a dense component to a non-dense
+  part also prefer the opposite layer. Connections with a planned layer
+  preference are routed before the remaining dense-component links (pad-layer
+  step penalty 2, back-layer penalty 1; via costs still apply). Boards without
+  a crossing dense bus keep their previous layers and order, and default
+  DRC/DFM rules are unchanged. A local window negotiation after the
+  negotiation rounds recovers a still-blocked connection by ripping the
+  nearest foreign routes around its corridor and re-routing that window for up
+  to three rounds; a window is committed only when it routes completely, and
+  the repair is tracked separately so repaired boards are still refined. When
+  at most two connections remain open on a board with a crossing dense bus, a
+  structured dense-bus repair re-plans the group on ordered lane guides
+  (pad-layer front lanes, opposite-layer trunk lanes, wrap fans with staggered
+  entry-via slots and a nested fan for four facing-row back links), keeps
+  foreign routes that still clear the new bus, re-routes the displaced ones
+  around it, recovers them with protected local repair and soft-path retries,
+  and finally tries an unprotected re-negotiation; the repair commits only when
+  the board ends with fewer open connections, is tracked as
+  `dense_bus_recovered`, and keeps the finer-grid refinement path. When four
+  facing-row back links share the channel between the dense rows, the lane
+  planner packs them as a nested fan: the outer source via drops onto its lane
+  row, the innermost source via moves into the target row at the previous
+  source column, and the middle lanes dip under the source-via row and the
+  previous dip; this frees the corridor beside the package for the side-pin
+  escapes and opposite-side links. Non-optimizer copper paths now drop
+  collinear vertices, which changes only SES track segmentation, not geometry
+  or clearance. In the 247-board base-split regression D2 128/128, D3-A 99/99
+  and D3-B 10/10 are field-identical to the previous dense-bus run, and D3-C
+  reaches 10/10: nine boards are field-identical and `0496` routes 83/83
+  instead of 82/83, with unconnected and DRC records falling from 1 to 0,
+  wirelength rising from 612.244 to 631.113 mm, vias from 78 to 90 and
+  track_count from 476 to 526. A D3-C* placement-search rerun reaches 10/10
+  Clean Pass and routes `0496` at 83/83 instead of 82/83 (unconnected/DRC
+  1 -> 0), with the other nine boards field-identical; against the recorded
+  pre-branch baseline, six other boards change wirelength/vias or placement
+  outcome because the branch's routing defaults changed since that baseline
+  was recorded. Default DRC/DFM, via and 45-degree rules are unchanged.
+- Routing intent for nets that are deliberately not routed:
+  `routing-intent.json` (schema `easyeda-routing-intent/1`) or an inline MCP
+  `routing_intent` object declares `pourNets` (closed later by top/bottom
+  copper pour and stitching vias) and `fixedObstacleNets` (fixed physical
+  obstacles with no connection target). Both are removed from automatic
+  routing targets, `routing.unrouted`, failed connections and
+  `layout.connectivity.connections`, but their copper remains a physical
+  obstacle and participates in real blocking DRC even when a class is also
+  listed in `ignore_net_classes`. `__ROUTING_NO_NET_OBSTACLES__` is always a
+  fixed no-connect obstacle. A sibling `routing-intent.json` next to the design
+  is discovered automatically; `design` can also join it with `+`, and job
+  files accept inline `routing_intent`. `inspect.layout.connectivity`,
+  `route`/`drc` requested/effective options and `routing_intent_*` diagnostics
+  report the roles; `review.route_plan.recommended_options` preserves inline
+  intent and `via_drills_um`/`via_dfm_fixed_copper` inputs, and fixed-input via
+  DFM checks remain enabled.
+- Tool-side preflight and DRC diagnostics for the `schema2pcb` investigation
+  (default routing policy unchanged): `inspect.layout`, `layout_profile.profile`
+  and `route` results report `pin_escape`, the map-based preflight of
+  connections whose source or target pin has no passable cell at the selected
+  class width/clearance and grid pitch, with per-class and per-component
+  localisation, examples, a `pin_escape_unreachable` warning issue and
+  `pin_escape_unreachable` reason code. A profile summary is computed at the
+  planned grid while a route summary reflects the grid of the returned route,
+  so finer-grid refinement and pad-escape neckdown may still recover preflight
+  findings; the diagnostics qualify what more time at that configuration can
+  start. Route results carry
+  `routing.reachable_connections`/`routing.unreachable_connections`; a
+  time-budget `fallback_skipped_time_budget` diagnostic reports how many
+  unrouted connections are unreachable, and `route_unreachable_connections`
+  separates them from routable-but-unrouted connections. DRC entries and
+  reports now carry pad `component`/`pin` references with
+  `same_footprint`/`placement_fixable` flags and split blocking findings into
+  `new_copper_violations` and `fixed_input_clearance_violations`, with
+  `same_footprint_violations` and `placement_fixable_violations` counts;
+  `fixed_input_drc_intra_footprint` warns about same-footprint findings, and
+  the hard-gate message reports the same-footprint/two-pin/placement-fixable
+  breakdown. Review `drc_summary`/`route_summary` expose the new counts;
+  `route_summary` adds `new_copper_clean` and `unreachable_connections`, and
+  a route that only leaves fixed-input DRC is reported as having introduced no
+  new copper violations (`route_result_fixed_input_drc`). `reason_codes` split
+  into `route_fixed_input_drc`/`route_new_copper_drc` and
+  `drc_fixed_input_clearance_violations`/`drc_new_copper_violations` while
+  retaining the existing codes for callers without the new counts.
+- Configurable pad-escape neckdown and finer pin/DRC attribution for the
+  downstream `schema2pcb` rule set: `route`, the CLI, MCP and job configs
+  accept `pad_escape_width_um` for an absolute local pad-escape width
+  (unset keeps the default 90% class-width neckdown). The configured width
+  may go below the narrowest class width and the board default width, and
+  only segments that cannot widen keep it. `inspect`, `layout_profile` and
+  `review` accept the option and report `pin_escape.pad_escape` (width,
+  reachable/unreachable counts, unreachable pins, recoverable connections and
+  per-class counts) alongside the new `pin_escape.unreachable_pin_refs`;
+  `review.route_plan.recommended_options` preserves the option when a route
+  is recommended. DRC findings
+  add `class`/`class2` net-class names, and hard-gate/profile messages account
+  for `other` findings such as board-edge clearance so intra-footprint and
+  placement-fixable counts reconcile with the total. `placement_fixable`
+  stays limited to cross-component pad pairs; same-footprint and edge
+  findings are not placement candidates. Default routing policy is unchanged
+  unless the option is set.
+
+### Fixed
+
+- Keep fine-pitch pad escape corridors open in the CPU and GPU obstacle maps:
+  pads whose center is covered by a foreign pad's full-pitch halo use half a
+  grid pitch on top of `clearance + trace_width / 2`; other pads and obstacles
+  keep the full-pitch margin. Overlapping pad halos no longer seal an otherwise
+  legal escape corridor along a fine-pitch pad row; diagonal steps remain
+  protected by the side-cell passability checks.
+- Do not start or end a trace on a pin cell that lies inside another net's
+  clearance halo. Connections whose only pin cells are blocked stay unrouted
+  (or are recovered by the narrower pad-escape neckdown) instead of producing
+  a DRC-violating trace endpoint; pin cells passable for the connection net are
+  still used normally. A layer-changing via is likewise allowed only when the
+  destination layer's trace map is passable at the via cell.
+- Honor class-local typed DSN clearances such as
+  `(clearance 0.2 (type smd_smd))` for same-class SMD-SMD pads instead of
+  collapsing them to the class's untyped clearance; cross-class pad pairs keep
+  the class-to-class clearance. DRC, routing obstacle maps, placement legality
+  and the GPU rasterizer share the same pad-pair model.
+- Treat a positive clearance as a minimum in DRC and placement checks: a gap
+  exactly equal to the required clearance is legal, while overlapping or
+  touching shapes at zero clearance remain violations.
+- Stop pad clearance halos from unblocking board-edge clearance cells in the
+  CPU and GPU obstacle maps. Pads already inside the edge band no longer make
+  the band passable, so newly routed copper is not steered beyond the outline.
+- Classify blocked `review` decisions from error-severity hard-gate reasons
+  only. A warning such as `hard_gate_dfm_coverage` stays in `hard_gate.reasons`,
+  `reason_codes` and `issues` but no longer turns a fixed-input DRC error into
+  `inspect_input`.
+- Accept `via_drills_um` and `default_via_drill_um` (plus the other via DFM
+  options) on MCP `inspect`, `layout_profile` and `review`, and apply them to
+  the BoardProfile hard gate. This makes the documented drill-coverage
+  remediation executable without a `.kicad_pro` supplement.
+- Do not list the requested time budget as an additional blocking reason in a
+  hard-gate-blocked `layout_score` summary, and document that `review`'s
+  recommended budget is a risk-tier practical budget rather than
+  `estimated_route_ms`.
+- Apply `ignore_net_classes` consistently: `inspect` and `drc` now accept it,
+  fixed-input DRC findings that involve an ignored net class are reported as
+  `ignored_class_violations` (counted in `drc_summary.ignored_class_violations`)
+  and no longer block the routing hard gate or the DRC result, while
+  new-copper findings against ignored copper still block. The profile emits a
+  non-blocking `hard_gate_ignored_class_drc` warning and `drc.effective_options`
+  echoes the ignored classes.
+- Report live routing progress inside a pass (pass start and accepted
+  connections) and keep `elapsed_ms` current in job status between progress
+  events, so a long first pass no longer appears as `phase=grid` with a frozen
+  elapsed value. Add a `fallback_skipped_time_budget` diagnostic when a
+  time-budget stop ends the negotiation rounds before the same-grid retry,
+  refinement levels or pad-escape neckdown could run.
+- When `review` receives a route result or a provided DRC summary, fill
+  `drc_summary.via_dfm_checked` from the route's effective options when the
+  provided summary omits it, and do not say "empty routed copper" in the
+  fix-layout summary when routed copper is supplied.
+- Make the fine-pitch pad-row escape regression test actually exercise the
+  half-pitch halo rule: its 0.6 mm pitch aligned no pad centre with a grid
+  cell, so it passed even with the full-pitch margin bug. The fixture now uses
+  a 0.54 mm pitch on a 10 um grid, where the middle pad centre is only
+  passable with the half-pitch margin.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added

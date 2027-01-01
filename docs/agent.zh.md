@@ -46,7 +46,12 @@ drc/status -> review/artifacts`。每一步都使用相同的设计输入;若调
    `diagnostics`。`inspect.layout` 已包含默认 900000 ms 预算下的 BoardProfile 与
    `layout_score`,因此不需要其他预算或输出文件时,只调用 inspect 可能已经足够。
    返回的网类名可用于 `ignore_net_classes`(以及 `route` 的
-   `priority_net_classes`)。
+   `priority_net_classes`)。把 `ignore_net_classes` 传给 `inspect` 会让其剩余
+   连接、硬门槛与布局评分只统计可布线网类。`routing-intent.json`(或内联
+   `routing_intent` 对象)声明的 `pourNets` 与 `fixedObstacleNets` 会从剩余连接、
+   `routing.unrouted` 与自动布线目标中排除,但焊盘仍留在障碍图与真实 DRC 中。
+   `inspect.layout.connectivity` 报告 `pour_deferred_nets`、
+   `fixed_obstacle_nets`、`do_not_route_nets` 与完整 `routing_intent` 对象。
 2. **布局反馈。** 调用 `layout_profile`(本地 stdio 或托管 `/mcp`),或托管同步
    `POST /layout-feedback` 端点。传入设计与可选的 `time_budget_ms`(默认
    900000),读取 `profile.layout_score`:`probability`/`percent`、`band`、
@@ -57,6 +62,10 @@ drc/status -> review/artifacts`。每一步都使用相同的设计输入;若调
    - `blocked`(硬门槛失败):不要布线。修复输入或布局后重新运行布局反馈。
      `review` 也会拒绝布线:布局/物理类硬门槛失败返回 `fix_layout`,输入/网表
      完整性失败返回 `inspect_input`。
+     布线意图中的 pour/固定障碍网络会有意将其固定输入几何留在真实 DRC 中,因此
+     即使所属网类同时列入 `ignore_net_classes`,这些发现仍会阻塞硬门槛;在调用方
+     修改规则/封装或接受固定输入发现之前,`fix_layout` 是预期结果。布线意图的
+     连接排除仍然生效。
    - `unlikely` 且 `optimization.priority: recommended`,或 `possible` 且
      `consider`:与调用方决定是否值得改进外部输入布局。代理工作流不会移动器件、
      改写布局,也不会给未提供的布局布线。若调用方能改进布局,就在外部修改后
@@ -73,7 +82,25 @@ drc/status -> review/artifacts`。每一步都使用相同的设计输入;若调
 5. **布线。** 使用评审后的选项与显式输出路径(或 `job_config` 文件)调用 `route`。
    只有 `status` 为 `completed`、`routing.unrouted` 为空且 `drc.violations` 为空时,
    布线才算成功。在默认 `via_dfm_fixed_copper: "warn"` 策略下,固定输入的过孔
-   DFM 发现留在 `drc.fixed_input_violations`,不阻挡成功。必须如实报告 partial、
+   DFM 发现留在 `drc.fixed_input_violations`,不阻挡成功。涉及被忽略网类的
+   固定输入 DRC 发现保留在 `drc.ignored_class_violations` 且不阻挡;新铜对
+   被忽略铜的发现仍留在 `drc.violations`。布线意图声明的网络(`pourNets`、
+   `fixedObstacleNets` 以及始终生效的 `__ROUTING_NO_NET_OBSTACLES__`)是例外:
+   即使所属网类被忽略,其固定输入发现仍留在真实阻塞的 `drc.violations` 中;它们
+   不出现在 `routing.unrouted` 中,也不是失败连接。路由结果还报告
+   `pin_escape`:在实际产出该路由的网格上,源或目标引脚没有可通行网格单元的
+   连接。在该网格下更多协商时间无法启动它们;若在已配置的细网格细化与焊盘
+   逃逸降宽之后仍然存在,应修改布局、封装或网类规则。预检画像可能列出规划
+   网格上的不可达连接,而路由结果报告最终剩余项。普通细间距或焊盘逃逸限制
+   属于路由器的受控 pad-escape 规则:`route`/`review` 接受
+   `pad_escape_width_um` 作为绝对局部降宽宽度,画像也会给出该宽度下的
+   `pin_escape.pad_escape` 预检。不要把同封装焊盘重叠、同器件 class-floor
+   或普通细间距逃逸交给外部摆放优化器;只有 `placement_fixable` 的跨器件
+   焊盘对才是摆放候选。要把不可达连接与路由器只是
+   未能布通的可布连接区分开,
+   并把 `drc.new_copper_violations` 与 `drc.fixed_input_clearance_violations`
+   分开查看:没有引入新铜违规的布线,仍会把固定输入 SMT 焊盘 DRC 留给布局
+   负责人。必须如实报告 partial、
    stopped、cancelled、未布通与 DRC 结果。
    长任务用 `job_submit` 提交相同参数(artifact job 加 `artifacts: true`),轮询
    `job_status`,需要提前结束时使用 `job_stop` 或 `job_cancel`。避免对同一块板
@@ -136,8 +163,11 @@ BoardProfile 都包含 `layout_score`。既有的 route 与 DRC 语义(`status`�
 
 - route:`route_completed`、`route_partial`、`route_cancelled`、
   `route_failed`、`route_clean`、`route_unrouted_connections`、
-  `route_drc_violations`、`route_fixed_input_violations`;
+  `route_unreachable_connections`、`route_drc_violations`、
+  `route_fixed_input_drc`、`route_new_copper_drc`、
+  `route_fixed_input_violations`;
 - drc:`drc_clean`、`drc_violations`、`drc_fixed_input_violations`、
+  `drc_new_copper_violations`、`drc_fixed_input_clearance_violations`、
   `drc_via_dfm_checked`、`drc_via_dfm_unchecked`;
 - inspect:`inspect_ok` 或 `inspect_input_errors`、`inspect_input_warnings`、
   `inspect_locked_components`、`inspect_fixed_copper_converted`、
@@ -172,7 +202,7 @@ BoardProfile 都包含 `layout_score`。既有的 route 与 DRC 语义(`status`�
     "tool": "route",
     "engine": {
       "name": "rurouting",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "agent_schema": "rurouting-agent/1",
       "profile_schema": "rurouting-profile/1"
     },
@@ -271,7 +301,8 @@ BoardProfile(`rurouting-profile/1`)是板级设计的确定性只读静态视图
 |------|----------|
 | `design` | `name`、`layers`、`signal_layers`、`nets`、`components`、`placements`、`physical_pads`、`connections`、`existing_traces`、`existing_vias`、`planes`、`keepouts`、`outline_present`、`board_area_mm2` |
 | `hard_gate` | `ok`、`reasons`(`code`、`severity`、`message`)、`checked`、`not_checked` |
-| `connectivity` | `connections`、`pin_connections`、`plane_connections`、`nets_with_connections`、`dangling_pins`、`nets_with_dangling_pins`、`existing_copper_nets`、`ignored_classes`、`note` |
+| `connectivity` | `connections`、`pin_connections`、`plane_connections`、`nets_with_connections`、`dangling_pins`、`nets_with_dangling_pins`、`existing_copper_nets`、`ignored_classes`、`pour_deferred_nets`、`fixed_obstacle_nets`、`do_not_route_nets`、`routing_intent`、`note` |
+| `pin_escape` | `grid_pitch_um`、`grid_width`、`grid_height`、`connections`、`reachable_connections`、`unreachable_connections`、`unreachable_sources`、`unreachable_targets`、`unreachable_both`、`unreachable_pins`、`unreachable_pin_refs`、`pad_escape`(或 `null`)、`by_class`、`top_components`、`examples`、`note` |
 | `airwire` | `unit`(mm)、`connections_measured`、`connections_without_airwire`、HPWL 总计/p50/p95/max、`mst_total_mm`、`by_class`、`longest` |
 | `density` | `pin_pads`、每 100 mm2 的引脚与连接数、10 mm 窗口内的峰值引脚数及中心、单器件最大引脚数、最小引脚间距、最小焊盘到板边距离、`largest_components` |
 | `escape` | `risk`、`fine_pitch_components`、`fine_pitch_component_count`、`high_risk_component_count` |
@@ -297,6 +328,27 @@ BoardProfile(`rurouting-profile/1`)是板级设计的确定性只读静态视图
 `fixed_input_drc`/`dfm_coverage` 检查,而不是单独的
 `connectivity.via_feasibility` 字段。
 
+`pin_escape` 是布线预检:它构建与路由器相同的障碍图与可通行引脚过滤,统计在
+所选网类线宽/间距与网格间距下没有可通行源或目标引脚单元的连接。
+`unreachable_pin_refs` 列出不同的不可达引脚;`by_class` 与
+`top_components` 定位问题,`examples` 给出受影响的网络与引脚;存在不可达连接时
+会显示 `pin_escape_unreachable` warning 问题。不可达连接不是路由器预算问题;
+在规划网格上,更多协商时间无法启动它们,而细网格细化或焊盘逃逸降宽仍可能
+恢复其中一部分。配置 `pad_escape_width_um` 时,`pad_escape` 在该降宽宽度下
+重新运行过滤并报告 `width_um`、可达/不可达数、`unreachable_pins`、
+`recoverable_connections` 与 `by_class`;路由结果的 `pin_escape` 报告最终
+网格与实际宽度下仍不可达的连接。
+
+`hard_gate_fixed_input_drc` 消息与 `drc` 报告会对焊盘对发现分类。每个阻塞违规
+携带 `fixed_input`、`component`/`pin`(涉及两个焊盘时还有
+`component2`/`pin2`),以及 `same_footprint`/`placement_fixable` 标记。报告与
+摘要还暴露 `class`/`class2` 网类名、`new_copper_violations`、`fixed_input_clearance_violations`、
+`same_footprint_violations` 与 `placement_fixable_violations` 计数。
+同封装发现主要是差分对/封装几何问题;跨封装且可摆放修复的发现可由布局负责人
+解决。`fixed_input_drc_intra_footprint` warning 问题会指出同封装占比。
+硬门槛与问题消息还会为剩余 "other" 发现(例如板边间距)计数,使摆放相关
+计数与总数可对账。
+
 每个数组都按稳定键确定性排序。问题尽可能局部化,带 `component`、`net` 与
 `location_mm`,并包含 `code`、`severity`、`message` 与 `action`。
 
@@ -307,7 +359,9 @@ BoardProfile(`rurouting-profile/1`)是板级设计的确定性只读静态视图
 中:`inspect.layout`、`layout_profile.profile`、`review.profile` 与
 `POST /layout-feedback` 响应。`layout_profile`、`review` 与 `/layout-feedback`
 接受 `time_budget_ms`;`inspect` 始终使用默认 900000 ms。在 `review` 中,请求的
-`time_budget_ms` 同时用于布局评分与 `route_plan.budget`。
+`time_budget_ms` 同时用于布局评分与 `route_plan.budget`。该估计基于默认 90%
+焊盘逃逸降宽;配置 `pad_escape_width_um` 会改变路由结果与
+`pin_escape.pad_escape` 预检,但不计入完成概率。
 
 | 字段 | 含义 |
 |------|------|
@@ -349,6 +403,13 @@ BoardProfile(`rurouting-profile/1`)是板级设计的确定性只读静态视图
 `recommended`,0.45 至低于 0.75 为 `consider`,0.75 及以上为 `none`;
 `optimization.recommended` 在 `required` 与 `recommended` 时为 true。
 
+硬门槛失败已经使所有预算档位的概率为 0,因此 blocked 摘要不会再把请求预算列为
+另一个阻塞原因:在硬门槛修复前,增加时间并不能解锁布线。`time_budget` 因子仍
+保留在 factors 中以便查看。`review` 推荐的是风险档位的实用预算(按档位为
+120000、300000 或 900000 ms),而不是更大的 `estimated_route_ms`;长估计时两者
+的差异可在 `estimated.estimated_route_ms` 与预算扫掠中看到。仅在确实建议布线时,
+低于推荐档位预算的请求仍会报告 `budget_below_recommendation`。
+
 `optimization.message` 可能建议改进外部输入布局并重新运行布局反馈;它绝不推荐
 内部布局搜索、原理图生成或文本转 PCB。`layout_score` 只是提示:它不是可布通性
 保证或不可布通证书,校准刻意保持轻量,route/DRC 结果才是事实依据。布局反馈
@@ -357,7 +418,8 @@ BoardProfile(`rurouting-profile/1`)是板级设计的确定性只读静态视图
 参考值:`0496_kitspace_f-91w` 在默认 900000 ms 预算下报告 27% 完成概率
 (`unlikely`),`optimization.priority: recommended`,并给出外部布局改进建议;
 干净的两引脚板报告 100%(`likely`,优先级 `none`)。本地记录的 `0496` review 仍返回
-`route_with_tuning`;见 [0496 指导](#0496-指导)与[验证](#验证)。
+`route_with_tuning`;但 0.4.0 默认基准以 83/83 布通 `0496` 且 DRC 干净(见
+[0496 指导](#0496-指导)、[验证](#验证)与[基准与性能](benchmarks.zh.md))。
 
 ## 工具
 
@@ -370,16 +432,19 @@ job snapshot(见[作业工具响应](#作业工具响应))并管理仅路由作�
 - `inspect`:解析设计并返回层、网类、禁布区、已有铜、显式计数、排序后的
   `component_refs`、`locked_components`、`fixed_copper` 转换计数与输入
   `diagnostics`。`layout` 携带默认 900000 ms 预算下的 BoardProfile 与
-  `layout_score`。它接受 `design`/`design_text`、可选 `name` 与固定铜选项;
-  不写任何文件。
+  `layout_score`。它接受 `design`/`design_text`、可选 `name`、固定铜选项与
+  via DFM/钻孔映射参数(`via_drills_um`、`default_via_drill_um`、`via_in_pad`、
+  `via_touching_pad`、钻孔间距与 `via_dfm_fixed_copper`),并接受
+  `ignore_net_classes` 以限定内嵌画像范围;不写任何文件。
 - `layout_profile`:只读静态 BoardProfile 与 `layout_score`。接受
   `design`/`design_text`、可选 `name`、`fixed_copper_nets`/`fixed_copper_map`、
-  `ignore_net_classes`、`time_budget_ms`(默认 900000),以及可选 `output`/
-  `manifest_output`。`output` 写出完整工具结果。它不布线、不修改设计,也不宣称
-  可布通性;其 `layout_score.optimization` 建议仅用于外部布局分诊。
+  via DFM/钻孔映射参数、`ignore_net_classes`、`time_budget_ms`(默认 900000),
+  以及可选 `output`/`manifest_output`。`output` 写出完整工具结果。它不布线、
+  不修改设计,也不宣称可布通性;其 `layout_score.optimization` 建议仅用于外部
+  布局分诊。
 - `review`:只读布线评审。接受 `design`/`design_text`、可选 `name`、固定铜选项、
-  `ignore_net_classes`、`time_budget_ms`、`max_threads`、`memory_budget_mb`、
-  `include_drc`(默认 true)、`copper_to_edge_um`、`via_dfm_fixed_copper`、可选
+  via DFM/钻孔映射参数、`ignore_net_classes`、`time_budget_ms`、`max_threads`、
+  `memory_budget_mb`、`include_drc`(默认 true)、`copper_to_edge_um`、可选
   `route_result` 与 `drc_result` 对象,以及可选 `output`、`profile_output` 与
   `manifest_output`。其 `profile` 包含请求 `time_budget_ms` 下的 `layout_score`;
   同一预算也是请求的路由预算。详见
@@ -388,7 +453,9 @@ job snapshot(见[作业工具响应](#作业工具响应))并管理仅路由作�
   均不变;结果增加公共信封、manifest 与可选 `manifest_output`。长任务可用
   `job_submit` 以相同参数异步提交。
 - `drc`:现有 DRC 工具。它检查输入板(或带固定铜映射的设计)而不布线,增加公共
-  信封、manifest 与可选 `manifest_output`;提供 `output` 时写出完整结果。
+  信封、manifest 与可选 `manifest_output`;接受 `ignore_net_classes`,把涉及
+  被忽略网类的固定输入发现移入 `ignored_class_violations`;提供 `output` 时
+  写出完整结果。
 - `job_submit`:提交仅路由异步作业,参数与 route 相同并增加可选 `artifacts`
   (默认 false)。返回排队中的 job snapshot。`artifacts=true` 时要求服务端
   `artifact_dir`、内联 `design_text`,且不允许服务端路径/输出字段(与 `/jobs`
@@ -473,6 +540,11 @@ job snapshot(见[作业工具响应](#作业工具响应))并管理仅路由作�
     "clean": true,
     "violations": 0,
     "fixed_input_violations": 0,
+    "ignored_class_violations": 0,
+    "new_copper_violations": 0,
+    "fixed_input_clearance_violations": 0,
+    "same_footprint_violations": 0,
+    "placement_fixable_violations": 0,
     "via_dfm_checked": true
   },
   "route_summary": null,
@@ -489,6 +561,17 @@ job snapshot(见[作业工具响应](#作业工具响应))并管理仅路由作�
 | `inspect_input` | 硬门槛的输入、网表或完整性问题,需先检查或修复再布线。 |
 | `fix_layout` | 硬门槛的板框、焊盘摆放或固定输入物理问题,或阻塞性 DRC 违规,需先修复再布线。 |
 
+硬门槛分类只使用 error 级别的 reason。像 `hard_gate_dfm_coverage` 这样的
+warning 仍保留在 `hard_gate.reasons`、`reason_codes` 与 `issues` 中,但不会覆盖
+物理性的 `hard_gate_fixed_input_drc` 错误,也不会把它变成 `inspect_input`。
+使用 `ignore_net_classes` 时,涉及被忽略网类的固定输入发现会进入
+`ignored_class_violations`,并以非阻塞的 `hard_gate_ignored_class_drc` warning
+报告,而不是 error。
+布线意图的物理网络(`pourNets`、`fixedObstacleNets`、
+`__ROUTING_NO_NET_OBSTACLES__`)即使所属网类同时被忽略,仍计入真实
+`hard_gate_fixed_input_drc` error;它们仍不出现在剩余连接与
+`routing.unrouted` 中。
+
 Review 决策只提供 DSN 布线指导。其中不包含内部布局搜索、原理图、文本转 PCB 或
 全局布局字段或建议,`next_actions` 也绝不指向布局工作流。外部布局改进建议只
 存在于 `profile.layout_score.optimization`;是否采取行动由调用方在 rurouting
@@ -502,7 +585,7 @@ M0 中高静态风险优先于传入的 clean `route_result`,因此路由后的 
 | 字段 | 含义 |
 |------|------|
 | `route` | 当前是否建议布线。 |
-| `recommended_options` | 可直接原样传给 `route` 的路由参数对象;按需覆盖预算、pass/拆线保护、协商、网格细化、fanout、优化器与角度/过孔 DFM 字段。 |
+| `recommended_options` | 对 `route_now`/`route_with_tuning`:可直接原样传给 `route` 的路由参数对象;按需覆盖预算、pass/拆线保护、协商、网格细化、pad-escape 宽度、fanout、优化器与角度/过孔 DFM 字段。输入中的 `pad_escape_width_um`、过孔 DFM 与意图字段会被保留。非布线决策为空对象。 |
 | `budget` | `recommended_time_budget_ms`、`requested_time_budget_ms`、`max_threads` 与 `memory_budget_mb`。 |
 | `stages` | review 建议的有序阶段。`route_with_tuning` 使用 `inspect`、`drc`、`route`、`automatic_pad_escape_neckdown`、`drc`、`review`;其他决策使用更短列表,例如 `route_now` 的 `inspect`、`drc`、`route`、`drc`、`review`,或 `inspect_input` 的 `inspect`、`fix_input`、`review`。 |
 | `rationale` | `code`/`message` 条目,解释画像得出的决策。 |
@@ -516,11 +599,21 @@ M0 中高静态风险优先于传入的 clean `route_result`,因此路由后的 
 `route_now`/`route_with_tuning` 指向 `route`,`inspect_input` 指向 `inspect`,
 `fix_layout` 指向 `drc`。`include_drc` 为 true 或提供了
 `drc_result` 时给出 `drc_summary`;`source` 为 `computed` 或 `provided`,摘要报告
-`clean`、`violations`、`fixed_input_violations` 与 `via_dfm_checked`;否则
-`drc_summary` 为 `null`。提供 `route_result` 时给出 `route_summary`,汇总
+`clean`、`violations`、`fixed_input_violations`、
+`ignored_class_violations`、`new_copper_violations`、
+`fixed_input_clearance_violations`、`same_footprint_violations`、
+`placement_fixable_violations` 与 `via_dfm_checked`;否则
+`drc_summary` 为 `null`。调用方提供的旧版 DRC 摘要缺少这些字段时,四个分类
+计数会省略。提供 `route_result` 时给出 `route_summary`,汇总
 `status`、`success`、连接/已布通/未布通数、`drc_violations`、
-`fixed_input_violations`、`stop_reason` 以及 `clean`、`incomplete`、`drc_failed` 或
-`failed` 的 `assessment`;否则为 `null`。
+`fixed_input_violations`、`new_copper_violations`、
+`fixed_input_clearance_violations`、`new_copper_clean`、
+`unreachable_connections`、`stop_reason` 以及 `clean`、`incomplete`、
+`drc_failed` 或 `failed` 的 `assessment`;否则为 `null`。调用方提供的旧版
+route 结果缺少这些字段时,新计数、`new_copper_clean` 与
+`unreachable_connections` 会省略。当 `drc_failed` 仅来自
+固定输入发现(`new_copper_clean: true`)时,摘要与 reason 代码会说明没有引入
+新的铜违规,`route_result_fixed_input_drc` 代码把它与引入新铜 DRC 的布线区分开。
 
 ### 0496 指导
 
@@ -541,9 +634,10 @@ true,并建议在布局可改时改进外部输入布局。
 前重新运行布局反馈;否则调用方按评审计划布线,并接受 route 实际报告的结果。
 
 这是对现有选项的指导,而不是调参:代理层不改变默认策略。在默认 45 度规则与策略
-默认值下,`0496` 在基准记录中仍留下 83 条连接中的 6 条未布通(见
-[基准与性能](benchmarks.zh.md))。`layout_score` 是静态估计;按评审计划布线
-`0496` 仍是 partial(见[验证](#验证))。硬门槛失败会更早处理:`layout_score`
+默认值下,0.4.0 基准以 83/83 布通 `0496` 且 DRC 干净(见
+[基准与性能](benchmarks.zh.md));27% 的静态评分只是分诊依据,不是布线结果的
+预测。`layout_score` 仍是静态估计;route 与 DRC 结果才是事实依据(见
+[验证](#验证))。硬门槛失败会更早处理:`layout_score`
 为 `blocked`/`required`,`review` 不布线(布局或固定输入物理失败返回
 `fix_layout`,输入或网表完整性失败返回 `inspect_input`)。干净的两引脚板仍会得到
 `route_now` 这类低风险决策,评分 likely,且提示无需布局返工。
@@ -725,6 +819,10 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
   预算同时用于布局评分与 `route_plan.budget`。route 预算耗尽时返回
   `status: "partial"` 与 `stop_reason: "time_budget"` 及最佳完整快照;partial
   结果不运行优化器。布局反馈预算绝不调度、启动或停止路由执行。
+- **回退阶段需要先完成协商。** 同网格顺序重试、细网格细化层级与焊盘逃逸降宽
+  只在协商轮结束后执行。若时间预算在协商轮内耗尽,路由会在这三个阶段之前
+  返回,并报告 `fallback_skipped_time_budget`;需要它们运行时请提高
+  `time_budget_ms`。
 - **评审预算指导。** 对 `review`,传入请求预算即可判断是否达到
   `route_plan.budget.recommended_time_budget_ms`;更低的请求可能得到带预算指导的
   `route_with_tuning`。同一预算会反映在布局评分与 `probability_by_budget_ms` 中。
@@ -795,8 +893,11 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
 | 自适应网格细化 | 最多 2 层更细网格 |
 
 `layout_profile`、`/layout-feedback`、`review` 与 `inspect` 的
-`layout_score.time_budget_ms` 默认为 `900000`。缺少钻孔数据时报告
-`via_drill_unknown` 与 `via_dfm_checked: false`,不会当作钻孔检查通过。固定输入
+`layout_score.time_budget_ms` 默认为 `900000`。缺少钻孔数据时在 BoardProfile
+硬门槛中报告 `hard_gate_dfm_coverage` 警告(`drc`/route 诊断中为
+`via_drill_unknown`);在映射钻孔前,`review.drc_summary.via_dfm_checked` 与
+`drc.effective_options.via_dfm_checked` 为 false。提供 `via_drills_um`、
+`default_via_drill_um` 或 KiCad 工程/网类钻孔数据即可消除该警告。固定输入
 铜只报告、不重写。代理指导的默认做法:先 inspect 与布局反馈再布线;用
 `layout_score` 判断是否值得改进外部布局;原样传入评审选项;请求显式输出;用时间
 预算约束长时间路由;托管路由优先使用 MCP job 工具(非 MCP HTTP 客户端使用仅
@@ -815,8 +916,9 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
   体禁布区、热/EMI 或制造签核。交叉估算基于直线飞线相交。连通性计数来自路由器
   连接模型,不是布线证明。
 - **不保证完成。** 即使建议改进外部布局,高细间距/逃逸风险指导后仍可能留下未
-  布通连接;`layout_score` 是估计而非承诺。按评审计划布线 `0496` 仍是 partial。
-  完整的 BGA 逃逸/fanout 与所有密集焊盘区域并不因该指导而解决;详见
+  布通连接;`layout_score` 是估计而非承诺。高静态风险并不等于必然失败:0.4.0
+  默认基准以 83/83 布通 `0496`,应把评分当作分诊而非判决。完整的 BGA 逃逸/
+  fanout 与所有密集焊盘区域并不因该指导而解决;详见
   [布线器限制](router.zh.md#限制)。
 - **路由器 DRC 不是制造签核。** 需在下游 KiCad 或制造流程中确认输出。缺少钻孔
   数据、未检查封装体以及固定输入发现都会限制路由器 DRC 的结论范围。
@@ -850,16 +952,22 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
 `0496` 参考用例。
 
 本地记录的 `0496` 检查报告高静态风险、默认 900000 ms 预算下 27% 完成评分
-(`unlikely`)并建议改进外部布局,且 `review` 返回 `route_with_tuning`;按评审计划
-布线产生 83 条连接中的 78 条,在 CPU 障碍图上耗时 595.1 s(5 条未布通、
-0 条路由器 DRC、`success: false`)。本仓库没有外部评估工具或 Python 运行脚本,
+(`unlikely`)并建议改进外部布局,且 `review` 返回 `route_with_tuning`;0.4.0
+默认基准在默认 harness、CPU 障碍图栅格化下以 83/83 布通 `0496` 且 DRC 干净,
+耗时 914.49 s(631.113 mm、90 个过孔、526 条走线;见
+[基准与性能](benchmarks.zh.md))。本仓库没有外部评估工具或 Python 运行脚本,
 也不维护布局基准表;布线器基准结果见[基准与性能](benchmarks.zh.md)。
 
-开发期验证还对全部 247 块 D* 板(D2 128、D3-A 99、D3-B 10、D3-C 10)连同其
-KiCad 工程/PCB 补充输入运行了 profile/review:重复调用 0 错误、0 非确定性;
-仅 `0045` 报告 `fix_layout`,`0496` 为 27%(`unlikely`、`route_with_tuning`)。
-横跨 D2/D3-A/D3-B/D3-C 的 5 块板在默认 CLI 路由下的 SES 与 DRC 输出与 `main`
-基线逐字节一致。
+在 v0.3.0 基线上,开发期验证还对全部 247 块 D* 板(D2 128、D3-A 99、D3-B 10、
+D3-C 10)连同其 KiCad 工程/PCB 补充输入运行了 profile/review:重复调用 0 错误、
+0 非确定性;当时仅 `0045` 报告 `fix_layout`,`0496` 为 27%(`unlikely`、
+`route_with_tuning`)。后续的精确间距边界修复使 `0045` 唯一的固定输入发现变为
+合法,因此本地 `0045` 参考用例现在以 97%(`likely`、优先级 `none`)通过硬门槛。
+修复后重跑全部 247 块板:0 错误、0 非确定性;仅 `0045` 发生变化(`fix_layout`
+-> `route_with_tuning`,97% `likely`),其余 246 块的决策、评分、DRC 计数与推荐
+预算均与 `ecb671a` 一致。这些 profile/review 决策依赖静态模型与默认策略,
+0.4.0 的路由/密集总线工作没有改变它们;默认路由输出的变化记录在
+[基准与性能](benchmarks.zh.md)中(D3-C 10/10、D3-C* 10/10)。
 
 ## 相关页面
 

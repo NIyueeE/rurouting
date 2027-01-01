@@ -536,8 +536,9 @@ fn via_dfm_checked(value: &Value) -> Option<bool> {
 /// A completed route with no unrouted connections and no blocking DRC
 /// violations yields `["route_completed", "route_clean"]`. Partial, cancelled
 /// and failed runs add `route_partial`, `route_cancelled` or `route_failed`;
-/// residual problems add `route_unrouted_connections`, `route_drc_violations`
-/// or `route_fixed_input_violations`.
+/// residual problems add `route_unrouted_connections`,
+/// `route_unreachable_connections`, `route_new_copper_drc`,
+/// `route_fixed_input_drc` or `route_fixed_input_violations`.
 #[must_use]
 pub fn route_reason_codes(result: &Value) -> Vec<String> {
     let success = result.get("success").and_then(Value::as_bool);
@@ -561,6 +562,10 @@ pub fn route_reason_codes(result: &Value) -> Vec<String> {
         .unwrap_or(0);
     let violations = as_count(result.pointer("/drc/violations")).unwrap_or(0);
     let fixed_input = as_count(result.pointer("/drc/fixed_input_violations")).unwrap_or(0);
+    let new_copper = as_count(result.pointer("/drc/new_copper_violations"));
+    let fixed_clearance = as_count(result.pointer("/drc/fixed_input_clearance_violations"));
+    let unreachable = as_count(result.pointer("/pin_escape/unreachable_connections"))
+        .or_else(|| as_count(result.pointer("/routing/unreachable_connections")));
     let mut codes = vec![status_code.to_string()];
     if status == Some("completed") && success != Some(false) && unrouted == 0 && violations == 0 {
         push_unique(&mut codes, "route_clean");
@@ -568,8 +573,22 @@ pub fn route_reason_codes(result: &Value) -> Vec<String> {
     if unrouted > 0 {
         push_unique(&mut codes, "route_unrouted_connections");
     }
-    if violations > 0 {
-        push_unique(&mut codes, "route_drc_violations");
+    if unreachable.unwrap_or(0) > 0 {
+        push_unique(&mut codes, "route_unreachable_connections");
+    }
+    match (new_copper, fixed_clearance) {
+        (Some(new), Some(fixed)) => {
+            if new > 0 {
+                push_unique(&mut codes, "route_new_copper_drc");
+            }
+            if fixed > 0 {
+                push_unique(&mut codes, "route_fixed_input_drc");
+            }
+        }
+        _ if violations > 0 => {
+            push_unique(&mut codes, "route_drc_violations");
+        }
+        _ => {}
     }
     if fixed_input > 0 {
         push_unique(&mut codes, "route_fixed_input_violations");
@@ -586,6 +605,8 @@ pub fn route_reason_codes(result: &Value) -> Vec<String> {
 pub fn drc_reason_codes(result: &Value) -> Vec<String> {
     let violations = as_count(result.get("violations")).unwrap_or(0);
     let fixed_input = as_count(result.get("fixed_input_violations")).unwrap_or(0);
+    let new_copper = as_count(result.get("new_copper_violations")).unwrap_or(0);
+    let fixed_clearance = as_count(result.get("fixed_input_clearance_violations")).unwrap_or(0);
     let mut codes = vec![if violations == 0 {
         "drc_clean".to_string()
     } else {
@@ -593,6 +614,12 @@ pub fn drc_reason_codes(result: &Value) -> Vec<String> {
     }];
     if fixed_input > 0 {
         push_unique(&mut codes, "drc_fixed_input_violations");
+    }
+    if new_copper > 0 {
+        push_unique(&mut codes, "drc_new_copper_violations");
+    }
+    if fixed_clearance > 0 {
+        push_unique(&mut codes, "drc_fixed_input_clearance_violations");
     }
     match via_dfm_checked(result) {
         Some(true) => push_unique(&mut codes, "drc_via_dfm_checked"),
@@ -744,6 +771,11 @@ struct DrcFacts {
     clean: bool,
     violations: u64,
     fixed_input_violations: u64,
+    ignored_class_violations: u64,
+    new_copper_violations: Option<u64>,
+    fixed_input_clearance_violations: Option<u64>,
+    same_footprint_violations: Option<u64>,
+    placement_fixable_violations: Option<u64>,
     via_dfm_checked: Option<bool>,
 }
 
@@ -763,6 +795,25 @@ impl DrcFacts {
             }
         };
         let fixed_input_violations = as_count(value.get("fixed_input_violations")).unwrap_or(0);
+        let ignored_class_violations = as_count(value.get("ignored_class_violations")).unwrap_or(0);
+        let violation_entries = value.get("violations").and_then(Value::as_array);
+        let new_copper_violations = as_count(value.get("new_copper_violations")).or_else(|| {
+            violation_entries.and_then(|entries| count_bool_field(entries, "fixed_input", false))
+        });
+        let fixed_input_clearance_violations =
+            as_count(value.get("fixed_input_clearance_violations")).or_else(|| {
+                violation_entries.and_then(|entries| count_bool_field(entries, "fixed_input", true))
+            });
+        let same_footprint_violations =
+            as_count(value.get("same_footprint_violations")).or_else(|| {
+                violation_entries
+                    .and_then(|entries| count_bool_field(entries, "same_footprint", true))
+            });
+        let placement_fixable_violations = as_count(value.get("placement_fixable_violations"))
+            .or_else(|| {
+                violation_entries
+                    .and_then(|entries| count_bool_field(entries, "placement_fixable", true))
+            });
         let included = value
             .get("included")
             .and_then(Value::as_bool)
@@ -782,25 +833,94 @@ impl DrcFacts {
             clean: violations == 0,
             violations,
             fixed_input_violations,
+            ignored_class_violations,
+            new_copper_violations,
+            fixed_input_clearance_violations,
+            same_footprint_violations,
+            placement_fixable_violations,
             via_dfm_checked: via_dfm_checked(value),
         })
     }
 
     fn to_json(&self) -> Value {
-        json!({
-            "included": self.included,
-            "source": self.source,
-            "clean": self.clean,
-            "violations": self.violations,
-            "fixed_input_violations": self.fixed_input_violations,
-            "via_dfm_checked": self.via_dfm_checked,
-        })
+        let mut object = serde_json::Map::new();
+        object.insert("included".to_string(), json!(self.included));
+        object.insert("source".to_string(), json!(self.source));
+        object.insert("clean".to_string(), json!(self.clean));
+        object.insert("violations".to_string(), json!(self.violations));
+        object.insert(
+            "fixed_input_violations".to_string(),
+            json!(self.fixed_input_violations),
+        );
+        object.insert(
+            "ignored_class_violations".to_string(),
+            json!(self.ignored_class_violations),
+        );
+        for (key, value) in [
+            ("new_copper_violations", self.new_copper_violations),
+            (
+                "fixed_input_clearance_violations",
+                self.fixed_input_clearance_violations,
+            ),
+            ("same_footprint_violations", self.same_footprint_violations),
+            (
+                "placement_fixable_violations",
+                self.placement_fixable_violations,
+            ),
+        ] {
+            if let Some(value) = value {
+                object.insert(key.to_string(), json!(value));
+            }
+        }
+        object.insert("via_dfm_checked".to_string(), json!(self.via_dfm_checked));
+        Value::Object(object)
+    }
+}
+
+fn count_bool_field(entries: &[Value], field: &str, expected: bool) -> Option<u64> {
+    let mut known = false;
+    let mut count = 0_u64;
+    for entry in entries {
+        if let Some(value) = entry.get(field).and_then(Value::as_bool) {
+            known = true;
+            if value == expected {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    if entries.is_empty() {
+        Some(0)
+    } else if known {
+        Some(count)
+    } else {
+        None
     }
 }
 
 fn drc_facts(args: &Value, computed: Option<&Value>) -> Result<Option<DrcFacts>, String> {
     if let Some(provided) = object_arg(args, "drc_result")? {
-        return Ok(Some(DrcFacts::from_value(provided, "provided", true)?));
+        let mut facts = DrcFacts::from_value(provided, "provided", true)?;
+        if let Some(route) = args.get("route_result").and_then(Value::as_object) {
+            if facts.via_dfm_checked.is_none() {
+                facts.via_dfm_checked = args
+                    .pointer("/route_result/effective_options/via_dfm_checked")
+                    .and_then(Value::as_bool)
+                    .or_else(|| {
+                        route
+                            .get("drc")
+                            .and_then(|drc| drc.get("via_dfm_checked"))
+                            .and_then(Value::as_bool)
+                    });
+            }
+            if facts.ignored_class_violations == 0 {
+                facts.ignored_class_violations = route
+                    .get("drc")
+                    .and_then(|drc| drc.get("ignored_class_violations"))
+                    .and_then(|value| as_count(Some(value)))
+                    .unwrap_or(0);
+            }
+        }
+        return Ok(Some(facts));
     }
     if parse_include_drc(args)?
         && let Some(summary) = computed
@@ -822,6 +942,10 @@ struct RouteFacts {
     unrouted: Option<u64>,
     drc_violations: Option<u64>,
     fixed_input_violations: Option<u64>,
+    new_copper_violations: Option<u64>,
+    fixed_input_clearance_violations: Option<u64>,
+    new_copper_clean: Option<bool>,
+    unreachable_connections: Option<u64>,
     stop_reason: Option<String>,
     assessment: &'static str,
 }
@@ -866,6 +990,16 @@ impl RouteFacts {
             .or_else(|| as_count(result.get("drc_violations")));
         let fixed_input_violations = as_count(result.pointer("/drc/fixed_input_violations"))
             .or_else(|| as_count(result.get("fixed_input_violations")));
+        let new_copper_violations = as_count(result.pointer("/drc/new_copper_violations"))
+            .or_else(|| as_count(result.get("new_copper_violations")));
+        let fixed_input_clearance_violations =
+            as_count(result.pointer("/drc/fixed_input_clearance_violations"))
+                .or_else(|| as_count(result.get("fixed_input_clearance_violations")));
+        let new_copper_clean = new_copper_violations.map(|count| count == 0);
+        let unreachable_connections =
+            as_count(result.pointer("/pin_escape/unreachable_connections"))
+                .or_else(|| as_count(result.pointer("/routing/unreachable_connections")))
+                .or_else(|| as_count(result.get("unreachable_connections")));
         let stop_reason = result
             .get("stop_reason")
             .and_then(Value::as_str)
@@ -879,23 +1013,48 @@ impl RouteFacts {
             unrouted,
             drc_violations,
             fixed_input_violations,
+            new_copper_violations,
+            fixed_input_clearance_violations,
+            new_copper_clean,
+            unreachable_connections,
             stop_reason,
             assessment,
         }))
     }
 
     fn to_json(&self) -> Value {
-        json!({
-            "status": self.status.as_deref(),
-            "success": self.success,
-            "connections": self.connections,
-            "routed": self.routed,
-            "unrouted": self.unrouted,
-            "drc_violations": self.drc_violations,
-            "fixed_input_violations": self.fixed_input_violations,
-            "stop_reason": self.stop_reason.as_deref(),
-            "assessment": self.assessment,
-        })
+        let mut object = serde_json::Map::new();
+        object.insert("status".to_string(), json!(self.status.as_deref()));
+        object.insert("success".to_string(), json!(self.success));
+        object.insert("connections".to_string(), json!(self.connections));
+        object.insert("routed".to_string(), json!(self.routed));
+        object.insert("unrouted".to_string(), json!(self.unrouted));
+        object.insert("drc_violations".to_string(), json!(self.drc_violations));
+        object.insert(
+            "fixed_input_violations".to_string(),
+            json!(self.fixed_input_violations),
+        );
+        for (key, value) in [
+            ("new_copper_violations", self.new_copper_violations),
+            (
+                "fixed_input_clearance_violations",
+                self.fixed_input_clearance_violations,
+            ),
+            ("unreachable_connections", self.unreachable_connections),
+        ] {
+            if let Some(value) = value {
+                object.insert(key.to_string(), json!(value));
+            }
+        }
+        if let Some(value) = self.new_copper_clean {
+            object.insert("new_copper_clean".to_string(), json!(value));
+        }
+        object.insert(
+            "stop_reason".to_string(),
+            json!(self.stop_reason.as_deref()),
+        );
+        object.insert("assessment".to_string(), json!(self.assessment));
+        Value::Object(object)
     }
 }
 
@@ -1094,10 +1253,15 @@ fn hard_gate_failure(profile: &Value) -> Option<HardGateFailure> {
     if !failed {
         return None;
     }
+    // Only error-severity reasons block the hard gate; warnings (for example
+    // incomplete via-drill DFM coverage) stay reported but must not override
+    // the classification of a blocking fixed-input DRC or outline failure.
+    let has_blocking_reason = reasons.iter().any(|reason| reason.severity == "error");
     let has_inspect_reason = reasons
         .iter()
+        .filter(|reason| reason.severity == "error")
         .any(|reason| classify_hard_gate_reason(reason) == HardGateClass::InspectInput);
-    let decision = if reasons.is_empty() || has_inspect_reason {
+    let decision = if !has_blocking_reason || has_inspect_reason {
         "inspect_input"
     } else {
         "fix_layout"
@@ -1307,6 +1471,23 @@ fn insert_input_route_options(options: &mut Map<String, Value>, args: &Value) {
             Value::String(path.to_string()),
         );
     }
+    for key in [
+        "routing_intent",
+        "via_drills_um",
+        "default_via_drill_um",
+        "via_dfm_fixed_copper",
+        "via_in_pad",
+        "via_touching_pad",
+        "hole_to_hole_clearance_um",
+        "hole_clearance_um",
+        "pad_escape_width_um",
+    ] {
+        if let Some(value) = args.get(key)
+            && !value.is_null()
+        {
+            options.insert(key.to_string(), value.clone());
+        }
+    }
 }
 
 fn route_recommended_options(
@@ -1380,12 +1561,29 @@ impl ReviewAnalysis<'_> {
 
     fn first_hard_gate_message(&self) -> Option<String> {
         let failure = self.hard_gate.as_ref()?;
-        let reason = failure.reasons.first()?;
+        // Lead with the blocking (error) reason so the summary matches the
+        // classification instead of surfacing an advisory warning.
+        let reason = failure
+            .reasons
+            .iter()
+            .find(|reason| reason.severity == "error")
+            .or_else(|| failure.reasons.first())?;
         let trimmed = reason.message.trim().trim_end_matches('.').trim();
-        if trimmed.is_empty() {
+        let message = if trimmed.is_empty() {
             Some(reason.code.clone())
         } else {
             Some(trimmed.to_string())
+        };
+        message.map(|text| self.route_aware_message(&text))
+    }
+
+    fn route_aware_message(&self, message: &str) -> String {
+        if self.route.is_some() {
+            // The hard gate is computed on the input board; when a route
+            // result is supplied, do not imply that no copper was routed.
+            message.replace(" with empty routed copper", "")
+        } else {
+            message.to_string()
         }
     }
 
@@ -1454,9 +1652,17 @@ impl ReviewAnalysis<'_> {
                 "incomplete" => summary.push_str(
                     " The supplied route result left connections unrouted; re-run with the recommended options and budget.",
                 ),
-                "drc_failed" => summary.push_str(
-                    " The supplied route result has DRC violations; re-run with repair emphasis and the recommended options.",
-                ),
+                "drc_failed" => {
+                    if route.new_copper_clean == Some(true) {
+                        summary.push_str(
+                            " The supplied route result leaves fixed-input DRC findings but introduces no new copper violations; fix or explicitly accept the fixed input before rerouting.",
+                        );
+                    } else {
+                        summary.push_str(
+                            " The supplied route result has DRC violations; re-run with repair emphasis and the recommended options.",
+                        );
+                    }
+                }
                 "failed" => summary.push_str(
                     " The supplied route result failed; re-run with the recommended options and budget.",
                 ),
@@ -1605,12 +1811,23 @@ impl ReviewAnalysis<'_> {
                     "route_result_incomplete",
                     "The supplied route result left connections unrouted; the recommended options and budget target a completed reroute.",
                 ),
-                "drc_failed" => push_code_message(
-                    entries,
-                    codes,
-                    "route_result_drc_failed",
-                    "The supplied route result has DRC violations; repair emphasis and a tuned rerun are recommended.",
-                ),
+                "drc_failed" => {
+                    if route.new_copper_clean == Some(true) {
+                        push_code_message(
+                            entries,
+                            codes,
+                            "route_result_fixed_input_drc",
+                            "The supplied route result introduces no new copper violations; the remaining DRC findings are fixed-input geometry.",
+                        );
+                    } else {
+                        push_code_message(
+                            entries,
+                            codes,
+                            "route_result_drc_failed",
+                            "The supplied route result has DRC violations; repair emphasis and a tuned rerun are recommended.",
+                        );
+                    }
+                }
                 "failed" => push_code_message(
                     entries,
                     codes,
@@ -1711,7 +1928,13 @@ impl ReviewAnalysis<'_> {
             .and_then(Value::as_array)
         {
             for entry in entries {
-                if let Some(issue) = normalize_profile_issue(entry) {
+                if let Some(mut issue) = normalize_profile_issue(entry) {
+                    if let Some(message) = issue.get("message").and_then(Value::as_str) {
+                        let cleaned = self.route_aware_message(message);
+                        if cleaned != message {
+                            issue["message"] = json!(cleaned);
+                        }
+                    }
                     if let Some(code) = issue.get("code").and_then(Value::as_str) {
                         push_unique(&mut codes, code);
                     }
@@ -1725,13 +1948,14 @@ impl ReviewAnalysis<'_> {
                     continue;
                 }
                 let action = hard_gate_action(&reason.code, &reason.message);
+                let message = self.route_aware_message(&reason.message);
                 issues.push(issue_json(
                     &reason.code,
                     &reason.severity,
                     None,
                     None,
                     None,
-                    &reason.message,
+                    &message,
                     &action,
                 ));
                 push_unique(&mut codes, &reason.code);
@@ -1745,10 +1969,17 @@ impl ReviewAnalysis<'_> {
                     .iter()
                     .any(|code| code.as_str() == "fixed_input_drc_violations")
             {
-                let message = format!(
-                    "Fixed-input DRC reports {} blocking violation(s) (source: {}).",
-                    drc.violations, drc.source
-                );
+                let message = if drc.new_copper_violations == Some(0) {
+                    format!(
+                        "Fixed-input DRC reports {} blocking violation(s) and no new copper violations (source: {}).",
+                        drc.violations, drc.source
+                    )
+                } else {
+                    format!(
+                        "Fixed-input DRC reports {} blocking violation(s) (source: {}).",
+                        drc.violations, drc.source
+                    )
+                };
                 issues.push(issue_json(
                     "fixed_input_drc_violations",
                     "error",
@@ -1837,17 +2068,27 @@ impl ReviewAnalysis<'_> {
             if drc.fixed_input_violations > 0 {
                 push_unique(&mut codes, "drc_fixed_input_violations");
             }
+            if drc.new_copper_violations.unwrap_or(0) > 0 {
+                push_unique(&mut codes, "drc_new_copper_violations");
+            }
+            if drc.fixed_input_clearance_violations.unwrap_or(0) > 0 {
+                push_unique(&mut codes, "drc_fixed_input_clearance_violations");
+            }
             if drc.via_dfm_checked == Some(false) {
                 push_unique(&mut codes, "via_dfm_unchecked");
             }
         }
-        if self.budget_below {
+        if self.budget_below && self.decision == "route_with_tuning" {
             push_unique(&mut codes, "budget_below_recommendation");
         }
         if let Some(route) = self.route
             && route.assessment != "clean"
         {
-            push_unique(&mut codes, &format!("route_result_{}", route.assessment));
+            if route.assessment == "drc_failed" && route.new_copper_clean == Some(true) {
+                push_unique(&mut codes, "route_result_fixed_input_drc");
+            } else {
+                push_unique(&mut codes, &format!("route_result_{}", route.assessment));
+            }
         }
         codes
     }
@@ -2200,6 +2441,7 @@ mod tests {
             "clean": true,
             "violations": 0,
             "fixed_input_violations": 0,
+            "ignored_class_violations": 0,
             "via_dfm_checked": via_dfm_checked,
         })
     }
@@ -2564,6 +2806,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one table-driven test covers clean, partial, fixed-input, new-copper and DRC reason codes"
+    )]
     fn route_and_drc_reason_codes() {
         let clean = json!({
             "status": "completed",
@@ -2589,6 +2835,47 @@ mod tests {
                 "route_partial".to_string(),
                 "route_unrouted_connections".to_string(),
                 "route_drc_violations".to_string(),
+            ]
+        );
+        let intent_fixed = json!({
+            "status": "partial",
+            "success": false,
+            "routing": {"connections": 4, "routed": 1, "unrouted": 3},
+            "pin_escape": {"unreachable_connections": 2},
+            "unrouted": [{"net": "N1", "from": "U1-1", "to": "U2-1"}],
+            "drc": {
+                "violations": [{"type": "clearance"}],
+                "fixed_input_violations": [],
+                "new_copper_violations": 0,
+                "fixed_input_clearance_violations": 1,
+            },
+        });
+        assert_eq!(
+            route_reason_codes(&intent_fixed),
+            vec![
+                "route_partial".to_string(),
+                "route_unrouted_connections".to_string(),
+                "route_unreachable_connections".to_string(),
+                "route_fixed_input_drc".to_string(),
+            ]
+        );
+        let new_copper = json!({
+            "status": "completed",
+            "success": false,
+            "routing": {"connections": 1, "routed": 1, "unrouted": 0},
+            "unrouted": [],
+            "drc": {
+                "violations": [{"type": "clearance"}],
+                "fixed_input_violations": [],
+                "new_copper_violations": 1,
+                "fixed_input_clearance_violations": 0,
+            },
+        });
+        assert_eq!(
+            route_reason_codes(&new_copper),
+            vec![
+                "route_completed".to_string(),
+                "route_new_copper_drc".to_string(),
             ]
         );
         let fixed = json!({
@@ -2634,6 +2921,19 @@ mod tests {
                 "drc_violations".to_string(),
                 "drc_fixed_input_violations".to_string(),
                 "drc_via_dfm_unchecked".to_string(),
+            ]
+        );
+        let drc_intent = json!({
+            "violations": [{"type": "clearance"}],
+            "fixed_input_violations": [],
+            "new_copper_violations": 0,
+            "fixed_input_clearance_violations": 1,
+        });
+        assert_eq!(
+            drc_reason_codes(&drc_intent),
+            vec![
+                "drc_violations".to_string(),
+                "drc_fixed_input_clearance_violations".to_string(),
             ]
         );
         assert_eq!(
@@ -2776,6 +3076,51 @@ mod tests {
     }
 
     #[test]
+    fn review_recommended_options_carry_routing_intent_and_via_dfm() -> Result<(), String> {
+        let profile = review_profile("low", true, &[], &[], &[]);
+        let intent = json!({
+            "schema": "easyeda-routing-intent/1",
+            "pourNets": [{"net": "GND"}],
+            "fixedObstacleNets": []
+        });
+        let args = json!({
+            "design_text": "(pcb 0496-like)",
+            "include_drc": false,
+            "routing_intent": intent,
+            "via_drills_um": {"via0": 400.0},
+            "via_dfm_fixed_copper": "warn",
+            "pad_escape_width_um": 100.0
+        });
+        let body = build_review_body(&args, &profile, None)?;
+        assert_eq!(
+            body.pointer("/route_plan/recommended_options/routing_intent"),
+            Some(&intent),
+            "inline routing intent must survive into the reviewed route options"
+        );
+        assert_eq!(
+            body.pointer("/route_plan/recommended_options/via_drills_um"),
+            Some(&json!({"via0": 400.0}))
+        );
+        assert_eq!(
+            text(
+                &body,
+                "/route_plan/recommended_options/via_dfm_fixed_copper"
+            )?,
+            "warn"
+        );
+        assert_eq!(
+            body.pointer("/route_plan/recommended_options/pad_escape_width_um"),
+            Some(&json!(100.0)),
+            "a supplied pad-escape width must survive into reviewed route options"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the 0496 acceptance test asserts decision, budget and DRC fields together"
+    )]
     fn review_0496_like_high_fine_pitch_uses_tuning_without_placement() -> Result<(), String> {
         let profile = review_profile(
             "high",
@@ -2811,6 +3156,7 @@ mod tests {
                 "clean": true,
                 "violations": 0,
                 "fixed_input_violations": 0,
+                "ignored_class_violations": 0,
                 "via_dfm_checked": true,
             }))
         );
@@ -2961,6 +3307,81 @@ mod tests {
     }
 
     #[test]
+    fn review_hard_gate_warning_does_not_override_blocking_error() -> Result<(), String> {
+        // Mirrors a real profile where fixed-input DRC is the only blocking
+        // error and incomplete via-drill DFM coverage is an advisory warning.
+        let profile = review_profile(
+            "high",
+            false,
+            &[
+                json!({
+                    "code": "hard_gate_dfm_coverage",
+                    "severity": "warning",
+                    "message": "Via drill data covers 0/4 via padstack(s); missing: via0, via1, via_pwr, via_sig.",
+                }),
+                json!({
+                    "code": "hard_gate_fixed_input_drc",
+                    "severity": "error",
+                    "message": "1810 fixed-input DRC violation(s) with empty routed copper; first: clearance on TopLayer between pad (VIN) and pad (GND) at (8.000, 186.290) mm, required 1.524 mm",
+                }),
+            ],
+            &[],
+            &[],
+        );
+        let body = build_review_body(&review_args(), &profile, None)?;
+        assert_eq!(text(&body, "/decision")?, "fix_layout");
+        assert!(!flag(&body, "/route_plan/route")?);
+        assert_eq!(
+            body.pointer("/next_actions/0/code"),
+            Some(&json!("fix_layout"))
+        );
+        assert_eq!(text(&body, "/next_actions/0/tool")?, "drc");
+        assert_eq!(
+            body.pointer("/route_plan/avoid/0/code"),
+            Some(&json!("route_before_layout_fix"))
+        );
+        let codes = body
+            .get("reason_codes")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing reason_codes".to_string())?;
+        for expected in [
+            "review_fix_layout",
+            "hard_gate_fixed_input_drc",
+            "hard_gate_dfm_coverage",
+        ] {
+            assert!(
+                codes.iter().any(|code| code.as_str() == Some(expected)),
+                "missing reason code {expected} in {codes:?}"
+            );
+        }
+        let issues = body
+            .get("issues")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing issues".to_string())?;
+        for (code, severity) in [
+            ("hard_gate_fixed_input_drc", "error"),
+            ("hard_gate_dfm_coverage", "warning"),
+        ] {
+            let issue = issues
+                .iter()
+                .find(|issue| issue.get("code").and_then(Value::as_str) == Some(code))
+                .ok_or_else(|| format!("missing issue {code}"))?;
+            assert_eq!(
+                issue.get("severity").and_then(Value::as_str),
+                Some(severity)
+            );
+        }
+        assert!(
+            text(&body, "/summary")?
+                .starts_with("Hard-gate layout problem: 1810 fixed-input DRC violation(s)"),
+            "unexpected summary {}",
+            text(&body, "/summary")?
+        );
+        assert_no_placement_recommendation(&body);
+        Ok(())
+    }
+
+    #[test]
     fn review_budget_below_recommendation_tunes() -> Result<(), String> {
         let profile = review_profile("low", true, &[], &[], &[]);
         let args = json!({
@@ -3046,6 +3467,7 @@ mod tests {
                 "clean": false,
                 "violations": 1,
                 "fixed_input_violations": 0,
+                "ignored_class_violations": 0,
                 "via_dfm_checked": true,
             }))
         );
@@ -3087,6 +3509,7 @@ mod tests {
                 "clean": true,
                 "violations": 0,
                 "fixed_input_violations": 2,
+                "ignored_class_violations": 0,
                 "via_dfm_checked": false,
             }))
         );
@@ -3221,6 +3644,153 @@ mod tests {
         assert_eq!(text(&body, "/route_summary/assessment")?, "clean");
         assert_eq!(text(&body, "/decision")?, "route_now");
         assert_eq!(body.get("reason_codes"), Some(&json!(["review_route_now"])));
+        Ok(())
+    }
+
+    #[test]
+    fn review_separates_new_copper_and_fixed_input_drc() -> Result<(), String> {
+        let profile = review_profile("low", true, &[], &[], &[]);
+        let args = json!({
+            "design_text": "(pcb synthetic)",
+            "include_drc": false,
+            "route_result": {
+                "status": "partial",
+                "success": false,
+                "routing": {"connections": 4, "routed": 1, "unrouted": 3},
+                "pin_escape": {"unreachable_connections": 2},
+                "unrouted": [{"net": "GND", "from": "U1-1", "to": "U2-1"}],
+                "drc": {
+                    "violations": 5,
+                    "fixed_input_violations": 0,
+                    "new_copper_violations": 0,
+                    "fixed_input_clearance_violations": 5,
+                },
+            },
+        });
+        let body = build_review_body(&args, &profile, None)?;
+        assert_eq!(text(&body, "/route_summary/assessment")?, "drc_failed");
+        assert_eq!(
+            body.pointer("/route_summary/new_copper_violations"),
+            Some(&json!(0))
+        );
+        assert_eq!(
+            body.pointer("/route_summary/fixed_input_clearance_violations"),
+            Some(&json!(5))
+        );
+        assert_eq!(
+            body.pointer("/route_summary/new_copper_clean"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            body.pointer("/route_summary/unreachable_connections"),
+            Some(&json!(2))
+        );
+        assert!(
+            text(&body, "/summary")?.contains("no new copper violations"),
+            "unexpected summary {}",
+            text(&body, "/summary")?
+        );
+        assert!(
+            body.get("reason_codes")
+                .and_then(Value::as_array)
+                .is_some_and(|codes| codes.contains(&json!("route_result_fixed_input_drc")))
+        );
+
+        let facts = DrcFacts::from_value(
+            &json!({
+                "violations": 5,
+                "fixed_input_violations": 0,
+                "ignored_class_violations": 0,
+                "new_copper_violations": 0,
+                "fixed_input_clearance_violations": 5,
+                "same_footprint_violations": 4,
+                "placement_fixable_violations": 1,
+            }),
+            "provided",
+            true,
+        )?;
+        assert_eq!(facts.new_copper_violations, Some(0));
+        assert_eq!(facts.fixed_input_clearance_violations, Some(5));
+        assert_eq!(facts.same_footprint_violations, Some(4));
+        assert_eq!(facts.placement_fixable_violations, Some(1));
+        let facts_json = facts.to_json();
+        assert_eq!(facts_json.get("new_copper_violations"), Some(&json!(0)));
+        assert_eq!(facts_json.get("same_footprint_violations"), Some(&json!(4)));
+        Ok(())
+    }
+
+    #[test]
+    fn review_route_result_drops_empty_routed_copper_claim() -> Result<(), String> {
+        let reason = json!({
+            "code": "hard_gate_fixed_input_drc",
+            "severity": "error",
+            "message": "3 fixed-input DRC violation(s) with empty routed copper; first: clearance",
+        });
+        let issue = json!({
+            "code": "hard_gate_fixed_input_drc",
+            "severity": "error",
+            "component": null,
+            "net": "GND",
+            "location_mm": [1.0, 2.0],
+            "message": reason["message"].clone(),
+            "action": "Fix fixed-input clearance.",
+        });
+        let profile = review_profile(
+            "low",
+            false,
+            std::slice::from_ref(&reason),
+            &["hard_gate_fixed_input_drc"],
+            std::slice::from_ref(&issue),
+        );
+        let args = json!({
+            "design_text": "(pcb synthetic)",
+            "include_drc": false,
+            "route_result": {
+                "status": "partial",
+                "success": false,
+                "routing": {"connections": 2, "routed": 1, "unrouted": 1},
+                "unrouted": [{"net": "N", "from": "U1-1", "to": "U2-1"}],
+                "drc": {
+                    "violations": 3,
+                    "fixed_input_violations": 0,
+                    "new_copper_violations": 0,
+                    "fixed_input_clearance_violations": 3,
+                },
+            },
+        });
+        let body = build_review_body(&args, &profile, None)?;
+        let issue_messages: Vec<&str> = body["issues"].as_array().map_or_default(|issues| {
+            issues
+                .iter()
+                .filter_map(|entry| entry.get("message").and_then(Value::as_str))
+                .collect()
+        });
+        assert!(
+            issue_messages
+                .iter()
+                .all(|message| !message.contains("empty routed copper")),
+            "post-route review must not claim empty routed copper: {issue_messages:?}"
+        );
+        assert!(
+            issue_messages
+                .iter()
+                .any(|message| message.contains("fixed-input DRC violation(s)")),
+            "the fixed-input finding must stay visible: {issue_messages:?}"
+        );
+        let input_args = json!({"design_text": "(pcb synthetic)", "include_drc": false});
+        let input_body = build_review_body(&input_args, &profile, None)?;
+        let input_messages: Vec<&str> = input_body["issues"].as_array().map_or_default(|issues| {
+            issues
+                .iter()
+                .filter_map(|entry| entry.get("message").and_then(Value::as_str))
+                .collect()
+        });
+        assert!(
+            input_messages
+                .iter()
+                .any(|message| message.contains("with empty routed copper")),
+            "input-board review keeps the empty-copper wording: {input_messages:?}"
+        );
         Ok(())
     }
 

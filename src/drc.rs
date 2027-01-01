@@ -4,10 +4,11 @@ use std::fmt::Write;
 
 use crate::dfm::{DfmOptions, FixedInputDfmPolicy};
 use crate::geom::{BBox, Shape};
+use crate::intent::RoutingIntent;
 use crate::model::{Board, ClearanceItem, Trace, Via, ViaDef};
 
 /// One clearance violation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Violation {
     /// `clearance` or `edge_clearance`.
     pub kind: &'static str,
@@ -27,6 +28,27 @@ pub struct Violation {
     pub y: i64,
     /// Required clearance in board units.
     pub required: i64,
+    /// True when both copper items belong to the fixed input (not routed
+    /// traces or vias).
+    pub fixed_input: bool,
+    /// First pad's component reference, when the first item is a pad.
+    pub component: Option<String>,
+    /// First pad's pin name, when the first item is a pad.
+    pub pin: Option<String>,
+    /// Second pad's component reference, when the second item is a pad.
+    pub component2: Option<String>,
+    /// Second pad's pin name, when the second item is a pad.
+    pub pin2: Option<String>,
+    /// True/false when both items are pads of the same/different footprints;
+    /// `None` when the finding is not a pad-pair finding.
+    pub same_footprint: Option<bool>,
+    /// True when moving components could fix a cross-footprint pad-pair
+    /// finding; `None` for findings that placement cannot address.
+    pub placement_fixable: Option<bool>,
+    /// Net class of the first item's net, when it has one.
+    pub class: Option<String>,
+    /// Net class of the second item's net, when it has one.
+    pub class2: Option<String>,
 }
 
 /// Result of a DRC run.
@@ -36,6 +58,10 @@ pub struct DrcReport {
     pub violations: Vec<Violation>,
     /// Fixed-input via DFM findings reported separately under the active policy.
     pub fixed_input_violations: Vec<Violation>,
+    /// Fixed-input findings that involve an ignored net class. They are
+    /// reported for visibility but do not block routing under
+    /// `ignore_net_classes`.
+    pub ignored_class_violations: Vec<Violation>,
     /// Total fixed-input via DFM findings before policy filtering.
     pub fixed_input_dfm_findings: usize,
     /// Number of copper items checked.
@@ -49,6 +75,112 @@ impl DrcReport {
         self.violations.is_empty()
     }
 
+    /// Moves fixed-input findings that involve an ignored net class out of
+    /// the blocking arrays. New-copper findings always stay blocking, even
+    /// when the other side belongs to an ignored class.
+    ///
+    /// Nets declared physical by routing intent (pour-deferred or
+    /// fixed-obstacle) stay in the real DRC arrays even when their class is
+    /// also ignored. Their copper remains an obstacle, so hiding it from DRC
+    /// would make the report lie.
+    pub fn scope_ignored_classes_with_intent(
+        &mut self,
+        board: &Board,
+        ignore_classes: &[String],
+        intent: &RoutingIntent,
+    ) {
+        let keep_real = intent.physical_net_names();
+        self.scope_ignored_classes_keeping(board, ignore_classes, &keep_real);
+    }
+
+    fn scope_ignored_classes_keeping(
+        &mut self,
+        board: &Board,
+        ignore_classes: &[String],
+        keep_real: &[String],
+    ) {
+        if ignore_classes.is_empty() {
+            return;
+        }
+        let ignored = |name: Option<&str>| {
+            let Some(name) = name else {
+                return false;
+            };
+            let Some(net) = board.nets.iter().find(|net| net.name == name) else {
+                return false;
+            };
+            board.classes.get(net.class).is_some_and(|class| {
+                ignore_classes
+                    .iter()
+                    .any(|ignored| ignored.eq_ignore_ascii_case(&class.name))
+            })
+        };
+        let physical =
+            |name: Option<&str>| name.is_some_and(|name| keep_real.iter().any(|keep| keep == name));
+        let mut keep = Vec::with_capacity(self.violations.len());
+        for violation in self.violations.drain(..) {
+            if violation.fixed_input
+                && (ignored(violation.net.as_deref()) || ignored(violation.net2.as_deref()))
+                && !physical(violation.net.as_deref())
+                && !physical(violation.net2.as_deref())
+            {
+                self.ignored_class_violations.push(violation);
+            } else {
+                keep.push(violation);
+            }
+        }
+        self.violations = keep;
+        let mut keep = Vec::with_capacity(self.fixed_input_violations.len());
+        for violation in self.fixed_input_violations.drain(..) {
+            if (ignored(violation.net.as_deref()) || ignored(violation.net2.as_deref()))
+                && !physical(violation.net.as_deref())
+                && !physical(violation.net2.as_deref())
+            {
+                self.ignored_class_violations.push(violation);
+            } else {
+                keep.push(violation);
+            }
+        }
+        self.fixed_input_violations = keep;
+    }
+
+    /// Blocking findings introduced by routed copper (at least one item is
+    /// outside the fixed input).
+    #[must_use]
+    pub fn new_copper_violations(&self) -> usize {
+        self.violations
+            .iter()
+            .filter(|violation| !violation.fixed_input)
+            .count()
+    }
+
+    /// Blocking fixed-input clearance/edge findings that remain after routing.
+    #[must_use]
+    pub fn fixed_input_clearance_violations(&self) -> usize {
+        self.violations
+            .iter()
+            .filter(|violation| violation.fixed_input)
+            .count()
+    }
+
+    /// Blocking findings between two pads of the same footprint.
+    #[must_use]
+    pub fn same_footprint_violations(&self) -> usize {
+        self.violations
+            .iter()
+            .filter(|violation| violation.same_footprint == Some(true))
+            .count()
+    }
+
+    /// Blocking cross-footprint pad-pair findings that placement could address.
+    #[must_use]
+    pub fn placement_fixable_violations(&self) -> usize {
+        self.violations
+            .iter()
+            .filter(|violation| violation.placement_fixable == Some(true))
+            .count()
+    }
+
     /// Serialises the report as a small JSON document.
     #[must_use]
     pub fn to_json(&self) -> String {
@@ -56,7 +188,16 @@ impl DrcReport {
         write_violation_array(&mut output, &self.violations);
         output.push_str("  ],\n  \"fixed_input_violations\": [\n");
         write_violation_array(&mut output, &self.fixed_input_violations);
-        output.push_str("  ]\n}\n");
+        output.push_str("  ],\n  \"ignored_class_violations\": [\n");
+        write_violation_array(&mut output, &self.ignored_class_violations);
+        let _ = write!(
+            output,
+            "  ],\n  \"new_copper_violations\": {},\n  \"fixed_input_clearance_violations\": {},\n  \"same_footprint_violations\": {},\n  \"placement_fixable_violations\": {}\n}}\n",
+            self.new_copper_violations(),
+            self.fixed_input_clearance_violations(),
+            self.same_footprint_violations(),
+            self.placement_fixable_violations()
+        );
         output
     }
 }
@@ -70,7 +211,7 @@ fn write_violation_array(output: &mut String, violations: &[Violation]) {
         };
         let _ = writeln!(
             output,
-            "    {{\"type\": \"{}\", \"layer\": \"{}\", \"net\": {}, \"net2\": {}, \"item\": \"{}\", \"item2\": \"{}\", \"x\": {}, \"y\": {}, \"required\": {}}}{comma}",
+            "    {{\"type\": \"{}\", \"layer\": \"{}\", \"net\": {}, \"net2\": {}, \"item\": \"{}\", \"item2\": \"{}\", \"x\": {}, \"y\": {}, \"required\": {}, \"fixed_input\": {}, \"component\": {}, \"pin\": {}, \"component2\": {}, \"pin2\": {}, \"same_footprint\": {}, \"placement_fixable\": {}, \"class\": {}, \"class2\": {}}}{comma}",
             violation.kind,
             escape(&violation.layer),
             json_string(violation.net.as_deref()),
@@ -79,7 +220,16 @@ fn write_violation_array(output: &mut String, violations: &[Violation]) {
             violation.item2,
             violation.x,
             violation.y,
-            violation.required
+            violation.required,
+            violation.fixed_input,
+            json_string(violation.component.as_deref()),
+            json_string(violation.pin.as_deref()),
+            json_string(violation.component2.as_deref()),
+            json_string(violation.pin2.as_deref()),
+            json_bool(violation.same_footprint),
+            json_bool(violation.placement_fixable),
+            json_string(violation.class.as_deref()),
+            json_string(violation.class2.as_deref())
         );
     }
 }
@@ -89,9 +239,11 @@ struct Item {
     layer: usize,
     clearance: ClearanceItem,
     local_clearance: i64,
+    pad: Option<usize>,
     shape: Shape,
     bbox: BBox,
     label: &'static str,
+    fixed: bool,
 }
 
 /// Runs DRC on the existing board copper plus the newly routed copper,
@@ -105,18 +257,25 @@ pub fn check_board_with_options(
     dfm: &DfmOptions,
 ) -> DrcReport {
     let mut items = Vec::new();
-    for pad in &board.pads {
+    for (index, pad) in board.pads.iter().enumerate() {
         items.push(Item {
             net: pad.net,
             layer: pad.layer,
             clearance: board.pad_clearance_item(pad),
             local_clearance: board.pad_local_clearance(pad),
+            pad: Some(index),
             shape: pad.shape.clone(),
             bbox: pad.shape.bbox(),
             label: "pad",
+            fixed: true,
         });
     }
-    for trace in board.traces.iter().chain(traces.iter()) {
+    for (trace, fixed) in board
+        .traces
+        .iter()
+        .map(|trace| (trace, true))
+        .chain(traces.iter().map(|trace| (trace, false)))
+    {
         let shape = Shape::Path {
             points: trace.points.clone(),
             radius: trace.width / 2,
@@ -126,12 +285,19 @@ pub fn check_board_with_options(
             layer: trace.layer,
             clearance: ClearanceItem::Trace(board.nets.get(trace.net).map_or(0, |net| net.class)),
             local_clearance: 0,
+            pad: None,
             shape,
             bbox: trace_shape_bbox(trace),
             label: "trace",
+            fixed,
         });
     }
-    for via in board.placed_vias.iter().chain(vias.iter()) {
+    for (via, fixed) in board
+        .placed_vias
+        .iter()
+        .map(|via| (via, true))
+        .chain(vias.iter().map(|via| (via, false)))
+    {
         let Some(definition) = board.vias.get(via.def) else {
             continue;
         };
@@ -145,15 +311,18 @@ pub fn check_board_with_options(
                 layer: *layer,
                 clearance: board.via_clearance_item(via.net),
                 local_clearance: 0,
+                pad: None,
                 shape: shape.clone(),
                 bbox: shape.bbox(),
                 label: "via",
+                fixed,
             });
         }
     }
     let mut report = DrcReport {
         violations: Vec::new(),
         fixed_input_violations: Vec::new(),
+        ignored_class_violations: Vec::new(),
         fixed_input_dfm_findings: 0,
         items_checked: items.len(),
     };
@@ -251,6 +420,10 @@ fn check_via_pad_rules(
                         x: via.center.x,
                         y: via.center.y,
                         required: 0,
+                        fixed_input,
+                        class: net_class_name(board, Some(via.net)),
+                        class2: net_class_name(board, Some(via.net)),
+                        ..Violation::default()
                     },
                 );
             }
@@ -269,6 +442,10 @@ fn check_via_pad_rules(
                         x: via.center.x,
                         y: via.center.y,
                         required: 0,
+                        fixed_input,
+                        class: net_class_name(board, Some(via.net)),
+                        class2: net_class_name(board, Some(via.net)),
+                        ..Violation::default()
                     },
                 );
             }
@@ -303,6 +480,10 @@ fn check_via_hole_spacing(
                     required: first_radius
                         .saturating_add(second_radius)
                         .saturating_add(dfm.hole_to_hole_clearance.max(0)),
+                    fixed_input: first_fixed && second_fixed,
+                    class: net_class_name(board, Some(first.net)),
+                    class2: net_class_name(board, Some(second.net)),
+                    ..Violation::default()
                 },
             );
         }
@@ -372,6 +553,10 @@ fn check_hole_against_pads(
                 x: via.center.x,
                 y: via.center.y,
                 required: dfm.hole_clearance,
+                fixed_input: via_fixed,
+                class: net_class_name(board, Some(via.net)),
+                class2: net_class_name(board, pad.net),
+                ..Violation::default()
             },
         );
     }
@@ -425,6 +610,10 @@ fn check_hole_against_traces(
                 x: via.center.x,
                 y: via.center.y,
                 required: dfm.hole_clearance,
+                fixed_input: via_fixed && trace_fixed,
+                class: net_class_name(board, Some(via.net)),
+                class2: net_class_name(board, Some(trace.net)),
+                ..Violation::default()
             },
         );
     }
@@ -467,6 +656,10 @@ fn check_hole_against_vias(
                 x: via.center.x,
                 y: via.center.y,
                 required: dfm.hole_clearance,
+                fixed_input: via_fixed && other_fixed,
+                class: net_class_name(board, Some(via.net)),
+                class2: net_class_name(board, Some(other.net)),
+                ..Violation::default()
             },
         );
     }
@@ -606,12 +799,21 @@ fn check_layer(
             if first.net.is_some() && first.net == second.net {
                 continue;
             }
-            let clearance = board
-                .clearance_between(first.clearance, second.clearance)
+            let modeled_clearance = match (first.pad, second.pad) {
+                (Some(first_pad), Some(second_pad)) => {
+                    board.pad_pair_clearance(&board.pads[first_pad], &board.pads[second_pad])
+                }
+                _ => board.clearance_between(first.clearance, second.clearance),
+            };
+            let clearance = modeled_clearance
                 .max(first.local_clearance)
                 .max(second.local_clearance);
             if first.shape.violates(&second.shape, clearance) {
                 let center = first.shape.report_center();
+                let (component, pin) = pad_identity(board, first.pad);
+                let (component2, pin2) = pad_identity(board, second.pad);
+                let (same_footprint, placement_fixable) =
+                    pad_pair_classification(board, first.pad, second.pad);
                 report.violations.push(Violation {
                     kind: "clearance",
                     layer: board
@@ -625,6 +827,15 @@ fn check_layer(
                     x: center.x,
                     y: center.y,
                     required: clearance,
+                    fixed_input: first.fixed && second.fixed,
+                    component,
+                    pin,
+                    component2,
+                    pin2,
+                    same_footprint,
+                    placement_fixable,
+                    class: net_class_name(board, first.net),
+                    class2: net_class_name(board, second.net),
                 });
             }
         }
@@ -646,6 +857,7 @@ fn check_outline(board: &Board, items: &[Item], copper_to_edge: i64, report: &mu
                     .max(board.clearance_between(item.clearance, ClearanceItem::Boundary));
                 if item.shape.violates(&edge, required) {
                     let center = item.shape.report_center();
+                    let (component, pin) = pad_identity(board, item.pad);
                     report.violations.push(Violation {
                         kind: "edge_clearance",
                         layer: board
@@ -659,6 +871,15 @@ fn check_outline(board: &Board, items: &[Item], copper_to_edge: i64, report: &mu
                         x: center.x,
                         y: center.y,
                         required,
+                        fixed_input: item.fixed,
+                        component,
+                        pin,
+                        component2: None,
+                        pin2: None,
+                        same_footprint: None,
+                        placement_fixable: None,
+                        class: net_class_name(board, item.net),
+                        class2: None,
                     });
                 }
             }
@@ -670,10 +891,45 @@ fn net_name(board: &Board, net: usize) -> Option<String> {
     board.nets.get(net).map(|entry| entry.name.clone())
 }
 
+fn net_class_name(board: &Board, net: Option<usize>) -> Option<String> {
+    let net = net.and_then(|index| board.nets.get(index))?;
+    board.classes.get(net.class).map(|class| class.name.clone())
+}
+
+fn pad_identity(board: &Board, pad: Option<usize>) -> (Option<String>, Option<String>) {
+    pad.and_then(|index| board.pads.get(index))
+        .map_or((None, None), |pad| {
+            (Some(pad.pin.component.clone()), Some(pad.pin.pin.clone()))
+        })
+}
+
+fn pad_pair_classification(
+    board: &Board,
+    first: Option<usize>,
+    second: Option<usize>,
+) -> (Option<bool>, Option<bool>) {
+    let (Some(first), Some(second)) = (first, second) else {
+        return (None, None);
+    };
+    let (Some(first), Some(second)) = (board.pads.get(first), board.pads.get(second)) else {
+        return (None, None);
+    };
+    let same_footprint = first.pin.component == second.pin.component;
+    (Some(same_footprint), Some(!same_footprint))
+}
+
 fn json_string(value: Option<&str>) -> String {
     match value {
         Some(value) => format!("\"{}\"", escape(value)),
         None => "null".to_string(),
+    }
+}
+
+fn json_bool(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "null",
     }
 }
 
@@ -695,7 +951,8 @@ fn escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use crate::geom::{Point, Shape};
-    use crate::model::{Board, Layer, Net, NetClass, Pad, PinKey, Resolution, Unit};
+    use crate::intent::{IntentNet, NO_CONNECT_OBSTACLE_NET, RoutingIntent};
+    use crate::model::{Board, Layer, Net, NetClass, Pad, PinKey, Resolution, Trace, Unit};
 
     use super::check_board_with_options;
 
@@ -790,6 +1047,187 @@ mod tests {
     }
 
     #[test]
+    fn reports_pad_references_and_classification_counts() {
+        let mut board = board_with_two_pads();
+        let report =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
+        assert_eq!(report.violations.len(), 1);
+        let violation = &report.violations[0];
+        assert_eq!(violation.component.as_deref(), Some("U1"));
+        assert_eq!(violation.pin.as_deref(), Some("1"));
+        assert_eq!(violation.component2.as_deref(), Some("U2"));
+        assert_eq!(violation.pin2.as_deref(), Some("1"));
+        assert_eq!(violation.same_footprint, Some(false));
+        assert_eq!(violation.placement_fixable, Some(true));
+        assert_eq!(violation.class.as_deref(), Some("default"));
+        assert_eq!(violation.class2.as_deref(), Some("default"));
+        assert_eq!(report.new_copper_violations(), 0);
+        assert_eq!(report.fixed_input_clearance_violations(), 1);
+        assert_eq!(report.same_footprint_violations(), 0);
+        assert_eq!(report.placement_fixable_violations(), 1);
+        let json = report.to_json();
+        for expected in [
+            "\"new_copper_violations\": 0",
+            "\"fixed_input_clearance_violations\": 1",
+            "\"same_footprint_violations\": 0",
+            "\"placement_fixable_violations\": 1",
+            "\"component\": \"U1\"",
+            "\"pin\": \"1\"",
+            "\"component2\": \"U2\"",
+            "\"pin2\": \"1\"",
+            "\"same_footprint\": false",
+            "\"placement_fixable\": true",
+            "\"class\": \"default\"",
+            "\"class2\": \"default\"",
+            "\"fixed_input\": true",
+        ] {
+            assert!(json.contains(expected), "missing {expected:?}: {json}");
+        }
+
+        board.pads[1].pin.component = "U1".to_string();
+        let report =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
+        assert_eq!(report.violations.len(), 1);
+        assert_eq!(report.violations[0].same_footprint, Some(true));
+        assert_eq!(report.violations[0].placement_fixable, Some(false));
+        assert_eq!(report.same_footprint_violations(), 1);
+        assert_eq!(report.placement_fixable_violations(), 0);
+
+        let trace = Trace {
+            net: 0,
+            layer: 0,
+            width: 100,
+            points: vec![Point::new(500, 0), Point::new(500, 1_000)],
+            protected: false,
+        };
+        let report =
+            check_board_with_options(&board, &[trace], &[], 0, &crate::dfm::DfmOptions::default());
+        assert!(report.new_copper_violations() >= 1);
+        assert!(report.fixed_input_clearance_violations() >= 1);
+    }
+
+    #[test]
+    fn ignored_class_scope_moves_only_fixed_input_findings() {
+        let mut board = board_with_two_pads();
+        board.nets[1].class = 1;
+        board.classes[0].nets = vec![0];
+        board.classes.push(NetClass {
+            name: "SKIP".to_string(),
+            width: 100,
+            clearance: 300,
+            nets: vec![1],
+            explicit_clearance: true,
+            use_via: None,
+            via_drill: None,
+        });
+        let mut report =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
+        assert!(!report.is_clean());
+        report.scope_ignored_classes_with_intent(
+            &board,
+            &["SKIP".to_string()],
+            &RoutingIntent::default(),
+        );
+        assert!(report.is_clean(), "{}", report.to_json());
+        assert_eq!(report.ignored_class_violations.len(), 1);
+        assert!(report.ignored_class_violations[0].fixed_input);
+        assert!(report.to_json().contains("ignored_class_violations"));
+
+        // New copper near an ignored pad stays blocking even though the pad's
+        // class is ignored.
+        let trace = Trace {
+            net: 0,
+            layer: 0,
+            width: 100,
+            points: vec![Point::new(0, 0), Point::new(0, 2_000)],
+            protected: false,
+        };
+        let mut report =
+            check_board_with_options(&board, &[trace], &[], 0, &crate::dfm::DfmOptions::default());
+        report.scope_ignored_classes_with_intent(
+            &board,
+            &["SKIP".to_string()],
+            &RoutingIntent::default(),
+        );
+        assert_eq!(report.ignored_class_violations.len(), 1);
+        assert_eq!(report.violations.len(), 1);
+        assert!(!report.violations[0].fixed_input);
+    }
+
+    #[test]
+    fn intent_physical_nets_stay_in_real_drc_when_class_ignored() {
+        let mut board = board_with_two_pads();
+        board.nets[1].class = 1;
+        board.classes[0].nets = vec![0];
+        board.classes.push(NetClass {
+            name: "SKIP".to_string(),
+            width: 100,
+            clearance: 300,
+            nets: vec![1],
+            explicit_clearance: true,
+            use_via: None,
+            via_drill: None,
+        });
+        let intent = RoutingIntent {
+            schema: Some("easyeda-routing-intent/1".to_string()),
+            pour_nets: vec![IntentNet {
+                net: "B".to_string(),
+                router_action: "do-not-route".to_string(),
+                connection: None,
+                unrouted_status: None,
+                drc: None,
+            }],
+            fixed_obstacle_nets: Vec::new(),
+        };
+
+        // Without intent, an ignored class hides fixed-input findings.
+        let mut ignored =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
+        ignored.scope_ignored_classes_with_intent(
+            &board,
+            &["SKIP".to_string()],
+            &RoutingIntent::default(),
+        );
+        assert!(ignored.is_clean(), "{}", ignored.to_json());
+        assert_eq!(ignored.ignored_class_violations.len(), 1);
+
+        // A pour-deferred intent net stays in real DRC even though its class
+        // is ignored; its copper remains a physical obstacle.
+        let mut real =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
+        real.scope_ignored_classes_with_intent(&board, &["SKIP".to_string()], &intent);
+        assert_eq!(real.violations.len(), 1);
+        assert!(real.violations[0].fixed_input);
+        assert!(real.ignored_class_violations.is_empty());
+    }
+
+    #[test]
+    fn sentinel_no_connect_net_stays_in_real_drc_without_an_intent_file() {
+        let mut board = board_with_two_pads();
+        board.nets[1].name = NO_CONNECT_OBSTACLE_NET.to_string();
+        board.nets[1].class = 1;
+        board.classes[0].nets = vec![0];
+        board.classes.push(NetClass {
+            name: "SKIP".to_string(),
+            width: 100,
+            clearance: 300,
+            nets: vec![1],
+            explicit_clearance: true,
+            use_via: None,
+            via_drill: None,
+        });
+        let mut report =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
+        report.scope_ignored_classes_with_intent(
+            &board,
+            &["SKIP".to_string()],
+            &RoutingIntent::default(),
+        );
+        assert_eq!(report.violations.len(), 1);
+        assert!(report.ignored_class_violations.is_empty());
+    }
+
+    #[test]
     fn local_pad_clearance_raises_required_clearance() {
         let mut board = board_with_two_pads();
         // Surface gap is 200 board units, so the base 100-unit clearance is
@@ -816,6 +1254,86 @@ mod tests {
                 .violations
                 .iter()
                 .any(|violation| violation.kind == "clearance" && violation.required >= 300)
+        );
+    }
+
+    #[test]
+    fn class_local_smd_clearance_uses_typed_rule() {
+        let dsn = r"(pcb class_local_smd
+          (resolution um 10)
+          (unit um)
+          (structure
+            (layer F.Cu (type signal) (property (index 0)))
+            (boundary (path pcb 0 0 0 10000 0 10000 10000 0 10000 0 0))
+            (rule (width 200) (clearance 300))
+          )
+          (placement
+            (component PAD
+              (place U1 3000 5000 front 0)
+              (place U2 4000 5000 front 0)
+            )
+          )
+          (library
+            (image PAD (pin p 1 0 0))
+            (padstack p (shape (rect F.Cu -150 -150 150 150)))
+          )
+          (network
+            (net A (pins U1-1))
+            (net B (pins U2-1))
+            (class FAST A B
+              (rule (width 200) (clearance 1000) (clearance 200 (type smd_smd)))
+            )
+          )
+        )";
+        let board = crate::dsn::parse_dsn(dsn, "class_local_smd")
+            .unwrap_or_else(|error| panic!("parse class_local_smd: {error}"));
+        let report =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
+        assert!(report.is_clean(), "{}", report.to_json());
+    }
+
+    #[test]
+    fn cross_class_smd_clearance_keeps_class_pair_rule() {
+        let dsn = r"(pcb cross_class_smd
+          (resolution um 10)
+          (unit um)
+          (structure
+            (layer F.Cu (type signal) (property (index 0)))
+            (boundary (path pcb 0 0 0 10000 0 10000 10000 0 10000 0 0))
+            (rule (width 200) (clearance 300))
+          )
+          (placement
+            (component PAD
+              (place U1 3000 5000 front 0)
+              (place U2 4000 5000 front 0)
+            )
+          )
+          (library
+            (image PAD (pin p 1 0 0))
+            (padstack p (shape (rect F.Cu -150 -150 150 150)))
+          )
+          (network
+            (net A (pins U1-1))
+            (net B (pins U2-1))
+            (class FAST A
+              (rule (width 200) (clearance 1000) (clearance 200 (type smd_smd)))
+            )
+            (class FAST2 B
+              (rule (width 200) (clearance 1000) (clearance 200 (type smd_smd)))
+            )
+          )
+        )";
+        let board = crate::dsn::parse_dsn(dsn, "cross_class_smd")
+            .unwrap_or_else(|error| panic!("parse cross_class_smd: {error}"));
+        let report =
+            check_board_with_options(&board, &[], &[], 0, &crate::dfm::DfmOptions::default());
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|violation| violation.kind == "clearance" && violation.required == 10_000),
+            "{}",
+            report.to_json()
         );
     }
 
