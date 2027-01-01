@@ -29,9 +29,37 @@ what is still open.
 
 ## Current state (2027-01-01)
 
-The bullets below are chronological. The first bullet and the dense-bus/fan
-entries are authoritative for 0.4.0; earlier D3-C 9/10, 82/83, 77/83 and
-v0.2.5/v0.3.0 validation numbers record the state at the time of those changes.
+The bullets below are chronological. The first bullet records the current
+unreleased state after v0.4.0; the dense-bus/fan entries are authoritative for
+0.4.0, and earlier D3-C 9/10, 82/83, 77/83 and v0.2.5/v0.3.0 validation numbers
+record the state at the time of those changes.
+
+- Multi-pin A* attach (unreleased, after v0.4.0): main-round connections of
+  MST-decomposed multi-pin nets add the pad cells of every pin in the
+  connection's current connected component to the A* source set, so branches
+  attach to the nearest connected pad; each route records its actual source
+  pin and component tracking uses that endpoint (rip-up/optimizer safe).
+  Disabled for guided dense-bus links, in last-mile window/dense-bus repairs
+  (pin-only), and on boards with a wide crossing dense bus (at least 8 crossing
+  links: only `0033` and `0496` in the base 247; `0033` is attach-neutral,
+  `0496` keeps the exact 0.4.0 routing/SES apart from `host_version` and the
+  same 1,327,860,928 A* nodes, 83/83, 631.113 mm, 90 vias, 526 tracks). Base
+  247: D2 128/128 (342.157 mm / 3.727 vias), D3-A 99/99 (121.011 / 2.687),
+  D3-B 10/10 (425.832 / 15.5), D3-C 10/10 (1147.995 / 78.8); 0 unconnected/DRC
+  regressions, 53 boards change copper, 194 field-identical. D* placement
+  rerun (all 10/10 or 128/128 Clean Pass, 0 DRC/unconnected): D2* 128/128
+  (search 341.571 mm / 3.648 vias, 126 moved boards, 2 fallbacks), D3-A*
+  99/99 (120.219 / 2.556, 70 moved, 10 fallbacks), D3-B* 10/10 (423.831 /
+  15.8, 7 moved, 2 fallbacks), D3-C* 10/10 (1137.689 / 78.3, 6 moved, 4
+  fallbacks; `0496` row reused from 0.4.0 because the wide-bus gate keeps it
+  identical, other nine rerun in parallel). Result dirs:
+  `reference/scratch/runs/steiner_d2`, `steiner_d3a_full`, `steiner_d3b`,
+  `lead_final_d3c_rest`, `final_0496`, `final_d2star_placement`,
+  `final_d3astar_placement`, `final_d3bstar_placement`,
+  `final_d3cstar_*`. Implementation: `feat/steiner-attach-final`
+  (`6c52ad5` attach, `5441cc4` pin-only repair, `21eed5a` wide-crossing-bus
+  gate). Base evidence: `reference/scratch/runs/`; see the benchmarks doc for
+  the tables.
 
 - Dense-bus last mile is closed: the branch routes `0496` at **83/83** with
   clean DRC (0 unconnected, 0 error-level DRC) after the nested facing-row fan
@@ -498,6 +526,21 @@ The maintained list of current limitations is in
 [Usage scope](docs/usage.md#current-scope). Active engine gaps and future ideas
 that still need a home there:
 
+- Rule-based roadmap audit (2027-01-01, local git-ignored notes
+  `reference/scratch/roadmap_audit.md` and `reference/scratch/gcell_design.md`):
+  modules 1 (DSN clean, exact integer geometry, flat clearance, raster maps and
+  DRC sweep), 2-MST, detailed A*, cycle/stagnation/window repair and the exact
+  DRC engine already exist. Missing or partial: G-Cell global coarse planning
+  (design and Python probe ready: 0.5/1.0 mm grid, capacity from the fine
+  maps, deterministic PathFinder, soft per-coarse-cell corridor penalty;
+  recommended first increments are diagnostics-only, then opt-in corridor
+  guidance), full PathFinder present-congestion occupancy, copper-cell
+  mid-trace attach, push-and-shove (currently a documented non-goal), CP-SAT or
+  local exact repair, portfolio racing, diff-pair packing/meander, and an SES
+  reader for an independent DSN-to-SES DRC check. Recommended next order after
+  multi-pin attach: G-Cell diagnostics/corridor first, then PathFinder present
+  congestion, then portfolio; keep every stage gated and rerun 247 base + D*
+  before defaulting. The audit has exact hook points and risk notes.
 - Placement search is opt-in and local; global auto-placement, side flips,
   component swaps and footprint-keepout-aware movement remain out of scope.
 - Full BGA escape/fanout and necked-width routing for dense pad fields.
@@ -507,13 +550,14 @@ that still need a home there:
 - `layout_score` calibration is intentionally lightweight; revisit its A*
   corridor factor, throughput and pressure constants only with broader route
   evidence, not by tuning on `0496`.
-- The 0.4.0 base-split PCBWorld rerun is complete (D2 128/128, D3-A 99/99,
-  D3-B 10/10, D3-C 10/10) and D3-C* was rerun (10/10). D2*/D3-A*/D3-B*
-  placement rows remain from the earlier D* baseline because those splits
-  stayed field-identical in the base-split rerun; D3-C* placement changed only
-  on `0496`. `0045` passes the hard gate; KiCad may still apply a net-class
-  floor above a class-local `smd_smd` exception to fixed pads, so benchmark
-  DRC remains the ground truth for any changed result.
+- Base and D* state: v0.4.0 shipped D2 128/128, D3-A 99/99, D3-B 10/10 and
+  D3-C 10/10; the unreleased multi-pin attach refreshed all four D* placement
+  rows (D2* 128/128, D3-A* 99/99, D3-B* 10/10, D3-C* 10/10; `0496` reused from
+  0.4.0 because its routing is identical), so the earlier note that D2*/D3-A*/
+  D3-B* rows were from an older baseline is superseded. `0045` passes the hard
+  gate; KiCad may still apply a net-class floor above a class-local `smd_smd`
+  exception to fixed pads, so benchmark DRC remains the ground truth for any
+  changed result.
 - The downstream `schema2pcb` v3 board (actual `routing-intent.json` with GND
   pour-deferred and the no-connect sentinel; 738 routable connections, 1641
   real fixed-input DRC findings and no ignored-class findings) remains

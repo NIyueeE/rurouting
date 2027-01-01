@@ -1596,6 +1596,7 @@ fn route_board_once(
 ) -> RoutingResult {
     let pin_pads = board.pin_pads();
     let connections = build_connections(board, &pin_pads, options);
+    let net_connections = connection_indices_by_net(&connections, board.nets.len());
     if let Some(stop) = control.check_stop() {
         return stopped_before_maps(board, options, &connections, stop);
     }
@@ -1705,6 +1706,7 @@ fn route_board_once(
         board,
         options,
         connections: &connections,
+        net_connections: &net_connections,
         via_links: &via_links,
         pin_states: &pin_states,
         planes_by_net: &planes_by_net,
@@ -1844,6 +1846,7 @@ fn route_board_once(
             board,
             options,
             connections: &connections,
+            net_connections: &net_connections,
             via_links: &via_links,
             pin_states: &pin_states,
             planes_by_net: &planes_by_net,
@@ -1878,6 +1881,7 @@ fn route_board_once(
                 board,
                 options,
                 connections: &connections,
+                net_connections: &net_connections,
                 direct_lengths: &direct_lengths,
                 pin_states: &pin_states,
                 planes_by_net: &planes_by_net,
@@ -2102,6 +2106,7 @@ struct RoundContext<'a> {
     board: &'a Board,
     options: &'a RouterOptions,
     connections: &'a [Connection],
+    net_connections: &'a [Vec<usize>],
     via_links: &'a [ViaLinks],
     pin_states: &'a HashMap<PinKey, Vec<usize>>,
     planes_by_net: &'a HashMap<usize, Vec<usize>>,
@@ -2170,6 +2175,7 @@ impl RoundContext<'_> {
         let board = self.board;
         let options = self.options;
         let connections = self.connections;
+        let net_connections = self.net_connections;
         let via_links = self.via_links;
         let pin_states = self.pin_states;
         let planes_by_net = self.planes_by_net;
@@ -2195,6 +2201,7 @@ impl RoundContext<'_> {
             board,
             options,
             connections,
+            net_connections,
             via_links,
             pin_states,
             planes_by_net,
@@ -2244,6 +2251,8 @@ impl RoundContext<'_> {
                             via_links,
                             pin_states,
                             planes_by_net,
+                            connections,
+                            net_connections,
                             history,
                             max_steps: options.max_steps,
                             via_cost: options.via_cost,
@@ -2251,11 +2260,14 @@ impl RoundContext<'_> {
                             reachability_budget: options.reachability_budget_cells,
                             angle_restriction: options.angle_restriction,
                         };
-                        let candidate = route_connection(
+                        let candidate = route_connection_with_attach(
                             &env,
                             searcher,
+                            connection_index,
                             &connections[connection_index],
                             options.optimizer,
+                            &routes,
+                            &[],
                         );
                         if let Some(copper) = candidate {
                             if route_conflicts(
@@ -2283,6 +2295,8 @@ impl RoundContext<'_> {
                         via_links,
                         pin_states,
                         planes_by_net,
+                        connections,
+                        net_connections,
                         history,
                         max_steps: options.max_steps,
                         via_cost: options.via_cost,
@@ -2290,8 +2304,14 @@ impl RoundContext<'_> {
                         reachability_budget: options.reachability_budget_cells,
                         angle_restriction: options.angle_restriction,
                     };
-                    let results =
-                        parallel_candidates(&env, connections, &batch, options.optimizer, workers);
+                    let results = parallel_candidates(
+                        &env,
+                        connections,
+                        &batch,
+                        options.optimizer,
+                        workers,
+                        &routes,
+                    );
                     for BatchResult {
                         index: connection_index,
                         copper: candidate,
@@ -2347,6 +2367,8 @@ impl RoundContext<'_> {
                         via_links,
                         pin_states,
                         planes_by_net,
+                        connections,
+                        net_connections,
                         history,
                         max_steps: options.max_steps,
                         via_cost: options.via_cost,
@@ -2354,11 +2376,14 @@ impl RoundContext<'_> {
                         reachability_budget: options.reachability_budget_cells,
                         angle_restriction: options.angle_restriction,
                     };
-                    let candidate = route_connection(
+                    let candidate = route_connection_with_attach(
                         &env,
                         searcher,
+                        connection_index,
                         &connections[connection_index],
                         options.optimizer,
+                        &routes,
+                        &[],
                     );
                     if let Some(copper) = candidate
                         && !route_conflicts(
@@ -2391,6 +2416,7 @@ impl RoundContext<'_> {
                         &mut maps,
                         searcher,
                         &mut ripups,
+                        true,
                     ) {
                         progress = true;
                         self.report_routing_progress(round, passes, &routes, best_routed);
@@ -2410,6 +2436,8 @@ impl RoundContext<'_> {
                         via_links,
                         pin_states,
                         planes_by_net,
+                        connections,
+                        net_connections,
                         history,
                         max_steps: options.max_steps,
                         via_cost: options.via_cost,
@@ -2417,11 +2445,14 @@ impl RoundContext<'_> {
                         reachability_budget: options.reachability_budget_cells,
                         angle_restriction: options.angle_restriction,
                     };
-                    if let Some(copper) = route_connection(
+                    if let Some(copper) = route_connection_with_attach(
                         &env,
                         searcher,
+                        connection_index,
                         &connections[connection_index],
                         options.optimizer,
+                        &routes,
+                        &[],
                     ) {
                         maps.add_copper(board, &copper.traces, &copper.vias);
                         routes[connection_index] = Some(copper);
@@ -2434,6 +2465,7 @@ impl RoundContext<'_> {
                         &mut maps,
                         searcher,
                         &mut ripups,
+                        true,
                     ) {
                         progress = true;
                         self.report_routing_progress(round, passes, &routes, best_routed);
@@ -2692,6 +2724,8 @@ struct RouteEnv<'a> {
     via_links: &'a [ViaLinks],
     pin_states: &'a HashMap<PinKey, Vec<usize>>,
     planes_by_net: &'a HashMap<usize, Vec<usize>>,
+    connections: &'a [Connection],
+    net_connections: &'a [Vec<usize>],
     history: &'a [u32],
     max_steps: u64,
     via_cost: u32,
@@ -2704,6 +2738,7 @@ struct RipupArgs<'a> {
     board: &'a Board,
     options: &'a RouterOptions,
     connections: &'a [Connection],
+    net_connections: &'a [Vec<usize>],
     via_links: &'a [ViaLinks],
     pin_states: &'a HashMap<PinKey, Vec<usize>>,
     planes_by_net: &'a HashMap<usize, Vec<usize>>,
@@ -2755,12 +2790,14 @@ fn parallel_candidates(
     batch: &[usize],
     optimizer: bool,
     workers: &ParallelWorkers,
+    routes: &[Option<RouteCopper>],
 ) -> Vec<BatchResult> {
     let board = env.board;
     let maps = env.maps;
     let via_links = env.via_links;
     let pin_states = env.pin_states;
     let planes_by_net = env.planes_by_net;
+    let net_connections = env.net_connections;
     let history = env.history;
     let max_steps = env.max_steps;
     let via_cost = env.via_cost;
@@ -2781,6 +2818,8 @@ fn parallel_candidates(
                     via_links,
                     pin_states,
                     planes_by_net,
+                    connections,
+                    net_connections,
                     history,
                     max_steps,
                     via_cost,
@@ -2788,8 +2827,15 @@ fn parallel_candidates(
                     reachability_budget,
                     angle_restriction,
                 };
-                let copper =
-                    route_connection(&thread_env, &mut searcher, &connections[index], optimizer);
+                let copper = route_connection_with_attach(
+                    &thread_env,
+                    &mut searcher,
+                    index,
+                    &connections[index],
+                    optimizer,
+                    routes,
+                    &[],
+                );
                 let nodes = searcher.nodes;
                 workers.return_searcher(searcher);
                 BatchResult {
@@ -2849,13 +2895,27 @@ fn soft_retry(
     maps: &mut MapSet,
     searcher: &mut Searcher,
     ripups: &mut u32,
+    attach_allowed: bool,
 ) -> bool {
-    soft_retry_protected(args, connection_index, routes, maps, searcher, ripups, &[])
+    soft_retry_protected(
+        args,
+        connection_index,
+        routes,
+        maps,
+        searcher,
+        ripups,
+        &[],
+        attach_allowed,
+    )
 }
 
 /// Soft-path retry that never rips the connections in `protect`. The dense-bus
 /// recovery uses it to free room for a foreign connection while keeping the
 /// guided bus routes fixed.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the rip-up retry threads the routing state, protect list and active route view"
+)]
 fn soft_retry_protected(
     args: &RipupArgs<'_>,
     connection_index: usize,
@@ -2864,6 +2924,7 @@ fn soft_retry_protected(
     searcher: &mut Searcher,
     ripups: &mut u32,
     protect: &[usize],
+    attach_allowed: bool,
 ) -> bool {
     if args.options.max_passes == 1
         || (args.options.max_ripups > 0 && *ripups >= args.options.max_ripups)
@@ -2892,6 +2953,8 @@ fn soft_retry_protected(
             via_links: args.via_links,
             pin_states: args.pin_states,
             planes_by_net: args.planes_by_net,
+            connections: args.connections,
+            net_connections: args.net_connections,
             history: args.history,
             max_steps: args.options.max_steps,
             via_cost: args.options.via_cost,
@@ -2899,7 +2962,23 @@ fn soft_retry_protected(
             reachability_budget: args.options.reachability_budget_cells,
             angle_restriction: args.options.angle_restriction,
         };
-        soft_path(&env, searcher, &args.connections[connection_index])
+        let attach = if attach_allowed {
+            attach_source_states(
+                &env,
+                connection_index,
+                &args.connections[connection_index],
+                &*routes,
+                &[],
+            )
+        } else {
+            AttachSources::default()
+        };
+        soft_path(
+            &env,
+            searcher,
+            &args.connections[connection_index],
+            &attach.states,
+        )
     };
     if let Some(path) = soft_route {
         let failed_net = args.connections[connection_index].net;
@@ -2911,7 +2990,16 @@ fn soft_retry_protected(
                 .filter(|index| !protect.contains(index))
                 .collect();
         if !rip.is_empty()
-            && apply_ripup_and_route(args, connection_index, &rip, routes, maps, searcher, ripups)
+            && apply_ripup_and_route(
+                args,
+                connection_index,
+                &rip,
+                routes,
+                maps,
+                searcher,
+                ripups,
+                attach_allowed,
+            )
         {
             return true;
         }
@@ -2930,13 +3018,26 @@ fn soft_retry_protected(
         if rip.is_empty() {
             continue;
         }
-        if apply_ripup_and_route(args, connection_index, &rip, routes, maps, searcher, ripups) {
+        if apply_ripup_and_route(
+            args,
+            connection_index,
+            &rip,
+            routes,
+            maps,
+            searcher,
+            ripups,
+            attach_allowed,
+        ) {
             return true;
         }
     }
     false
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the rip-up attempt threads the routing state, rip set and active route view"
+)]
 fn apply_ripup_and_route(
     args: &RipupArgs<'_>,
     connection_index: usize,
@@ -2945,6 +3046,7 @@ fn apply_ripup_and_route(
     maps: &mut MapSet,
     searcher: &mut Searcher,
     ripups: &mut u32,
+    attach_allowed: bool,
 ) -> bool {
     let mut ripped: Vec<usize> = rip_indices
         .iter()
@@ -2970,7 +3072,15 @@ fn apply_ripup_and_route(
     orders.push(by_length);
     orders.dedup();
     for order in orders {
-        if attempt_ripup_and_route(args, connection_index, &order, routes, maps, searcher) {
+        if attempt_ripup_and_route(
+            args,
+            connection_index,
+            &order,
+            routes,
+            maps,
+            searcher,
+            attach_allowed,
+        ) {
             *ripups += 1;
             return true;
         }
@@ -2985,6 +3095,7 @@ fn attempt_ripup_and_route(
     routes: &mut [Option<RouteCopper>],
     maps: &mut MapSet,
     searcher: &mut Searcher,
+    attach_allowed: bool,
 ) -> bool {
     // Build a trial state with the selected routes removed. Nothing is
     // committed unless the failed connection actually routes on it.
@@ -3010,6 +3121,8 @@ fn attempt_ripup_and_route(
             via_links: args.via_links,
             pin_states: args.pin_states,
             planes_by_net: args.planes_by_net,
+            connections: args.connections,
+            net_connections: args.net_connections,
             history: args.history,
             max_steps: args.options.max_steps,
             via_cost: args.options.via_cost,
@@ -3017,11 +3130,15 @@ fn attempt_ripup_and_route(
             reachability_budget: args.options.reachability_budget_cells,
             angle_restriction: args.options.angle_restriction,
         };
-        route_connection(
+        route_connection_for_attempt(
             &env,
             searcher,
+            connection_index,
             &args.connections[connection_index],
             args.options.optimizer,
+            &*routes,
+            order,
+            attach_allowed,
         )
     };
     let Some(copper) = retry else {
@@ -3037,6 +3154,8 @@ fn attempt_ripup_and_route(
             via_links: args.via_links,
             pin_states: args.pin_states,
             planes_by_net: args.planes_by_net,
+            connections: args.connections,
+            net_connections: args.net_connections,
             history: args.history,
             max_steps: args.options.max_steps,
             via_cost: args.options.via_cost,
@@ -3044,9 +3163,16 @@ fn attempt_ripup_and_route(
             reachability_budget: args.options.reachability_budget_cells,
             angle_restriction: args.options.angle_restriction,
         };
-        let Some(restored_copper) =
-            route_connection(&env, searcher, connection, args.options.optimizer)
-        else {
+        let Some(restored_copper) = route_connection_for_attempt(
+            &env,
+            searcher,
+            index,
+            connection,
+            args.options.optimizer,
+            &*routes,
+            order,
+            attach_allowed,
+        ) else {
             return false;
         };
         trial_maps.add_copper(args.board, &restored_copper.traces, &restored_copper.vias);
@@ -3374,6 +3500,7 @@ fn repair_unrouted_window(
             board: args.board,
             options: args.options,
             connections: &trial_connections,
+            net_connections: args.net_connections,
             via_links: args.via_links,
             pin_states: args.pin_states,
             planes_by_net: args.planes_by_net,
@@ -3401,6 +3528,8 @@ fn repair_unrouted_window(
                     via_links: args.via_links,
                     pin_states: args.pin_states,
                     planes_by_net: args.planes_by_net,
+                    connections: &trial_connections,
+                    net_connections: args.net_connections,
                     history: args.history,
                     max_steps: args.options.max_steps,
                     via_cost: args.options.via_cost,
@@ -3408,11 +3537,14 @@ fn repair_unrouted_window(
                     reachability_budget: args.options.reachability_budget_cells,
                     angle_restriction: args.options.angle_restriction,
                 };
+                // Last-mile window repair stays pin-only so it re-negotiates the
+                // same candidate source set as the baseline repair pass.
                 if let Some(copper) = route_connection(
                     &env,
                     searcher,
                     &trial_connections[i],
                     args.options.optimizer,
+                    &AttachSources::default(),
                 ) {
                     round_maps.add_copper(args.board, &copper.traces, &copper.vias);
                     round_routes[i] = Some(copper);
@@ -3426,6 +3558,7 @@ fn repair_unrouted_window(
                     &mut round_maps,
                     searcher,
                     &mut ripups,
+                    false,
                 ) {
                     continue;
                 }
@@ -5206,6 +5339,8 @@ fn route_window_connection(
         via_links: args.via_links,
         pin_states: args.pin_states,
         planes_by_net: args.planes_by_net,
+        connections: trial_connections,
+        net_connections: args.net_connections,
         history: args.history,
         max_steps: args.options.max_steps,
         via_cost: args.options.via_cost,
@@ -5213,11 +5348,13 @@ fn route_window_connection(
         reachability_budget: args.options.reachability_budget_cells,
         angle_restriction: args.options.angle_restriction,
     };
+    // Dense-bus trial windows stay pin-only like the rest of the repair stage.
     if let Some(copper) = route_connection(
         &env,
         searcher,
         &trial_connections[index],
         args.options.optimizer,
+        &AttachSources::default(),
     ) {
         round_maps.add_copper(args.board, &copper.traces, &copper.vias);
         round_routes[index] = Some(copper);
@@ -5692,6 +5829,7 @@ fn repair_unrouted_dense_bus(
                         searcher,
                         &mut ripups,
                         &protected,
+                        false,
                     ) {
                         progress = true;
                     }
@@ -5732,7 +5870,7 @@ fn repair_unrouted_dense_bus(
                     if routes.get(index).is_some_and(Option::is_some) {
                         continue;
                     }
-                    if soft_retry(args, index, routes, maps, searcher, &mut ripups) {
+                    if soft_retry(args, index, routes, maps, searcher, &mut ripups, false) {
                         progress = true;
                     }
                 }
@@ -5762,6 +5900,7 @@ struct OptimizerContext<'a> {
     board: &'a Board,
     options: &'a RouterOptions,
     connections: &'a [Connection],
+    net_connections: &'a [Vec<usize>],
     direct_lengths: &'a [Option<i64>],
     pin_states: &'a HashMap<PinKey, Vec<usize>>,
     planes_by_net: &'a HashMap<usize, Vec<usize>>,
@@ -5852,6 +5991,8 @@ impl OptimizerContext<'_> {
                     via_links: self.via_links,
                     pin_states: self.pin_states,
                     planes_by_net: self.planes_by_net,
+                    connections: self.connections,
+                    net_connections: self.net_connections,
                     history: &[],
                     max_steps: self.options.max_steps,
                     via_cost: self.options.via_cost,
@@ -5859,7 +6000,15 @@ impl OptimizerContext<'_> {
                     reachability_budget: self.options.reachability_budget_cells,
                     angle_restriction: self.options.angle_restriction,
                 };
-                let mut best = route_connection(&normal_env, searcher, connection, true);
+                let mut best = route_connection_with_attach(
+                    &normal_env,
+                    searcher,
+                    index,
+                    connection,
+                    true,
+                    &*routes,
+                    &[],
+                );
                 if has_vias && self.options.optimizer_no_via_retry {
                     let no_via: [ViaLinks; 0] = [];
                     let no_via_env = RouteEnv {
@@ -5868,6 +6017,8 @@ impl OptimizerContext<'_> {
                         via_links: &no_via,
                         pin_states: self.pin_states,
                         planes_by_net: self.planes_by_net,
+                        connections: self.connections,
+                        net_connections: self.net_connections,
                         history: &[],
                         max_steps: self.options.max_steps,
                         via_cost: self.options.via_cost,
@@ -5875,13 +6026,17 @@ impl OptimizerContext<'_> {
                         reachability_budget: self.options.reachability_budget_cells,
                         angle_restriction: self.options.angle_restriction,
                     };
-                    if let Some(candidate) =
-                        route_connection(&no_via_env, searcher, connection, true)
-                        && best.as_ref().is_none_or(|current_best| {
-                            route_cost(&candidate, via_penalty)
-                                < route_cost(current_best, via_penalty)
-                        })
-                    {
+                    if let Some(candidate) = route_connection_with_attach(
+                        &no_via_env,
+                        searcher,
+                        index,
+                        connection,
+                        true,
+                        &*routes,
+                        &[],
+                    ) && best.as_ref().is_none_or(|current_best| {
+                        route_cost(&candidate, via_penalty) < route_cost(current_best, via_penalty)
+                    }) {
                         best = Some(candidate);
                     }
                 }
@@ -6088,6 +6243,9 @@ fn route_state_hash(routes: &[Option<RouteCopper>], pending: &[usize]) -> u64 {
 struct RouteCopper {
     traces: Vec<Trace>,
     vias: Vec<Via>,
+    /// Pin whose pad actually starts this route when the search attached to a
+    /// different pin in the source component; `None` means the declared `from`.
+    attach_source: Option<PinKey>,
 }
 
 fn build_connections(
@@ -6143,6 +6301,19 @@ fn build_connections(
         result.extend(mst_connections(board, net_index, pin_pads, &analysis, pins));
     }
     assign_bus_layer_biases(board, &mut result);
+    result
+}
+
+/// Groups connection indices by net in ascending index order. The multi-source
+/// attach lookup walks only the same-net connections, so it stays linear in the
+/// net's pin count instead of scanning every routed connection.
+fn connection_indices_by_net(connections: &[Connection], nets: usize) -> Vec<Vec<usize>> {
+    let mut result = vec![Vec::new(); nets];
+    for (index, connection) in connections.iter().enumerate() {
+        if let Some(entry) = result.get_mut(connection.net) {
+            entry.push(index);
+        }
+    }
     result
 }
 
@@ -7482,11 +7653,246 @@ fn lane_guide_penalty(guide: &LaneGuide, point: Point, pitch: i64) -> u32 {
         .saturating_mul(guide.weight)
 }
 
+/// Read-only view of the routes committed on the current map. The connection
+/// being routed and any ripped-up connections are excluded.
+struct CommittedCopper<'a> {
+    base: &'a [Option<RouteCopper>],
+    exclude_one: usize,
+    excluded: &'a [usize],
+}
+
+impl<'a> CommittedCopper<'a> {
+    const fn new(
+        base: &'a [Option<RouteCopper>],
+        exclude_one: usize,
+        excluded: &'a [usize],
+    ) -> Self {
+        Self {
+            base,
+            exclude_one,
+            excluded,
+        }
+    }
+
+    fn route(&self, index: usize) -> Option<&RouteCopper> {
+        if index == self.exclude_one || self.excluded.contains(&index) {
+            return None;
+        }
+        self.base.get(index).and_then(Option::as_ref)
+    }
+}
+
+/// Pad cells of the pins in `connection.from`'s connected component, plus the
+/// component pins in deterministic order (`from` first, then discovery order).
+#[derive(Default)]
+struct AttachSources {
+    states: Vec<usize>,
+    pins: Vec<PinKey>,
+}
+
+/// Boards with at least this many crossing dense-bus links keep the baseline
+/// pin-only routing: a wide crossing bus depends on the lane planner and
+/// last-mile repair, and attach sources in the main rounds can stop the window
+/// repair from closing the last links (0496). Selected by the dense-bus model,
+/// not by board identity.
+const WIDE_CROSSING_BUS_LINKS: usize = 8;
+
+/// Returns the pad cells of every pin currently in `connection.from`'s connected
+/// component on the same net, or an empty list when the extension does not
+/// apply.
+///
+/// Only a multi-pin net decomposed by the MST (no explicit `fromto` pairs and no
+/// plane target) uses this extension, and guided dense-bus links are skipped so
+/// their lane plans stay untouched. The component is found over the committed
+/// routes only, and each route contributes the edge
+/// `(actual source pin, declared target pin)` rather than its declared
+/// `from`/`to` pair: a route that attached to another pin's pad physically
+/// connects that pad, and using the declared pair would overstate connectivity
+/// and could strand its declared source after a later rip-up. Pads are permanent
+/// copper and every committed route preserves the connection between its actual
+/// source pad and target pad across later rip-up or optimizer re-routes, so
+/// attaching a branch to any pin pad in the component can never be stranded on
+/// copper that a later pass removes. Trace/via centerline copper is deliberately
+/// not used as a source for that reason.
+/// Last-mile repair and dense-bus recovery route with an empty attach source
+/// set, so their renegotiation stays pin-only while the main rounds, retries and
+/// optimizer use this extension.
+fn attach_source_states(
+    env: &RouteEnv<'_>,
+    connection_index: usize,
+    connection: &Connection,
+    trial_routes: &[Option<RouteCopper>],
+    excluded_routes: &[usize],
+) -> AttachSources {
+    let Some(net) = env.board.nets.get(connection.net) else {
+        return AttachSources::default();
+    };
+    if connection.lane_guide.is_some() || connection.via_guide.is_some() {
+        return AttachSources::default();
+    }
+    if !matches!(connection.to, ConnectionTarget::Pin(_)) {
+        return AttachSources::default();
+    }
+    if !net.fromto.is_empty() || net.pins.len() <= 2 {
+        return AttachSources::default();
+    }
+    if env
+        .connections
+        .iter()
+        .filter(|connection| connection.bus_crossing)
+        .count()
+        >= WIDE_CROSSING_BUS_LINKS
+    {
+        return AttachSources::default();
+    }
+    let Some(indices) = env.net_connections.get(connection.net) else {
+        return AttachSources::default();
+    };
+    let committed = CommittedCopper::new(trial_routes, connection_index, excluded_routes);
+    let mut component: Vec<PinKey> = vec![connection.from.clone()];
+    loop {
+        let mut grew = false;
+        for &index in indices {
+            let Some(peer) = env.connections.get(index) else {
+                continue;
+            };
+            if peer.net != connection.net {
+                continue;
+            }
+            let ConnectionTarget::Pin(to_pin) = &peer.to else {
+                continue;
+            };
+            let Some(route) = committed.route(index) else {
+                continue;
+            };
+            // A route that started on another pad connects that pad, not its
+            // declared `from` pin.
+            let actual_from = route.attach_source.as_ref().unwrap_or(&peer.from);
+            let source_seen = component.contains(actual_from);
+            let target_seen = component.contains(to_pin);
+            if !source_seen && !target_seen {
+                continue;
+            }
+            if !source_seen {
+                component.push(actual_from.clone());
+                grew = true;
+            }
+            if !target_seen {
+                component.push(to_pin.clone());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut states = Vec::new();
+    for pin in &component {
+        if let Some(cells) = env.pin_states.get(pin) {
+            states.extend(cells.iter().copied());
+        }
+    }
+    states.sort_unstable();
+    states.dedup();
+    AttachSources {
+        states,
+        pins: component,
+    }
+}
+
+/// Maps a chosen source state back to the pin pad that contains it. The
+/// declared `from` pin wins when its pad holds the state; otherwise the first
+/// component pin in deterministic order that contains it is the actual source.
+fn source_pin_for_state(
+    env: &RouteEnv<'_>,
+    connection: &Connection,
+    attach: &AttachSources,
+    state: usize,
+) -> PinKey {
+    if env
+        .pin_states
+        .get(&connection.from)
+        .is_some_and(|states| states.binary_search(&state).is_ok())
+    {
+        return connection.from.clone();
+    }
+    for pin in &attach.pins {
+        if env
+            .pin_states
+            .get(pin)
+            .is_some_and(|states| states.binary_search(&state).is_ok())
+        {
+            return pin.clone();
+        }
+    }
+    connection.from.clone()
+}
+
+/// Routes one connection with the multi-source attach extension. The trial
+/// routes describe the committed routes visible to this attempt; see
+/// `attach_source_states`.
+fn route_connection_with_attach(
+    env: &RouteEnv<'_>,
+    searcher: &mut Searcher,
+    connection_index: usize,
+    connection: &Connection,
+    optimizer: bool,
+    trial_routes: &[Option<RouteCopper>],
+    excluded_routes: &[usize],
+) -> Option<RouteCopper> {
+    let attach = attach_source_states(
+        env,
+        connection_index,
+        connection,
+        trial_routes,
+        excluded_routes,
+    );
+    route_connection(env, searcher, connection, optimizer, &attach)
+}
+
+/// Routes a connection inside a rip-up trial. Main-round retries allow attach
+/// sources; repair paths pass false so their soft reroutes stay pin-only.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the routing environment, active route view and attach mode travel together"
+)]
+fn route_connection_for_attempt(
+    env: &RouteEnv<'_>,
+    searcher: &mut Searcher,
+    connection_index: usize,
+    connection: &Connection,
+    optimizer: bool,
+    trial_routes: &[Option<RouteCopper>],
+    excluded_routes: &[usize],
+    attach_allowed: bool,
+) -> Option<RouteCopper> {
+    if attach_allowed {
+        route_connection_with_attach(
+            env,
+            searcher,
+            connection_index,
+            connection,
+            optimizer,
+            trial_routes,
+            excluded_routes,
+        )
+    } else {
+        route_connection(
+            env,
+            searcher,
+            connection,
+            optimizer,
+            &AttachSources::default(),
+        )
+    }
+}
+
 fn route_connection(
     env: &RouteEnv<'_>,
     searcher: &mut Searcher,
     connection: &Connection,
     optimizer: bool,
+    attach: &AttachSources,
 ) -> Option<RouteCopper> {
     searcher.via_cost = env.via_cost;
     searcher.foreign_penalty = env.foreign_penalty;
@@ -7495,16 +7901,28 @@ fn route_connection(
     let board = env.board;
     let net = board.nets.get(connection.net)?;
     let map = env.maps.for_class(net.class);
-    let sources = passable_pin_states(
+    let cells = env.maps.grid.cells();
+    let mut sources = passable_pin_states(
         map,
         &env.maps.grid,
         connection.net,
         env.pin_states.get(&connection.from)?,
     );
+    let attach_states: Vec<usize> = attach
+        .states
+        .iter()
+        .copied()
+        .filter(|state| map.trace_passable(state / cells, state % cells, connection.net))
+        .collect();
+    if !attach_states.is_empty() {
+        sources.extend(attach_states);
+        sources.sort_unstable();
+        sources.dedup();
+    }
     if sources.is_empty() {
-        // Every cell of the source pad is inside a foreign clearance halo.
-        // Starting a trace there would create a DRC violation, so leave the
-        // connection unrouted instead of exiting from an illegal cell.
+        // Every source pad cell is inside a foreign clearance halo. Starting a
+        // trace there would create a DRC violation, so leave the connection
+        // unrouted instead of exiting from an illegal cell.
         return None;
     }
     let empty: [usize; 0] = [];
@@ -7537,12 +7955,17 @@ fn route_connection(
         false,
         via_links,
     )?;
+    // Remember which pin pad actually starts the path when it attached to a
+    // different pad in the source component. Later component lookups must use
+    // this real source, not the declared `from`, or they would overstate which
+    // pins this copper connects.
+    let actual_source = source_pin_for_state(env, connection, attach, *path.first()?);
     // Guided dense-bus links keep their grid path: the geometric shortcut pass
     // knows nothing about the planned lanes, so simplifying would cut across
     // lanes that are routed later. Collinear reduction is still applied inside
     // `path_to_copper`, so the wire stays compact without leaving the lane.
     let optimize = optimizer && connection.lane_guide.is_none() && connection.via_guide.is_none();
-    let copper = path_to_copper(
+    let mut copper = path_to_copper(
         board,
         &env.maps.grid,
         &path,
@@ -7551,6 +7974,11 @@ fn route_connection(
         optimize,
         env.angle_restriction,
     )?;
+    copper.attach_source = if actual_source == connection.from {
+        None
+    } else {
+        Some(actual_source)
+    };
     for (index, first) in copper.vias.iter().enumerate() {
         for second in copper.vias.iter().skip(index + 1) {
             if env
@@ -7583,6 +8011,7 @@ fn soft_path(
     env: &RouteEnv<'_>,
     searcher: &mut Searcher,
     connection: &Connection,
+    attach_sources: &[usize],
 ) -> Option<Vec<usize>> {
     searcher.via_cost = env.via_cost;
     searcher.foreign_penalty = env.foreign_penalty;
@@ -7591,7 +8020,26 @@ fn soft_path(
     let board = env.board;
     let net = board.nets.get(connection.net)?;
     let map = env.maps.for_class(net.class);
-    let sources = env.pin_states.get(&connection.from)?;
+    let pin_sources = env.pin_states.get(&connection.from)?;
+    // The soft probe still starts from unfiltered pin cells, but attached pads
+    // must be passable on the current map like any hard-search source.
+    let merged;
+    let sources: &[usize] = if attach_sources.is_empty() {
+        pin_sources
+    } else {
+        let cells = env.maps.grid.cells();
+        let mut states = pin_sources.clone();
+        states.extend(
+            attach_sources
+                .iter()
+                .copied()
+                .filter(|state| map.trace_passable(state / cells, state % cells, connection.net)),
+        );
+        states.sort_unstable();
+        states.dedup();
+        merged = states;
+        &merged
+    };
     let empty: [usize; 0] = [];
     let (target_cells, target_planes): (&[usize], &[usize]) = match &connection.to {
         ConnectionTarget::Pin(pin) => (env.pin_states.get(pin)?, &empty),
@@ -7805,7 +8253,11 @@ fn path_to_copper(
             });
         }
     }
-    Some(RouteCopper { traces, vias })
+    Some(RouteCopper {
+        traces,
+        vias,
+        attach_source: None,
+    })
 }
 
 fn deduplicate_points(points: Vec<Point>) -> Vec<Point> {
@@ -8506,7 +8958,10 @@ impl Searcher {
         while head < queue.len() {
             let state = queue[head];
             head += 1;
-            if sources.contains(&state) {
+            // Sources are sorted and deduplicated by the routing callers; a
+            // multi-source attach can make this list large, so keep membership
+            // logarithmic instead of scanning it per expanded state.
+            if sources.binary_search(&state).is_ok() {
                 reachable = true;
                 break;
             }
@@ -8745,15 +9200,17 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        AngleRestriction, Connection, ConnectionTarget, LayerBias, RipupArgs, RoundGuardCounters,
-        RoundStats, RoundStopReason, RouteControl, RouteCopper, RoutePhase, RouteProgress,
-        RouteSnapshot, RouteStatus, RouterOptions, Searcher, adopt_best_pass,
-        assign_bus_layer_biases, build_connections, build_maps, build_pin_states, build_via_links,
-        connection_priority, create_teardrops, fanout_offsets, non_compliant_fixed_trace_count,
-        octilinear, pin_center, plan_dense_bus_lane_guides, plan_dense_bus_via_guides,
-        plane_indices_by_net, repair_unrouted_dense_bus, repair_unrouted_window,
-        round_guard_reason, round_state_seen, route_board, route_board_with_control,
-        route_exceeds_detour_threshold, route_state_hash,
+        AngleRestriction, Connection, ConnectionTarget, LaneGuide, LayerBias, RipupArgs,
+        RoundGuardCounters, RoundStats, RoundStopReason, RouteControl, RouteCopper, RouteEnv,
+        RoutePhase, RouteProgress, RouteSnapshot, RouteStatus, RouterOptions, RoutingResult,
+        Searcher, WIDE_CROSSING_BUS_LINKS, adopt_best_pass, assign_bus_layer_biases,
+        attach_source_states, build_connections, build_maps, build_pin_states, build_via_links,
+        connection_indices_by_net, connection_priority, create_teardrops, fanout_offsets,
+        non_compliant_fixed_trace_count, octilinear, pin_center, plan_dense_bus_lane_guides,
+        plan_dense_bus_via_guides, plane_indices_by_net, repair_unrouted_dense_bus,
+        repair_unrouted_window, round_guard_reason, round_state_seen, route_board,
+        route_board_with_control, route_connection_with_attach, route_exceeds_detour_threshold,
+        route_state_hash,
     };
 
     fn two_pin_board() -> Board {
@@ -9825,6 +10282,7 @@ mod tests {
                 protected: false,
             }],
             vias: Vec::new(),
+            attach_source: None,
         };
         let mut routes = vec![Some(route(0)), None];
         let best = vec![Some(route(0)), Some(route(1000))];
@@ -9861,6 +10319,7 @@ mod tests {
                 protected: false,
             }],
             vias: Vec::new(),
+            attach_source: None,
         };
         let routed = vec![Some(route.clone()), None];
         assert_eq!(
@@ -9877,6 +10336,7 @@ mod tests {
                 protected: false,
             }],
             vias: Vec::new(),
+            attach_source: None,
         });
         assert_ne!(
             route_state_hash(&routed, &[1]),
@@ -9996,6 +10456,7 @@ mod tests {
         let pin_pads = board.pin_pads();
         let connections = super::build_connections(&board, &pin_pads, &options);
         assert_eq!(connections.len(), 1_000);
+        let net_connections = super::connection_indices_by_net(&connections, board.nets.len());
         let via_links = super::build_via_links(&board);
         let planes_by_net = super::plane_indices_by_net(&board);
         let maps = super::build_maps(&board, &options.map, None, &options.dfm);
@@ -10006,6 +10467,7 @@ mod tests {
             board: &board,
             options: &options,
             connections: &connections,
+            net_connections: &net_connections,
             via_links: &via_links,
             pin_states: &pin_pads,
             planes_by_net: &planes_by_net,
@@ -11578,10 +12040,12 @@ mod tests {
         let history = vec![0_u32; grid.cells()];
         let mut maps = build_maps(&board, &options.map, None, &options.dfm);
         let mut routes: Vec<Option<RouteCopper>> = vec![None; connections.len()];
+        let net_connections = connection_indices_by_net(&connections, board.nets.len());
         let args = RipupArgs {
             board: &board,
             options: &options,
             connections: &connections,
+            net_connections: &net_connections,
             via_links: &via_links,
             pin_states: &pin_states,
             planes_by_net: &planes_by_net,
@@ -11768,7 +12232,7 @@ mod tests {
         let pin_pads = board.pin_pads();
         let connections = build_connections(&board, &pin_pads, &options);
         assert_eq!(connections.len(), 7);
-        let back: Vec<usize> = connections
+        let mut back: Vec<usize> = connections
             .iter()
             .enumerate()
             .filter(|(_, connection)| {
@@ -11789,10 +12253,12 @@ mod tests {
         let grid = crate::grid::build_grid(&board, &options.map);
         let pin_states = build_pin_states(&board, &pin_pads, grid, &connections);
         let history = vec![0_u32; grid.cells()];
+        let net_connections = connection_indices_by_net(&connections, board.nets.len());
         let args = RipupArgs {
             board: &board,
             options: &options,
             connections: &connections,
+            net_connections: &net_connections,
             via_links: &via_links,
             pin_states: &pin_states,
             planes_by_net: &planes_by_net,
@@ -11818,7 +12284,6 @@ mod tests {
             };
             center.x
         };
-        let mut back = back;
         back.sort_by_key(|&index| source_x(index));
         let via_at = |index: usize| -> Point {
             match via_guides[index] {
@@ -11989,12 +12454,15 @@ mod tests {
             Some(RouteCopper {
                 traces: vec![blocking],
                 vias: Vec::new(),
+                attach_source: None,
             }),
         ];
+        let net_connections = connection_indices_by_net(&connections, board.nets.len());
         let args = RipupArgs {
             board: &board,
             options: &options,
             connections: &connections,
+            net_connections: &net_connections,
             via_links: &via_links,
             pin_states: &pin_states,
             planes_by_net: &planes_by_net,
@@ -12025,6 +12493,800 @@ mod tests {
         assert!(
             routes.iter().all(Option::is_some),
             "window repair must leave both connections routed"
+        );
+    }
+
+    fn steiner_test_options() -> RouterOptions {
+        RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: false,
+                pitch: Some(100),
+                copper_to_edge: 0,
+                plane_as_obstacle: false,
+                max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                gpu_adapter: None,
+                gpu_backend: crate::grid::GpuBackend::Auto,
+                gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+            },
+            optimizer: false,
+            max_threads: 1,
+            negotiation_rounds: 1,
+            sequential_retry_enabled: false,
+            max_grid_refinements: 0,
+            ..RouterOptions::default()
+        }
+    }
+
+    fn steiner_board(pins: &[(&str, i64, i64)], keepouts: Vec<Keepout>) -> Board {
+        let mut pads = Vec::new();
+        let mut net_pins = Vec::new();
+        for &(component, x, y) in pins {
+            let pin = PinKey {
+                component: component.to_string(),
+                pin: "1".to_string(),
+            };
+            pads.push(Pad {
+                net: Some(0),
+                pin: pin.clone(),
+                layer: 0,
+                is_smd: true,
+                shape: Shape::Circle {
+                    center: Point::new(x, y),
+                    radius: 300,
+                },
+            });
+            net_pins.push(pin);
+        }
+        Board {
+            name: "steiner".to_string(),
+            resolution: Resolution {
+                unit: Unit::Um,
+                value: 10,
+            },
+            layers: vec![Layer {
+                name: "F.Cu".to_string(),
+                signal: true,
+            }],
+            outlines: vec![vec![
+                Point::new(0, 0),
+                Point::new(20_000, 0),
+                Point::new(20_000, 20_000),
+                Point::new(0, 20_000),
+            ]],
+            pads,
+            nets: vec![Net {
+                name: "SIG".to_string(),
+                class: 0,
+                pins: net_pins,
+                fromto: Vec::new(),
+            }],
+            classes: vec![NetClass {
+                name: "default".to_string(),
+                width: 250,
+                clearance: 200,
+                nets: vec![0],
+                explicit_clearance: false,
+                use_via: None,
+                via_drill: None,
+            }],
+            clearance_matrix: crate::model::ClearanceMatrix::default(),
+            vias: Vec::new(),
+            keepouts,
+            planes: Vec::new(),
+            traces: Vec::new(),
+            placed_vias: Vec::new(),
+            components: Vec::new(),
+            default_width: 250,
+            default_clearance: 200,
+            pad_local_clearances: std::collections::HashMap::new(),
+        }
+    }
+
+    fn net_wirelength(traces: &[Trace], net: usize) -> i64 {
+        traces
+            .iter()
+            .filter(|trace| trace.net == net)
+            .map(|trace| {
+                trace
+                    .points
+                    .windows(2)
+                    .map(|pair| (pair[1].x - pair[0].x).abs() + (pair[1].y - pair[0].y).abs())
+                    .sum::<i64>()
+            })
+            .sum()
+    }
+
+    fn pad_of<'a>(board: &'a Board, component: &str) -> &'a Pad {
+        board
+            .pads
+            .iter()
+            .find(|pad| pad.pin.component == component)
+            .unwrap_or_else(|| panic!("missing pad for {component}"))
+    }
+
+    fn trace_joins_pads(trace: &Trace, first: &Pad, second: &Pad) -> bool {
+        let (Some(start), Some(end)) = (trace.points.first(), trace.points.last()) else {
+            return false;
+        };
+        (first.shape.contains_point(*start) && second.shape.contains_point(*end))
+            || (first.shape.contains_point(*end) && second.shape.contains_point(*start))
+    }
+
+    fn assert_net_pins_connected(board: &Board, result: &RoutingResult, net: usize) {
+        let mut complete = board.clone();
+        complete.traces.extend(result.traces.iter().cloned());
+        complete.placed_vias.extend(result.vias.iter().cloned());
+        let analysis = crate::connectivity::analyze_net(&complete, net);
+        let pins = &board.nets[net].pins;
+        let root = analysis
+            .root(&pins[0])
+            .unwrap_or_else(|| panic!("pin {}-{} has no copper", pins[0].component, pins[0].pin));
+        for pin in pins {
+            assert_eq!(
+                analysis.root(pin),
+                Some(root),
+                "pin {}-{} must be connected to the net component",
+                pin.component,
+                pin.pin
+            );
+        }
+    }
+
+    #[test]
+    fn multi_pin_branch_attaches_to_routed_pin_pad_and_shortens() {
+        // A and B are joined by the first MST branch; the wall forces a detour
+        // from A to C, so the second branch is shorter when it starts at the
+        // already-connected B pad instead of A's pad.
+        let wall = Keepout {
+            name: String::new(),
+            layers: vec![0],
+            shape: rect_shape(6_000, 0, 6_400, 3_000),
+        };
+        let board = steiner_board(
+            &[
+                ("A", 2_000, 2_000),
+                ("B", 2_000, 4_200),
+                ("C", 10_000, 2_000),
+            ],
+            vec![wall.clone()],
+        );
+        let options = steiner_test_options();
+        let result = route_board(&board, &options);
+        assert_eq!(result.stats.connections, 2);
+        assert_eq!(result.stats.routed, 2, "unrouted: {:?}", result.unrouted);
+        assert_net_pins_connected(&board, &result, 0);
+
+        let pad_b = pad_of(&board, "B");
+        let pad_c = pad_of(&board, "C");
+        let branch = result
+            .traces
+            .iter()
+            .find(|trace| trace.net == 0 && trace_joins_pads(trace, pad_b, pad_c))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected the A-C branch to start at B's pad: {:?}",
+                    result.traces
+                )
+            });
+        let branch_length = net_wirelength(std::slice::from_ref(branch), 0);
+
+        let pin_only = steiner_board(&[("A", 2_000, 2_000), ("C", 10_000, 2_000)], vec![wall]);
+        let pin_only_result = route_board(&pin_only, &options);
+        assert_eq!(pin_only_result.stats.routed, 1);
+        let pin_only_length = net_wirelength(&pin_only_result.traces, 0);
+        assert!(
+            branch_length < pin_only_length,
+            "attached branch {branch_length} should be shorter than pin-only {pin_only_length}"
+        );
+    }
+
+    #[test]
+    fn multi_pin_branch_never_uses_an_unconnected_same_net_component() {
+        // A-B and C-D are routed before the B-C bridge. A source set that used
+        // every same-net routed pad could start/end the bridge on C's own pad
+        // and mark it routed without ever connecting B to C.
+        let board = steiner_board(
+            &[
+                ("A", 2_000, 2_000),
+                ("B", 3_000, 2_000),
+                ("C", 9_000, 2_000),
+                ("D", 10_000, 2_000),
+            ],
+            Vec::new(),
+        );
+        let options = steiner_test_options();
+        let pin_pads = board.pin_pads();
+        let connections = build_connections(&board, &pin_pads, &options);
+        assert_eq!(connections.len(), 3);
+        let result = route_board(&board, &options);
+        assert_eq!(result.stats.connections, 3);
+        assert_eq!(result.stats.routed, 3, "unrouted: {:?}", result.unrouted);
+        assert_net_pins_connected(&board, &result, 0);
+        let length = net_wirelength(&result.traces, 0);
+        assert!(
+            length >= 6_000,
+            "the bridge copper is missing from the routed net: {length}"
+        );
+    }
+
+    #[test]
+    fn attach_sources_use_only_from_component_pads_and_skip_guided_links() {
+        let board = steiner_board(
+            &[
+                ("A", 2_000, 2_000),
+                ("B", 3_000, 2_000),
+                ("C", 9_000, 2_000),
+                ("D", 10_000, 2_000),
+            ],
+            Vec::new(),
+        );
+        let options = steiner_test_options();
+        let pin_pads = board.pin_pads();
+        let connections = build_connections(&board, &pin_pads, &options);
+        assert_eq!(connections.len(), 3);
+        assert_eq!(connections[1].from.component, "B");
+        assert!(matches!(
+            &connections[1].to,
+            ConnectionTarget::Pin(pin) if pin.component == "C"
+        ));
+        let net_connections = connection_indices_by_net(&connections, board.nets.len());
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let pin_states = build_pin_states(&board, &pin_pads, grid, &connections);
+        let maps = build_maps(&board, &options.map, None, &options.dfm);
+        let via_links = build_via_links(&board);
+        let planes_by_net = plane_indices_by_net(&board);
+        let trace = |points: Vec<Point>| Trace {
+            net: 0,
+            layer: 0,
+            width: 250,
+            points,
+            protected: false,
+        };
+        let routes = vec![
+            Some(RouteCopper {
+                traces: vec![trace(vec![
+                    Point::new(2_000, 2_000),
+                    Point::new(3_000, 2_000),
+                ])],
+                vias: Vec::new(),
+                attach_source: None,
+            }),
+            None,
+            Some(RouteCopper {
+                traces: vec![trace(vec![
+                    Point::new(9_000, 2_000),
+                    Point::new(10_000, 2_000),
+                ])],
+                vias: Vec::new(),
+                attach_source: None,
+            }),
+        ];
+        let env = RouteEnv {
+            board: &board,
+            maps: &maps,
+            via_links: &via_links,
+            pin_states: &pin_states,
+            planes_by_net: &planes_by_net,
+            connections: &connections,
+            net_connections: &net_connections,
+            history: &[],
+            max_steps: options.max_steps,
+            via_cost: options.via_cost,
+            foreign_penalty: options.foreign_net_penalty,
+            reachability_budget: options.reachability_budget_cells,
+            angle_restriction: options.angle_restriction,
+        };
+        let attached = attach_source_states(&env, 1, &connections[1], &routes, &[]);
+        let mut expected = pin_states[&connections[0].from].clone();
+        expected.extend(pin_states[&connections[1].from].clone());
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(attached.states, expected);
+        assert_eq!(
+            attached.pins,
+            vec![connections[1].from.clone(), connections[0].from.clone()]
+        );
+        for state in &attached.states {
+            for component in ["C", "D"] {
+                let pad = pad_of(&board, component);
+                let cell = *state % grid.cells();
+                assert!(
+                    !pad.shape.contains_point(grid.center(cell)),
+                    "unconnected {component} pad cell must not be a source"
+                );
+            }
+        }
+
+        let mut guided = connections[1].clone();
+        guided.lane_guide = Some(LaneGuide {
+            points: vec![Point::new(0, 0), Point::new(100, 0)],
+            layer: 0,
+            weight: 1,
+        });
+        assert!(
+            attach_source_states(&env, 1, &guided, &routes, &[])
+                .states
+                .is_empty(),
+            "guided dense-bus links must not gain attach sources"
+        );
+    }
+
+    #[test]
+    fn two_pin_routing_is_unchanged_by_multi_source_attach() {
+        let board = two_pin_board();
+        let options = steiner_test_options();
+        let single = route_board(&board, &options);
+        assert_eq!(single.stats.connections, 1);
+        assert_eq!(single.stats.routed, 1);
+        let mut threaded = steiner_test_options();
+        threaded.max_threads = 2;
+        let parallel = route_board(&board, &threaded);
+        assert_eq!(single.traces, parallel.traces);
+        assert_eq!(single.vias, parallel.vias);
+        assert_eq!(single.traces.len(), 1);
+
+        // A two-pin net never gains attach sources even when a crafted route
+        // view holds a committed route: only the two declared pins exist.
+        let pin_pads = board.pin_pads();
+        let base_connections = build_connections(&board, &pin_pads, &options);
+        assert_eq!(base_connections.len(), 1);
+        let mut connections = base_connections.clone();
+        connections.push(base_connections[0].clone());
+        let net_connections = connection_indices_by_net(&connections, board.nets.len());
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let pin_states = build_pin_states(&board, &pin_pads, grid, &connections);
+        let maps = build_maps(&board, &options.map, None, &options.dfm);
+        let via_links = build_via_links(&board);
+        let planes_by_net = plane_indices_by_net(&board);
+        let route = RouteCopper {
+            traces: vec![Trace {
+                net: 0,
+                layer: 0,
+                width: 250,
+                points: vec![Point::new(3_000, 5_000), Point::new(17_000, 5_000)],
+                protected: false,
+            }],
+            vias: Vec::new(),
+            attach_source: None,
+        };
+        let routes = vec![Some(route.clone()), Some(route)];
+        let env = RouteEnv {
+            board: &board,
+            maps: &maps,
+            via_links: &via_links,
+            pin_states: &pin_states,
+            planes_by_net: &planes_by_net,
+            connections: &connections,
+            net_connections: &net_connections,
+            history: &[],
+            max_steps: options.max_steps,
+            via_cost: options.via_cost,
+            foreign_penalty: options.foreign_net_penalty,
+            reachability_budget: options.reachability_budget_cells,
+            angle_restriction: options.angle_restriction,
+        };
+        assert!(
+            attach_source_states(&env, 1, &connections[1], &routes, &[])
+                .states
+                .is_empty(),
+            "two-pin nets must not gain attach sources"
+        );
+    }
+
+    #[test]
+    fn wide_crossing_bus_disables_multi_source_attach() {
+        let board = steiner_board(
+            &[
+                ("A", 2_000, 2_000),
+                ("B", 3_000, 2_000),
+                ("C", 9_000, 2_000),
+                ("D", 10_000, 2_000),
+            ],
+            Vec::new(),
+        );
+        let options = steiner_test_options();
+        let harness = steiner_harness(board, options);
+        assert_eq!(harness.connections.len(), 3);
+        let trace = |points: Vec<Point>| Trace {
+            net: 0,
+            layer: 0,
+            width: 250,
+            points,
+            protected: false,
+        };
+        let mut routes: Vec<Option<RouteCopper>> = vec![
+            Some(RouteCopper {
+                traces: vec![trace(vec![
+                    Point::new(2_000, 2_000),
+                    Point::new(3_000, 2_000),
+                ])],
+                vias: Vec::new(),
+                attach_source: None,
+            }),
+            None,
+            Some(RouteCopper {
+                traces: vec![trace(vec![
+                    Point::new(9_000, 2_000),
+                    Point::new(10_000, 2_000),
+                ])],
+                vias: Vec::new(),
+                attach_source: None,
+            }),
+        ];
+        let mut wide = harness.connections.clone();
+        let mut crossing = wide[0].clone();
+        crossing.bus_crossing = true;
+        for _ in 0..(WIDE_CROSSING_BUS_LINKS - 1) {
+            wide.push(crossing.clone());
+        }
+        routes.resize(wide.len(), None);
+        let net_connections = connection_indices_by_net(&wide, harness.board.nets.len());
+        {
+            let env = harness.env_with_connections(&harness.maps, &wide, &net_connections);
+            assert_ne!(
+                attach_source_states(&env, 1, &wide[1], &routes, &[])
+                    .states
+                    .len(),
+                0,
+                "fewer than the wide-bus threshold must still allow attach"
+            );
+        }
+        wide.push(crossing);
+        routes.push(None);
+        let net_connections = connection_indices_by_net(&wide, harness.board.nets.len());
+        let env = harness.env_with_connections(&harness.maps, &wide, &net_connections);
+        assert!(
+            attach_source_states(&env, 1, &wide[1], &routes, &[])
+                .states
+                .is_empty(),
+            "a wide crossing dense bus must disable attach sources"
+        );
+    }
+
+    struct SteinerHarness {
+        board: Board,
+        options: RouterOptions,
+        connections: Vec<Connection>,
+        net_connections: Vec<Vec<usize>>,
+        pin_states: std::collections::HashMap<PinKey, Vec<usize>>,
+        via_links: Vec<super::ViaLinks>,
+        planes_by_net: std::collections::HashMap<usize, Vec<usize>>,
+        history: Vec<u32>,
+        maps: crate::grid::MapSet,
+    }
+
+    impl SteinerHarness {
+        fn env_with_maps<'a>(&'a self, maps: &'a crate::grid::MapSet) -> RouteEnv<'a> {
+            self.env_with_connections(maps, &self.connections, &self.net_connections)
+        }
+
+        fn env_with_connections<'a>(
+            &'a self,
+            maps: &'a crate::grid::MapSet,
+            connections: &'a [Connection],
+            net_connections: &'a [Vec<usize>],
+        ) -> RouteEnv<'a> {
+            RouteEnv {
+                board: &self.board,
+                maps,
+                via_links: &self.via_links,
+                pin_states: &self.pin_states,
+                planes_by_net: &self.planes_by_net,
+                connections,
+                net_connections,
+                history: &self.history,
+                max_steps: self.options.max_steps,
+                via_cost: self.options.via_cost,
+                foreign_penalty: self.options.foreign_net_penalty,
+                reachability_budget: self.options.reachability_budget_cells,
+                angle_restriction: self.options.angle_restriction,
+            }
+        }
+
+        fn route(
+            &self,
+            searcher: &mut Searcher,
+            connection_index: usize,
+            routes: &[Option<RouteCopper>],
+            excluded_routes: &[usize],
+        ) -> Option<RouteCopper> {
+            self.route_in(
+                searcher,
+                connection_index,
+                routes,
+                &self.maps,
+                excluded_routes,
+            )
+        }
+
+        fn route_in(
+            &self,
+            searcher: &mut Searcher,
+            connection_index: usize,
+            routes: &[Option<RouteCopper>],
+            maps: &crate::grid::MapSet,
+            excluded_routes: &[usize],
+        ) -> Option<RouteCopper> {
+            let env = self.env_with_maps(maps);
+            route_connection_with_attach(
+                &env,
+                searcher,
+                connection_index,
+                &self.connections[connection_index],
+                false,
+                routes,
+                excluded_routes,
+            )
+        }
+    }
+
+    fn steiner_harness(board: Board, options: RouterOptions) -> SteinerHarness {
+        let pin_pads = board.pin_pads();
+        let connections = build_connections(&board, &pin_pads, &options);
+        let net_connections = connection_indices_by_net(&connections, board.nets.len());
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let pin_states = build_pin_states(&board, &pin_pads, grid, &connections);
+        let via_links = build_via_links(&board);
+        let planes_by_net = plane_indices_by_net(&board);
+        let history = vec![0_u32; grid.cells()];
+        let maps = build_maps(&board, &options.map, None, &options.dfm);
+        SteinerHarness {
+            board,
+            options,
+            connections,
+            net_connections,
+            pin_states,
+            via_links,
+            planes_by_net,
+            history,
+            maps,
+        }
+    }
+
+    fn steiner_searcher(
+        grid: crate::grid::Grid,
+        layers: usize,
+        options: &RouterOptions,
+    ) -> Searcher {
+        let mut searcher = Searcher::new(grid, layers);
+        searcher.max_steps = options.max_steps;
+        searcher.via_cost = options.via_cost;
+        searcher.foreign_penalty = options.foreign_net_penalty;
+        searcher.reachability_budget = options.reachability_budget_cells;
+        searcher.angle_restriction = options.angle_restriction;
+        searcher
+    }
+
+    #[test]
+    fn attached_branch_tracks_actual_source_pin_for_ripup() {
+        let wall = Keepout {
+            name: String::new(),
+            layers: vec![0],
+            shape: rect_shape(6_000, 0, 6_400, 3_000),
+        };
+        let board = steiner_board(
+            &[
+                ("A", 2_000, 2_000),
+                ("B", 2_000, 4_200),
+                ("C", 10_000, 2_000),
+            ],
+            vec![wall],
+        );
+        let options = steiner_test_options();
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let mut searcher = steiner_searcher(grid, board.layers.len(), &options);
+        let mut harness = steiner_harness(board, options);
+        assert_eq!(harness.connections.len(), 2);
+        let mut routes: Vec<Option<RouteCopper>> = vec![None; harness.connections.len()];
+
+        // The first MST branch A-B routes honestly from A's pad.
+        let first = harness
+            .route(&mut searcher, 0, &routes, &[])
+            .unwrap_or_else(|| panic!("A-B should route"));
+        assert_eq!(first.attach_source, None);
+        harness
+            .maps
+            .add_copper(&harness.board, &first.traces, &first.vias);
+        routes[0] = Some(first);
+
+        // A-C attaches to B's pad: its copper really joins B and C.
+        let second = harness
+            .route(&mut searcher, 1, &routes, &[])
+            .unwrap_or_else(|| panic!("A-C should route"));
+        assert_eq!(
+            second
+                .attach_source
+                .as_ref()
+                .map(|pin| pin.component.as_str()),
+            Some("B"),
+            "A-C should attach to B's pad"
+        );
+        routes[1] = Some(second);
+
+        // Simulate ripping A-B with A-C still committed. A-C contributes the
+        // real edge B-C, so A's component is only A and the re-route must start
+        // from A, not from C's pad.
+        let mut trial_maps = build_maps(
+            &harness.board,
+            &harness.options.map,
+            None,
+            &harness.options.dfm,
+        );
+        if let Some(route) = &routes[1] {
+            trial_maps.add_copper(&harness.board, &route.traces, &route.vias);
+        }
+        let attach = {
+            let env = harness.env_with_maps(&trial_maps);
+            attach_source_states(&env, 0, &harness.connections[0], &routes, &[0])
+        };
+        assert_eq!(
+            attach.pins,
+            vec![harness.connections[0].from.clone()],
+            "only A's pad is in A's component after A-B is ripped"
+        );
+        let rerouted = harness
+            .route_in(&mut searcher, 0, &routes, &trial_maps, &[0])
+            .unwrap_or_else(|| panic!("A-B should re-route"));
+        assert_eq!(rerouted.attach_source, None);
+        let mut complete = harness.board.clone();
+        for route in [routes[1].as_ref(), Some(&rerouted)].into_iter().flatten() {
+            complete.traces.extend(route.traces.iter().cloned());
+            complete.placed_vias.extend(route.vias.iter().cloned());
+        }
+        let analysis = crate::connectivity::analyze_net(&complete, 0);
+        let pins = &harness.board.nets[0].pins;
+        let root = analysis
+            .root(&pins[0])
+            .unwrap_or_else(|| panic!("A must keep copper"));
+        for pin in pins {
+            assert_eq!(
+                analysis.root(pin),
+                Some(root),
+                "pin {}-{} must stay connected after A-B is re-routed",
+                pin.component,
+                pin.pin
+            );
+        }
+    }
+
+    fn window_repair_multi_pin_board() -> Board {
+        let wall = Keepout {
+            name: String::new(),
+            layers: vec![0],
+            shape: rect_shape(6_000, 0, 6_400, 3_000),
+        };
+        let mut board = steiner_board(
+            &[
+                ("A", 2_000, 2_000),
+                ("B", 2_000, 4_200),
+                ("C", 10_000, 2_000),
+            ],
+            vec![wall],
+        );
+        let f1 = PinKey {
+            component: "F".to_string(),
+            pin: "1".to_string(),
+        };
+        let f2 = PinKey {
+            component: "F".to_string(),
+            pin: "2".to_string(),
+        };
+        board.pads.push(Pad {
+            net: Some(1),
+            pin: f1.clone(),
+            layer: 0,
+            is_smd: true,
+            shape: Shape::Circle {
+                center: Point::new(1_000, 3_000),
+                radius: 300,
+            },
+        });
+        board.pads.push(Pad {
+            net: Some(1),
+            pin: f2.clone(),
+            layer: 0,
+            is_smd: true,
+            shape: Shape::Circle {
+                center: Point::new(1_000, 4_000),
+                radius: 300,
+            },
+        });
+        board.nets.push(Net {
+            name: "FOREIGN".to_string(),
+            class: 0,
+            pins: vec![f1, f2],
+            fromto: Vec::new(),
+        });
+        board.classes[0].nets.push(1);
+        board
+    }
+
+    #[test]
+    fn window_repair_stays_pin_only_for_multi_pin_nets() {
+        let board = window_repair_multi_pin_board();
+        let options = steiner_test_options();
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let mut searcher = steiner_searcher(grid, board.layers.len(), &options);
+        let mut harness = steiner_harness(board, options);
+        assert_eq!(harness.connections.len(), 3);
+        let mut routes: Vec<Option<RouteCopper>> = vec![None; harness.connections.len()];
+        let ab = harness
+            .route(&mut searcher, 0, &routes, &[])
+            .unwrap_or_else(|| panic!("A-B should route"));
+        harness
+            .maps
+            .add_copper(&harness.board, &ab.traces, &ab.vias);
+        routes[0] = Some(ab);
+        let foreign = harness
+            .route(&mut searcher, 2, &routes, &[])
+            .unwrap_or_else(|| panic!("foreign route should route"));
+        harness
+            .maps
+            .add_copper(&harness.board, &foreign.traces, &foreign.vias);
+        routes[2] = Some(foreign);
+        // Main-round attach would offer B's pad to the failed A-C connection.
+        let attach = {
+            let env = harness.env_with_maps(&harness.maps);
+            attach_source_states(&env, 1, &harness.connections[1], &routes, &[])
+        };
+        assert_ne!(attach.states.len(), 0);
+        let SteinerHarness {
+            board,
+            options,
+            connections,
+            net_connections,
+            pin_states,
+            via_links,
+            planes_by_net,
+            history,
+            mut maps,
+        } = harness;
+        let args = RipupArgs {
+            board: &board,
+            options: &options,
+            connections: &connections,
+            net_connections: &net_connections,
+            via_links: &via_links,
+            pin_states: &pin_states,
+            planes_by_net: &planes_by_net,
+            extra_traces: &[],
+            extra_vias: &[],
+            history: &history,
+            workers: None,
+        };
+        let repaired = repair_unrouted_window(
+            &args,
+            &mut maps,
+            &mut routes,
+            &mut searcher,
+            &RouteControl::unlimited(),
+            &[],
+            2_000.0,
+            8,
+        );
+        assert!(
+            repaired,
+            "window repair should route A-C and restore the foreign net"
+        );
+        let restored = routes[1]
+            .as_ref()
+            .unwrap_or_else(|| panic!("A-C should be routed"));
+        assert_eq!(
+            restored.attach_source, None,
+            "window repair must stay pin-only"
+        );
+        let pad_a = pad_of(&board, "A");
+        let pad_c = pad_of(&board, "C");
+        assert!(
+            restored
+                .traces
+                .iter()
+                .any(|trace| trace_joins_pads(trace, pad_a, pad_c)),
+            "window repair must route A-C from A's pad"
         );
     }
 }
