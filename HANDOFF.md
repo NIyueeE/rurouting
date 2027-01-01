@@ -25,18 +25,18 @@ what is still open.
 - Remote: `https://github.com/NIyueeE/rurouting`; pushes to `main` run CI;
   releases are tag-driven.
 
-## Current state (2026-12-31)
+## Current state (2027-01-01)
 
-- Dense-bus last mile: the branch now routes `0496` at **82/83** (up from
-  77/83 at the fix-branch baseline, 81/83 before this change) with one open
-  connection `/P3` and no non-connectivity DRC; D3-C remains 9/10 and the
-  D3-C* placement rerun remains 9/10 with `0496` at 82/83. The
-  247-board base-split regression shows no Clean Pass, unconnected or DRC
-  regression (D2 128/128 and D3-B 10/10 field-identical, 98/99 D3-A
-  field-identical, only `0496` changes on D3-C). See the structured
-  dense-bus lane repair entry under Open and deferred threads for validation
-  directories and details; the P3 plateau entry there records four further
-  general repairs tried and reverted on 2026-12-31.
+- Dense-bus last mile is closed: the branch routes `0496` at **83/83** with
+  clean DRC (0 unconnected, 0 error-level DRC) after the nested facing-row fan
+  for four back links; D3-C and the D3-C* placement rerun are both 10/10.
+  The 247-board base-split regression has no Clean Pass, unconnected or DRC
+  regression: D2 128/128, D3-A 99/99, D3-B 10/10 and D3-C 10/10; 246/247
+  boards are field-identical to the previous dense-bus run and only `0496`
+  changes (82/83 -> 83/83; 612.244 -> 631.113 mm, 78 -> 90 vias, 476 -> 526
+  tracks; default harness 914 s). See the nested facing-row fan entry under
+  Open and deferred threads for validation directories and details; the
+  earlier P3 plateau entries are historical and superseded.
 
 - Defect-fix batch after the `schema2pcb` routing investigation: class-local
   typed `smd_smd` clearance for same-class SMD-SMD pads (cross-class keeps
@@ -690,6 +690,56 @@ that still need a home there:
   total, all translations <= 200 um, fixed/locked parts never moved. Unit test
   `dense_bus_repair_plans_ordered_lanes_with_layer_locks` covers lane planning
   and the layer locks.
+- Nested facing-row fan (2027-01-01, implemented and committed on
+  `fix/schema2pcb-clearance-defects`; closes the `/P3` plateau): the dense-bus
+  lane planner now packs four facing-row back links as a nested fan. When the
+  four links have monotone source/target order, the first (outer) source via
+  drops onto its lane row, the last (innermost) source via moves into the
+  target row at the previous source column, and the middle lanes dip under the
+  source-via row and the previous dip before settling on their lane. The outer
+  lanes turn down left of the lanes inside them. This removes the source-via
+  fence that used to seal the corridor beside the package, so
+  `/Net-(C1-Pad1)` can route straight down on B.Cu under the QFN and the
+  side-pin escapes (`/P3`, `/Net-(P4-Pad1)`, `/B_LIGHT`, `/LED_2`,
+  `/B_MODE`, `/Net-(P10-Pad1)`) have room. The change is rule-driven: no
+  board-specific names, no changed clearance, via or 45-degree rule. Unit test
+  `dense_bus_four_facing_back_links_pack_as_a_nested_fan` covers the fan's
+  via/lane shape.
+  Validation (clean fan-only build, `reference/scratch/bin/lead_clean_fan`,
+  same harness and KiCad 9.0.8):
+  - `0496` default harness (`root0496/run_fanonly`): 83/83 Clean Pass, 0
+    unconnected, 0 error-level DRC, 631.113378 mm, 90 vias, 526 tracks,
+    914.49 s, grid 140 um refinement (2 refinements accepted, 1 sequential
+    retry). Explicit 14 um run (`runs/dev14bn.ses`, clean build): 83/83 in
+    9m23s, same geometry; independent score `clean_pass: true`, 0 DRC.
+  - 247-board base-split rerun (`rurouting_results_fan_{d2,d3a,d3b,d3c}` vs
+    `rurouting_results_busfix_*`): D2 128/128, D3-A 99/99, D3-B 10/10, D3-C
+    10/10; 246/247 field-identical; only `0496` changes (82/83 -> 83/83,
+    unconnected/DRC 1 -> 0, 612.244 -> 631.113 mm, 78 -> 90 vias, 476 -> 526
+    tracks); 0 regressions. D2/D3-A/D3-B summaries and all boards except
+    `0496` are byte-identical to the previous dense-bus run.
+  - D3-C* placement rerun (`rurouting_results_fan_d3c_placement`, main 5 +
+    five single-board parts merged): 10/10 Clean Pass (up from 9/10); only
+    `0496` changes (83/83, 0 unconnected/DRC, 631.113 mm, 90 vias, 526 tracks,
+    0 moved, fallback, 2094 s including placement trials); the other nine
+    boards are field-identical to the busfix placement rerun. Mean WL
+    1158.974 -> 1160.861 mm, mean vias 81.900 -> 83.100, mean time
+    346.642 -> 341.920 s; 12 component moves total (all <= 200 um
+    translations), fixed parts never moved. Against the recorded pre-branch
+    baseline (`rurouting_results_d3c_placement`), 10/10 vs 9/10, mean WL
+    1116.655 -> 1160.861 mm, mean vias 77.700 -> 83.100, mean time
+    664.499 -> 341.920 s; three boards field-identical (`0423`, `0448`,
+    `0571`) and seven differ because branch routing defaults changed since
+    that baseline.
+  - Reference/tolerance note: the shipped `0496` reference solution uses
+    0.35 mm centre spacing (0.15 mm copper gap) at several pinch points; that
+    is within KiCad's 5 um `max_error` tolerance but below the router's
+    nominal 0.1524 mm clearance. The strict planner therefore uses a slightly
+    wider fan and more vias (90 vs 78) than the 82/83 layout, without
+    relaxing any rule. The earlier plateau analysis (below) and its reverted
+    experiments remain as history; they are superseded by this fan and the
+    recovery cleanup. The `/P3` plateau is closed; no open dense-bus blocker
+    remains for `0496`.
 - Structured dense-bus repair plateau on `0496` `/P3` (2026-12-31, investigation
   only; committed behaviour stays at 82/83, all experiment binaries/sources
   live in `reference/scratch` and were never committed): instrumented the

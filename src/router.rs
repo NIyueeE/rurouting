@@ -4223,7 +4223,146 @@ fn plan_dense_bus_lane_guides(
     // A lane that passes over a foreign source via is jogged down (with a 45
     // degree step) past the via row before continuing on its base lane; the
     // jog positions are staggered so the diagonals keep lane clearance.
-    if trunk_layer != pad_layer {
+    // Four facing-row back links pack as a nested fan: the two outer lanes
+    // turn down left of the lanes inside them, and the middle lanes dip under
+    // the source-via row and the previous dip before settling on their row.
+    // This keeps the corridor beside the component free for the side-pin
+    // escapes and the opposite-side routes.
+    let mut local_fan_done = false;
+    if trunk_layer != pad_layer && back.len() == 4 {
+        let mut sorted: Vec<(usize, f64, f64, f64, f64)> = Vec::new();
+        for &(index, _, _, _, _) in &back {
+            let Some(guide) = via_guides.get(index).and_then(Option::as_ref) else {
+                continue;
+            };
+            let source = guide.slots[0];
+            let target = guide.slots[1];
+            sorted.push((
+                index,
+                project_u(source),
+                project_p(source),
+                project_u(target),
+                project_p(target),
+            ));
+        }
+        sorted.sort_by(|first, second| first.2.total_cmp(&second.2));
+        let monotone = sorted.len() == 4
+            && sorted
+                .windows(2)
+                .all(|pair| pair[0].2 < pair[1].2 && pair[0].4 < pair[1].4);
+        if monotone {
+            let (i0, u0, p0, tgt0_u, t0) = sorted[0];
+            let (i1, src1_u, p1, tgt1_u, t1) = sorted[1];
+            let (i2, src2_u, p2, tgt2_u, t2) = sorted[2];
+            let (i3, u3, p3, tgt3_u, t3) = sorted[3];
+            let lane1_u = u0 - lane_pitch_f;
+            let lane2_u = u0 - 2.0 * lane_pitch_f;
+            let dip1 = u0 - via_trace_f - f64_from_i64(pitch);
+            let dip2 = dip1 - trace_margin_f - f64_from_i64(pitch);
+            let p_end1 = p0 - via_trace_f - f64_from_i64(pitch);
+            let p_end2 = p_end1 - trace_margin_f - f64_from_i64(pitch);
+            let turn3 = t3;
+            let turn2 = (t2 + 2500.0).min(turn3 - trace_margin_f);
+            let turn1 = (t1 + 2500.0).min(turn2 - trace_margin_f);
+            let turn0 = (t0 + 2500.0).min(turn1 - trace_margin_f);
+            let pad = |index: usize| -> Option<(Point, Point)> {
+                local
+                    .iter()
+                    .find(|entry| entry.0 == index)
+                    .map(|entry| (entry.1, entry.2))
+            };
+            let push_descent =
+                |points: &mut Vec<Point>, lane_u: f64, turn: f64, target_u: f64, target_p: f64| {
+                    let drop = lane_u - target_u;
+                    if drop > 0.0 {
+                        let reach = turn - target_p;
+                        if reach >= drop {
+                            points.push(frame_point(target_u, turn - drop));
+                            if turn - drop - target_p > 1.0 {
+                                points.push(frame_point(target_u, target_p));
+                            }
+                        } else {
+                            points.push(frame_point(lane_u - reach, target_p));
+                            if lane_u - reach - target_u > 1.0 {
+                                points.push(frame_point(target_u, target_p));
+                            }
+                        }
+                    } else {
+                        points.push(frame_point(lane_u, target_p));
+                    }
+                };
+            let place = |index: usize, points: Vec<Point>, guides: &mut Vec<Option<LaneGuide>>| {
+                guides[index] = Some(LaneGuide {
+                    points,
+                    layer: trunk_layer,
+                    weight: LANE_GUIDE_WEIGHT,
+                });
+            };
+            if let (Some((s0, tpad0)), Some(guide)) =
+                (pad(i0), via_guides.get(i0).and_then(Option::as_ref))
+            {
+                let mut points = vec![s0, guide.slots[0], frame_point(u0, turn0)];
+                push_descent(&mut points, u0, turn0, tgt0_u, t0);
+                points.push(guide.slots[1]);
+                points.push(tpad0);
+                place(i0, points, &mut guides);
+            }
+            if let (Some((s1, tpad1)), Some(guide)) =
+                (pad(i1), via_guides.get(i1).and_then(Option::as_ref))
+            {
+                let drop = src1_u - dip1;
+                let rise = dip1 - lane1_u;
+                let mut points = vec![
+                    s1,
+                    guide.slots[0],
+                    frame_point(dip1, p1 - drop),
+                    frame_point(dip1, p_end1),
+                    frame_point(lane1_u, p_end1 - rise),
+                    frame_point(lane1_u, turn1),
+                ];
+                push_descent(&mut points, lane1_u, turn1, tgt1_u, t1);
+                points.push(guide.slots[1]);
+                points.push(tpad1);
+                place(i1, points, &mut guides);
+            }
+            if let (Some((s2, tpad2)), Some(guide)) =
+                (pad(i2), via_guides.get(i2).and_then(Option::as_ref))
+            {
+                let drop = src2_u - dip2;
+                let rise = dip2 - lane2_u;
+                let mut points = vec![
+                    s2,
+                    guide.slots[0],
+                    frame_point(dip2, p2 - drop),
+                    frame_point(dip2, p_end2),
+                    frame_point(lane2_u, p_end2 - rise),
+                    frame_point(lane2_u, turn2),
+                ];
+                push_descent(&mut points, lane2_u, turn2, tgt2_u, t2);
+                points.push(guide.slots[1]);
+                points.push(tpad2);
+                place(i2, points, &mut guides);
+            }
+            if let (Some((s3, tpad3)), Some(guide)) =
+                (pad(i3), via_guides.get(i3).and_then(Option::as_ref))
+            {
+                let mut points = vec![
+                    s3,
+                    frame_point(src1_u, p3),
+                    guide.slots[0],
+                    frame_point(u3, turn3),
+                ];
+                if (u3 - tgt3_u).abs() > 1.0 {
+                    points.push(frame_point(tgt3_u, turn3));
+                }
+                points.push(guide.slots[1]);
+                points.push(tpad3);
+                place(i3, points, &mut guides);
+            }
+            local_fan_done = true;
+        }
+    }
+    if trunk_layer != pad_layer && !local_fan_done {
         back.sort_by(|first, second| first.1.total_cmp(&second.1));
         let mut lanes: Vec<(usize, f64)> = Vec::new();
         for (rank, &(index, _, _, source_edge, target_edge)) in back.iter().enumerate() {
@@ -4798,6 +4937,11 @@ fn plan_dense_bus_via_guides(
         0
     };
     let via_clear = via_radius + clearance + pitch;
+    let width = args
+        .board
+        .class_width(class)
+        .max(args.board.default_width)
+        .max(1);
     // One grid step of slack over the exact via-to-via minimum keeps a slot
     // usable when the previous via snapped one cell towards it.
     let min_spacing = ((2 * via_radius + clearance + 2 * pitch - 1) / pitch) * pitch;
@@ -4897,6 +5041,52 @@ fn plan_dense_bus_via_guides(
             }
         } else {
             facing.push((index, target_center.x, target_top + via_clear));
+        }
+    }
+    // Four facing-row back links share a narrow channel between the two
+    // dense rows. Move the outer source via down onto its lane row and the
+    // innermost source via into the target row so the lanes can fan out
+    // without a source-via fence sealing the corridor beside the component.
+    {
+        let mut facing_links: Vec<(i64, i64, i64, usize, i64)> = Vec::new();
+        for &(index, ref source_pin, ref target_pin, wrap) in &back {
+            if wrap {
+                continue;
+            }
+            let (Some(source_center), Some(target_center)) =
+                (pin_center(source_pin), pin_center(target_pin))
+            else {
+                continue;
+            };
+            let (Some((source_bottom, _)), Some((_, target_top))) =
+                (pad_extents(source_pin), pad_extents(target_pin))
+            else {
+                continue;
+            };
+            facing_links.push((
+                source_center.x,
+                target_center.x,
+                target_top + via_clear,
+                index,
+                source_bottom,
+            ));
+        }
+        facing_links.sort_by_key(|entry| entry.0);
+        if facing_links.len() == 4
+            && facing_links.windows(2).all(|pair| pair[0].1 < pair[1].1)
+            && let Some(first) = facing_links.first()
+            && let Some(last) = facing_links.last()
+        {
+            let halo = width / 2 + clearance + pitch;
+            let outer_y = first.4 - halo;
+            if let Some(slot) = snap_to_cell(grid, Point::new(first.0, outer_y)) {
+                source_slots[first.3] = Some(slot);
+            }
+            let deep_x = facing_links[2].0;
+            let deep_y = last.2;
+            if let Some(slot) = snap_to_cell(grid, Point::new(deep_x, deep_y)) {
+                source_slots[last.3] = Some(slot);
+            }
         }
     }
     // Facing-row target slots: distribute along x with the minimum via spacing.
@@ -8560,7 +8750,8 @@ mod tests {
         RouteSnapshot, RouteStatus, RouterOptions, Searcher, adopt_best_pass,
         assign_bus_layer_biases, build_connections, build_maps, build_pin_states, build_via_links,
         connection_priority, create_teardrops, fanout_offsets, non_compliant_fixed_trace_count,
-        octilinear, plane_indices_by_net, repair_unrouted_dense_bus, repair_unrouted_window,
+        octilinear, pin_center, plan_dense_bus_lane_guides, plan_dense_bus_via_guides,
+        plane_indices_by_net, repair_unrouted_dense_bus, repair_unrouted_window,
         round_guard_reason, round_state_seen, route_board, route_board_with_control,
         route_exceeds_detour_threshold, route_state_hash,
     };
@@ -11448,6 +11639,224 @@ mod tests {
         assert!(report.is_clean(), "violations: {:?}", report.violations);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the synthetic fan board spells out every pad, net and via definition"
+    )]
+    fn dense_bus_fan_board() -> Board {
+        let mut pads = Vec::new();
+        let mut pins_by_net: Vec<Vec<PinKey>> = vec![Vec::new(); 9];
+        let mut push = |component: &str, pin: &str, net: usize, x: i64, y: i64| {
+            pads.push(smd_pad(
+                net,
+                PinKey {
+                    component: component.to_string(),
+                    pin: pin.to_string(),
+                },
+                rect_shape(x - 1_000, y - 1_000, x + 1_000, y + 1_000),
+            ));
+            pins_by_net[net].push(PinKey {
+                component: component.to_string(),
+                pin: pin.to_string(),
+            });
+        };
+        // Three links run from the left of the lower row to the right of the
+        // upper row; four run straight through the right half. The crossing
+        // colouring makes the four straight links back-biased.
+        for (slot, offset) in [(0_i64, 70_000_i64), (1, 80_000), (2, 90_000)] {
+            let pin = format!("c{}", slot + 1);
+            let net = usize::try_from(slot).unwrap_or(0);
+            push("A", &pin, net, offset, 40_000);
+            push("B", &pin, net, 30_000 + slot * 10_000, 80_000);
+        }
+        for slot in 0..4_i64 {
+            let pin = format!("s{}", slot + 1);
+            let net = usize::try_from(3 + slot).unwrap_or(3);
+            push("A", &pin, net, 30_000 + slot * 10_000, 40_000);
+            push("B", &pin, net, 60_000 + slot * 10_000, 80_000);
+        }
+        // One unconnected pin per row keeps both components at eight pins so
+        // the dense-component layer planner treats the pair as a bus.
+        push("A", "d0", 7, 10_000, 40_000);
+        push("B", "d1", 8, 10_000, 80_000);
+        let nets = pins_by_net
+            .into_iter()
+            .enumerate()
+            .map(|(net, pins)| Net {
+                name: format!("N{net}"),
+                class: 0,
+                pins,
+                fromto: Vec::new(),
+            })
+            .collect();
+        Board {
+            name: "dense-bus-fan".to_string(),
+            resolution: Resolution {
+                unit: Unit::Um,
+                value: 10,
+            },
+            layers: vec![
+                Layer {
+                    name: "F.Cu".to_string(),
+                    signal: true,
+                },
+                Layer {
+                    name: "B.Cu".to_string(),
+                    signal: true,
+                },
+            ],
+            outlines: vec![vec![
+                Point::new(0, 0),
+                Point::new(200_000, 0),
+                Point::new(200_000, 100_000),
+                Point::new(0, 100_000),
+            ]],
+            pads,
+            nets,
+            classes: vec![NetClass {
+                name: "default".to_string(),
+                width: 2_000,
+                clearance: 1_524,
+                nets: (0..9).collect(),
+                explicit_clearance: false,
+                use_via: None,
+                via_drill: None,
+            }],
+            clearance_matrix: crate::model::ClearanceMatrix::default(),
+            vias: vec![ViaDef {
+                name: "Via[0-1]_460:300_um".to_string(),
+                shapes: vec![
+                    (
+                        0,
+                        Shape::Circle {
+                            center: Point::new(0, 0),
+                            radius: 2_300,
+                        },
+                    ),
+                    (
+                        1,
+                        Shape::Circle {
+                            center: Point::new(0, 0),
+                            radius: 2_300,
+                        },
+                    ),
+                ],
+                radius: 2_300,
+                drill: None,
+            }],
+            keepouts: Vec::new(),
+            planes: Vec::new(),
+            traces: Vec::new(),
+            placed_vias: Vec::new(),
+            components: Vec::new(),
+            default_width: 2_000,
+            default_clearance: 1_524,
+            pad_local_clearances: std::collections::HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn dense_bus_four_facing_back_links_pack_as_a_nested_fan() {
+        let board = dense_bus_fan_board();
+        let options = RouterOptions {
+            negotiation_rounds: 1,
+            max_grid_refinements: 0,
+            sequential_retry_enabled: false,
+            optimizer: false,
+            ..RouterOptions::default()
+        };
+        let pin_pads = board.pin_pads();
+        let connections = build_connections(&board, &pin_pads, &options);
+        assert_eq!(connections.len(), 7);
+        let back: Vec<usize> = connections
+            .iter()
+            .enumerate()
+            .filter(|(_, connection)| {
+                connection.layer_bias == LayerBias::PreferBack && !connection.bus_wrap
+            })
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(back.len(), 4, "four facing-row back links");
+        let members: Vec<usize> = connections
+            .iter()
+            .enumerate()
+            .filter(|(_, connection)| connection.bus_group.is_some() && connection.bus_crossing)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(members.len(), 7);
+        let via_links = build_via_links(&board);
+        let planes_by_net = plane_indices_by_net(&board);
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let pin_states = build_pin_states(&board, &pin_pads, grid, &connections);
+        let history = vec![0_u32; grid.cells()];
+        let args = RipupArgs {
+            board: &board,
+            options: &options,
+            connections: &connections,
+            via_links: &via_links,
+            pin_states: &pin_states,
+            planes_by_net: &planes_by_net,
+            extra_traces: &[],
+            extra_vias: &[],
+            history: &history,
+            workers: None,
+        };
+        let via_guides = plan_dense_bus_via_guides(&args, &members, &grid);
+        let guides = plan_dense_bus_lane_guides(&args, &members, &grid, &via_guides);
+        let source_x = |index: usize| -> i64 {
+            let connection = &connections[index];
+            let pin = if connection.from.component == "B" {
+                &connection.from
+            } else {
+                match &connection.to {
+                    ConnectionTarget::Pin(pin) => pin,
+                    ConnectionTarget::Plane => panic!("fan link must end on a pin"),
+                }
+            };
+            let Some(center) = pin_center(&board, &pin_pads, pin) else {
+                panic!("fan link pin has a centre");
+            };
+            center.x
+        };
+        let mut back = back;
+        back.sort_by_key(|&index| source_x(index));
+        let via_at = |index: usize| -> Point {
+            match via_guides[index] {
+                Some(guide) => guide.slots[0],
+                None => panic!("back link has a via guide"),
+            }
+        };
+        let outer = via_at(back[0]);
+        let middle = via_at(back[1]);
+        let inner = via_at(back[3]);
+        assert!(
+            outer.y > middle.y,
+            "the outer source via drops toward its lane row"
+        );
+        assert_eq!(
+            middle.y,
+            via_at(back[2]).y,
+            "the middle links share the source-via row"
+        );
+        assert!(
+            inner.y < middle.y,
+            "the innermost source via moves into the target row"
+        );
+        assert!(
+            inner.x < source_x(back[3]),
+            "the innermost source via sits left of its pin"
+        );
+        for &index in &back {
+            let Some(guide) = guides[index].as_ref() else {
+                panic!("back link has a lane guide");
+            };
+            assert_eq!(guide.layer, 1, "the fan runs on the opposite layer");
+            assert!(
+                guide.points.len() > 4,
+                "the fan guide carries its lane and dips"
+            );
+        }
+    }
     fn window_repair_board() -> Board {
         let mut pads = Vec::new();
         let mut push = |component: &str, pin: &str, net: usize, cx: i64, cy: i64| {

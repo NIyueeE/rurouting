@@ -317,6 +317,61 @@ falls back to the default route on four (`0448`, `0496`, `0571`, `0626`). The
 D3-C* parts overlapped the 247-board run and each other, so their wall times
 are indicative only; placement search is disabled by default.
 
+### Nested facing-row fan
+
+The lane planner now also packs the four facing-row back links of a dense
+corridor as a nested fan (see
+[Router algorithm](router.md#routing-algorithm)): the outer source via drops
+onto its lane row, the innermost source via moves into the target row at the
+previous source column, and the middle lanes dip under the source-via row and
+the previous dip before settling on their lane. The fan removes the source-via
+fence that previously sealed the corridor beside the package, so the protected
+recovery can route the side pins and the opposite-side links that used that
+corridor. The 247-board base-split rerun (`rurouting_results_fan_d2`,
+`rurouting_results_fan_d3a`, `rurouting_results_fan_d3b`,
+`rurouting_results_fan_d3c`) used the same harness and KiCad 9.0.8. Against
+the previous dense-bus run (`busfix_*`), 246 of 247 boards are field-identical,
+there are no Clean Pass, unconnected or DRC regressions, and only `0496`
+changes:
+
+| Split | Boards | Clean Pass | Unconn. | DRV | Routability | Pot. | Mean WL | Mean vias | Mean time |
+|-------|-------:|------------|--------:|----:|-------------|------|---------|-----------|-----------|
+| D2, synthetic | 128 | 128/128 (100%) | 0 | 0 | 1.000 | 17.25 | 342.029 mm | 3.766 | 1.29 s |
+| D3-A, real | 99 | 99/99 (100%) | 0 | 0 | 1.000 | 23.73 | 121.806 mm | 2.949 | 1.05 s |
+| D3-B, real | 10 | 10/10 (100%) | 0 | 0 | 1.000 | 66.05 | 430.600 mm | 16.5 | 3.89 s |
+| D3-C, real (10-board subset) | 10 | 10/10 (100%) | 0 | 0 | 1.000 | 160.05 | 1173.994 mm | 83.3 | 101.3 s |
+
+D2, D3-A and D3-B are field-identical to the `busfix_*` run. On D3-C, nine
+boards are field-identical and `0496` routes 83/83 instead of 82/83:
+unconnected and DRC records fall from 1 to 0, wirelength rises from 612.244
+to 631.113 mm, vias from 78 to 90, and track_count from 476 to 526. The final
+layout routes `/Net-(C1-Pad1)` directly under the QFN on B.Cu and moves
+`/P3` and `/Net-(P4-Pad1)` to the left corridor with vias; `/LCD_COM3` and
+`/LCD_SEG7` stay closed. A standalone default harness run on `0496`
+(`root0496/run_fanonly`) gives the same 83/83, 631.113 mm, 90 vias and 526
+tracks in 914 s at the 140 um refined grid (2 refinements accepted, 1
+sequential retry), with no unconnected connection and no error-level DRC. The
+explicit 14 um run gives the same SES geometry in 9m23s.
+
+The D3-C* placement-search rerun (`rurouting_results_fan_d3c_placement`,
+merged from concurrent identical-settings parts) reaches 10/10 Clean Pass, up
+from 9/10 in `rurouting_results_busfix_d3c_placement`: only `0496` changes
+(83/83 instead of 82/83; unconnected/DRC 1 -> 0; 612.244 -> 631.113 mm; 78 ->
+90 vias; 476 -> 526 tracks), and the other nine boards are field-identical.
+Mean wirelength moves from 1158.974 to 1160.861 mm, mean vias from 81.900 to
+83.100, and mean wall time from 346.6 to 341.9 s (`0496` 2191 -> 2094 s
+including placement trials). 12 components moved across the split, all
+translations of at most 200 um, fixed parts never moved, and four boards
+(including `0496`) fell back to their baseline placement. Against the recorded
+pre-branch baseline (`rurouting_results_d3c_placement`), 10/10 compares with
+9/10: mean wirelength 1116.655 -> 1160.861 mm, mean vias 77.700 -> 83.100,
+mean wall time 664.5 -> 341.9 s; three boards stay field-identical (`0423`,
+`0448`, `0571`) and seven differ because the branch's routing defaults changed
+after that baseline (the coarse-grid/defect-fix batch and dense-bus
+planning/order/window). Placement search is disabled by default. The D3-C*
+parts overlapped the 247-board run and each other, so wall times are
+indicative only.
+
 ## Published PCBWorld-Bench results
 
 The table below is the PCBWorld paper's main **Table 3** (`@5` protocol:
@@ -573,16 +628,20 @@ the one-time GPU device and pipeline initialization (about 0.23-0.30 s per
 process) can exceed the map work; in a 12-board sample the GPU was faster only
 on that large board. A* and DRC still run on the CPU.
 
-The latest rerun (v0.2.5, main after issues #40-#48; v0.3.0 keeps routing
-defaults and SES geometry unchanged) finished D2
-128/128, D3-A 99/99, D3-B 10/10 and D3-C 9/10 Clean Pass. D2/D3-A/D3-B remain
+The v0.2.5 rerun (main after issues #40-#48; v0.3.0 keeps routing defaults and
+SES geometry unchanged) finished D2 128/128, D3-A 99/99, D3-B 10/10 and D3-C
+9/10 Clean Pass. D2/D3-A/D3-B remain
 at 100% with zero error-level DRC records; the new dense-component order,
 local clearance import and via-geometry margin moved their mean wirelength and
 via counts slightly (342.0/121.9/435.1 mm and 3.77/2.89/16.4 vias) while split
 potentials and routabilities are unchanged. Mean wall time was 1.34 s (D2),
 1.00 s (D3-A), 2.93 s (D3-B) and 124.8 s (D3-C), with GPU obstacle maps on
 every board. D3-C is the fixed 10-board subset, not the full 292-board split;
-its per-board results and its single failure are in the D3-C section above.
+its per-board results and its single failure are in the D3-C section above. On
+the `fix/schema2pcb-clearance-defects` branch the nested facing-row fan
+closes that last board: the 247-board base-split rerun is D2 128/128, D3-A
+99/99, D3-B 10/10 and D3-C 10/10 with zero error-level DRC, and the D3-C*
+placement rerun is 10/10; see Nested facing-row fan above.
 
 The full 237-board rerun on the v0.2.4 codebase finished with D2 128/128,
 D3-A 99/99 and D3-B 10/10 Clean Pass and zero error-level DRC records. The run

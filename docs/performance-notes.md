@@ -9,8 +9,8 @@ second results table.
 ## What the result covers
 
 The local run uses the same defaults for all 247 boards across four splits. It
-reaches 100% Clean Pass on D2, D3-A and D3-B with zero error-level KiCad DRC
-records, and 9/10 on the fixed 10-board D3-C `hard.test` subset. The main
+reaches 100% Clean Pass on D2, D3-A, D3-B and the fixed 10-board D3-C
+`hard.test` subset with zero error-level KiCad DRC records. The main
 comparison is:
 
 | Split | Best published CP | Best published Pot. (non-reference) | Local CP | Local Pot. |
@@ -18,7 +18,7 @@ comparison is:
 | D2 | 1.00 | 16.24 | 1.00 | 17.25 |
 | D3-A | 0.94 | 22.71 | 1.00 | 23.73 |
 | D3-B | 0.78 | 61.06 | 1.00 | 66.05 |
-| D3-C (10-board subset) | 0.40 | 141.80 | 0.90 | 158.38 |
+| D3-C (10-board subset) | 0.40 | 141.80 | 1.00 | 160.05 |
 
 The local row is the latest rerun on the v0.2.5 codebase (main after issues
 #40-#48; v0.3.0 keeps routing defaults and geometry unchanged); it used GPU
@@ -135,30 +135,33 @@ still leaves connections unrouted, the router removes the nearest foreign
 routes around each failed connection's corridor (up to eight within 2 mm) and
 re-negotiates that window for up to three rounds, committing only a window
 that routes completely. The repair is reported separately, so a board that
-only routes cleanly because of it is still refined at finer pitches; on
-`0496` it closes `/LCD_SEG11` and reaches 81/83.
+only routes cleanly because of it is still refined at finer pitches.
 
 When those stages still leave at most two connections open on a board with a
 crossing dense bus, a structured dense-bus repair re-plans the bus as ordered
-lanes with planned entry vias and wrap fans. The bus claims its lanes first:
-foreign routes that still clear the new bus keep their exact copper, the
-displaced ones are routed around it, and any that still fail are recovered
-with the committed bus links protected before a final unprotected
-re-negotiation. The repair only commits when the board ends with fewer open
-connections. On `0496` it closes `/LCD_COM3` and `/LCD_SEG7`, taking the board
-from 81/83 to 82/83. The cost is real: `/Net-(C1-Pad1)` and `/LCD_SEG13` move
-to longer paths, and `/P3`, which used the left corridor, is displaced and
-remains open.
+lanes with planned entry vias and wrap fans. When four facing-row back links
+share the narrow channel between the two dense rows, they are packed as a
+nested fan: the outer source via drops onto its lane row, the innermost source
+via moves into the target row at the previous source column, and the middle
+lanes dip under the source-via row and the previous dip before settling on
+their lane. The outer lanes turn down left of the lanes inside them, which
+keeps the corridor beside the package free for the side-pin escapes. The bus
+claims its lanes first: foreign routes that still clear the new bus keep their
+exact copper, the displaced ones are routed around it, and any that still fail
+are recovered with the committed bus links protected before a final
+unprotected re-negotiation. The repair only commits when the board ends with
+fewer open connections. On `0496` it closes `/LCD_COM3` and `/LCD_SEG7`; the
+nested fan removes the source-via fence that sealed the left corridor, so the
+recovery closes `/P3`, `/Net-(C1-Pad1)` and the displaced
+`/Net-(P4-Pad1)`. The board routes 83/83 with clean DRC in 914 s on the
+default harness (631.113 mm, 90 vias, 526 tracks).
 
-`0496` now leaves one connection open: `/P3` (U1-19 to P3-1). Its pin sits in
-a pocket sealed by the U1 pad row and exposed pad, the LCD bus entry-via rows,
-the `/Net-(P4-Pad1)` pad-layer diagonal and `/B_LIGHT`; any pad-layer escape
-must cross the U2 pad/source-via row through the narrow left band, which
-`/Net-(P4-Pad1)`, `/B_LIGHT`, `/LED_2`, `/B_MODE`, `/Net-(P10-Pad1)`,
-`/Net-(C1-Pad1)` and `/LCD_SEG13` already occupy. Closing it needs a
-coordinated re-route of that left-corridor cluster; the `0496` netlist remains
-routable under the default 45-degree and via rules, so the gap is search
-quality, not a physical or rule limit.
+The `0496` reference layout uses 0.35 mm centre spacing (0.15 mm copper) at
+several pinch points. That gap is inside KiCad's 5 um `max_error` tolerance
+but below the router's nominal 0.1524 mm clearance, so the strict planner
+needs a slightly wider fan and more vias than the reference. The netlist is
+routable under the default 45-degree and via rules; the nested fan closes the
+last gap without changing any clearance, via or DFM rule.
 
 ## Fine pitch is a resolution problem
 
