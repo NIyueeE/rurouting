@@ -1840,6 +1840,7 @@ fn probe_options(options: &RouterOptions, evaluation: PlacementEvaluation) -> Ro
     probe.optimizer = false;
     probe.optimizer_passes = 0;
     probe.octilinear_style = false;
+    probe.gcell.enabled = false;
     probe.max_passes = probe.max_passes.min(4);
     probe
 }

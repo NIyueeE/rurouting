@@ -407,7 +407,7 @@ struct ViaLink {
 }
 
 type ViaLinks = Vec<Vec<ViaLink>>;
-const DIRECTIONS: [(i8, i8, u32); 8] = [
+pub(crate) const DIRECTIONS: [(i8, i8, u32); 8] = [
     (1, 0, 10),
     (-1, 0, 10),
     (0, 1, 10),
@@ -525,6 +525,8 @@ pub struct RouterOptions {
     pub angle_restriction: AngleRestriction,
     /// Via manufacturing and drill constraints.
     pub dfm: DfmOptions,
+    /// Coarse G-Cell corridor guidance options.
+    pub gcell: crate::gcell::GcellOptions,
 }
 
 impl Default for RouterOptions {
@@ -589,6 +591,7 @@ impl Default for RouterOptions {
             octilinear_style: false,
             angle_restriction: AngleRestriction::FortyFiveDegree,
             dfm: DfmOptions::default(),
+            gcell: crate::gcell::GcellOptions::default(),
         }
     }
 }
@@ -658,6 +661,8 @@ pub struct RouteStats {
     pub style_traces: usize,
     /// Per-round outcome summaries in execution order.
     pub rounds: Vec<RoundStats>,
+    /// Coarse G-Cell planning diagnostics when the planner ran.
+    pub gcell: Option<crate::gcell::GcellStats>,
 }
 
 impl RouteStats {
@@ -1233,6 +1238,7 @@ fn apply_neckdown_fallback(
     recovery_options.fanout = false;
     recovery_options.teardrops = false;
     recovery_options.octilinear_style = false;
+    recovery_options.gcell.enabled = false;
     let mut recovery =
         route_board_with_control_impl(&recovery_board, &recovery_options, control, false);
     if recovery.status != RouteStatus::Completed {
@@ -1556,6 +1562,7 @@ fn stopped_before_maps(
             sequential_retry_attempts: 0,
             style_traces: 0,
             rounds: Vec::new(),
+            gcell: None,
         },
         unrouted,
         status,
@@ -1595,7 +1602,7 @@ fn route_board_once(
     control: &RouteControl,
 ) -> RoutingResult {
     let pin_pads = board.pin_pads();
-    let connections = build_connections(board, &pin_pads, options);
+    let mut connections = build_connections(board, &pin_pads, options);
     let net_connections = connection_indices_by_net(&connections, board.nets.len());
     if let Some(stop) = control.check_stop() {
         return stopped_before_maps(board, options, &connections, stop);
@@ -1698,6 +1705,26 @@ fn route_board_once(
             index,
         )
     });
+    let mut gcell_stats: Option<crate::gcell::GcellStats> = None;
+    if options.gcell.enabled
+        && let Some(maps) = pending_maps.as_ref()
+    {
+        let views = coarse_connection_views(&connections);
+        let plan = crate::gcell::plan_gcell(
+            board,
+            maps,
+            &views,
+            &pin_states,
+            &planes_by_net,
+            &order,
+            &options.gcell,
+            control,
+        );
+        for (connection, guide) in connections.iter_mut().zip(plan.guides) {
+            connection.coarse_guide = guide;
+        }
+        gcell_stats = Some(plan.stats);
+    }
     let mut round_order = order.clone();
     let mut history = vec![0_u32; grid.cells()];
     let mut fail_counts = vec![0_u32; connections.len()];
@@ -1973,6 +2000,7 @@ fn route_board_once(
         sequential_retry_attempts: 0,
         style_traces,
         rounds: round_stats,
+        gcell: gcell_stats,
     };
     RoutingResult {
         traces,
@@ -2259,6 +2287,7 @@ impl RoundContext<'_> {
                             foreign_penalty: options.foreign_net_penalty,
                             reachability_budget: options.reachability_budget_cells,
                             angle_restriction: options.angle_restriction,
+                            coarse_guidance: true,
                         };
                         let candidate = route_connection_with_attach(
                             &env,
@@ -2303,6 +2332,7 @@ impl RoundContext<'_> {
                         foreign_penalty: options.foreign_net_penalty,
                         reachability_budget: options.reachability_budget_cells,
                         angle_restriction: options.angle_restriction,
+                        coarse_guidance: true,
                     };
                     let results = parallel_candidates(
                         &env,
@@ -2375,6 +2405,7 @@ impl RoundContext<'_> {
                         foreign_penalty: options.foreign_net_penalty,
                         reachability_budget: options.reachability_budget_cells,
                         angle_restriction: options.angle_restriction,
+                        coarse_guidance: true,
                     };
                     let candidate = route_connection_with_attach(
                         &env,
@@ -2444,6 +2475,7 @@ impl RoundContext<'_> {
                         foreign_penalty: options.foreign_net_penalty,
                         reachability_budget: options.reachability_budget_cells,
                         angle_restriction: options.angle_restriction,
+                        coarse_guidance: true,
                     };
                     if let Some(copper) = route_connection_with_attach(
                         &env,
@@ -2660,6 +2692,8 @@ struct Connection {
     lane_guide: Option<LaneGuide>,
     /// Soft via-slot guide used by the structured dense-bus repair.
     via_guide: Option<ViaGuide>,
+    /// Soft coarse G-Cell corridor guide from the opt-in global planner.
+    coarse_guide: Option<Arc<crate::gcell::GcellGuide>>,
 }
 
 /// Soft lane guide for one dense-bus link: a polyline from the source-side
@@ -2732,6 +2766,7 @@ struct RouteEnv<'a> {
     foreign_penalty: u32,
     reachability_budget: usize,
     angle_restriction: AngleRestriction,
+    coarse_guidance: bool,
 }
 
 struct RipupArgs<'a> {
@@ -2826,6 +2861,7 @@ fn parallel_candidates(
                     foreign_penalty,
                     reachability_budget,
                     angle_restriction,
+                    coarse_guidance: env.coarse_guidance,
                 };
                 let copper = route_connection_with_attach(
                     &thread_env,
@@ -2916,6 +2952,10 @@ fn soft_retry(
     clippy::too_many_arguments,
     reason = "the rip-up retry threads the routing state, protect list and active route view"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the soft retry keeps the protected-map snapshot and guarded rip-up path in one place"
+)]
 fn soft_retry_protected(
     args: &RipupArgs<'_>,
     connection_index: usize,
@@ -2961,6 +3001,7 @@ fn soft_retry_protected(
             foreign_penalty: args.options.foreign_net_penalty,
             reachability_budget: args.options.reachability_budget_cells,
             angle_restriction: args.options.angle_restriction,
+            coarse_guidance: false,
         };
         let attach = if attach_allowed {
             attach_source_states(
@@ -3129,6 +3170,7 @@ fn attempt_ripup_and_route(
             foreign_penalty: args.options.foreign_net_penalty,
             reachability_budget: args.options.reachability_budget_cells,
             angle_restriction: args.options.angle_restriction,
+            coarse_guidance: false,
         };
         route_connection_for_attempt(
             &env,
@@ -3162,6 +3204,7 @@ fn attempt_ripup_and_route(
             foreign_penalty: args.options.foreign_net_penalty,
             reachability_budget: args.options.reachability_budget_cells,
             angle_restriction: args.options.angle_restriction,
+            coarse_guidance: false,
         };
         let Some(restored_copper) = route_connection_for_attempt(
             &env,
@@ -3536,6 +3579,7 @@ fn repair_unrouted_window(
                     foreign_penalty: args.options.foreign_net_penalty,
                     reachability_budget: args.options.reachability_budget_cells,
                     angle_restriction: args.options.angle_restriction,
+                    coarse_guidance: args.options.gcell.repair_guidance,
                 };
                 // Last-mile window repair stays pin-only so it re-negotiates the
                 // same candidate source set as the baseline repair pass.
@@ -5347,6 +5391,7 @@ fn route_window_connection(
         foreign_penalty: args.options.foreign_net_penalty,
         reachability_budget: args.options.reachability_budget_cells,
         angle_restriction: args.options.angle_restriction,
+        coarse_guidance: args.options.gcell.repair_guidance,
     };
     // Dense-bus trial windows stay pin-only like the rest of the repair stage.
     if let Some(copper) = route_connection(
@@ -5999,6 +6044,7 @@ impl OptimizerContext<'_> {
                     foreign_penalty: self.options.foreign_net_penalty,
                     reachability_budget: self.options.reachability_budget_cells,
                     angle_restriction: self.options.angle_restriction,
+                    coarse_guidance: false,
                 };
                 let mut best = route_connection_with_attach(
                     &normal_env,
@@ -6025,6 +6071,7 @@ impl OptimizerContext<'_> {
                         foreign_penalty: self.options.foreign_net_penalty,
                         reachability_budget: self.options.reachability_budget_cells,
                         angle_restriction: self.options.angle_restriction,
+                        coarse_guidance: false,
                     };
                     if let Some(candidate) = route_connection_with_attach(
                         &no_via_env,
@@ -6246,6 +6293,21 @@ struct RouteCopper {
     /// Pin whose pad actually starts this route when the search attached to a
     /// different pin in the source component; `None` means the declared `from`.
     attach_source: Option<PinKey>,
+}
+
+/// Builds the lightweight connection views consumed by the coarse planner.
+fn coarse_connection_views(connections: &[Connection]) -> Vec<crate::gcell::GcellConnectionView> {
+    connections
+        .iter()
+        .map(|connection| crate::gcell::GcellConnectionView {
+            net: connection.net,
+            from: connection.from.clone(),
+            to: match &connection.to {
+                ConnectionTarget::Pin(pin) => crate::gcell::GcellTarget::Pin(pin.clone()),
+                ConnectionTarget::Plane => crate::gcell::GcellTarget::Plane,
+            },
+        })
+        .collect()
 }
 
 fn build_connections(
@@ -6619,6 +6681,7 @@ fn plane_connections(
                 bus_crossing: false,
                 lane_guide: None,
                 via_guide: None,
+                coarse_guide: None,
             });
         }
     }
@@ -6652,6 +6715,7 @@ fn fromto_connections(
                 bus_crossing: false,
                 lane_guide: None,
                 via_guide: None,
+                coarse_guide: None,
             });
         }
     }
@@ -6722,6 +6786,7 @@ fn mst_connections(
             bus_crossing: false,
             lane_guide: None,
             via_guide: None,
+            coarse_guide: None,
         });
     }
     result
@@ -7604,6 +7669,45 @@ fn apply_bus_layer_penalty(env: &RouteEnv<'_>, connection: &Connection, searcher
     }
 }
 
+/// Installs dense-bus and coarse G-Cell guidance for one connection search.
+///
+/// An existing lane or via guide takes precedence over the coarse corridor,
+/// and stages whose `RouteEnv::coarse_guidance` is false never see coarse
+/// penalties. The corridor only adds finite per-entry costs; it never changes
+/// passability or via rules.
+fn apply_connection_guidance(env: &RouteEnv<'_>, connection: &Connection, searcher: &mut Searcher) {
+    apply_bus_layer_penalty(env, connection, searcher);
+    let guide =
+        if env.coarse_guidance && connection.lane_guide.is_none() && connection.via_guide.is_none()
+        {
+            connection.coarse_guide.clone()
+        } else {
+            None
+        };
+    searcher.install_coarse(guide);
+}
+
+/// Penalty for entering a coarse cell and layer outside a corridor or near ring.
+fn coarse_cell_penalty(
+    corridor: &[u64],
+    near: &[u64],
+    gcell: usize,
+    layer: usize,
+    off_penalty: u32,
+    near_penalty: u32,
+) -> u32 {
+    let Some(bit) = 1_u64.checked_shl(u32::try_from(layer).unwrap_or(u32::MAX)) else {
+        return 0;
+    };
+    if corridor.get(gcell).copied().unwrap_or(0) & bit != 0 {
+        return 0;
+    }
+    if near.get(gcell).copied().unwrap_or(0) & bit != 0 {
+        return near_penalty;
+    }
+    off_penalty
+}
+
 /// Penalty for a cell that lies off its link's guided lane. Cells before or
 /// after the guide's longitudinal span are free, so the pad escape and the
 /// drop into the target pad are not pulled onto the lane.
@@ -7897,7 +8001,7 @@ fn route_connection(
     searcher.via_cost = env.via_cost;
     searcher.foreign_penalty = env.foreign_penalty;
     searcher.reachability_budget = env.reachability_budget;
-    apply_bus_layer_penalty(env, connection, searcher);
+    apply_connection_guidance(env, connection, searcher);
     let board = env.board;
     let net = board.nets.get(connection.net)?;
     let map = env.maps.for_class(net.class);
@@ -8016,7 +8120,7 @@ fn soft_path(
     searcher.via_cost = env.via_cost;
     searcher.foreign_penalty = env.foreign_penalty;
     searcher.reachability_budget = env.reachability_budget;
-    apply_bus_layer_penalty(env, connection, searcher);
+    apply_connection_guidance(env, connection, searcher);
     let board = env.board;
     let net = board.nets.get(connection.net)?;
     let map = env.maps.for_class(net.class);
@@ -8613,6 +8717,10 @@ struct Searcher {
     lane_guide: Option<LaneGuide>,
     via_guide: Option<ViaGuide>,
     forbid_vias: bool,
+    coarse: Option<Arc<crate::gcell::GcellGuide>>,
+    coarse_corridor: Vec<u64>,
+    coarse_near: Vec<u64>,
+    coarse_touched: Vec<u32>,
     control: Option<RouteControl>,
 }
 
@@ -8638,6 +8746,10 @@ impl Searcher {
             lane_guide: None,
             via_guide: None,
             forbid_vias: false,
+            coarse: None,
+            coarse_corridor: Vec::new(),
+            coarse_near: Vec::new(),
+            coarse_touched: Vec::new(),
             control: None,
         }
     }
@@ -8648,6 +8760,50 @@ impl Searcher {
             self.data.fill(0);
             self.generation = 1;
         }
+    }
+
+    /// Installs a coarse corridor guide, or clears the previous one.
+    fn install_coarse(&mut self, guide: Option<Arc<crate::gcell::GcellGuide>>) {
+        for &cell in &self.coarse_touched {
+            let index = usize::try_from(cell).unwrap_or(usize::MAX);
+            if let Some(slot) = self.coarse_corridor.get_mut(index) {
+                *slot = 0;
+            }
+            if let Some(slot) = self.coarse_near.get_mut(index) {
+                *slot = 0;
+            }
+        }
+        self.coarse_touched.clear();
+        let Some(guide) = guide else {
+            self.coarse = None;
+            return;
+        };
+        let gcells = guide.gcells();
+        if self.coarse_corridor.len() != gcells {
+            self.coarse_corridor = vec![0; gcells];
+            self.coarse_near = vec![0; gcells];
+        }
+        for &(cell, mask) in guide.corridor() {
+            let index = usize::try_from(cell).unwrap_or(usize::MAX);
+            if index >= gcells {
+                continue;
+            }
+            if self.coarse_corridor[index] == 0 && self.coarse_near[index] == 0 {
+                self.coarse_touched.push(cell);
+            }
+            self.coarse_corridor[index] |= mask;
+        }
+        for &(cell, mask) in guide.near() {
+            let index = usize::try_from(cell).unwrap_or(usize::MAX);
+            if index >= gcells {
+                continue;
+            }
+            if self.coarse_corridor[index] == 0 && self.coarse_near[index] == 0 {
+                self.coarse_touched.push(cell);
+            }
+            self.coarse_near[index] |= mask;
+        }
+        self.coarse = Some(guide);
     }
 
     #[expect(
@@ -8733,6 +8889,7 @@ impl Searcher {
         self.search_steps = 0;
         let own = net_value(net);
         let history_active = !history.is_empty();
+        let coarse_guide = self.coarse.clone();
         let generation_bits = u64::from(self.generation) << 32;
         for &source in sources {
             let cell = source % self.cells;
@@ -8770,6 +8927,9 @@ impl Searcher {
                 return Some(path);
             }
             let (cell_x, cell_y) = self.grid.cell_xy(cell);
+            let gcur = coarse_guide
+                .as_ref()
+                .map_or(0, |guide| guide.coarse_cell(cell_x, cell_y));
             let layer_base = layer * self.cells;
             let width = self.grid.width;
             let height = self.grid.height;
@@ -8843,12 +9003,30 @@ impl Searcher {
                     let lane_extra = self.lane_guide.as_ref().map_or(0, |guide| {
                         lane_guide_penalty(guide, self.grid.center(next_cell), self.grid.pitch)
                     });
+                    let coarse_extra = if let Some(guide) = coarse_guide.as_ref() {
+                        let entered_gcell = guide.coarse_cell(next_x, next_y);
+                        if entered_gcell == gcur {
+                            0
+                        } else {
+                            coarse_cell_penalty(
+                                &self.coarse_corridor,
+                                &self.coarse_near,
+                                entered_gcell,
+                                layer,
+                                guide.off_penalty(),
+                                guide.near_penalty(),
+                            )
+                        }
+                    } else {
+                        0
+                    };
                     let next_g = g_cost
                         .saturating_add(step_cost)
                         .saturating_add(layer_extra)
                         .saturating_add(lane_extra)
                         .saturating_add(extra)
-                        .saturating_add(history_cost);
+                        .saturating_add(history_cost)
+                        .saturating_add(coarse_extra);
                     let next_state = layer_base + next_cell;
                     let heuristic = heuristic(next_x, next_y, &target_boxes);
                     self.relax(heap, next_state, next_g, heuristic, state);
@@ -8909,8 +9087,26 @@ impl Searcher {
                         if !map.trace_passable(other_layer, cell, net) {
                             continue;
                         }
+                        let coarse_extra = if let Some(guide) = coarse_guide.as_ref() {
+                            coarse_cell_penalty(
+                                &self.coarse_corridor,
+                                &self.coarse_near,
+                                gcur,
+                                other_layer,
+                                guide.off_penalty(),
+                                guide.near_penalty(),
+                            )
+                        } else {
+                            0
+                        };
                         let next_state = other_layer * self.cells + cell;
-                        self.relax(heap, next_state, via_g, via_heuristic, state);
+                        self.relax(
+                            heap,
+                            next_state,
+                            via_g.saturating_add(coarse_extra),
+                            via_heuristic,
+                            state,
+                        );
                     }
                 }
             }
@@ -11449,6 +11645,7 @@ mod tests {
             bus_crossing: false,
             lane_guide: None,
             via_guide: None,
+            coarse_guide: None,
         };
         let priority = RouterOptions {
             priority_net_classes: vec!["power".to_string()],
@@ -11722,6 +11919,7 @@ mod tests {
             bus_crossing: false,
             lane_guide: None,
             via_guide: None,
+            coarse_guide: None,
         }
     }
 
@@ -12779,6 +12977,7 @@ mod tests {
             foreign_penalty: options.foreign_net_penalty,
             reachability_budget: options.reachability_budget_cells,
             angle_restriction: options.angle_restriction,
+            coarse_guidance: false,
         };
         let attached = attach_source_states(&env, 1, &connections[1], &routes, &[]);
         let mut expected = pin_states[&connections[0].from].clone();
@@ -12868,6 +13067,7 @@ mod tests {
             foreign_penalty: options.foreign_net_penalty,
             reachability_budget: options.reachability_budget_cells,
             angle_restriction: options.angle_restriction,
+            coarse_guidance: false,
         };
         assert!(
             attach_source_states(&env, 1, &connections[1], &routes, &[])
@@ -12984,6 +13184,7 @@ mod tests {
                 foreign_penalty: self.options.foreign_net_penalty,
                 reachability_budget: self.options.reachability_budget_cells,
                 angle_restriction: self.options.angle_restriction,
+                coarse_guidance: false,
             }
         }
 
@@ -13287,6 +13488,211 @@ mod tests {
                 .iter()
                 .any(|trace| trace_joins_pads(trace, pad_a, pad_c)),
             "window repair must route A-C from A's pad"
+        );
+    }
+
+    fn gcell_test_options(enabled: bool) -> RouterOptions {
+        RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: false,
+                pitch: Some(100),
+                ..crate::grid::MapOptions::default()
+            },
+            gcell: crate::gcell::GcellOptions {
+                enabled,
+                ..crate::gcell::GcellOptions::default()
+            },
+            max_threads: 1,
+            ..RouterOptions::default()
+        }
+    }
+
+    #[test]
+    fn gcell_guidance_is_opt_in_and_keeps_default_output_unchanged() {
+        let board = two_pin_board();
+        let plain = route_board(&board, &gcell_test_options(false));
+        assert!(plain.stats.gcell.is_none());
+        assert_eq!(plain.stats.routed, 1);
+        // Default options (gcell defaults to disabled) produce identical
+        // copper and search work as an explicitly disabled request.
+        let mut default_options = gcell_test_options(false);
+        default_options.gcell = crate::gcell::GcellOptions::default();
+        let default_plain = route_board(&board, &default_options);
+        assert!(default_plain.stats.gcell.is_none());
+        assert_eq!(plain.traces, default_plain.traces);
+        assert_eq!(plain.vias, default_plain.vias);
+        assert_eq!(plain.stats.nodes, default_plain.stats.nodes);
+
+        let guided = route_board(&board, &gcell_test_options(true));
+        assert_eq!(guided.stats.routed, 1, "unrouted: {:?}", guided.unrouted);
+        let Some(stats) = &guided.stats.gcell else {
+            panic!("gcell stats");
+        };
+        assert_eq!(stats.skipped_reason, None);
+        assert_eq!(stats.mapped_connections, 1);
+        assert!(stats.corridor_connections >= 1);
+        assert!(stats.off_penalty > 0);
+        let guided_again = route_board(&board, &gcell_test_options(true));
+        assert_eq!(guided.traces, guided_again.traces);
+        assert_eq!(guided.vias, guided_again.vias);
+        assert_eq!(guided.stats.nodes, guided_again.stats.nodes);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the test checks the soft penalty, corridor cost table and guidance precedence together"
+    )]
+    fn coarse_corridor_penalty_is_soft_and_lane_guides_take_precedence() {
+        let board = two_pin_board();
+        let options = gcell_test_options(true);
+        let pin_pads = board.pin_pads();
+        let connections = build_connections(&board, &pin_pads, &options);
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let maps = build_maps(&board, &options.map, None, &options.dfm);
+        let pin_states = build_pin_states(&board, &pin_pads, grid, &connections);
+        let via_links = build_via_links(&board);
+        let planes_by_net = plane_indices_by_net(&board);
+        let views = super::coarse_connection_views(&connections);
+        let order: Vec<usize> = (0..connections.len()).collect();
+        let plan = crate::gcell::plan_gcell(
+            &board,
+            &maps,
+            &views,
+            &pin_states,
+            &planes_by_net,
+            &order,
+            &options.gcell,
+            &RouteControl::unlimited(),
+        );
+        let Some(guide) = plan.guides[0].clone() else {
+            panic!("guide");
+        };
+        let map = maps.for_class(0);
+        let Some(source_states) = pin_states.get(&connections[0].from) else {
+            panic!("source states");
+        };
+        let sources = super::passable_pin_states(map, &grid, 0, source_states);
+        let (targets, target_planes): (Vec<usize>, Vec<usize>) = match &connections[0].to {
+            ConnectionTarget::Pin(pin) => (
+                super::passable_pin_states(
+                    map,
+                    &grid,
+                    0,
+                    pin_states.get(pin).map_or(&[], Vec::as_slice),
+                ),
+                Vec::new(),
+            ),
+            ConnectionTarget::Plane => (
+                Vec::new(),
+                planes_by_net.get(&0).cloned().unwrap_or_default(),
+            ),
+        };
+        let class_vias = super::via_links_for_class(&via_links, 0);
+        let mut searcher = Searcher::new(grid, board.layers.len().max(1));
+        searcher.control = Some(RouteControl::unlimited());
+        searcher.via_cost = options.via_cost;
+        searcher.foreign_penalty = options.foreign_net_penalty;
+        searcher.reachability_budget = options.reachability_budget_cells;
+        searcher.angle_restriction = options.angle_restriction;
+        let baseline = searcher.find_path(
+            map,
+            &board,
+            0,
+            &sources,
+            &targets,
+            &target_planes,
+            &[],
+            false,
+            class_vias,
+        );
+        assert!(baseline.is_some());
+        // A corridor displaced to the board corner still lets the legal path
+        // route: guidance is a finite cost, never a hard wall.
+        searcher.install_coarse(Some(crate::gcell::displaced_guide(&guide, vec![(0, 1)])));
+        let detoured = searcher.find_path(
+            map,
+            &board,
+            0,
+            &sources,
+            &targets,
+            &target_planes,
+            &[],
+            false,
+            class_vias,
+        );
+        assert!(
+            detoured.is_some(),
+            "off-corridor penalty must never make a legal route impossible"
+        );
+
+        // Corridor entry costs: corridor cell free, near ring half, elsewhere
+        // full, and an unknown layer bit adds nothing.
+        let mut corridor = vec![0_u64; 4];
+        let mut near = vec![0_u64; 4];
+        corridor[1] = 1;
+        near[2] = 1;
+        assert_eq!(
+            super::coarse_cell_penalty(&corridor, &near, 1, 0, 50, 25),
+            0
+        );
+        assert_eq!(
+            super::coarse_cell_penalty(&corridor, &near, 2, 0, 50, 25),
+            25
+        );
+        assert_eq!(
+            super::coarse_cell_penalty(&corridor, &near, 3, 0, 50, 25),
+            50
+        );
+        assert_eq!(
+            super::coarse_cell_penalty(&corridor, &near, 1, 1, 50, 25),
+            50
+        );
+        assert_eq!(
+            super::coarse_cell_penalty(&corridor, &near, 1, 64, 50, 25),
+            0
+        );
+
+        // A lane or via guide always wins over the coarse corridor, and a
+        // disabled RouteEnv never installs one.
+        let net_connections = connection_indices_by_net(&connections, board.nets.len());
+        let env = RouteEnv {
+            board: &board,
+            maps: &maps,
+            via_links: &via_links,
+            pin_states: &pin_states,
+            planes_by_net: &planes_by_net,
+            connections: &connections,
+            net_connections: &net_connections,
+            history: &[],
+            max_steps: options.max_steps,
+            via_cost: options.via_cost,
+            foreign_penalty: options.foreign_net_penalty,
+            reachability_budget: options.reachability_budget_cells,
+            angle_restriction: options.angle_restriction,
+            coarse_guidance: true,
+        };
+        let mut connection = connections[0].clone();
+        connection.coarse_guide = Some(guide);
+        let mut searcher = Searcher::new(grid, board.layers.len().max(1));
+        super::apply_connection_guidance(&env, &connection, &mut searcher);
+        assert!(searcher.coarse.is_some());
+        connection.lane_guide = Some(LaneGuide {
+            points: vec![Point::new(3_000, 5_000), Point::new(17_000, 5_000)],
+            layer: 0,
+            weight: 30,
+        });
+        super::apply_connection_guidance(&env, &connection, &mut searcher);
+        assert!(searcher.coarse.is_none(), "lane guide takes precedence");
+        connection.lane_guide = None;
+        let disabled_env = RouteEnv {
+            coarse_guidance: false,
+            ..env
+        };
+        super::apply_connection_guidance(&disabled_env, &connection, &mut searcher);
+        assert!(
+            searcher.coarse.is_none(),
+            "suppressed stages must not install coarse guidance"
         );
     }
 }

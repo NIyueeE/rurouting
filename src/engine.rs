@@ -172,6 +172,26 @@ pub struct RouteConfig {
     pub checkpoint_drc_output: Option<String>,
     /// Router-guided placement micro-adjustment search.
     pub placement: PlacementConfig,
+    /// Enable opt-in coarse G-Cell corridor guidance.
+    pub gcell_enabled: bool,
+    /// Explicit coarse G-Cell pitch in micrometres; `None` selects adaptive.
+    pub gcell_pitch_um: Option<f64>,
+    /// Maximum coarse negotiation iterations.
+    pub gcell_max_iterations: u32,
+    /// Present-congestion weight per overflowing coarse unit.
+    pub gcell_present_weight: u32,
+    /// History weight per overflowing coarse unit.
+    pub gcell_history_weight: u32,
+    /// Coarse via transition cost.
+    pub gcell_via_cost: u32,
+    /// Coarse bend cost per direction change.
+    pub gcell_bend_cost: u32,
+    /// Corridor dilation radius in coarse cells.
+    pub gcell_corridor_dilation: u32,
+    /// Multiplier applied to the off-corridor entry penalty.
+    pub gcell_off_penalty_factor: f64,
+    /// Capacity scale in permille.
+    pub gcell_capacity_scale_permille: u32,
 }
 
 impl Default for RouteConfig {
@@ -247,6 +267,16 @@ impl Default for RouteConfig {
             checkpoint_output: None,
             checkpoint_drc_output: None,
             placement: PlacementConfig::default(),
+            gcell_enabled: false,
+            gcell_pitch_um: None,
+            gcell_max_iterations: 4,
+            gcell_present_weight: 60,
+            gcell_history_weight: 40,
+            gcell_via_cost: 20,
+            gcell_bend_cost: 2,
+            gcell_corridor_dilation: 1,
+            gcell_off_penalty_factor: 1.0,
+            gcell_capacity_scale_permille: 1000,
         }
     }
 }
@@ -367,12 +397,36 @@ impl RouteConfig {
         }
         self.validate_dfm()?;
         self.validate_checkpoint_paths()?;
+        self.validate_gcell()?;
         self.placement.validate()?;
         if self.placement.enabled && (self.checkpoint_on_best || self.checkpoint_interval_ms > 0) {
             return Err(
                 "placement search cannot be combined with checkpointing; disable checkpoint_on_best and checkpoint_interval_ms"
                     .to_string(),
             );
+        }
+        Ok(())
+    }
+
+    fn validate_gcell(&self) -> Result<(), String> {
+        if let Some(pitch) = self.gcell_pitch_um
+            && (!pitch.is_finite() || pitch <= 0.0)
+        {
+            return Err("gcell_pitch_um must be a finite positive number".to_string());
+        }
+        if self.gcell_max_iterations == 0 {
+            return Err("gcell_max_iterations must be at least 1".to_string());
+        }
+        if !self.gcell_off_penalty_factor.is_finite() || self.gcell_off_penalty_factor < 0.0 {
+            return Err(
+                "gcell_off_penalty_factor must be a finite non-negative number".to_string(),
+            );
+        }
+        if self.gcell_capacity_scale_permille == 0 {
+            return Err("gcell_capacity_scale_permille must be at least 1".to_string());
+        }
+        if self.gcell_corridor_dilation > 8 {
+            return Err("gcell_corridor_dilation must be at most 8".to_string());
         }
         Ok(())
     }
@@ -505,6 +559,19 @@ impl RouteConfig {
             angle_restriction: crate::router::AngleRestriction::parse(&self.angle_restriction)
                 .unwrap_or_default(),
             dfm: resolve_dfm_options(board, self),
+            gcell: crate::gcell::GcellOptions {
+                enabled: self.gcell_enabled,
+                pitch_um: self.gcell_pitch_um,
+                max_iterations: self.gcell_max_iterations,
+                present_weight: self.gcell_present_weight,
+                history_weight: self.gcell_history_weight,
+                via_cost: self.gcell_via_cost,
+                bend_cost: self.gcell_bend_cost,
+                corridor_dilation: self.gcell_corridor_dilation,
+                off_penalty_factor: self.gcell_off_penalty_factor,
+                capacity_scale_permille: self.gcell_capacity_scale_permille,
+                ..crate::gcell::GcellOptions::default()
+            },
         }
     }
 }
