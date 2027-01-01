@@ -200,7 +200,7 @@ impl Default for RouteConfig {
             foreign_net_penalty: 200,
             history_step: 10,
             history_band_pitches: 8,
-            reachability_budget_cells: 2048,
+            reachability_budget_cells: 100_000,
             optimizer_via_penalty_pitches: 10,
             optimizer_detour_threshold_percent: 50.0,
             optimizer_no_via_retry: true,

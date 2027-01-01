@@ -176,10 +176,13 @@ Before a search (except plane-target searches), a bounded reverse reachability
 BFS starts from the target states and mirrors the forward orthogonal,
 diagonal-side and via passability rules. If it exhausts the target component
 without reaching a source, the search returns `None` without popping an A*
-state; if it reaches its 2048-cell budget, it assumes the target may be
-reachable and falls back to A*. It therefore never prunes a budget-exceeded or
-plane-target search, while trapped pads and keepout pockets fail in a few
-hundred cell visits instead of millions of A* expansions.
+state; if it reaches its 100,000-cell budget, it assumes the target may be
+reachable and falls back to A*. It therefore never prunes a budget-exceeded
+or plane-target search, while unreachable targets whose component fits in the
+budget are rejected before A* expands the open component; trapped pads and
+keepout pockets fail in a few hundred cell visits instead of millions of A*
+expansions. Because the precheck only rejects searches that would have failed,
+it never changes a routed path.
 
 A failed connection falls back to a soft search that may cross foreign nets at
 a high cost. The router then tests several rip-up neighbourhoods: the nets
@@ -281,7 +284,7 @@ A via adds `via_cost` (default 80), crossing a foreign net in a soft search
 adds `foreign_net_penalty` (default 200), and a failed connection deposits
 `history_step` (default 10) across a corridor half-width of
 `history_band_pitches` (default 8) grid pitches. Reverse-reachability pruning
-stops at `reachability_budget_cells` (default 2048; 0 disables pruning). All
+stops at `reachability_budget_cells` (default 100000; 0 disables pruning). All
 of these are route options and are echoed in requested/effective options.
 
 Within a negotiation round, the pass loop is controlled by named guards.
@@ -743,7 +746,7 @@ legalization in VLSI, adapted to PCB clearances and a KiCad-native flow.
 - Negotiated congestion is a coarse grid-cell history heuristic, not a full
   PathFinder per-resource occupancy negotiation, so dense boards can still
   leave connections unrouted. A per-search `max_steps` limit can also make a
-  large search give up early. Reverse reachability pruning has a 2048-cell
+  large search give up early. Reverse reachability pruning has a 100,000-cell
   budget and no cross-connection cache; larger disconnected components still
   fall back to A*. Adaptive grid refinement uses up to `max_grid_refinements`
   finer levels (default two) only for the adaptive default pitch and replaces

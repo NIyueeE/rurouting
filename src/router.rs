@@ -572,7 +572,7 @@ impl Default for RouterOptions {
             foreign_net_penalty: 200,
             history_step: 10,
             history_band_pitches: 8,
-            reachability_budget_cells: 2048,
+            reachability_budget_cells: 100_000,
             optimizer_via_penalty_pitches: 10,
             optimizer_detour_threshold_percent: 50.0,
             optimizer_no_via_retry: true,
@@ -2725,6 +2725,7 @@ enum ConnectionTarget {
     Plane,
 }
 
+#[derive(Clone, Copy)]
 struct RouteEnv<'a> {
     board: &'a Board,
     maps: &'a MapSet,
@@ -2853,6 +2854,163 @@ fn parallel_candidates(
             })
             .collect();
         results.sort_by_key(|result| result.index);
+        results
+    })
+}
+
+/// One optimizer candidate evaluated against an immutable snapshot of the
+/// pass's obstacle maps and committed routes.
+struct OptimizerBatchResult {
+    index: usize,
+    candidate: Option<RouteCopper>,
+    nodes: u64,
+}
+
+/// Routes one optimizer candidate (normal search plus the optional no-via
+/// retry) against the maps and route view captured in `env`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the candidate triple travels with its shared route environment"
+)]
+fn optimizer_route_candidate(
+    env: &RouteEnv<'_>,
+    searcher: &mut Searcher,
+    connection_index: usize,
+    connection: &Connection,
+    has_vias: bool,
+    routes: &[Option<RouteCopper>],
+    via_penalty: i64,
+    no_via_retry: bool,
+) -> Option<RouteCopper> {
+    let mut best = route_connection_with_attach(
+        env,
+        searcher,
+        connection_index,
+        connection,
+        true,
+        routes,
+        &[],
+    );
+    if has_vias && no_via_retry {
+        let no_via: [ViaLinks; 0] = [];
+        let no_via_env = RouteEnv {
+            via_links: &no_via,
+            ..*env
+        };
+        if let Some(candidate) = route_connection_with_attach(
+            &no_via_env,
+            searcher,
+            connection_index,
+            connection,
+            true,
+            routes,
+            &[],
+        ) && best.as_ref().is_none_or(|current_best| {
+            route_cost(&candidate, via_penalty) < route_cost(current_best, via_penalty)
+        }) {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+/// Evaluates a batch of optimizer candidates in the shared worker pool. Each
+/// candidate is searched against the batch-start maps and routes; normal and
+/// no-via variants run as separate tasks so a small candidate list still uses
+/// the pool. Results come back in connection-index order with the normal
+/// candidate winning equal-cost ties, matching the sequential acceptance rule.
+fn optimizer_parallel_batch(
+    env: &RouteEnv<'_>,
+    connections: &[Connection],
+    batch: &[usize],
+    routes: &[Option<RouteCopper>],
+    no_via_retry: bool,
+    via_penalty: i64,
+    workers: &ParallelWorkers,
+) -> Vec<OptimizerBatchResult> {
+    let board = env.board;
+    let maps = env.maps;
+    let via_links = env.via_links;
+    let pin_states = env.pin_states;
+    let planes_by_net = env.planes_by_net;
+    let net_connections = env.net_connections;
+    let history = env.history;
+    let max_steps = env.max_steps;
+    let via_cost = env.via_cost;
+    let foreign_penalty = env.foreign_penalty;
+    let reachability_budget = env.reachability_budget;
+    let angle_restriction = env.angle_restriction;
+    let grid = maps.grid;
+    let layers = board.layers.len().max(1);
+    let mut tasks: Vec<(usize, bool)> = Vec::new();
+    for &index in batch {
+        let has_vias = routes
+            .get(index)
+            .and_then(Option::as_ref)
+            .is_some_and(|route| !route.vias.is_empty());
+        tasks.push((index, false));
+        if has_vias && no_via_retry {
+            tasks.push((index, true));
+        }
+    }
+    workers.pool.install(|| {
+        let mut raw: Vec<((usize, bool), Option<RouteCopper>, u64)> = tasks
+            .par_iter()
+            .copied()
+            .map(|(index, no_via_variant)| {
+                let mut searcher = workers.take_searcher(grid, layers, max_steps);
+                let no_via: [ViaLinks; 0] = [];
+                let thread_env = RouteEnv {
+                    board,
+                    maps,
+                    via_links: if no_via_variant { &no_via } else { via_links },
+                    pin_states,
+                    planes_by_net,
+                    connections,
+                    net_connections,
+                    history,
+                    max_steps,
+                    via_cost,
+                    foreign_penalty,
+                    reachability_budget,
+                    angle_restriction,
+                };
+                let copper = route_connection_with_attach(
+                    &thread_env,
+                    &mut searcher,
+                    index,
+                    &connections[index],
+                    true,
+                    routes,
+                    &[],
+                );
+                let nodes = searcher.nodes;
+                workers.return_searcher(searcher);
+                ((index, no_via_variant), copper, nodes)
+            })
+            .collect();
+        raw.sort_by_key(|(task, _, _)| *task);
+        let mut results: Vec<OptimizerBatchResult> = Vec::new();
+        for ((index, _), copper, nodes) in raw {
+            if let Some(last) = results.last_mut()
+                && last.index == index
+            {
+                last.nodes = last.nodes.saturating_add(nodes);
+                if let Some(candidate) = copper
+                    && last.candidate.as_ref().is_none_or(|current_best| {
+                        route_cost(&candidate, via_penalty) < route_cost(current_best, via_penalty)
+                    })
+                {
+                    last.candidate = Some(candidate);
+                }
+                continue;
+            }
+            results.push(OptimizerBatchResult {
+                index,
+                candidate: copper,
+                nodes,
+            });
+        }
         results
     })
 }
@@ -5903,6 +6061,18 @@ fn repair_unrouted_dense_bus(
     repaired
 }
 
+/// Largest distinct-net optimizer batch evaluated against one map snapshot.
+///
+/// The sequential optimizer routes every candidate against the maps settled by
+/// the candidates before it, so evaluating a large batch against one stale
+/// snapshot can change which improvements win. Capping the batch at four kept
+/// the sampled D2/D3-A/D3-B/D3-C outputs identical to the sequential pass (or
+/// strictly lower weighted cost), while batches of eight or more changed
+/// accepted via/wirelength outcomes on hard D3-C boards. Normal and no-via
+/// variants still run as separate pool tasks, so four candidates can use up to
+/// eight searches at once.
+const OPTIMIZER_BATCH_CANDIDATES: usize = 4;
+
 struct OptimizerContext<'a> {
     board: &'a Board,
     options: &'a RouterOptions,
@@ -5920,6 +6090,126 @@ struct OptimizerContext<'a> {
 }
 
 impl OptimizerContext<'_> {
+    fn route_env<'b>(&'b self, maps: &'b MapSet, via_links: &'b [ViaLinks]) -> RouteEnv<'b> {
+        RouteEnv {
+            board: self.board,
+            maps,
+            via_links,
+            pin_states: self.pin_states,
+            planes_by_net: self.planes_by_net,
+            connections: self.connections,
+            net_connections: self.net_connections,
+            history: &[],
+            max_steps: self.options.max_steps,
+            via_cost: self.options.via_cost,
+            foreign_penalty: self.options.foreign_net_penalty,
+            reachability_budget: self.options.reachability_budget_cells,
+            angle_restriction: self.options.angle_restriction,
+        }
+    }
+
+    /// Selects the connections the sequential optimizer would consider in one
+    /// pass: those with vias or over the detour threshold. Only the route at a
+    /// candidate's own index can change while it is processed, so this set
+    /// stays fixed for the whole pass and can be prefetched before batching.
+    fn pass_candidates(&self, routes: &[Option<RouteCopper>]) -> Vec<usize> {
+        let mut candidates = Vec::new();
+        for (index, route) in routes.iter().enumerate() {
+            let Some(current) = route.as_ref() else {
+                continue;
+            };
+            let has_vias = !current.vias.is_empty();
+            let too_long = self
+                .direct_lengths
+                .get(index)
+                .copied()
+                .flatten()
+                .is_some_and(|direct| {
+                    route_exceeds_detour_threshold(
+                        route_length(current),
+                        direct,
+                        self.options.optimizer_detour_threshold_percent,
+                    )
+                });
+            if has_vias || too_long {
+                candidates.push(index);
+            }
+        }
+        candidates
+    }
+
+    /// Accepts one evaluated candidate against the evolving maps and routes.
+    /// A batch candidate may conflict with an earlier accepted improvement from
+    /// the same batch because it was searched against the batch-start map
+    /// snapshot; when that happens the candidate is deterministically retried
+    /// sequentially against the settled maps and route view (or skipped when
+    /// the retry still conflicts or does not improve), matching a sequential
+    /// pass as closely as possible.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one candidate acceptance threads the evolving maps, routes, searcher and summary"
+    )]
+    fn try_accept_optimizer_candidate(
+        &self,
+        index: usize,
+        candidate: Option<RouteCopper>,
+        maps: &mut MapSet,
+        routes: &mut [Option<RouteCopper>],
+        searcher: &mut Searcher,
+        summary: &mut OptimizerSummary,
+        via_penalty: i64,
+        retry_on_conflict: bool,
+    ) -> bool {
+        let Some(current) = routes.get(index).and_then(Option::as_ref).cloned() else {
+            return false;
+        };
+        let Some(mut candidate) = candidate else {
+            return false;
+        };
+        let current_cost = route_cost(&current, via_penalty);
+        if route_cost(&candidate, via_penalty) >= current_cost {
+            return false;
+        }
+        let Some(connection) = self.connections.get(index) else {
+            return false;
+        };
+        if route_conflicts(self.board, maps, connection.net, &candidate) {
+            if !retry_on_conflict {
+                return false;
+            }
+            let has_vias = !current.vias.is_empty();
+            let retried = {
+                let env = self.route_env(maps, self.via_links);
+                optimizer_route_candidate(
+                    &env,
+                    searcher,
+                    index,
+                    connection,
+                    has_vias,
+                    routes,
+                    via_penalty,
+                    self.options.optimizer_no_via_retry,
+                )
+            };
+            let Some(retried) = retried else {
+                return false;
+            };
+            if route_cost(&retried, via_penalty) >= current_cost
+                || route_conflicts(self.board, maps, connection.net, &retried)
+            {
+                return false;
+            }
+            candidate = retried;
+        }
+        summary.vias_saved = summary
+            .vias_saved
+            .saturating_add(current.vias.len().saturating_sub(candidate.vias.len()));
+        maps.add_copper(self.board, &candidate.traces, &candidate.vias);
+        routes[index] = Some(candidate);
+        summary.improved += 1;
+        true
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one optimizer loop keeps route improvement and map rebuild in order"
@@ -5938,6 +6228,7 @@ impl OptimizerContext<'_> {
         summary.cost_after = summary.cost_before;
         let mut final_maps = None;
         let mut stop = None;
+        let threads = self.workers.map_or(1, |workers| workers.threads);
         for pass in 0..self.options.optimizer_passes.max(1) {
             if let Some(reason) = self.control.check_stop() {
                 stop = Some(reason);
@@ -5966,102 +6257,106 @@ impl OptimizerContext<'_> {
                 break;
             }
             let mut pass_improved = 0_usize;
-            for index in 0..routes.len() {
-                if let Some(reason) = self.control.check_stop() {
-                    stop = Some(reason);
-                    break;
-                }
-                let Some(current) = routes.get(index).and_then(Option::as_ref).cloned() else {
-                    continue;
-                };
-                let has_vias = !current.vias.is_empty();
-                let too_long = self
-                    .direct_lengths
-                    .get(index)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|direct| {
-                        route_exceeds_detour_threshold(
-                            route_length(&current),
-                            direct,
-                            self.options.optimizer_detour_threshold_percent,
+            let candidates = self.pass_candidates(routes);
+            if let Some(reason) = self.control.check_stop() {
+                stop = Some(reason);
+            } else if let Some(workers) = self.workers
+                && threads > 1
+            {
+                // Distinct-net batches keep same-net attach sources stable
+                // within a batch; each batch is evaluated against the maps and
+                // routes settled by the previous batch.
+                let mut remaining = candidates;
+                while !remaining.is_empty() {
+                    if let Some(reason) = self.control.check_stop() {
+                        stop = Some(reason);
+                        break;
+                    }
+                    let batch = next_distinct_batch(
+                        &mut remaining,
+                        self.connections,
+                        threads.min(OPTIMIZER_BATCH_CANDIDATES),
+                    );
+                    summary.candidates = summary.candidates.saturating_add(batch.len());
+                    let results = {
+                        let env = self.route_env(&maps, self.via_links);
+                        optimizer_parallel_batch(
+                            &env,
+                            self.connections,
+                            &batch,
+                            routes,
+                            self.options.optimizer_no_via_retry,
+                            via_penalty,
+                            workers,
                         )
-                    });
-                if !has_vias && !too_long {
-                    continue;
-                }
-                summary.candidates = summary.candidates.saturating_add(1);
-                let connection = &self.connections[index];
-                let normal_env = RouteEnv {
-                    board: self.board,
-                    maps: &maps,
-                    via_links: self.via_links,
-                    pin_states: self.pin_states,
-                    planes_by_net: self.planes_by_net,
-                    connections: self.connections,
-                    net_connections: self.net_connections,
-                    history: &[],
-                    max_steps: self.options.max_steps,
-                    via_cost: self.options.via_cost,
-                    foreign_penalty: self.options.foreign_net_penalty,
-                    reachability_budget: self.options.reachability_budget_cells,
-                    angle_restriction: self.options.angle_restriction,
-                };
-                let mut best = route_connection_with_attach(
-                    &normal_env,
-                    searcher,
-                    index,
-                    connection,
-                    true,
-                    &*routes,
-                    &[],
-                );
-                if has_vias && self.options.optimizer_no_via_retry {
-                    let no_via: [ViaLinks; 0] = [];
-                    let no_via_env = RouteEnv {
-                        board: self.board,
-                        maps: &maps,
-                        via_links: &no_via,
-                        pin_states: self.pin_states,
-                        planes_by_net: self.planes_by_net,
-                        connections: self.connections,
-                        net_connections: self.net_connections,
-                        history: &[],
-                        max_steps: self.options.max_steps,
-                        via_cost: self.options.via_cost,
-                        foreign_penalty: self.options.foreign_net_penalty,
-                        reachability_budget: self.options.reachability_budget_cells,
-                        angle_restriction: self.options.angle_restriction,
                     };
-                    if let Some(candidate) = route_connection_with_attach(
-                        &no_via_env,
-                        searcher,
-                        index,
-                        connection,
-                        true,
-                        &*routes,
-                        &[],
-                    ) && best.as_ref().is_none_or(|current_best| {
-                        route_cost(&candidate, via_penalty) < route_cost(current_best, via_penalty)
-                    }) {
-                        best = Some(candidate);
+                    for result in results {
+                        searcher.nodes = searcher.nodes.saturating_add(result.nodes);
+                        if let Some(reason) = self.control.check_stop() {
+                            stop = Some(reason);
+                            break;
+                        }
+                        if self.try_accept_optimizer_candidate(
+                            result.index,
+                            result.candidate,
+                            &mut maps,
+                            routes,
+                            searcher,
+                            &mut summary,
+                            via_penalty,
+                            true,
+                        ) {
+                            pass_improved += 1;
+                        }
+                        if let Some(reason) = self.control.check_stop() {
+                            stop = Some(reason);
+                            break;
+                        }
+                    }
+                    if stop.is_some() {
+                        break;
                     }
                 }
-                if let Some(candidate) = best
-                    && route_cost(&candidate, via_penalty) < route_cost(&current, via_penalty)
-                    && !route_conflicts(self.board, &maps, connection.net, &candidate)
-                {
-                    summary.vias_saved = summary
-                        .vias_saved
-                        .saturating_add(current.vias.len().saturating_sub(candidate.vias.len()));
-                    maps.add_copper(self.board, &candidate.traces, &candidate.vias);
-                    routes[index] = Some(candidate);
-                    summary.improved += 1;
-                    pass_improved += 1;
-                }
-                if let Some(reason) = self.control.check_stop() {
-                    stop = Some(reason);
-                    break;
+            } else {
+                for index in candidates {
+                    if let Some(reason) = self.control.check_stop() {
+                        stop = Some(reason);
+                        break;
+                    }
+                    summary.candidates = summary.candidates.saturating_add(1);
+                    let has_vias = routes
+                        .get(index)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|route| !route.vias.is_empty());
+                    let candidate = {
+                        let env = self.route_env(&maps, self.via_links);
+                        optimizer_route_candidate(
+                            &env,
+                            searcher,
+                            index,
+                            &self.connections[index],
+                            has_vias,
+                            routes,
+                            via_penalty,
+                            self.options.optimizer_no_via_retry,
+                        )
+                    };
+                    if self.try_accept_optimizer_candidate(
+                        index,
+                        candidate,
+                        &mut maps,
+                        routes,
+                        searcher,
+                        &mut summary,
+                        via_penalty,
+                        false,
+                    ) {
+                        pass_improved += 1;
+                    }
+                    if let Some(reason) = self.control.check_stop() {
+                        stop = Some(reason);
+                        break;
+                    }
                 }
             }
             let after = total_route_cost(routes, via_penalty);
@@ -6246,7 +6541,7 @@ fn route_state_hash(routes: &[Option<RouteCopper>], pending: &[usize]) -> u64 {
     hash
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RouteCopper {
     traces: Vec<Trace>,
     vias: Vec<Via>,
@@ -8639,7 +8934,7 @@ impl Searcher {
             search_steps: 0,
             via_cost: 80,
             foreign_penalty: 200,
-            reachability_budget: 2048,
+            reachability_budget: 100_000,
             angle_restriction: AngleRestriction::FortyFiveDegree,
             layer_penalty: vec![0; layers.max(1)],
             lane_guide: None,
@@ -9199,7 +9494,8 @@ mod tests {
     use crate::geom::{Point, Shape};
     use crate::intent::{IntentNet, NO_CONNECT_OBSTACLE_NET, RoutingIntent};
     use crate::model::{
-        Board, Keepout, Layer, Net, NetClass, Pad, PinKey, Plane, Resolution, Trace, Unit, ViaDef,
+        Board, Keepout, Layer, Net, NetClass, Pad, PinKey, Plane, Resolution, Trace, Unit, Via,
+        ViaDef,
     };
 
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -9207,17 +9503,18 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        AngleRestriction, Connection, ConnectionTarget, LaneGuide, LayerBias, RipupArgs,
-        RoundGuardCounters, RoundStats, RoundStopReason, RouteControl, RouteCopper, RouteEnv,
-        RoutePhase, RouteProgress, RouteSnapshot, RouteStatus, RouterOptions, RoutingResult,
-        Searcher, WIDE_CROSSING_BUS_LINKS, adopt_best_pass, assign_bus_layer_biases,
-        attach_source_states, build_connections, build_maps, build_pin_states, build_via_links,
-        connection_indices_by_net, connection_priority, create_teardrops, fanout_offsets,
-        non_compliant_fixed_trace_count, octilinear, pin_center, plan_dense_bus_lane_guides,
-        plan_dense_bus_via_guides, plane_indices_by_net, repair_unrouted_dense_bus,
-        repair_unrouted_window, round_guard_reason, round_state_seen, route_board,
-        route_board_with_control, route_connection_with_attach, route_exceeds_detour_threshold,
-        route_state_hash,
+        AngleRestriction, Connection, ConnectionTarget, LaneGuide, LayerBias, OptimizerContext,
+        OptimizerSummary, ParallelWorkers, RipupArgs, RoundGuardCounters, RoundStats,
+        RoundStopReason, RouteControl, RouteCopper, RouteEnv, RoutePhase, RouteProgress,
+        RouteSnapshot, RouteStatus, RouterOptions, RoutingResult, Searcher,
+        WIDE_CROSSING_BUS_LINKS, adopt_best_pass, assign_bus_layer_biases, attach_source_states,
+        build_connections, build_maps, build_pin_states, build_via_links,
+        connection_indices_by_net, connection_priority, create_teardrops, direct_lengths,
+        fanout_offsets, non_compliant_fixed_trace_count, octilinear, pin_center,
+        plan_dense_bus_lane_guides, plan_dense_bus_via_guides, plane_indices_by_net,
+        repair_unrouted_dense_bus, repair_unrouted_window, round_guard_reason, round_state_seen,
+        route_board, route_board_with_control, route_conflicts, route_connection_with_attach,
+        route_exceeds_detour_threshold, route_state_hash,
     };
 
     fn two_pin_board() -> Board {
@@ -10067,6 +10364,19 @@ mod tests {
         );
         assert_eq!(result.stats.routed, 0);
         assert_eq!(result.stats.unrouted, 1);
+    }
+
+    #[test]
+    fn default_reachability_budget_is_wide_enough_for_exact_pruning() {
+        assert_eq!(RouterOptions::default().reachability_budget_cells, 100_000);
+        assert_eq!(
+            Searcher::new(
+                crate::grid::build_grid(&two_pin_board(), &crate::grid::MapOptions::default()),
+                1
+            )
+            .reachability_budget,
+            100_000
+        );
     }
 
     #[test]
@@ -13442,5 +13752,454 @@ mod tests {
                 .any(|trace| trace_joins_pads(trace, pad_a, pad_c)),
             "window repair must route A-C from A's pad"
         );
+    }
+
+    fn optimizer_test_options(threads: usize) -> RouterOptions {
+        RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: false,
+                pitch: Some(100),
+                copper_to_edge: 0,
+                plane_as_obstacle: false,
+                max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                gpu_adapter: None,
+                gpu_backend: crate::grid::GpuBackend::Auto,
+                gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                gpu_policy: crate::grid::GpuPolicy::Auto,
+                gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+            },
+            max_threads: threads,
+            negotiation_rounds: 1,
+            sequential_retry_enabled: false,
+            optimizer: true,
+            optimizer_passes: 2,
+            ..RouterOptions::default()
+        }
+    }
+
+    fn optimizer_trace(net: usize, layer: usize, points: &[(i64, i64)]) -> Trace {
+        Trace {
+            net,
+            layer,
+            width: 250,
+            points: points.iter().map(|&(x, y)| Point::new(x, y)).collect(),
+            protected: false,
+        }
+    }
+
+    fn optimizer_via(net: usize, x: i64, y: i64) -> Via {
+        Via {
+            net,
+            def: 0,
+            center: Point::new(x, y),
+            protected: false,
+        }
+    }
+
+    fn optimizer_route(traces: Vec<Trace>, vias: Vec<Via>) -> RouteCopper {
+        RouteCopper {
+            traces,
+            vias,
+            attach_source: None,
+        }
+    }
+
+    /// Two-layer test board with one through via definition and layer-0 pads.
+    fn optimizer_two_layer_board(pads: &[(usize, &str, i64, i64)]) -> Board {
+        let mut board = two_pin_board();
+        board.name = "optimizer".to_string();
+        board.outlines = vec![vec![
+            Point::new(0, 0),
+            Point::new(30_000, 0),
+            Point::new(30_000, 30_000),
+            Point::new(0, 30_000),
+        ]];
+        board.layers = vec![
+            Layer {
+                name: "F.Cu".to_string(),
+                signal: true,
+            },
+            Layer {
+                name: "B.Cu".to_string(),
+                signal: true,
+            },
+        ];
+        board.vias = vec![ViaDef {
+            name: "Via".to_string(),
+            shapes: vec![
+                (
+                    0,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 400,
+                    },
+                ),
+                (
+                    1,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 400,
+                    },
+                ),
+            ],
+            radius: 400,
+            drill: None,
+        }];
+        board.pads.clear();
+        board.nets.clear();
+        board.classes[0].nets.clear();
+        let net_count = pads.iter().map(|pad| pad.0).max().unwrap_or(0) + 1;
+        let mut net_pins: Vec<Vec<PinKey>> = vec![Vec::new(); net_count];
+        for &(net, component, x, y) in pads {
+            let pin = PinKey {
+                component: component.to_string(),
+                pin: "1".to_string(),
+            };
+            board.pads.push(Pad {
+                net: Some(net),
+                pin: pin.clone(),
+                layer: 0,
+                is_smd: true,
+                shape: Shape::Circle {
+                    center: Point::new(x, y),
+                    radius: 500,
+                },
+            });
+            net_pins[net].push(pin);
+        }
+        for (net, pins) in net_pins.into_iter().enumerate() {
+            board.nets.push(Net {
+                name: format!("SIG{net}"),
+                class: 0,
+                pins,
+                fromto: Vec::new(),
+            });
+            board.classes[0].nets.push(net);
+        }
+        board
+    }
+
+    fn optimizer_run(
+        board: &Board,
+        options: &RouterOptions,
+        routes: &mut [Option<RouteCopper>],
+        control: &RouteControl,
+    ) -> (OptimizerSummary, Option<RouteStatus>, u64) {
+        let pin_pads = board.pin_pads();
+        let connections = build_connections(board, &pin_pads, options);
+        let net_connections = connection_indices_by_net(&connections, board.nets.len());
+        let direct_lengths = direct_lengths(board, &pin_pads, &connections);
+        let grid = crate::grid::build_grid(board, &options.map);
+        let pin_states = build_pin_states(board, &pin_pads, grid, &connections);
+        let via_links = build_via_links(board);
+        let planes_by_net = plane_indices_by_net(board);
+        let threads = options.max_threads.max(1);
+        let workers = (threads > 1)
+            .then(|| {
+                ParallelWorkers::new(threads, Some(control.clone()), options.angle_restriction)
+            })
+            .flatten();
+        let context = OptimizerContext {
+            board,
+            options,
+            connections: &connections,
+            net_connections: &net_connections,
+            direct_lengths: &direct_lengths,
+            pin_states: &pin_states,
+            planes_by_net: &planes_by_net,
+            via_links: &via_links,
+            pitch: grid.pitch,
+            extra_traces: &[],
+            extra_vias: &[],
+            workers: workers.as_ref(),
+            control,
+        };
+        let mut searcher = Searcher::new(grid, board.layers.len().max(1));
+        searcher.max_steps = options.max_steps;
+        searcher.via_cost = options.via_cost;
+        searcher.foreign_penalty = options.foreign_net_penalty;
+        searcher.reachability_budget = options.reachability_budget_cells;
+        searcher.angle_restriction = options.angle_restriction;
+        searcher.control = Some(control.clone());
+        let (summary, _maps, stop) = context.optimize(routes, &mut searcher, None);
+        (summary, stop, searcher.nodes)
+    }
+
+    /// Two straight same-band nets whose committed routes need two vias each.
+    fn via_removal_fixture() -> (Board, Vec<Option<RouteCopper>>) {
+        let board = optimizer_two_layer_board(&[
+            (0, "U0A", 3_000, 5_000),
+            (0, "U0B", 17_000, 5_000),
+            (1, "U1A", 3_000, 12_000),
+            (1, "U1B", 17_000, 12_000),
+        ]);
+        let route = |net: usize, y: i64| {
+            optimizer_route(
+                vec![
+                    optimizer_trace(net, 0, &[(3_000, y), (5_000, y)]),
+                    optimizer_trace(net, 1, &[(5_000, y), (15_000, y)]),
+                    optimizer_trace(net, 0, &[(15_000, y), (17_000, y)]),
+                ],
+                vec![optimizer_via(net, 5_000, y), optimizer_via(net, 15_000, y)],
+            )
+        };
+        (board, vec![Some(route(0, 5_000)), Some(route(1, 12_000))])
+    }
+
+    /// Two crossing nets whose committed routes loop around on the back layer;
+    /// their best front-layer reroutes share the board center.
+    fn crossing_fixture() -> (Board, Vec<Option<RouteCopper>>) {
+        let board = optimizer_two_layer_board(&[
+            (0, "U0A", 4_000, 6_000),
+            (0, "U0B", 26_000, 24_000),
+            (1, "U1A", 4_000, 24_000),
+            (1, "U1B", 26_000, 6_000),
+        ]);
+        let route0 = optimizer_route(
+            vec![optimizer_trace(
+                0,
+                1,
+                &[
+                    (4_000, 6_000),
+                    (4_000, 2_000),
+                    (28_000, 2_000),
+                    (28_000, 24_000),
+                    (26_000, 24_000),
+                ],
+            )],
+            vec![
+                optimizer_via(0, 4_000, 6_000),
+                optimizer_via(0, 26_000, 24_000),
+            ],
+        );
+        let route1 = optimizer_route(
+            vec![optimizer_trace(
+                1,
+                1,
+                &[
+                    (4_000, 24_000),
+                    (4_000, 28_000),
+                    (20_000, 28_000),
+                    (20_000, 6_000),
+                    (26_000, 6_000),
+                ],
+            )],
+            vec![
+                optimizer_via(1, 4_000, 24_000),
+                optimizer_via(1, 26_000, 6_000),
+            ],
+        );
+        (board, vec![Some(route0), Some(route1)])
+    }
+
+    /// Several independent same-band nets whose committed routes need two via
+    /// pairs each; enough candidates to span more than one optimizer batch.
+    fn via_removal_many_fixture(count: usize) -> (Board, Vec<Option<RouteCopper>>) {
+        let mut owned: Vec<(usize, String, i64, i64)> = Vec::new();
+        let mut routes = Vec::new();
+        for index in 0..count {
+            let net = index;
+            let y = 3_000 + i64::try_from(index).unwrap_or(0) * 4_000;
+            owned.push((net, format!("U{index}A"), 3_000, y));
+            owned.push((net, format!("U{index}B"), 17_000, y));
+            routes.push(Some(optimizer_route(
+                vec![
+                    optimizer_trace(net, 0, &[(3_000, y), (5_000, y)]),
+                    optimizer_trace(net, 1, &[(5_000, y), (15_000, y)]),
+                    optimizer_trace(net, 0, &[(15_000, y), (17_000, y)]),
+                ],
+                vec![optimizer_via(net, 5_000, y), optimizer_via(net, 15_000, y)],
+            )));
+        }
+        let pads: Vec<(usize, &str, i64, i64)> = owned
+            .iter()
+            .map(|(net, component, x, y)| (*net, component.as_str(), *x, *y))
+            .collect();
+        (optimizer_two_layer_board(&pads), routes)
+    }
+
+    #[test]
+    fn parallel_optimizer_removes_vias_deterministically() {
+        let (board, initial) = via_removal_fixture();
+        let options = optimizer_test_options(2);
+        let control = RouteControl::unlimited();
+        let mut parallel = initial.clone();
+        let (summary, stop, _) = optimizer_run(&board, &options, &mut parallel, &control);
+        assert_eq!(stop, None);
+        assert_eq!(summary.improved, 2);
+        assert_eq!(summary.vias_saved, 4);
+        assert_eq!(summary.candidates, 2);
+        assert_eq!(summary.cost_before, 32_000);
+        assert!(
+            summary.cost_after < summary.cost_before,
+            "optimizer should lower the weighted cost"
+        );
+        assert_eq!(parallel.iter().filter(|route| route.is_some()).count(), 2);
+        assert!(
+            parallel.iter().flatten().all(|route| route.vias.is_empty()),
+            "optimizer should remove the unnecessary vias"
+        );
+
+        let mut repeat = initial.clone();
+        let (repeat_summary, repeat_stop, _) =
+            optimizer_run(&board, &options, &mut repeat, &control);
+        assert_eq!(repeat_stop, None);
+        assert_eq!(repeat, parallel);
+        assert_eq!(repeat_summary.improved, summary.improved);
+        assert_eq!(repeat_summary.vias_saved, summary.vias_saved);
+        assert_eq!(repeat_summary.candidates, summary.candidates);
+        assert_eq!(repeat_summary.cost_after, summary.cost_after);
+
+        let single_options = RouterOptions {
+            max_threads: 1,
+            ..options.clone()
+        };
+        let mut sequential = initial;
+        let (sequential_summary, sequential_stop, _) =
+            optimizer_run(&board, &single_options, &mut sequential, &control);
+        assert_eq!(sequential_stop, None);
+        assert_eq!(sequential, parallel);
+        assert_eq!(sequential_summary.improved, summary.improved);
+        assert_eq!(sequential_summary.vias_saved, summary.vias_saved);
+        assert_eq!(sequential_summary.candidates, summary.candidates);
+        assert_eq!(sequential_summary.cost_after, summary.cost_after);
+    }
+
+    #[test]
+    fn parallel_optimizer_retries_conflicting_batch_candidates() {
+        let (board, initial) = crossing_fixture();
+        let mut options = optimizer_test_options(2);
+        // Single pass: only the sequential retry can accept the second
+        // candidate after the first one's new copper blocks its snapshot path.
+        options.optimizer_passes = 1;
+        let control = RouteControl::unlimited();
+        let mut parallel = initial.clone();
+        let (summary, stop, _) = optimizer_run(&board, &options, &mut parallel, &control);
+        assert_eq!(stop, None);
+        assert_eq!(summary.candidates, 2);
+        assert_eq!(
+            summary.improved, 2,
+            "the conflicting batch candidate must be retried sequentially and accepted"
+        );
+        assert!(summary.cost_after < summary.cost_before);
+        assert_eq!(parallel.iter().filter(|route| route.is_some()).count(), 2);
+
+        // The retried candidate must satisfy the same acceptance check the
+        // sequential optimizer applies: it may not conflict with the copper
+        // already accepted in the batch.
+        let fresh = build_maps(&board, &options.map, None, &options.dfm);
+        let route0 = parallel[0].as_ref().unwrap_or_else(|| panic!("route 0"));
+        let route1 = parallel[1].as_ref().unwrap_or_else(|| panic!("route 1"));
+        let mut with_route0 = fresh.clone();
+        with_route0.add_copper(&board, &route0.traces, &route0.vias);
+        assert!(
+            !route_conflicts(&board, &with_route0, 1, route1),
+            "route 1 must not conflict with route 0 after the retry"
+        );
+
+        let mut repeat = initial.clone();
+        let (repeat_summary, repeat_stop, _) =
+            optimizer_run(&board, &options, &mut repeat, &control);
+        assert_eq!(repeat_stop, None);
+        assert_eq!(repeat, parallel);
+        assert_eq!(repeat_summary.improved, summary.improved);
+        assert_eq!(repeat_summary.cost_after, summary.cost_after);
+
+        let single_options = RouterOptions {
+            max_threads: 1,
+            ..options.clone()
+        };
+        let mut sequential = initial;
+        let (sequential_summary, sequential_stop, _) =
+            optimizer_run(&board, &single_options, &mut sequential, &control);
+        assert_eq!(sequential_stop, None);
+        assert_eq!(
+            sequential, parallel,
+            "a retried batch candidate must match the sequential optimizer"
+        );
+        assert_eq!(sequential_summary.improved, summary.improved);
+        assert_eq!(sequential_summary.vias_saved, summary.vias_saved);
+        assert_eq!(sequential_summary.candidates, summary.candidates);
+        assert_eq!(sequential_summary.cost_after, summary.cost_after);
+    }
+
+    #[test]
+    fn parallel_optimizer_batches_large_candidate_lists_deterministically() {
+        let (board, initial) = via_removal_many_fixture(6);
+        let options = optimizer_test_options(8);
+        let control = RouteControl::unlimited();
+        let mut parallel = initial.clone();
+        let (summary, stop, _) = optimizer_run(&board, &options, &mut parallel, &control);
+        assert_eq!(stop, None);
+        assert_eq!(summary.improved, 6);
+        assert_eq!(summary.vias_saved, 12);
+        assert_eq!(summary.candidates, 6);
+        assert!(
+            parallel.iter().flatten().all(|route| route.vias.is_empty()),
+            "optimizer should remove every unnecessary via pair"
+        );
+
+        let mut repeat = initial.clone();
+        let (repeat_summary, repeat_stop, _) =
+            optimizer_run(&board, &options, &mut repeat, &control);
+        assert_eq!(repeat_stop, None);
+        assert_eq!(repeat, parallel);
+        assert_eq!(repeat_summary.cost_after, summary.cost_after);
+
+        let single_options = RouterOptions {
+            max_threads: 1,
+            ..options.clone()
+        };
+        let mut sequential = initial;
+        let (sequential_summary, sequential_stop, _) =
+            optimizer_run(&board, &single_options, &mut sequential, &control);
+        assert_eq!(sequential_stop, None);
+        assert_eq!(sequential, parallel);
+        assert_eq!(sequential_summary.improved, summary.improved);
+        assert_eq!(sequential_summary.vias_saved, summary.vias_saved);
+        assert_eq!(sequential_summary.candidates, summary.candidates);
+        assert_eq!(sequential_summary.cost_after, summary.cost_after);
+    }
+
+    #[test]
+    fn parallel_optimizer_honors_stop_and_budget() {
+        let (board, initial) = via_removal_fixture();
+        let options = optimizer_test_options(2);
+
+        let stop_flag = Arc::new(AtomicBool::new(true));
+        let control = RouteControl::unlimited().with_stop(Some(stop_flag));
+        let mut routes = initial.clone();
+        let (summary, stop, _) = optimizer_run(&board, &options, &mut routes, &control);
+        assert_eq!(stop, Some(RouteStatus::Stopped));
+        assert_eq!(summary.improved, 0);
+        assert_eq!(routes, initial);
+
+        let control = RouteControl::new(Some(Duration::ZERO), None, None);
+        let mut routes = initial.clone();
+        let (summary, stop, _) = optimizer_run(&board, &options, &mut routes, &control);
+        assert_eq!(stop, Some(RouteStatus::TimeBudgetExceeded));
+        assert_eq!(summary.improved, 0);
+        assert_eq!(routes, initial);
+
+        // Stopping when the first pass reports keeps the accepted pass result.
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop_flag);
+        let progress: Arc<dyn Fn(RouteProgress) + Send + Sync> = Arc::new(move |progress| {
+            if progress.phase == RoutePhase::Optimizer {
+                flag.store(true, Ordering::Relaxed);
+            }
+        });
+        let control = RouteControl::new(None, None, Some(progress)).with_stop(Some(stop_flag));
+        let mut routes = initial;
+        let (summary, stop, _) = optimizer_run(&board, &options, &mut routes, &control);
+        assert_eq!(stop, Some(RouteStatus::Stopped));
+        assert_eq!(summary.improved, 2);
+        assert!(summary.cost_after < summary.cost_before);
     }
 }

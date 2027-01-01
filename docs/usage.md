@@ -279,7 +279,7 @@ rurouting profile -de <design.dsn> [options]
 - `--router.autorouter.history_band_pitches <n>`: history corridor half-width
   in grid pitches (default 8).
 - `--router.autorouter.reachability_budget_cells <n>`: reverse-reachability
-  pruning budget in cells; 0 disables pruning (default 2048).
+  pruning budget in cells; 0 disables pruning (default 100000).
 - `--router.autorouter.priority_net_classes <a,b>`: comma-separated net class
   names routed before other classes.
 - `--router.optimizer.enabled <true|false>`: post-route optimizer (path

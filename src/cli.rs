@@ -270,7 +270,7 @@ pub fn run(args: &[String]) -> ExitCode {
         foreign_net_penalty: cli.foreign_net_penalty.unwrap_or(200),
         history_step: cli.history_step.unwrap_or(10),
         history_band_pitches: cli.history_band_pitches.unwrap_or(8),
-        reachability_budget_cells: cli.reachability_budget_cells.unwrap_or(2048),
+        reachability_budget_cells: cli.reachability_budget_cells.unwrap_or(100_000),
         optimizer_via_penalty_pitches: cli.optimizer_via_penalty_pitches.unwrap_or(10),
         optimizer_detour_threshold_percent: cli.optimizer_detour_threshold_percent.unwrap_or(50.0),
         optimizer_no_via_retry: cli.optimizer_no_via_retry.unwrap_or(true),
@@ -1505,7 +1505,7 @@ OPTIONS:
   --router.autorouter.history_band_pitches <n>
                                             history corridor half-width in pitches (default 8)
   --router.autorouter.reachability_budget_cells <n>
-                                            reverse-reachability pruning budget; 0 = off (default 2048)
+                                            reverse-reachability pruning budget; 0 = off (default 100000)
   --router.optimizer.via_penalty_pitches <n>
                                             optimizer via penalty in grid pitches (default 10)
   --router.optimizer.detour_threshold_percent <pct>

@@ -3611,7 +3611,7 @@ fn routing_options_schema() -> Value {
         "reachability_budget_cells": {
             "type": "integer",
             "minimum": 0,
-            "description": "Reverse-reachability pruning budget in cells; 0 disables pruning (default 2048)."
+            "description": "Reverse-reachability pruning budget in cells; 0 disables pruning (default 100000)."
         },
         "copper_to_edge_um": {
             "type": "number",
