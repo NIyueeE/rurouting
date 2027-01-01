@@ -550,6 +550,10 @@ impl Default for RouterOptions {
                 gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                 gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
                 gpu: cfg!(feature = "gpu"),
+                gpu_policy: crate::grid::GpuPolicy::Auto,
+                gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
             },
             optimizer: true,
             optimizer_passes: 2,
@@ -1048,7 +1052,10 @@ pub fn route_board_with_control(
     options: &RouterOptions,
     control: &RouteControl,
 ) -> RoutingResult {
-    route_board_with_control_impl(board, options, control, true)
+    crate::grid::reset_gpu_route_state(options.map.effective_gpu_policy());
+    let mut result = route_board_with_control_impl(board, options, control, true);
+    result.stats.gpu_status = crate::grid::route_gpu_status(&result.stats.gpu_status);
+    result
 }
 
 fn route_board_with_control_impl(
@@ -9547,6 +9554,10 @@ mod tests {
                     gpu_backend: crate::grid::GpuBackend::Auto,
                     gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                     gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                    gpu_policy: crate::grid::GpuPolicy::Auto,
+                    gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                    gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                    gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
                 },
                 ..RouterOptions::default()
             },
@@ -9554,6 +9565,53 @@ mod tests {
         assert_eq!(result.stats.routed, 1, "unrouted: {:?}", result.unrouted);
         assert_ne!(result.traces.len(), 0);
         assert_eq!(result.vias.len(), 0);
+    }
+
+    #[test]
+    fn auto_gpu_policy_matches_cpu_routing_and_stays_deterministic() {
+        let board = two_pin_board();
+        let cpu_options = RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: false,
+                ..crate::grid::MapOptions::default()
+            },
+            ..RouterOptions::default()
+        };
+        let auto_options = RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: true,
+                gpu_policy: crate::grid::GpuPolicy::Auto,
+                ..crate::grid::MapOptions::default()
+            },
+            ..RouterOptions::default()
+        };
+        let cpu = route_board(&board, &cpu_options);
+        let auto = route_board(&board, &auto_options);
+        assert_eq!(cpu.traces, auto.traces);
+        assert_eq!(cpu.vias, auto.vias);
+        assert_eq!(cpu.stats.routed, auto.stats.routed);
+        assert_eq!(auto.stats.gpu_maps, 0, "early builds must stay on CPU");
+        assert_eq!(auto.stats.gpu_status.policy, crate::grid::GpuPolicy::Auto);
+        assert!(!auto.stats.gpu_status.attempted);
+        assert!(!auto.stats.gpu_status.used);
+        assert!(
+            auto.stats.gpu_status.policy_skips >= 1,
+            "the auto policy must record the CPU builds"
+        );
+        assert!(
+            auto.stats
+                .gpu_status
+                .policy_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("gpu_min_builds"))
+        );
+        let again = route_board(&board, &auto_options);
+        assert_eq!(auto.traces, again.traces);
+        assert_eq!(auto.vias, again.vias);
+        assert_eq!(
+            auto.stats.gpu_status.policy_skips,
+            again.stats.gpu_status.policy_skips
+        );
     }
 
     #[test]
@@ -9587,6 +9645,10 @@ mod tests {
                     gpu_backend: crate::grid::GpuBackend::Auto,
                     gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                     gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                    gpu_policy: crate::grid::GpuPolicy::Auto,
+                    gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                    gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                    gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
                 },
                 ..RouterOptions::default()
             },
@@ -9622,6 +9684,10 @@ mod tests {
                     gpu_backend: crate::grid::GpuBackend::Auto,
                     gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                     gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                    gpu_policy: crate::grid::GpuPolicy::Auto,
+                    gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                    gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                    gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
                 },
                 ..RouterOptions::default()
             },
@@ -9686,6 +9752,10 @@ mod tests {
                 gpu_backend: crate::grid::GpuBackend::Auto,
                 gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                 gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                gpu_policy: crate::grid::GpuPolicy::Auto,
+                gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
             },
             max_threads: 2,
             ..RouterOptions::default()
@@ -9781,6 +9851,10 @@ mod tests {
                     gpu_backend: crate::grid::GpuBackend::Auto,
                     gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                     gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                    gpu_policy: crate::grid::GpuPolicy::Auto,
+                    gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                    gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                    gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
                 },
                 max_threads: 1,
                 ..RouterOptions::default()
@@ -9803,6 +9877,10 @@ mod tests {
                     gpu_backend: crate::grid::GpuBackend::Auto,
                     gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                     gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                    gpu_policy: crate::grid::GpuPolicy::Auto,
+                    gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                    gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                    gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
                 },
                 max_threads: 1,
                 fanout: true,
@@ -9845,6 +9923,10 @@ mod tests {
                     gpu_backend: crate::grid::GpuBackend::Auto,
                     gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                     gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                    gpu_policy: crate::grid::GpuPolicy::Auto,
+                    gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                    gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                    gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
                 },
                 max_threads: 1,
                 teardrops: true,
@@ -9934,6 +10016,10 @@ mod tests {
                     gpu_backend: crate::grid::GpuBackend::Auto,
                     gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                     gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                    gpu_policy: crate::grid::GpuPolicy::Auto,
+                    gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                    gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                    gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
                 },
                 max_threads: 1,
                 max_steps: 500,
@@ -9969,6 +10055,10 @@ mod tests {
                     gpu_backend: crate::grid::GpuBackend::Auto,
                     gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                     gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                    gpu_policy: crate::grid::GpuPolicy::Auto,
+                    gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                    gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                    gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
                 },
                 max_threads: 1,
                 max_steps: 1,
@@ -10010,6 +10100,10 @@ mod tests {
                     gpu_backend: crate::grid::GpuBackend::Auto,
                     gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                     gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                    gpu_policy: crate::grid::GpuPolicy::Auto,
+                    gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                    gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                    gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
                 },
                 max_threads: 1,
                 negotiation_rounds: 1,
@@ -10044,6 +10138,10 @@ mod tests {
                     gpu_backend: crate::grid::GpuBackend::Auto,
                     gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                     gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                    gpu_policy: crate::grid::GpuPolicy::Auto,
+                    gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                    gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                    gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
                 },
                 optimizer: false,
                 max_threads: 1,
@@ -10078,6 +10176,10 @@ mod tests {
                 gpu_backend: crate::grid::GpuBackend::Auto,
                 gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                 gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                gpu_policy: crate::grid::GpuPolicy::Auto,
+                gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
             },
             optimizer: false,
             max_threads: 1,
@@ -10237,6 +10339,10 @@ mod tests {
                     gpu_backend: crate::grid::GpuBackend::Auto,
                     gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                     gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                    gpu_policy: crate::grid::GpuPolicy::Auto,
+                    gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                    gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                    gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
                 },
                 optimizer: false,
                 max_threads: 1,
@@ -10548,6 +10654,10 @@ mod tests {
                 gpu_backend: crate::grid::GpuBackend::Auto,
                 gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                 gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                gpu_policy: crate::grid::GpuPolicy::Auto,
+                gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
             },
             max_threads: 1,
             negotiation_rounds: 1,
@@ -10633,6 +10743,10 @@ mod tests {
                     gpu_backend: crate::grid::GpuBackend::Auto,
                     gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                     gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                    gpu_policy: crate::grid::GpuPolicy::Auto,
+                    gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                    gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                    gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
                 },
                 max_threads: 1,
                 octilinear_style: true,
@@ -11065,6 +11179,10 @@ mod tests {
                 gpu_backend: crate::grid::GpuBackend::Auto,
                 gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                 gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                gpu_policy: crate::grid::GpuPolicy::Auto,
+                gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
             },
             max_threads: 1,
             max_grid_refinements: 0,
@@ -11181,6 +11299,10 @@ mod tests {
                 gpu_backend: crate::grid::GpuBackend::Auto,
                 gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                 gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                gpu_policy: crate::grid::GpuPolicy::Auto,
+                gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
             },
             ..options.clone()
         };
@@ -11211,6 +11333,10 @@ mod tests {
                 gpu_backend: crate::grid::GpuBackend::Auto,
                 gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                 gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                gpu_policy: crate::grid::GpuPolicy::Auto,
+                gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
             },
             ..RouterOptions::default()
         };
@@ -11271,6 +11397,10 @@ mod tests {
                 gpu_backend: crate::grid::GpuBackend::Auto,
                 gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                 gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                gpu_policy: crate::grid::GpuPolicy::Auto,
+                gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
             },
             max_threads: 1,
             negotiation_rounds: 1,
@@ -11307,6 +11437,10 @@ mod tests {
                     gpu_backend: crate::grid::GpuBackend::Auto,
                     gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                     gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                    gpu_policy: crate::grid::GpuPolicy::Auto,
+                    gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                    gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                    gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
                 },
                 max_threads: 1,
                 max_steps: 1,
@@ -11341,6 +11475,10 @@ mod tests {
                     gpu_backend: crate::grid::GpuBackend::Auto,
                     gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                     gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                    gpu_policy: crate::grid::GpuPolicy::Auto,
+                    gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                    gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                    gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
                 },
                 max_threads: 1,
                 max_steps: 1,
@@ -11383,6 +11521,10 @@ mod tests {
                 gpu_backend: crate::grid::GpuBackend::Auto,
                 gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                 gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                gpu_policy: crate::grid::GpuPolicy::Auto,
+                gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
             },
             max_threads: 1,
             negotiation_rounds: 1,
@@ -11524,6 +11666,10 @@ mod tests {
                     gpu_backend: crate::grid::GpuBackend::Auto,
                     gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                     gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                    gpu_policy: crate::grid::GpuPolicy::Auto,
+                    gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                    gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                    gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
                 },
                 max_threads: 1,
                 ..RouterOptions::default()
@@ -11592,6 +11738,10 @@ mod tests {
                 gpu_backend: crate::grid::GpuBackend::Auto,
                 gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                 gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                gpu_policy: crate::grid::GpuPolicy::Auto,
+                gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
             },
             max_threads: 1,
             negotiation_rounds: 1,
@@ -12511,6 +12661,10 @@ mod tests {
                 gpu_backend: crate::grid::GpuBackend::Auto,
                 gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
                 gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                gpu_policy: crate::grid::GpuPolicy::Auto,
+                gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
             },
             optimizer: false,
             max_threads: 1,

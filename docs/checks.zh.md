@@ -159,8 +159,10 @@ HTTP 异步作业与 `/health`、指令与工具描述回归词、stdio 与 HTTP
 `KiCad` JSON 板、补充
 `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` 文件、fanout 与 teardrop。
 默认的 `cargo test` 还会在存在合适适配器时运行 GPU 与 CPU 障碍图等价测试;
-`cargo test --no-default-features` 覆盖 CPU-only 回退。CLI 测试在两种 feature
-配置下都接受 `--router.gpu.enabled`。参考夹具只用于本地验证,不会提交。
+`cargo test --no-default-features` 覆盖 CPU-only 回退。CLI 与 MCP 测试在两种
+feature 配置下覆盖 `auto` GPU 建图策略(早期建图 CPU 跳过、层单元窗口、大图
+跳过、`always`/`off` 覆盖以及 requested/effective 选项)。参考夹具只用于本地
+验证,不会提交。
 
 ## 一键运行
 

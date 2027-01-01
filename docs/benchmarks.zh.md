@@ -24,7 +24,7 @@ D3-A 为 `d3.json` 的 99 板 easy 列表,D3-B 为 10 板 medium 列表;D3-C 为
 每个板都用匹配的无走线 `.kicad_pcb` 与 `.kicad_pro` 补充文件从 DSN 布线,
 采用默认配置:`45_degree` 角度规则、严格过孔 DFM 默认值(`via_in_pad` 与
 `via_touching_pad` 关闭,250 um 钻孔间距)、优化器、四轮协商、自动网格细化、
-20 个逻辑 CPU,并启用默认 GPU 障碍图栅格化(CPU 回退),以及针对仍有未布通
+20 个逻辑 CPU,并启用默认 auto GPU 障碍图策略(CPU 回退),以及针对仍有未布通
 连接的板的自动焊盘逃逸降宽重试。SES 用 PCBWorld 的
 `ses_to_kicadpcb.py` 转回 KiCad 板,再用 stock KiCad 9.0.8 AppImage 评分。
 Clean Pass 表示所有连接布通且无 error 级 DRC 违规。Routability 为已布通必需
@@ -557,12 +557,23 @@ TraceMaker 重跑（每板 120 秒、KiCad 10.0.6）在 D3-A/D3-B/D3-C 的 `@1` 
 `just check` 负责保持正确性门禁为绿。
 
 在验证容器的 NVIDIA GeForce RTX 2060(驱动 620.70.06、Vulkan 1.4.357)上,
-只要 feature 与可用适配器存在,默认 GPU 路径就会被尝试,没有规模或耗时阈值。
-在 D3-B 基准板 `0004_MOD-MPU9150_mod-mpu9150` 上,两次默认线程运行在 CPU-only
-构建下为 15.34/15.51 s,启用 GPU feature 后为 13.95/14.11 s(26 张障碍图由
-GPU 栅格化),SES 输出逐字节一致。小板的一次性 GPU 设备与 pipeline 初始化
-(每进程约 0.23-0.30 s)可能超过建图本身;在 12 块板的抽样中,GPU 只在这块
-大板上更快。A* 与 DRC 仍在 CPU 上执行。
+早期 GPU 运行会尝试栅格化每个符合条件的映射。在 D3-B 基准板
+`0004_MOD-MPU9150_mod-mpu9150` 上,两次默认线程运行在 CPU-only 构建下为
+15.34/15.51 s,启用 GPU feature 后为 13.95/14.11 s(26 张障碍图由 GPU 栅格化),
+SES 输出逐字节一致。小板的一次性 GPU 设备与 pipeline 初始化(每进程约
+0.23-0.30 s)可能超过建图本身;在 12 块板的抽样中,GPU 只在这块大板上更快。
+A* 与 DRC 仍在 CPU 上执行。
+
+GPU 障碍图路径现在默认使用 `auto` 策略:一次路由的前 `gpu_min_builds`
+(默认 8)次建图留在 CPU,后续重建只有在地图为 1M-20M 层单元且满足
+`gpu_max_elements`/`gpu_max_tiles` 时才尝试 GPU。`--router.gpu.policy
+always` 恢复无条件尝试以便 A/B 对比,`off` 或 `--router.gpu.enabled=false`
+始终使用 CPU。在 D2/D3-A/D3-B/D3-C 的 43 块配对样本上,GPU 障碍图栅格化的
+建图净成本为 +5.2 s(39 块更慢,只有 4 块重建 86-177 次的重修复板更快),
+而布线时间的主导项是优化器候选搜索而非建图(D2/D3-C 的 A* 节点占 76-81%)。
+auto 策略让单次建图的板留在 CPU,并把 GPU 使用限制在有利尺寸窗口内会多次
+重建的板上;`--router.gpu.min_builds`、`gpu_auto_min_elements` 与
+`gpu_auto_max_elements` 可覆盖这些阈值。
 
 `v0.2.5` 重跑(包含 issue #40-#48 的 main;`v0.3.0` 未改变布线默认值与
 SES 几何)结果为 D2 128/128、D3-A 99/99、

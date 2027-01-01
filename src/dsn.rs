@@ -2166,6 +2166,10 @@ mod tests {
             gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
             gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
             gpu: false,
+            gpu_policy: crate::grid::GpuPolicy::Auto,
+            gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+            gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+            gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
         };
         let maps = crate::grid::build_mapset(&board, &options);
         let cell = maps

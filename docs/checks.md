@@ -182,9 +182,10 @@ boards, supplemental
 `.rules`/`.kicad_dru`/`.kicad_pro`/`.kicad_pcb` files, fanout and teardrops.
 The default `cargo test` run also executes the GPU-vs-CPU map equivalence test
 when a suitable adapter exists, and `cargo test --no-default-features` covers
-the CPU-only fallback. CLI tests accept `--router.gpu.enabled` in both feature
-configurations. Reference fixtures are used for local validation and are not
-committed.
+the CPU-only fallback. CLI and MCP tests cover the `auto` GPU map policy
+(early-build CPU skips, the element window, large-map skips, `always`/`off`
+overrides and requested/effective options) in both feature configurations.
+Reference fixtures are used for local validation and are not committed.
 
 ## One-shot run
 
