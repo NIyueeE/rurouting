@@ -45,6 +45,10 @@ const MAX_OFF_PENALTY: i64 = 2_000;
 
 /// Options for the opt-in coarse G-Cell corridor planner.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent G-Cell switches map directly to CLI and MCP options"
+)]
 pub struct GcellOptions {
     /// Enable coarse corridor guidance; disabled by default so the default
     /// router output is unchanged.
@@ -71,7 +75,7 @@ pub struct GcellOptions {
     /// Corridor dilation radius in coarse cells; 0 disables the near ring.
     pub corridor_dilation: u32,
     /// Multiplier applied to the off-corridor entry penalty derived from the
-    /// coarse-to-fine pitch ratio.
+    /// coarse-to-fine pitch ratio (default 0.5).
     pub off_penalty_factor: f64,
     /// Capacity scale in permille; 1000 keeps the estimated conservative
     /// capacity unchanged.
@@ -83,6 +87,17 @@ pub struct GcellOptions {
     /// Allow coarse guidance in last-mile repairs; off by default so repair
     /// stages behave exactly like the unguided router.
     pub repair_guidance: bool,
+    /// Skip corridor guides for connections whose coarse path spans fewer
+    /// than this many coarse cells; 0 guides every mapped connection.
+    pub min_corridor_cells: u32,
+    /// Ignore the layer mask when testing corridor membership, so a corridor
+    /// guides plan-view topology without biasing the detailed layer choice.
+    pub layer_agnostic: bool,
+    /// Emit corridor guides for dense-bus and layer-biased links.
+    pub guide_bus_links: bool,
+    /// Number of negotiation rounds that apply coarse corridors; 0 applies
+    /// them in every round.
+    pub max_guided_rounds: u32,
 }
 
 impl Default for GcellOptions {
@@ -98,11 +113,15 @@ impl Default for GcellOptions {
             via_cost: 20,
             bend_cost: 2,
             corridor_dilation: 1,
-            off_penalty_factor: 1.0,
+            off_penalty_factor: 0.5,
             capacity_scale_permille: 1000,
             max_expansions: 20_000_000,
             max_expansions_per_connection: 200_000,
             repair_guidance: false,
+            min_corridor_cells: 0,
+            layer_agnostic: false,
+            guide_bus_links: true,
+            max_guided_rounds: 0,
         }
     }
 }
@@ -143,6 +162,11 @@ pub struct GcellStats {
     pub unrouted_connections: usize,
     /// Connections that received a corridor guide.
     pub corridor_connections: usize,
+    /// Connections skipped because their coarse path was shorter than
+    /// `min_corridor_cells`.
+    pub skipped_short_connections: usize,
+    /// Dense-bus connections skipped because `guide_bus_links` is false.
+    pub skipped_bus_connections: usize,
     /// Total near-ring entries emitted across all guides.
     pub near_cells: usize,
     /// True when a deterministic expansion cap stopped planning early.
@@ -179,6 +203,9 @@ pub(crate) struct GcellConnectionView {
     pub from: PinKey,
     /// Target pin or plane.
     pub to: GcellTarget,
+    /// True for dense-bus and layer-biased links whose layer choice is owned
+    /// by the existing dense-bus planner.
+    pub bus: bool,
 }
 
 /// Fine-grid to coarse-grid mapping shared by all guides of one plan.
@@ -211,6 +238,7 @@ pub(crate) struct GcellGuide {
     near: Vec<(u32, u64)>,
     off_penalty: u32,
     near_penalty: u32,
+    layer_agnostic: bool,
 }
 
 impl GcellGuide {
@@ -242,6 +270,11 @@ impl GcellGuide {
     /// Penalty for entering a coarse cell in the near ring.
     pub(crate) fn near_penalty(&self) -> u32 {
         self.near_penalty
+    }
+
+    /// True when corridor membership ignores the coarse layer mask.
+    pub(crate) fn layer_agnostic(&self) -> bool {
+        self.layer_agnostic
     }
 }
 
@@ -484,11 +517,12 @@ pub(crate) fn plan_gcell(
     let outcome = negotiate(&search_context, &mapped_board.mapped, order, control);
     let (off_penalty, near_penalty) =
         entry_penalties(pitch, fine.pitch.max(1), options.off_penalty_factor);
-    let (guides, corridor_connections, near_cells) = build_guides(
+    let guide_build = build_guides(
         coarse,
         &mapping,
         &outcome.paths,
-        options.corridor_dilation,
+        connections,
+        options,
         off_penalty,
         near_penalty,
     );
@@ -497,13 +531,18 @@ pub(crate) fn plan_gcell(
     stats.total_overflow = outcome.total_overflow;
     stats.overflow_resources = outcome.overflow_resources;
     stats.unrouted_connections = outcome.unrouted;
-    stats.corridor_connections = corridor_connections;
-    stats.near_cells = near_cells;
+    stats.corridor_connections = guide_build.corridor_connections;
+    stats.near_cells = guide_build.near_cells;
+    stats.skipped_short_connections = guide_build.skipped_short;
+    stats.skipped_bus_connections = guide_build.skipped_bus;
     stats.budget_exhausted = outcome.budget_exhausted;
     stats.base_cost = outcome.base_cost;
     stats.off_penalty = off_penalty;
     stats.near_penalty = near_penalty;
-    GcellPlan { guides, stats }
+    GcellPlan {
+        guides: guide_build.guides,
+        stats,
+    }
 }
 
 /// Selects the coarse pitch in board units.
@@ -1130,27 +1169,50 @@ fn resource_cell(resource: u32, gcells: usize, width: usize) -> (usize, usize) {
     (cell % safe_width, cell / safe_width)
 }
 
+/// Result of turning coarse paths into per-connection guides.
+struct GuideBuild {
+    guides: Vec<Option<Arc<GcellGuide>>>,
+    corridor_connections: usize,
+    near_cells: usize,
+    skipped_short: usize,
+    skipped_bus: usize,
+}
+
 /// Builds one corridor guide per connected coarse path.
 fn build_guides(
     coarse: Grid,
     mapping: &Arc<GcellMapping>,
     paths: &[Option<CoarsePath>],
-    dilation: u32,
+    connections: &[GcellConnectionView],
+    options: &GcellOptions,
     off_penalty: u32,
     near_penalty: u32,
-) -> (Vec<Option<Arc<GcellGuide>>>, usize, usize) {
+) -> GuideBuild {
     let gcells = coarse.cells();
     let gcells_u32 = u32::try_from(gcells).unwrap_or(1).max(1);
     let width = coarse.width.max(1);
     let height = coarse.height.max(1);
-    let radius = usize::try_from(dilation).unwrap_or(usize::MAX).min(16);
+    let radius = usize::try_from(options.corridor_dilation)
+        .unwrap_or(usize::MAX)
+        .min(16);
+    let min_cells = usize::try_from(options.min_corridor_cells).unwrap_or(0);
     let mut guides: Vec<Option<Arc<GcellGuide>>> = vec![None; paths.len()];
     let mut corridor_connections = 0_usize;
     let mut near_total = 0_usize;
+    let mut skipped_short = 0_usize;
+    let mut skipped_bus = 0_usize;
     for (index, path) in paths.iter().enumerate() {
         let Some(path) = path else {
             continue;
         };
+        if !options.guide_bus_links
+            && connections
+                .get(index)
+                .is_some_and(|connection| connection.bus)
+        {
+            skipped_bus = skipped_bus.saturating_add(1);
+            continue;
+        }
         let mut corridor_map: BTreeMap<u32, u64> = BTreeMap::new();
         for &resource in &path.resources {
             let cell = resource % gcells_u32;
@@ -1162,6 +1224,10 @@ fn build_guides(
             *entry |= bit;
         }
         if corridor_map.is_empty() {
+            continue;
+        }
+        if corridor_map.len() < min_cells {
+            skipped_short = skipped_short.saturating_add(1);
             continue;
         }
         let mut near_map: BTreeMap<u32, u64> = BTreeMap::new();
@@ -1196,10 +1262,17 @@ fn build_guides(
                 near,
                 off_penalty,
                 near_penalty,
+                layer_agnostic: options.layer_agnostic,
             }));
         }
     }
-    (guides, corridor_connections, near_total)
+    GuideBuild {
+        guides,
+        corridor_connections,
+        near_cells: near_total,
+        skipped_short,
+        skipped_bus,
+    }
 }
 
 impl CoarseSearch {
@@ -1537,6 +1610,7 @@ pub(crate) fn displaced_guide(base: &GcellGuide, cells: Vec<(u32, u64)>) -> Arc<
         near: Vec::new(),
         off_penalty: base.off_penalty,
         near_penalty: base.near_penalty,
+        layer_agnostic: base.layer_agnostic,
     })
 }
 
@@ -1667,6 +1741,7 @@ mod tests {
             net: 0,
             from: pin("U1", "1"),
             to: GcellTarget::Pin(pin("U2", "1")),
+            bus: false,
         }]
     }
 
@@ -1868,6 +1943,7 @@ mod tests {
             net: 0,
             from: first.clone(),
             to: GcellTarget::Plane,
+            bus: false,
         }];
         let Some(plan) = class_plan(&board, &views, fine.pitch) else {
             panic!("class plan");
@@ -1965,8 +2041,8 @@ mod tests {
             first.stats.total_overflow
         );
         assert_eq!(first.stats.unrouted_connections, 0);
-        assert_eq!(first.stats.off_penalty, 50);
-        assert_eq!(first.stats.near_penalty, 25);
+        assert_eq!(first.stats.off_penalty, 25);
+        assert_eq!(first.stats.near_penalty, 12);
         assert!(first.stats.near_cells > 0);
         let Some(guide) = first.guides[0].as_ref() else {
             panic!("guide");
@@ -2057,11 +2133,13 @@ mod tests {
                 net: 0,
                 from: pin("U1", "1"),
                 to: GcellTarget::Pin(pin("U2", "1")),
+                bus: false,
             },
             GcellConnectionView {
                 net: 1,
                 from: third,
                 to: GcellTarget::Pin(fourth),
+                bus: false,
             },
         ];
         let planes = HashMap::new();
@@ -2116,6 +2194,7 @@ mod tests {
             net: 0,
             from: first,
             to: GcellTarget::Pin(second),
+            bus: false,
         }];
         let Some(plan) = class_plan(&board, &views, fine.pitch) else {
             panic!("class plan");
@@ -2193,6 +2272,148 @@ mod tests {
         assert_eq!(entry_penalties(10_000, 1_000, 0.5), (50, 25));
         assert_eq!(entry_penalties(5_000, 10_000, 1.0), (20, 10));
         assert_eq!(entry_penalties(5_000, 1_000, 100.0), (2_000, 1_000));
+    }
+
+    #[test]
+    fn more_than_64_layers_skips_planning() {
+        let mut board = base_board(65);
+        let first = pin("U1", "1");
+        let second = pin("U2", "1");
+        board
+            .pads
+            .push(pad(0, first.clone(), 0, circle(40_000, 50_000, 1_200)));
+        board
+            .pads
+            .push(pad(0, second.clone(), 0, circle(160_000, 50_000, 1_200)));
+        board.nets.push(Net {
+            name: "SIG".to_string(),
+            class: 0,
+            pins: vec![first, second],
+            fromto: Vec::new(),
+        });
+        board.classes[0].nets.push(0);
+        let maps = build_mapset(
+            &board,
+            &MapOptions {
+                pitch: Some(10_000),
+                gpu: false,
+                ..MapOptions::default()
+            },
+        );
+        let pin_states = pin_states_for(&board, maps.grid);
+        let views = two_pin_views();
+        let planes = HashMap::new();
+        let result = plan_gcell(
+            &board,
+            &maps,
+            &views,
+            &pin_states,
+            &planes,
+            &[0],
+            &GcellOptions {
+                enabled: true,
+                ..GcellOptions::default()
+            },
+            &RouteControl::unlimited(),
+        );
+        assert_eq!(
+            result.stats.skipped_reason.as_deref(),
+            Some("unsupported layer count")
+        );
+        assert!(result.guides[0].is_none());
+    }
+
+    #[test]
+    fn expansion_budget_exhaustion_is_reported_without_guides() {
+        let board = two_pin_board();
+        let maps = build_mapset(&board, &test_map_options());
+        let fine = maps.grid;
+        let pin_states = pin_states_for(&board, fine);
+        let views = two_pin_views();
+        let planes = HashMap::new();
+        let result = plan_gcell(
+            &board,
+            &maps,
+            &views,
+            &pin_states,
+            &planes,
+            &[0],
+            &GcellOptions {
+                enabled: true,
+                max_expansions: 1,
+                ..GcellOptions::default()
+            },
+            &RouteControl::unlimited(),
+        );
+        assert!(result.stats.budget_exhausted);
+        assert_eq!(result.stats.iterations, 0);
+        assert_eq!(result.stats.unrouted_connections, 1);
+        assert!(result.guides[0].is_none());
+    }
+
+    #[test]
+    fn corridor_gating_skips_short_and_bus_links() {
+        let board = two_pin_board();
+        let maps = build_mapset(&board, &test_map_options());
+        let fine = maps.grid;
+        let pin_states = pin_states_for(&board, fine);
+        let views = two_pin_views();
+        let planes = HashMap::new();
+        let mut bus_views = views.clone();
+        bus_views[0].bus = true;
+        let disabled = GcellOptions {
+            enabled: true,
+            ..GcellOptions::default()
+        };
+        let short = plan_gcell(
+            &board,
+            &maps,
+            &views,
+            &pin_states,
+            &planes,
+            &[0],
+            &GcellOptions {
+                min_corridor_cells: 1_000,
+                ..disabled.clone()
+            },
+            &RouteControl::unlimited(),
+        );
+        assert!(short.guides[0].is_none());
+        assert_eq!(short.stats.skipped_short_connections, 1);
+        assert_eq!(short.stats.corridor_connections, 0);
+        let no_bus = plan_gcell(
+            &board,
+            &maps,
+            &bus_views,
+            &pin_states,
+            &planes,
+            &[0],
+            &GcellOptions {
+                guide_bus_links: false,
+                ..disabled
+            },
+            &RouteControl::unlimited(),
+        );
+        assert!(no_bus.guides[0].is_none());
+        assert_eq!(no_bus.stats.skipped_bus_connections, 1);
+        let agnostic = plan_gcell(
+            &board,
+            &maps,
+            &views,
+            &pin_states,
+            &planes,
+            &[0],
+            &GcellOptions {
+                enabled: true,
+                layer_agnostic: true,
+                ..GcellOptions::default()
+            },
+            &RouteControl::unlimited(),
+        );
+        let Some(guide) = agnostic.guides[0].as_ref() else {
+            panic!("layer-agnostic guide");
+        };
+        assert!(guide.layer_agnostic());
     }
 
     #[test]

@@ -59,6 +59,14 @@ pub struct RouteConfig {
     pub history_step: u32,
     /// History corridor width in grid pitches on each side.
     pub history_band_pitches: u32,
+    /// Opt-in PathFinder-style present-congestion cost for soft/rip-up
+    /// searches, plus overuse history feedback in negotiation rounds.
+    pub present_congestion: bool,
+    /// Step cost per unit of present-congestion load in a soft search.
+    pub present_congestion_weight: u32,
+    /// Extra history deposited on present-congested corridor cells of failed
+    /// connections; 0 disables the feedback.
+    pub present_congestion_history_step: u32,
     /// Reverse-reachability pruning budget in cells; 0 disables pruning.
     pub reachability_budget_cells: usize,
     /// Optimizer weighted via penalty in grid pitches.
@@ -206,9 +214,31 @@ pub struct RouteConfig {
     pub portfolio_variants: Vec<String>,
     /// Maximum number of variants run by one route.
     pub portfolio_max_variants: usize,
+    /// Adaptive coarse-cell budget that keeps the 0.5 mm pitch.
+    pub gcell_target_cells: usize,
+    /// Hard per-layer coarse-cell cap.
+    pub gcell_max_cells: usize,
+    /// Maximum deterministic coarse A* expansions per plan.
+    pub gcell_max_expansions: u64,
+    /// Maximum coarse A* expansions per connection (0 = unlimited).
+    pub gcell_max_expansions_per_connection: u64,
+    /// Allow coarse guidance in last-mile repairs.
+    pub gcell_repair_guidance: bool,
+    /// Minimum coarse path length in cells that still receives a guide.
+    pub gcell_min_corridor_cells: u32,
+    /// Ignore the coarse layer mask when matching corridors.
+    pub gcell_layer_agnostic: bool,
+    /// Guide dense-bus and layer-biased links.
+    pub gcell_guide_bus_links: bool,
+    /// Negotiation rounds that apply coarse corridors; 0 = all rounds.
+    pub gcell_max_guided_rounds: u32,
 }
 
 impl Default for RouteConfig {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the flat default mirrors the public route option surface"
+    )]
     fn default() -> Self {
         Self {
             max_passes: 10,
@@ -226,6 +256,9 @@ impl Default for RouteConfig {
             foreign_net_penalty: 200,
             history_step: 10,
             history_band_pitches: 8,
+            present_congestion: false,
+            present_congestion_weight: 8,
+            present_congestion_history_step: 10,
             reachability_budget_cells: 100_000,
             optimizer_via_penalty_pitches: 10,
             optimizer_detour_threshold_percent: 50.0,
@@ -293,7 +326,7 @@ impl Default for RouteConfig {
             gcell_via_cost: 20,
             gcell_bend_cost: 2,
             gcell_corridor_dilation: 1,
-            gcell_off_penalty_factor: 1.0,
+            gcell_off_penalty_factor: 0.5,
             gcell_capacity_scale_permille: 1000,
             portfolio_enabled: false,
             portfolio_variants: crate::portfolio::DEFAULT_PORTFOLIO_VARIANTS
@@ -301,6 +334,15 @@ impl Default for RouteConfig {
                 .map(|name| (*name).to_string())
                 .collect(),
             portfolio_max_variants: crate::portfolio::DEFAULT_PORTFOLIO_MAX_VARIANTS,
+            gcell_target_cells: 20_000,
+            gcell_max_cells: 65_536,
+            gcell_max_expansions: 20_000_000,
+            gcell_max_expansions_per_connection: 200_000,
+            gcell_repair_guidance: false,
+            gcell_min_corridor_cells: 0,
+            gcell_layer_agnostic: false,
+            gcell_guide_bus_links: true,
+            gcell_max_guided_rounds: 0,
         }
     }
 }
@@ -460,6 +502,15 @@ impl RouteConfig {
         if self.gcell_corridor_dilation > 8 {
             return Err("gcell_corridor_dilation must be at most 8".to_string());
         }
+        if self.gcell_target_cells == 0 {
+            return Err("gcell_target_cells must be at least 1".to_string());
+        }
+        if self.gcell_max_cells == 0 {
+            return Err("gcell_max_cells must be at least 1".to_string());
+        }
+        if self.gcell_max_expansions == 0 {
+            return Err("gcell_max_expansions must be at least 1".to_string());
+        }
         Ok(())
     }
 
@@ -549,6 +600,10 @@ impl RouteConfig {
     }
 
     /// Converts the configuration to board-unit router options.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "configuration conversion maps the flat CLI/MCP surface into router options"
+    )]
     #[must_use]
     pub fn to_router_options(&self, board: &Board) -> RouterOptions {
         let units_per_micrometer = board.resolution.units_per_micrometer();
@@ -592,6 +647,7 @@ impl RouteConfig {
                 gpu_min_builds: self.gpu_min_builds,
                 gpu_auto_min_elements: self.gpu_auto_min_elements,
                 gpu_auto_max_elements: self.gpu_auto_max_elements,
+                present_congestion: self.present_congestion,
             },
             optimizer: self.optimizer,
             optimizer_passes: self.optimizer_passes,
@@ -610,6 +666,8 @@ impl RouteConfig {
             foreign_net_penalty: self.foreign_net_penalty,
             history_step: self.history_step,
             history_band_pitches: self.history_band_pitches,
+            present_congestion_weight: self.present_congestion_weight,
+            present_congestion_history_step: self.present_congestion_history_step,
             reachability_budget_cells: self.reachability_budget_cells,
             optimizer_via_penalty_pitches: self.optimizer_via_penalty_pitches,
             optimizer_detour_threshold_percent: self.optimizer_detour_threshold_percent,
@@ -643,7 +701,15 @@ impl RouteConfig {
                 corridor_dilation: self.gcell_corridor_dilation,
                 off_penalty_factor: self.gcell_off_penalty_factor,
                 capacity_scale_permille: self.gcell_capacity_scale_permille,
-                ..crate::gcell::GcellOptions::default()
+                target_cells: self.gcell_target_cells,
+                max_cells: self.gcell_max_cells,
+                max_expansions: self.gcell_max_expansions,
+                max_expansions_per_connection: self.gcell_max_expansions_per_connection,
+                repair_guidance: self.gcell_repair_guidance,
+                min_corridor_cells: self.gcell_min_corridor_cells,
+                layer_agnostic: self.gcell_layer_agnostic,
+                guide_bus_links: self.gcell_guide_bus_links,
+                max_guided_rounds: self.gcell_max_guided_rounds,
             },
             portfolio: self.portfolio_options(),
         }
@@ -1137,10 +1203,11 @@ pub fn estimate_routing_memory_breakdown(
     let layers = u64::try_from(board.layers.len().max(1)).unwrap_or(u64::MAX);
     let classes = u64::try_from(board.classes.len().max(1)).unwrap_or(u64::MAX);
     let workers = u64::try_from(worker_threads.max(1)).unwrap_or(u64::MAX);
+    let present_bytes = if options.map.present_congestion { 2 } else { 0 };
     let map_bytes = classes
         .saturating_mul(layers)
         .saturating_mul(cells)
-        .saturating_mul(8);
+        .saturating_mul(8_u64.saturating_add(present_bytes));
     let history_bytes = cells.saturating_mul(4);
     let searcher_bytes = workers
         .saturating_mul(layers)
