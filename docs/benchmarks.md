@@ -629,6 +629,31 @@ D* search wall times (10.40 s, 7.68 s, 53.11 s, 305.65 s) were collected while
 other jobs loaded the host and are directional only; compare these rows on
 Clean Pass, geometry and fallback/moved counts.
 
+### Gated G-Cell on the full base 247
+
+The structural and cost gates decide which boards plan when `gcell_enabled=true`: wide crossing dense-bus boards skip (`0496`, `0033`), small/easy boards with fewer than 24 connections and a fine grid under 3,000,000 cells skip (all 128 D2 boards and 97 of 99 D3-A boards, including `0099`), and guides are dropped after coarse negotiation when it exceeds `gcell_max_plan_iterations` (2), does not converge or exhausts its expansion budget (`0599`, `0626`). Skipped boards run the unguided rounds and are baseline-identical by construction; SES bytes were verified identical on `0033`, `0099`, D2 `board_00000`, `0599` and `0626` (`0496` was not rerun under the gate and keeps its unchanged baseline row). Baseline rows are `finalbase_*` on main `580a8fd`/`54dfda8` (the two differ only in docs); gated rows run `--router.gcell.enabled=true`. Wall times were collected on a heavily loaded shared host and are directional; node counts and geometry are deterministic.
+
+| Split | Boards | Gated | Clean Pass | Mean WL base -> gated (mm) | Mean vias base -> gated | Mean nodes base -> gated | Total wall s base -> gated |
+|---|---:|---:|---|---:|---:|---:|---:|
+| D2 | 128 | 0 (all skipped) | 128/128 | 342.158 -> 342.158 | 3.727 -> 3.727 | 4.40M -> 4.40M | 200.4 -> 200.4 |
+| D3-A | 99 | 2 (`0083`, `0098`) | 99/99 | 121.011 -> 119.968 | 2.687 -> 2.707 | 1.99M -> 1.78M | 175.2 -> 172.9 |
+| D3-B | 10 | 10 | 10/10 | 425.832 -> 428.657 | 15.500 -> 16.900 | 7.60M -> 8.51M | 52.1 -> 94.7 |
+| D3-C (9, non-0496) | 9 | 9 (2 cost-gated) | 9/9 | 1205.123 -> 1198.456 | 77.556 -> 79.000 | 18.73M -> 23.77M | 89.6 -> 100.9 |
+| `0496` | 1 | 0 (wide bus) | 1/1 | 631.113 -> 631.113 | 90.000 -> 90.000 | 901.44M -> 901.44M | 740.0 -> 740.0 |
+| **All 247** | **247** | **21** | **247/247** | **289.522 -> 288.975 (-0.19%)** | **6.826 -> 6.943 (+1.72%)** | **7.72M -> 7.86M (+1.76%)** | **1257 -> 1309 (+4.1%)** |
+
+DRC and unconnected stay 0 on every board. The gates remove the known structural failures (`0496`/`0033`, `0099`, `0599`/`0626`) and keep the big wins: `0083` 543.72 -> 437.58 mm (-19.5%, nodes 90.3M -> 69.3M), `0400` 678.52 -> 594.96 mm (-12.3%, vias 77 -> 63), `0473` 1276.70 -> 1227.80 mm (-3.8%, vias 100 -> 88), `0423` 520.40 -> 498.81 mm, `0003` 201.15 -> 191.67 mm, `0005` 227.22 -> 201.83 mm and `0010` vias 13 -> 5. Gated G-Cell is still mixed overall: mean wirelength improves only 0.19% while vias (+1.7%), nodes (+1.8%) and wall time (+4.1%) worsen, and several boards regress badly (`0520`: passes 1 -> 8, nodes 13.71M -> 71.65M, vias 40 -> 50; `0448`: vias 74 -> 101, WL +2%; `0546`: vias 13 -> 23; `0571`: WL +5%; D3-B `0004`: WL +14% and 17 -> 19 passes; `0006`: vias 10 -> 18). G-Cell therefore stays **default off**; the portfolio auto policy (baseline first, deterministic auto gate, champion by routed/repair/cost) is the mechanism to harvest the wins without those regressions.
+
+Failure fixtures (direct CLI, `--router.max_threads=4`, DRC from `-drc`):
+
+| Fixture | Routed base -> gated | Passes | A* nodes | DRC base -> gated | Wall s base -> gated | Gate |
+|---|---|---:|---:|---|---:|---|
+| `Issue508-SMD-routing-issue-demo` | 4/6 -> 4/6 | 11 -> 9 | 7.23M -> 5.42M | 0 -> 0 | 5.9 -> 3.7 | guided |
+| `PCBench-retroreflectors-CONGFLOCK` | 5/10 -> 5/10 | 12 -> 12 | 0.18M -> 0.18M | 9 -> 9 | 1.2 -> 1.3 | small-board skip |
+| `Issue558-dev-board` | 94/94 -> 94/94 | 18 -> 18 | 150.53M -> 150.53M | 0 -> 0 | 103.6 -> 98.8 | cost-gate skip |
+
+`Issue508` is the only fixture where G-Cell kept guides; it reached the same 4/6 routed with two fewer passes and 25% fewer A* nodes. The other two skipped and reproduced their baseline routing and DRC. `BGA_Escape_Test_HARD_v2` (300 nets, 2031 pads, six layers) exceeded the 300 s per-run fixture limit on baseline and was stopped; the two small BGA garland fixtures were not reached.
+
 ## Published PCBWorld-Bench results
 
 The table below is the PCBWorld paper's main **Table 3** (`@5` protocol:
