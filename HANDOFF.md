@@ -53,6 +53,28 @@ record the state at the time of those changes.
   the PR description; fixtures cover two_pin, fixed_copper_map,
   routing_intent, two_layer, placement-adjusted and adjusted-input runs.
 
+- Opt-in PathFinder-style present-congestion negotiation (2027-01-02, branch
+  `feat/pathfinder-present`, default off): `--router.autorouter.present_congestion`
+  keeps an optional per-layer/per-cell routed-copper load (`Vec<u16>`, same
+  clearance footprint as `blocked`; allocated only when enabled) on
+  `ObstacleMap`, charges `present_congestion_weight * min(load, 16)` (default
+  weight 8) only on foreign-occupied cells in soft/rip-up searches, and keeps
+  hard search legal-only without present cost. Failed-round overuse feedback
+  deposits `present_congestion_history_step` (default 10) once per foreign
+  present corridor cell per round; memory estimate adds 2 bytes/layer-cell/
+  class when enabled. GPU hybrid search (separate branch) must fall back to CPU
+  while `soft && present_weight > 0 && !map.present.is_empty()`. Weight-8 hard
+  D3-C slice (0473/0520/0546/0599/0626): flag-off fields match current main
+  (0473 1276.700736 mm / 100 vias / 419 tracks includes the optimizer-parallel
+  delta); flag-on keeps 5/5 Clean Pass, 0 unconnected/DRC, 0473 1276.900736 /
+  100 / 419 (harness 6.36 -> 8.99 s; back-to-back 6.37 vs 6.23 s), 0520/0546/
+  0599 geometry identical, 0626 1870.562525 / 118 / 570 vs 1866.594253 / 118 /
+  571 (back-to-back 11.83 vs 13.58 s). Weight 20 (original default) on 0473
+  caused 17 passes/3 rounds/337M nodes/164.9 s for 1237.891748 / 84 vias;
+  weight 20 with history step 0 still 19 passes/4 rounds/375M nodes/217 s,
+  while weight 0/history 10 and weight 8/4 stayed 1 pass/~6 s. Remaining
+  validation (0083, D2/D3-A/D3-B samples, 0496/dense, main-binary flag-off
+  comparison) pending; option remains opt-in/default-off.
 - Multi-pin A* attach (unreleased, after v0.4.0): main-round connections of
   MST-decomposed multi-pin nets add the pad cells of every pin in the
   connection's current connected component to the A* source set, so branches

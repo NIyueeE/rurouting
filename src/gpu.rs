@@ -1360,6 +1360,7 @@ fn build_maps_inner(
             grid,
             blocked,
             via_blocked,
+            present: Vec::new(),
         });
     }
     Some(maps)

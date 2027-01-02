@@ -31,6 +31,10 @@ use rayon::prelude::*;
 
 const DEFAULT_GRID_REFINEMENTS: u32 = 2;
 
+/// Maximum present-congestion load charged per cell, keeping the cost bounded
+/// so a very dense cluster cannot dominate ordering through saturation.
+const PRESENT_LOAD_CAP: u32 = 16;
+
 type SearchKey = Reverse<u64>;
 type SearchHeap = RadixHeapMap<SearchKey, usize>;
 
@@ -486,6 +490,12 @@ pub struct RouterOptions {
     pub history_step: u32,
     /// History corridor width in grid pitches on each side.
     pub history_band_pitches: u32,
+    /// Step cost per unit of present-congestion load in a soft search; active
+    /// only when `map.present_congestion` is enabled.
+    pub present_congestion_weight: u32,
+    /// Extra history deposited on present-congested cells of a failed
+    /// connection's corridor; 0 disables the feedback.
+    pub present_congestion_history_step: u32,
     /// Reverse-reachability pruning budget in cells; 0 disables pruning.
     pub reachability_budget_cells: usize,
     /// Weighted via penalty used by the optimizer, in grid pitches.
@@ -554,6 +564,7 @@ impl Default for RouterOptions {
                 gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                 gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                 gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                present_congestion: false,
             },
             optimizer: true,
             optimizer_passes: 2,
@@ -572,6 +583,8 @@ impl Default for RouterOptions {
             foreign_net_penalty: 200,
             history_step: 10,
             history_band_pitches: 8,
+            present_congestion_weight: 8,
+            present_congestion_history_step: 10,
             reachability_budget_cells: 100_000,
             optimizer_via_penalty_pitches: 10,
             optimizer_detour_threshold_percent: 50.0,
@@ -593,6 +606,18 @@ impl Default for RouterOptions {
             octilinear_style: false,
             angle_restriction: AngleRestriction::FortyFiveDegree,
             dfm: DfmOptions::default(),
+        }
+    }
+}
+
+impl RouterOptions {
+    /// Present-congestion cost weight active for soft searches. Zero when the
+    /// feature is disabled or the map has no occupancy surface.
+    fn soft_present_weight(&self) -> u32 {
+        if self.map.present_congestion {
+            self.present_congestion_weight
+        } else {
+            0
         }
     }
 }
@@ -638,6 +663,10 @@ pub struct RouteStats {
     pub negotiation_rounds: u32,
     /// Structured reason negotiation stopped early, when one was recorded.
     pub negotiation_stopped: Option<String>,
+    /// Whether present-congestion cost and overuse feedback were enabled.
+    pub present_congestion: bool,
+    /// Overuse history cell deposits made by present-congestion feedback.
+    pub present_congestion_history_cells: u64,
     /// Grid pitch in board units.
     pub grid_pitch: i64,
     /// Grid width in cells.
@@ -1004,6 +1033,7 @@ struct RetryTotals {
     gpu_maps: usize,
     style_traces: usize,
     rounds: u32,
+    present_history_cells: u64,
     accepted: u32,
     attempts: u32,
     skipped: u32,
@@ -1018,6 +1048,7 @@ impl RetryTotals {
             gpu_maps: result.stats.gpu_maps,
             style_traces: result.stats.style_traces,
             rounds: result.stats.negotiation_rounds,
+            present_history_cells: result.stats.present_congestion_history_cells,
             ..Self::default()
         }
     }
@@ -1028,6 +1059,9 @@ impl RetryTotals {
         self.gpu_maps = self.gpu_maps.saturating_add(result.stats.gpu_maps);
         self.style_traces = self.style_traces.saturating_add(result.stats.style_traces);
         self.rounds = self.rounds.max(result.stats.negotiation_rounds);
+        self.present_history_cells = self
+            .present_history_cells
+            .saturating_add(result.stats.present_congestion_history_cells);
     }
 
     fn finish(&self, best: &mut RoutingResult, status: RouteStatus) {
@@ -1036,6 +1070,7 @@ impl RetryTotals {
         best.stats.gpu_maps = self.gpu_maps;
         best.stats.style_traces = self.style_traces;
         best.stats.negotiation_rounds = self.rounds;
+        best.stats.present_congestion_history_cells = self.present_history_cells;
         best.stats.grid_refinements = self.accepted;
         best.stats.grid_refinement_attempts = self.attempts;
         best.stats.grid_refinement_skipped = self.skipped;
@@ -1544,6 +1579,8 @@ fn stopped_before_maps(
             teardrops_skipped: 0,
             negotiation_rounds: 0,
             negotiation_stopped: None,
+            present_congestion: options.map.present_congestion,
+            present_congestion_history_cells: 0,
             grid_pitch: options.map.pitch.unwrap_or(0),
             grid_width: 0,
             grid_height: 0,
@@ -1730,6 +1767,7 @@ fn route_board_once(
     let mut negotiation_stopped: Option<String> = None;
     let mut stagnant_rounds = 0_u32;
     let mut gpu_maps = 0_usize;
+    let mut present_congestion_history_cells = 0_u64;
     let mut round_stats: Vec<RoundStats> = Vec::new();
     let mut status = control.check_stop().unwrap_or(RouteStatus::Completed);
     if status == RouteStatus::Completed {
@@ -1775,6 +1813,34 @@ fn route_board_once(
                 .enumerate()
                 .filter_map(|(index, route)| route.is_none().then_some(index))
                 .collect();
+            // Present-congestion overuse feedback: cells on a failed
+            // connection's corridor that still carry routed-copper load on its
+            // class map. Deduplicated so each cell is deposited at most once
+            // per round, deterministically ordered.
+            let present_overuse: Vec<usize> = if options.map.present_congestion
+                && options.present_congestion_history_step > 0
+                && !failed.is_empty()
+            {
+                let mut cells = Vec::new();
+                for &index in &failed {
+                    if let Some(connection) = connections.get(index) {
+                        present_overuse_cells(
+                            &outcome.maps,
+                            grid,
+                            board,
+                            &pin_pads,
+                            connection,
+                            options.history_band_pitches,
+                            &mut cells,
+                        );
+                    }
+                }
+                cells.sort_unstable();
+                cells.dedup();
+                cells
+            } else {
+                Vec::new()
+            };
             if best_routes.is_none() || routed > best_routed_count {
                 best_routed_count = routed;
                 best_routes = Some(outcome.routes);
@@ -1822,6 +1888,16 @@ fn route_board_once(
                         options.history_step,
                         options.history_band_pitches,
                     );
+                }
+            }
+            for &cell in &present_overuse {
+                if let Some(entry) = history.get_mut(cell) {
+                    let before = *entry;
+                    *entry = entry.saturating_add(options.present_congestion_history_step);
+                    if *entry > before {
+                        present_congestion_history_cells =
+                            present_congestion_history_cells.saturating_add(1);
+                    }
                 }
             }
             if !failed.is_empty() {
@@ -1968,6 +2044,8 @@ fn route_board_once(
         teardrops_skipped,
         negotiation_rounds: rounds_used,
         negotiation_stopped,
+        present_congestion: options.map.present_congestion,
+        present_congestion_history_cells,
         grid_pitch: grid.pitch,
         grid_width: grid.width,
         grid_height: grid.height,
@@ -2264,6 +2342,7 @@ impl RoundContext<'_> {
                             max_steps: options.max_steps,
                             via_cost: options.via_cost,
                             foreign_penalty: options.foreign_net_penalty,
+                            present_weight: options.soft_present_weight(),
                             reachability_budget: options.reachability_budget_cells,
                             angle_restriction: options.angle_restriction,
                         };
@@ -2308,6 +2387,7 @@ impl RoundContext<'_> {
                         max_steps: options.max_steps,
                         via_cost: options.via_cost,
                         foreign_penalty: options.foreign_net_penalty,
+                        present_weight: options.soft_present_weight(),
                         reachability_budget: options.reachability_budget_cells,
                         angle_restriction: options.angle_restriction,
                     };
@@ -2380,6 +2460,7 @@ impl RoundContext<'_> {
                         max_steps: options.max_steps,
                         via_cost: options.via_cost,
                         foreign_penalty: options.foreign_net_penalty,
+                        present_weight: options.soft_present_weight(),
                         reachability_budget: options.reachability_budget_cells,
                         angle_restriction: options.angle_restriction,
                     };
@@ -2449,6 +2530,7 @@ impl RoundContext<'_> {
                         max_steps: options.max_steps,
                         via_cost: options.via_cost,
                         foreign_penalty: options.foreign_net_penalty,
+                        present_weight: options.soft_present_weight(),
                         reachability_budget: options.reachability_budget_cells,
                         angle_restriction: options.angle_restriction,
                     };
@@ -2645,6 +2727,63 @@ fn deposit_history(
     }
 }
 
+/// Collects corridor cells of a failed connection that are occupied by foreign
+/// routed copper on the connection's class map. Own-net copper, hard blocks
+/// and board-edge cells are excluded so the opt-in overuse history feedback
+/// targets contested foreign resources rather than the connection's own trunk.
+fn present_overuse_cells(
+    maps: &MapSet,
+    grid: crate::grid::Grid,
+    board: &Board,
+    pin_pads: &HashMap<PinKey, Vec<usize>>,
+    connection: &Connection,
+    band_pitches: u32,
+    out: &mut Vec<usize>,
+) {
+    let ConnectionTarget::Pin(target_pin) = &connection.to else {
+        return;
+    };
+    let Some(from) = pin_center(board, pin_pads, &connection.from) else {
+        return;
+    };
+    let Some(to) = pin_center(board, pin_pads, target_pin) else {
+        return;
+    };
+    let class = board.nets.get(connection.net).map_or(0, |net| net.class);
+    let map = maps.for_class(class);
+    if map.present.is_empty() {
+        return;
+    }
+    let own = net_value(connection.net);
+    let band = board
+        .class_width(class)
+        .max(1)
+        .saturating_div(2)
+        .saturating_add(grid.pitch.saturating_mul(i64::from(band_pitches)));
+    let Some((x0, x1, y0, y1)) = grid.bbox_cells(BBox::new(from, to).expanded(band)) else {
+        return;
+    };
+    let layers = board.layers.len().max(1);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let cell = y * grid.width + x;
+            if !point_segment_within(grid.center(cell), from, to, band) {
+                continue;
+            }
+            if (0..layers).any(|layer| {
+                let value = map.value(layer, cell);
+                value != 0
+                    && value != own
+                    && value != HARD_BLOCK
+                    && value != EDGE_BLOCK
+                    && map.present_load(layer, cell) > 0
+            }) {
+                out.push(cell);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Connection {
     net: usize,
@@ -2738,6 +2877,7 @@ struct RouteEnv<'a> {
     max_steps: u64,
     via_cost: u32,
     foreign_penalty: u32,
+    present_weight: u32,
     reachability_budget: usize,
     angle_restriction: AngleRestriction,
 }
@@ -2810,6 +2950,7 @@ fn parallel_candidates(
     let max_steps = env.max_steps;
     let via_cost = env.via_cost;
     let foreign_penalty = env.foreign_penalty;
+    let present_weight = env.present_weight;
     let reachability_budget = env.reachability_budget;
     let angle_restriction = env.angle_restriction;
     let grid = maps.grid;
@@ -2832,6 +2973,7 @@ fn parallel_candidates(
                     max_steps,
                     via_cost,
                     foreign_penalty,
+                    present_weight,
                     reachability_budget,
                     angle_restriction,
                 };
@@ -2938,6 +3080,7 @@ fn optimizer_parallel_batch(
     let max_steps = env.max_steps;
     let via_cost = env.via_cost;
     let foreign_penalty = env.foreign_penalty;
+    let present_weight = env.present_weight;
     let reachability_budget = env.reachability_budget;
     let angle_restriction = env.angle_restriction;
     let grid = maps.grid;
@@ -2972,6 +3115,7 @@ fn optimizer_parallel_batch(
                     max_steps,
                     via_cost,
                     foreign_penalty,
+                    present_weight,
                     reachability_budget,
                     angle_restriction,
                 };
@@ -3079,7 +3223,8 @@ fn soft_retry(
 /// guided bus routes fixed.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the rip-up retry threads the routing state, protect list and active route view"
+    clippy::too_many_lines,
+    reason = "the rip-up retry threads the routing state, protect list and active route view in one place"
 )]
 fn soft_retry_protected(
     args: &RipupArgs<'_>,
@@ -3124,6 +3269,7 @@ fn soft_retry_protected(
             max_steps: args.options.max_steps,
             via_cost: args.options.via_cost,
             foreign_penalty: args.options.foreign_net_penalty,
+            present_weight: args.options.soft_present_weight(),
             reachability_budget: args.options.reachability_budget_cells,
             angle_restriction: args.options.angle_restriction,
         };
@@ -3292,6 +3438,7 @@ fn attempt_ripup_and_route(
             max_steps: args.options.max_steps,
             via_cost: args.options.via_cost,
             foreign_penalty: args.options.foreign_net_penalty,
+            present_weight: args.options.soft_present_weight(),
             reachability_budget: args.options.reachability_budget_cells,
             angle_restriction: args.options.angle_restriction,
         };
@@ -3325,6 +3472,7 @@ fn attempt_ripup_and_route(
             max_steps: args.options.max_steps,
             via_cost: args.options.via_cost,
             foreign_penalty: args.options.foreign_net_penalty,
+            present_weight: args.options.soft_present_weight(),
             reachability_budget: args.options.reachability_budget_cells,
             angle_restriction: args.options.angle_restriction,
         };
@@ -3699,6 +3847,7 @@ fn repair_unrouted_window(
                     max_steps: args.options.max_steps,
                     via_cost: args.options.via_cost,
                     foreign_penalty: args.options.foreign_net_penalty,
+                    present_weight: args.options.soft_present_weight(),
                     reachability_budget: args.options.reachability_budget_cells,
                     angle_restriction: args.options.angle_restriction,
                 };
@@ -5510,6 +5659,7 @@ fn route_window_connection(
         max_steps: args.options.max_steps,
         via_cost: args.options.via_cost,
         foreign_penalty: args.options.foreign_net_penalty,
+        present_weight: args.options.soft_present_weight(),
         reachability_budget: args.options.reachability_budget_cells,
         angle_restriction: args.options.angle_restriction,
     };
@@ -6103,6 +6253,7 @@ impl OptimizerContext<'_> {
             max_steps: self.options.max_steps,
             via_cost: self.options.via_cost,
             foreign_penalty: self.options.foreign_net_penalty,
+            present_weight: self.options.soft_present_weight(),
             reachability_budget: self.options.reachability_budget_cells,
             angle_restriction: self.options.angle_restriction,
         }
@@ -8198,6 +8349,9 @@ fn route_connection(
 ) -> Option<RouteCopper> {
     searcher.via_cost = env.via_cost;
     searcher.foreign_penalty = env.foreign_penalty;
+    // Hard search keeps legal-only routing: present congestion is charged in
+    // soft/rip-up searches only.
+    searcher.present_weight = 0;
     searcher.reachability_budget = env.reachability_budget;
     apply_bus_layer_penalty(env, connection, searcher);
     let board = env.board;
@@ -8317,6 +8471,7 @@ fn soft_path(
 ) -> Option<Vec<usize>> {
     searcher.via_cost = env.via_cost;
     searcher.foreign_penalty = env.foreign_penalty;
+    searcher.present_weight = env.present_weight;
     searcher.reachability_budget = env.reachability_budget;
     apply_bus_layer_penalty(env, connection, searcher);
     let board = env.board;
@@ -8909,6 +9064,7 @@ struct Searcher {
     search_steps: u64,
     via_cost: u32,
     foreign_penalty: u32,
+    present_weight: u32,
     reachability_budget: usize,
     angle_restriction: AngleRestriction,
     layer_penalty: Vec<u32>,
@@ -8934,6 +9090,7 @@ impl Searcher {
             search_steps: 0,
             via_cost: 80,
             foreign_penalty: 200,
+            present_weight: 0,
             reachability_budget: 100_000,
             angle_restriction: AngleRestriction::FortyFiveDegree,
             layer_penalty: vec![0; layers.max(1)],
@@ -8950,6 +9107,14 @@ impl Searcher {
             self.data.fill(0);
             self.generation = 1;
         }
+    }
+
+    /// Whether present-congestion cost is active for this search. Callers that
+    /// prepare an accelerated search request (for example the GPU hybrid
+    /// pathfinder) must fall back to the CPU search when this returns true,
+    /// because the present surface is not modelled in their cost field.
+    pub(crate) fn present_congestion_active(&self, map: &ObstacleMap, soft: bool) -> bool {
+        soft && self.present_weight > 0 && !map.present.is_empty()
     }
 
     #[expect(
@@ -9035,6 +9200,7 @@ impl Searcher {
         self.search_steps = 0;
         let own = net_value(net);
         let history_active = !history.is_empty();
+        let present_active = self.present_congestion_active(map, soft);
         let generation_bits = u64::from(self.generation) << 32;
         for &source in sources {
             let cell = source % self.cells;
@@ -9131,6 +9297,23 @@ impl Searcher {
                         }
                     }
                     let extra = if foreign { self.foreign_penalty } else { 0 };
+                    // Present congestion is charged only on foreign-occupied
+                    // cells, so own-net copper and open cells stay free. The
+                    // load approximates local congestion pressure, not an
+                    // exact per-resource occupancy count.
+                    let present_extra = if present_active && foreign {
+                        present_cost(
+                            self.present_weight,
+                            u32::from(
+                                map.present
+                                    .get(layer_base + next_cell)
+                                    .copied()
+                                    .unwrap_or(0),
+                            ),
+                        )
+                    } else {
+                        0
+                    };
                     let history_cost = if history_active {
                         history.get(next_cell).copied().unwrap_or(0)
                     } else {
@@ -9150,6 +9333,7 @@ impl Searcher {
                         .saturating_add(layer_extra)
                         .saturating_add(lane_extra)
                         .saturating_add(extra)
+                        .saturating_add(present_extra)
                         .saturating_add(history_cost);
                     let next_state = layer_base + next_cell;
                     let heuristic = heuristic(next_x, next_y, &target_boxes);
@@ -9168,6 +9352,16 @@ impl Searcher {
                 })
             });
             if !layer_vias.is_empty() && slot_ok && !self.forbid_vias {
+                let via_cell_value = map.blocked.get(layer_base + cell).copied().unwrap_or(0);
+                let via_foreign = via_cell_value != 0 && via_cell_value != own;
+                let present_extra = if present_active && via_foreign {
+                    present_cost(
+                        self.present_weight,
+                        u32::from(map.present.get(layer_base + cell).copied().unwrap_or(0)),
+                    )
+                } else {
+                    0
+                };
                 let history_cost = if history_active {
                     history.get(cell).copied().unwrap_or(0)
                 } else {
@@ -9192,7 +9386,8 @@ impl Searcher {
                 let via_g = g_cost
                     .saturating_add(self.via_cost)
                     .saturating_add(history_cost)
-                    .saturating_add(via_guide_extra);
+                    .saturating_add(via_guide_extra)
+                    .saturating_add(present_extra);
                 let via_heuristic = heuristic(cell_x, cell_y, &target_boxes);
                 for link in layer_vias {
                     let Some(definition) = board.vias.get(link.definition) else {
@@ -9372,6 +9567,12 @@ fn passable(value: u32, own: u32, soft: bool) -> bool {
     value == 0 || value == own || (soft && value != HARD_BLOCK && value != EDGE_BLOCK)
 }
 
+/// Non-negative present-congestion cost for one cell load. The load is capped
+/// so a very dense cluster keeps a bounded, non-saturating price.
+fn present_cost(weight: u32, load: u32) -> u32 {
+    weight.saturating_mul(load.min(PRESENT_LOAD_CAP))
+}
+
 fn via_passable_at(map: &ObstacleMap, cells: usize, layer: usize, cell: usize, own: u32) -> bool {
     let index = layer.saturating_mul(cells).saturating_add(cell);
     let value = map.via_blocked.get(index).copied().unwrap_or(HARD_BLOCK);
@@ -9514,8 +9715,9 @@ mod tests {
         plan_dense_bus_lane_guides, plan_dense_bus_via_guides, plane_indices_by_net,
         repair_unrouted_dense_bus, repair_unrouted_window, round_guard_reason, round_state_seen,
         route_board, route_board_with_control, route_conflicts, route_connection_with_attach,
-        route_exceeds_detour_threshold, route_state_hash,
+        route_exceeds_detour_threshold, route_state_hash, via_links_for_class,
     };
+    use crate::grid::{MapSet, ObstacleMap, net_value};
 
     fn two_pin_board() -> Board {
         let first = PinKey {
@@ -9855,6 +10057,7 @@ mod tests {
                     gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                     gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                     gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                    present_congestion: false,
                 },
                 ..RouterOptions::default()
             },
@@ -9946,6 +10149,7 @@ mod tests {
                     gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                     gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                     gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                    present_congestion: false,
                 },
                 ..RouterOptions::default()
             },
@@ -9985,6 +10189,7 @@ mod tests {
                     gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                     gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                     gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                    present_congestion: false,
                 },
                 ..RouterOptions::default()
             },
@@ -10053,6 +10258,7 @@ mod tests {
                 gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                 gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                 gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                present_congestion: false,
             },
             max_threads: 2,
             ..RouterOptions::default()
@@ -10152,6 +10358,7 @@ mod tests {
                     gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                     gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                     gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                    present_congestion: false,
                 },
                 max_threads: 1,
                 ..RouterOptions::default()
@@ -10178,6 +10385,7 @@ mod tests {
                     gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                     gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                     gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                    present_congestion: false,
                 },
                 max_threads: 1,
                 fanout: true,
@@ -10224,6 +10432,7 @@ mod tests {
                     gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                     gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                     gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                    present_congestion: false,
                 },
                 max_threads: 1,
                 teardrops: true,
@@ -10317,6 +10526,7 @@ mod tests {
                     gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                     gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                     gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                    present_congestion: false,
                 },
                 max_threads: 1,
                 max_steps: 500,
@@ -10356,6 +10566,7 @@ mod tests {
                     gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                     gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                     gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                    present_congestion: false,
                 },
                 max_threads: 1,
                 max_steps: 1,
@@ -10414,6 +10625,7 @@ mod tests {
                     gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                     gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                     gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                    present_congestion: false,
                 },
                 max_threads: 1,
                 negotiation_rounds: 1,
@@ -10452,6 +10664,7 @@ mod tests {
                     gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                     gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                     gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                    present_congestion: false,
                 },
                 optimizer: false,
                 max_threads: 1,
@@ -10490,6 +10703,7 @@ mod tests {
                 gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                 gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                 gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                present_congestion: false,
             },
             optimizer: false,
             max_threads: 1,
@@ -10653,6 +10867,7 @@ mod tests {
                     gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                     gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                     gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                    present_congestion: false,
                 },
                 optimizer: false,
                 max_threads: 1,
@@ -10968,6 +11183,7 @@ mod tests {
                 gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                 gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                 gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                present_congestion: false,
             },
             max_threads: 1,
             negotiation_rounds: 1,
@@ -11057,6 +11273,7 @@ mod tests {
                     gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                     gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                     gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                    present_congestion: false,
                 },
                 max_threads: 1,
                 octilinear_style: true,
@@ -11493,6 +11710,7 @@ mod tests {
                 gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                 gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                 gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                present_congestion: false,
             },
             max_threads: 1,
             max_grid_refinements: 0,
@@ -11613,6 +11831,7 @@ mod tests {
                 gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                 gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                 gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                present_congestion: false,
             },
             ..options.clone()
         };
@@ -11647,6 +11866,7 @@ mod tests {
                 gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                 gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                 gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                present_congestion: false,
             },
             ..RouterOptions::default()
         };
@@ -11711,6 +11931,7 @@ mod tests {
                 gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                 gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                 gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                present_congestion: false,
             },
             max_threads: 1,
             negotiation_rounds: 1,
@@ -11751,6 +11972,7 @@ mod tests {
                     gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                     gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                     gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                    present_congestion: false,
                 },
                 max_threads: 1,
                 max_steps: 1,
@@ -11789,6 +12011,7 @@ mod tests {
                     gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                     gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                     gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                    present_congestion: false,
                 },
                 max_threads: 1,
                 max_steps: 1,
@@ -11835,6 +12058,7 @@ mod tests {
                 gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                 gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                 gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                present_congestion: false,
             },
             max_threads: 1,
             negotiation_rounds: 1,
@@ -11980,6 +12204,7 @@ mod tests {
                     gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                     gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                     gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                    present_congestion: false,
                 },
                 max_threads: 1,
                 ..RouterOptions::default()
@@ -12052,6 +12277,7 @@ mod tests {
                 gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                 gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                 gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                present_congestion: false,
             },
             max_threads: 1,
             negotiation_rounds: 1,
@@ -12975,6 +13201,7 @@ mod tests {
                 gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                 gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                 gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                present_congestion: false,
             },
             optimizer: false,
             max_threads: 1,
@@ -13241,6 +13468,7 @@ mod tests {
             max_steps: options.max_steps,
             via_cost: options.via_cost,
             foreign_penalty: options.foreign_net_penalty,
+            present_weight: options.soft_present_weight(),
             reachability_budget: options.reachability_budget_cells,
             angle_restriction: options.angle_restriction,
         };
@@ -13330,6 +13558,7 @@ mod tests {
             max_steps: options.max_steps,
             via_cost: options.via_cost,
             foreign_penalty: options.foreign_net_penalty,
+            present_weight: options.soft_present_weight(),
             reachability_budget: options.reachability_budget_cells,
             angle_restriction: options.angle_restriction,
         };
@@ -13446,6 +13675,7 @@ mod tests {
                 max_steps: self.options.max_steps,
                 via_cost: self.options.via_cost,
                 foreign_penalty: self.options.foreign_net_penalty,
+                present_weight: self.options.soft_present_weight(),
                 reachability_budget: self.options.reachability_budget_cells,
                 angle_restriction: self.options.angle_restriction,
             }
@@ -13773,6 +14003,7 @@ mod tests {
                 gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                 gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                 gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                present_congestion: false,
             },
             max_threads: threads,
             negotiation_rounds: 1,
@@ -14201,5 +14432,330 @@ mod tests {
         assert_eq!(stop, Some(RouteStatus::Stopped));
         assert_eq!(summary.improved, 2);
         assert!(summary.cost_after < summary.cost_before);
+    }
+
+    fn present_search_board() -> Board {
+        let mut board = two_pin_board();
+        board.pads.clear();
+        board.nets.clear();
+        board.classes[0].nets.clear();
+        board.classes[0].width = 100;
+        board.classes[0].clearance = 100;
+        board.default_width = 100;
+        board.default_clearance = 100;
+        for name in ["A", "B"] {
+            board.nets.push(Net {
+                name: name.to_string(),
+                class: 0,
+                pins: Vec::new(),
+                fromto: Vec::new(),
+            });
+        }
+        board.classes[0].nets = vec![0, 1];
+        board
+    }
+
+    fn present_search_maps(board: &Board) -> MapSet {
+        let options = RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: false,
+                pitch: Some(1_000),
+                present_congestion: true,
+                ..crate::grid::MapOptions::default()
+            },
+            ..RouterOptions::default()
+        };
+        let mut maps = build_maps(board, &options.map, None, &options.dfm);
+        let mut traces = vec![Trace {
+            net: 1,
+            layer: 0,
+            width: 100,
+            points: vec![Point::new(10_000, 0), Point::new(10_000, 20_000)],
+            protected: false,
+        }];
+        for x in [9_700, 9_750, 9_800, 9_850, 10_150, 10_200, 10_250, 10_300] {
+            traces.push(Trace {
+                net: 1,
+                layer: 0,
+                width: 100,
+                points: vec![Point::new(x, 8_000), Point::new(x, 12_000)],
+                protected: false,
+            });
+        }
+        maps.add_copper(board, &traces, &[]);
+        maps
+    }
+
+    fn soft_cost(map: &ObstacleMap, weight: u32, path: &[usize]) -> u64 {
+        let mut cost = 0_u64;
+        for pair in path.windows(2) {
+            let [prev, next] = pair else { continue };
+            let prev_cell = prev % map.grid.cells();
+            let next_cell = next % map.grid.cells();
+            let (px, py) = map.grid.cell_xy(prev_cell);
+            let (nx, ny) = map.grid.cell_xy(next_cell);
+            let step: u64 = if px != nx && py != ny { 14 } else { 10 };
+            let value = map.value(0, next_cell);
+            let foreign = value != 0 && value != net_value(0);
+            let foreign_cost: u64 = if foreign { 200 } else { 0 };
+            let present = if foreign {
+                super::present_cost(weight, map.present_load(0, next_cell))
+            } else {
+                0
+            };
+            cost += step + foreign_cost + u64::from(present);
+        }
+        cost
+    }
+
+    #[test]
+    fn present_cost_is_bounded_non_negative_and_monotone() {
+        assert_eq!(super::present_cost(0, 64), 0);
+        assert_eq!(super::present_cost(20, 0), 0);
+        assert_eq!(super::present_cost(20, 3), 60);
+        assert_eq!(
+            super::present_cost(20, u32::from(u16::MAX)),
+            20 * super::PRESENT_LOAD_CAP
+        );
+        assert_eq!(super::present_cost(u32::MAX, u32::from(u16::MAX)), u32::MAX);
+        let mut previous = 0;
+        for load in 0..=80_u32 {
+            let cost = super::present_cost(20, load);
+            assert!(cost >= previous, "present cost must be monotone");
+            previous = cost;
+        }
+    }
+
+    #[test]
+    fn soft_present_cost_steers_search_while_hard_search_ignores_it() -> Result<(), String> {
+        let board = present_search_board();
+        let maps = present_search_maps(&board);
+        let map = maps.for_class(0);
+        let width = maps.grid.width;
+        let state = |x: usize, y: usize| y * width + x;
+        let class_via_links = build_via_links(&board);
+        let via_links = via_links_for_class(&class_via_links, 0).to_vec();
+        let mut searcher = Searcher::new(maps.grid, 1);
+        searcher.reachability_budget = 100_000;
+        let history = [];
+
+        // Soft search across a full-height foreign barrier whose middle carries
+        // a cluster of same-net copper (higher present load, same blocked band).
+        let sources = [state(3, 10)];
+        let targets = [state(17, 10)];
+        searcher.present_weight = 0;
+        let base = searcher
+            .find_path(
+                map,
+                &board,
+                0,
+                &sources,
+                &targets,
+                &[],
+                &history,
+                true,
+                &via_links,
+            )
+            .ok_or_else(|| "base soft path missing".to_string())?;
+        searcher.present_weight = 20;
+        let weighted = searcher
+            .find_path(
+                map,
+                &board,
+                0,
+                &sources,
+                &targets,
+                &[],
+                &history,
+                true,
+                &via_links,
+            )
+            .ok_or_else(|| "weighted soft path missing".to_string())?;
+        assert_ne!(
+            base, weighted,
+            "present cost must change the soft path through the loaded cluster"
+        );
+        let base_under_weight = soft_cost(map, 20, &base);
+        let weighted_cost = soft_cost(map, 20, &weighted);
+        assert!(
+            weighted_cost <= base_under_weight,
+            "weighted path {weighted_cost} must not cost more than base path {base_under_weight}"
+        );
+        let base_load: u32 = base
+            .iter()
+            .skip(1)
+            .map(|&state| map.present_load(0, state % map.grid.cells()))
+            .sum();
+        let weighted_load: u32 = weighted
+            .iter()
+            .skip(1)
+            .map(|&state| map.present_load(0, state % map.grid.cells()))
+            .sum();
+        assert!(
+            weighted_load < base_load,
+            "weighted path load {weighted_load} must be below base load {base_load}"
+        );
+
+        // Hard search must ignore present cost entirely.
+        let hard_sources = [state(6, 10)];
+        let hard_targets = [state(8, 10)];
+        searcher.present_weight = 0;
+        let hard_zero = searcher.find_path(
+            map,
+            &board,
+            0,
+            &hard_sources,
+            &hard_targets,
+            &[],
+            &history,
+            false,
+            &via_links,
+        );
+        searcher.present_weight = 20;
+        let hard_weighted = searcher.find_path(
+            map,
+            &board,
+            0,
+            &hard_sources,
+            &hard_targets,
+            &[],
+            &history,
+            false,
+            &via_links,
+        );
+        assert!(hard_zero.is_some(), "hard path must exist on the same side");
+        assert_eq!(hard_zero, hard_weighted);
+        Ok(())
+    }
+
+    #[test]
+    fn present_congestion_is_opt_in_and_keeps_round_zero_routing_identical() {
+        let board = two_pin_board();
+        let base = RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: false,
+                pitch: Some(100),
+                ..crate::grid::MapOptions::default()
+            },
+            optimizer: false,
+            max_threads: 1,
+            negotiation_rounds: 1,
+            ..RouterOptions::default()
+        };
+        let enabled = RouterOptions {
+            map: crate::grid::MapOptions {
+                present_congestion: true,
+                ..base.map.clone()
+            },
+            ..base.clone()
+        };
+        let off = route_board(&board, &base);
+        let on = route_board(&board, &enabled);
+        assert!(!off.stats.present_congestion);
+        assert!(on.stats.present_congestion);
+        assert_eq!(off.stats.present_congestion_history_cells, 0);
+        assert_eq!(on.stats.present_congestion_history_cells, 0);
+        assert_eq!(off.traces, on.traces);
+        assert_eq!(off.vias, on.vias);
+        assert_eq!(off.stats.nodes, on.stats.nodes);
+        assert_eq!(off.stats.routed, on.stats.routed);
+    }
+
+    fn present_feedback_board() -> Board {
+        let mut board = blocked_round_board();
+        board.pads.retain(|pad| pad.net != Some(1));
+        let from = PinKey {
+            component: "U3".to_string(),
+            pin: "1".to_string(),
+        };
+        let to = PinKey {
+            component: "U4".to_string(),
+            pin: "1".to_string(),
+        };
+        board.pads.push(Pad {
+            net: Some(1),
+            pin: from,
+            layer: 0,
+            is_smd: true,
+            shape: Shape::Circle {
+                center: Point::new(15_500, 6_000),
+                radius: 500,
+            },
+        });
+        board.pads.push(Pad {
+            net: Some(1),
+            pin: to,
+            layer: 0,
+            is_smd: true,
+            shape: Shape::Circle {
+                center: Point::new(15_500, 15_000),
+                radius: 500,
+            },
+        });
+        board
+    }
+
+    #[test]
+    fn present_overuse_feedback_is_deterministic_across_runs_and_threads() {
+        let board = present_feedback_board();
+        let base = RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: false,
+                pitch: Some(100),
+                present_congestion: true,
+                ..crate::grid::MapOptions::default()
+            },
+            optimizer: false,
+            max_threads: 1,
+            negotiation_rounds: 2,
+            max_passes: 2,
+            history_band_pitches: 12,
+            ..RouterOptions::default()
+        };
+        let first = route_board(&board, &base);
+        let second = route_board(&board, &base);
+        assert_eq!(first.stats.routed, 1);
+        assert_eq!(first.stats.unrouted, 1);
+        assert!(first.stats.present_congestion);
+        assert!(
+            first.stats.present_congestion_history_cells > 0,
+            "failed corridor must deposit overuse history on routed-copper load"
+        );
+        assert_eq!(first.traces, second.traces);
+        assert_eq!(first.vias, second.vias);
+        assert_eq!(
+            first.stats.present_congestion_history_cells,
+            second.stats.present_congestion_history_cells
+        );
+        assert_eq!(first.stats.nodes, second.stats.nodes);
+
+        let threaded = RouterOptions {
+            max_threads: 4,
+            ..base.clone()
+        };
+        let parallel = route_board(&board, &threaded);
+        let parallel_second = route_board(&board, &threaded);
+        assert_eq!(first.stats.routed, parallel.stats.routed);
+        assert_eq!(parallel.traces, parallel_second.traces);
+        assert_eq!(parallel.vias, parallel_second.vias);
+        assert_eq!(parallel.stats.nodes, parallel_second.stats.nodes);
+        assert_eq!(
+            parallel.stats.present_congestion_history_cells,
+            parallel_second.stats.present_congestion_history_cells
+        );
+
+        // Turning the feature off keeps the same retained legal route on this
+        // board where the only soft searches fail.
+        let off = RouterOptions {
+            map: crate::grid::MapOptions {
+                present_congestion: false,
+                ..base.map.clone()
+            },
+            ..base.clone()
+        };
+        let without = route_board(&board, &off);
+        assert_eq!(without.traces, first.traces);
+        assert_eq!(without.vias, first.vias);
+        assert_eq!(without.stats.routed, first.stats.routed);
     }
 }

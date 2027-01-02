@@ -41,6 +41,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `fixed_copper_map.dsn`, width/coordinate/net/layer/protect/drop/placement
   mutations, rotation and lock reconstruction, ignored-class/routing-intent
   categories with fixed copper, and MCP/CLI schema and default-off checks.
+- Opt-in present-congestion negotiation. `--router.autorouter.present_congestion`
+  (default false) maintains an optional per-layer, per-cell routed-copper load
+  on the obstacle maps and charges a non-negative present-congestion price
+  (`present_congestion_weight`, default 8, load capped at 16) on foreign-cell
+  step and via costs in soft/rip-up searches only; hard search keeps
+  legal-only routing and is unchanged. Failed connections also deposit
+  `present_congestion_history_step` (default 10) once per present-congested
+  foreign corridor cell per round. The load surface is allocated only when
+  the option is on (+2 bytes per layer-cell per net class, included in the
+  routing memory estimate). Route results echo `present_congestion` and
+  `present_congestion_history_cells`; CLI and MCP expose the three options.
+  Default-off routing is byte/field-identical.
 
 - Multi-pin A* attach. Main-round searches for spanning-tree connections of
   multi-pin nets now add the pad cells of every pin in the connection's current
