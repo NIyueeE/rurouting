@@ -425,6 +425,52 @@ There are no Clean Pass, unconnected or error-level DRC regressions; 53 of the
 D* placement rows below were rerun with the same binary; `0496` reuses the
 0.4.0 D3-C* row because the wide-bus gate makes its routing identical.
 
+### Copper-cell mid-trace attach (opt-in)
+
+`--router.attach.copper` (MCP `copper_attach`, default false) extends the
+multi-pin source set with passable grid cells inside routed same-net trace and
+via copper of the connection's component; the dependency rules and board gates
+are in [Router algorithm](router.md#routing-algorithm). It is not enabled by
+default: the evaluated slice below improves wirelength slightly but raises vias
+and fixture search work, and the full 247-board validation is still pending.
+
+D3-B (all 10 boards, one flag-on harness run compared with the current-main
+`finalmain_d3b` row; wall time overlapped other validation work and is
+indicative only):
+
+| Mode | Clean Pass | Unconn. | DRC | Mean WL | Mean vias | Mean time | A* nodes |
+|------|------------|--------:|----:|---------|-----------|-----------|----------|
+| current main (off) | 10/10 | 0 | 0 | 425.832 mm | 15.5 | 6.72 s | 75,980,807 |
+| `--router.attach.copper=true` | 10/10 | 0 | 0 | 424.959 mm | 16.1 | 5.34 s | 76,739,499 |
+
+All ten rows change copper; there are no Clean Pass, unconnected or DRC
+regressions. Mean wirelength falls 0.872 mm (-0.20%) while mean vias rise 0.6
+(+3.9%) and A* nodes rise 1.0%. Per board, wirelength moves from -7.24 mm
+(`0007`) to +13.53 mm (`0009`); via changes are `0004` 18 -> 15, `0005`
+10 -> 9, `0006` 10 -> 13, `0007` 2 -> 4, `0008` 18 -> 19, `0009` 48 -> 49
+and `0010` 13 -> 16, with the other three boards unchanged. The mixed
+wirelength/via result and the fixture overhead below are why the option stays
+off by default; the lead runs the full base-247 and D* validation before any
+default promotion.
+
+Failure fixtures (direct CLI, same release binary, default options vs
+`--router.attach.copper=true`):
+
+| Fixture | Mode | Routed | Passes | A* nodes | DRC violations |
+|---------|------|--------|-------:|----------|---------------:|
+| `Issue508-SMD-routing-issue-demo` | main / off | 4/6 | 11 | 7,227,286 | 0 |
+| `Issue508-SMD-routing-issue-demo` | copper on | 4/6 | 11 | 7,227,286 | 0 |
+| `PCBench-retroreflectors-CONGFLOCK` | main / off | 5/10 | 12 | 182,088 | 9 |
+| `PCBench-retroreflectors-CONGFLOCK` | copper on | 5/10 | 16 | 254,982 | 9 |
+| `Issue558-dev-board` | main / off | 94/94 | 18 | 157,072,866 | 0 |
+| `Issue558-dev-board` | copper on | 94/94 | 19 | 161,996,584 | 0 |
+
+The SMD demo is unchanged; CONGFLOCK keeps the same routed count and the same
+nine existing findings while taking four more passes and 40% more nodes;
+Issue558 keeps 94/94 and zero DRC with one more pass and 3.1% more nodes
+(119 s vs 113 s wall). A candidate binary with the flag off produced identical
+routed counts, passes, node counts and DRC on all three fixtures.
+
 ### Present-congestion negotiation (opt-in)
 
 `--router.autorouter.present_congestion` is default-off (weight 8, load cap

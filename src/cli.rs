@@ -98,6 +98,7 @@ struct Cli {
     gpu_search_min_nodes: Option<u64>,
     gpu_search_mode: Option<String>,
     octilinear_style: Option<bool>,
+    copper_attach: Option<bool>,
     gcell_enabled: Option<bool>,
     gcell_pitch_um: Option<f64>,
     gcell_max_iterations: Option<u32>,
@@ -350,6 +351,7 @@ pub fn run(args: &[String]) -> ExitCode {
             .unwrap_or(crate::gpu_search::DEFAULT_GPU_SEARCH_MIN_NODES),
         gpu_search_mode: cli.gpu_search_mode.unwrap_or_else(|| "prune".to_string()),
         octilinear_style: cli.octilinear_style.unwrap_or(false),
+        copper_attach: cli.copper_attach.unwrap_or(false),
         gcell_enabled: cli.gcell_enabled.unwrap_or(false),
         gcell_pitch_um: cli.gcell_pitch_um,
         gcell_max_iterations: cli.gcell_max_iterations.unwrap_or(4),
@@ -1716,6 +1718,10 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.octilinear_style =
                         Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "router.attach.copper" => {
+                    cli.copper_attach =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
                 "angle_restriction" | "router.autorouter.angle_restriction" => {
                     cli.angle_restriction = Some(take_value(args, &mut index, inline, name)?);
                 }
@@ -2093,6 +2099,7 @@ OPTIONS:
   --router.teardrops.max_width_um <um>      maximum teardrop width; 0 = no bound
   --router.octilinear_style.max_iterations <n>
                                             octilinear simplification iterations (default 3)
+  --router.attach.copper <true|false>       opt-in copper-cell mid-trace attach (default false)
   --router.gcell.enabled <true|false>       opt-in coarse G-Cell corridor guidance (default false)
   --router.gcell.pitch_um <um>              coarse pitch; unset = adaptive 0.5/1.0 mm
   --router.gcell.max_iterations <n>         coarse negotiation iterations (default 4)

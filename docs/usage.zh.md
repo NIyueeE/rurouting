@@ -322,6 +322,11 @@ rurouting profile -de <design.dsn> [options]
   略增线长或弯折)。默认的 45 度布线规则不依赖该开关。
 - `--router.octilinear_style.max_iterations <n>`:每条走线的简化迭代数
   (默认 3)。
+- `--router.attach.copper <true|false>`:多引脚网络的可选铜单元中途接入
+  (默认 false)。主轮 A* 还可以从该连接所在连通分量的同网已布走线/过孔铜上
+  起步;依赖跟踪会让拆线、窗口修复与优化器在移动父走线时一并移动接入分支。
+  存在密集总线链路的板、带引导的密集总线链路以及启用 `octilinear_style` 的
+  运行仍只使用焊盘接入。见[布线器架构](router.zh.md#布线算法)。
 - `--angle_restriction <45_degree|90_degree|any_angle>`:新布走线的板级角度
   规则(默认 `45_degree`)。`45_degree` 允许水平、垂直与 45 度段;
   `90_degree` 只允许水平/垂直;`any_angle` 保留任意角度捷径。固定输入铜
@@ -722,6 +727,7 @@ route 参数名,未知字段和不支持的 schema 版本会被拒绝,凭据不�
   "plane_as_obstacle": false,
   "gpu_enabled": true,
   "octilinear_style_enabled": false,
+  "copper_attach": false,
   "gcell_enabled": false,
   "gcell_layer_agnostic": false,
   "gcell_off_penalty_factor": 0.5,
@@ -813,6 +819,17 @@ partial、优雅停止与检查点)都遵守该规则;`90_degree` 把搜索限�
 结果报告 `optimizer_skipped_partial` 且
 `effective_options.optimizer_applied: false`,
 `effective_options.octilinear_applied` 反映清理是否执行。
+
+`copper_attach`(CLI `--router.attach.copper`)是可选的多引脚扩展:主轮 A*
+除了组件引脚焊盘外,还可以从该连接所在连通分量的同网已布走线或过孔铜上
+起步。每条接入走线记录所属父走线与接入单元;拆线会扩展到传递依赖,窗口修复
+会把依赖一并纳入窗口,优化器会跳过拥有铜接入子走线的走线,最终出口检查会在
+父铜不再覆盖接入单元时丢弃该分支而不是输出悬空铜。存在密集总线链路(任意
+`bus_group` 或 `bus_crossing` 链路)的板、带引导的密集总线链路以及启用
+`octilinear_style_enabled=true` 的运行仍只使用原有焊盘接入。
+`requested_options` 回显 `copper_attach`;`effective_options.copper_attach`
+仅在请求且未与 `octilinear_style_enabled` 同时启用时为真。默认 false;该功能
+的评测见[基准与性能](benchmarks.zh.md)。
 
 当 `completed` 的布线仍留下未布通连接时,布线器会再做一次自动的焊盘逃逸
 降宽重试。默认把受影响网类的宽度降低 10%(不低于最窄网类宽度)后重布;

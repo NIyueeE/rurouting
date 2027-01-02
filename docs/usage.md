@@ -369,6 +369,13 @@ rurouting profile -de <design.dsn> [options]
   default 45-degree routing rule does not depend on this flag.
 - `--router.octilinear_style.max_iterations <n>`: simplification iterations per
   trace (default 3).
+- `--router.attach.copper <true|false>`: opt-in copper-cell mid-trace attach
+  for multi-pin nets (default false). Main-round A* may also start on routed
+  same-net trace/via copper of the connection's component, and dependency
+  tracking makes rip-up, window repair and the optimizer move attached branches
+  with their owner. Boards with dense-bus links, guided dense-bus links and
+  runs with `octilinear_style` enabled keep pad-only attach. See
+  [Router architecture](router.md#routing-algorithm).
 - `--angle_restriction <45_degree|90_degree|any_angle>`: board-level angle
   policy for newly routed copper (default `45_degree`). `45_degree` allows
   horizontal, vertical and 45-degree segments; `90_degree` only horizontal and
@@ -858,6 +865,7 @@ do not belong in the file.
   "plane_as_obstacle": false,
   "gpu_enabled": true,
   "octilinear_style_enabled": false,
+  "copper_attach": false,
   "gcell_enabled": false,
   "gcell_layer_agnostic": false,
   "gcell_off_penalty_factor": 0.5,
@@ -963,6 +971,20 @@ cancellation still skips cleanup and writes no output. The optimizer remains
 completed-only; a partial or stopped route reports `optimizer_skipped_partial`
 and `effective_options.optimizer_applied: false`, while
 `effective_options.octilinear_applied` reflects whether cleanup ran.
+
+`copper_attach` (CLI `--router.attach.copper`) is an opt-in multi-pin
+extension that lets main-round A* start on routed same-net trace or via copper
+of the connection's component, not just on component pin pads. Each attached
+route records its owning route and join cell; rip-up expands to transitive
+dependents, window repair includes them in its window, the optimizer skips a
+route with copper-attached children, and the final gate drops any branch whose
+owner copper no longer covers its join cell instead of emitting stranded
+copper. Dense-bus boards (any `bus_group` or `bus_crossing` link), guided
+dense-bus links and runs with `octilinear_style_enabled=true` keep the existing
+pad-only attach. `requested_options` echoes `copper_attach`;
+`effective_options.copper_attach` is true only when it is requested and not
+combined with `octilinear_style_enabled`. Default false; the feature is
+evaluated in [Benchmarks and performance](benchmarks.md).
 
 When a completed route still leaves connections unrouted, the router makes one
 automatic pad-escape retry. By default it reroutes with the widths of the

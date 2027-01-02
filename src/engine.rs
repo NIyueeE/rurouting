@@ -163,6 +163,8 @@ pub struct RouteConfig {
     pub gpu: bool,
     /// Rewrite final traces into clearance-checked octilinear segments.
     pub octilinear_style: bool,
+    /// Opt-in copper-cell mid-trace attach for multi-pin nets.
+    pub copper_attach: bool,
     /// Board-level trace angle policy: `45_degree`, `90_degree` or `any_angle`.
     pub angle_restriction: String,
     /// Allow a via center inside a same-net SMD pad.
@@ -312,6 +314,7 @@ impl Default for RouteConfig {
             priority_net_classes: Vec::new(),
             gpu: cfg!(feature = "gpu"),
             octilinear_style: false,
+            copper_attach: false,
             angle_restriction: "45_degree".to_string(),
             via_in_pad: false,
             via_touching_pad: false,
@@ -701,6 +704,7 @@ impl RouteConfig {
             max_steps: self.max_steps,
             priority_net_classes: self.priority_net_classes.clone(),
             octilinear_style: self.octilinear_style,
+            copper_attach: self.copper_attach,
             angle_restriction: crate::router::AngleRestriction::parse(&self.angle_restriction)
                 .unwrap_or_default(),
             dfm: resolve_dfm_options(board, self),

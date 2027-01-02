@@ -85,7 +85,8 @@ D3-B* 10/10, D3-C* 10/10; fixed parts never moved).
   path, `path` extraction is experimental, and CPU is the fallback. It is off
   by default.
 - Other opt-in engine stages, all off by default: coarse G-Cell corridor
-  guidance (`--router.gcell.enabled`), approximate PathFinder-style
+  guidance (`--router.gcell.enabled`), copper-cell mid-trace attach for
+  multi-pin nets (`--router.attach.copper`), approximate PathFinder-style
   present-congestion cost for soft/rip-up searches
   (`--router.autorouter.present_congestion`, experimental and not recommended
   on dense-bus boards), and deterministic sequential portfolio racing

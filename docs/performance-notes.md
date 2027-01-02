@@ -223,6 +223,37 @@ path under the wide-crossing-bus rule. Search nodes fall on D2 (-16.5%) and
 rise modestly on the other splits; recorded wall times and the D* placement
 rows are in [Benchmarks and performance](benchmarks.md).
 
+## Copper-cell mid-trace attach stays opt-in
+
+Pad-level multi-pin attach joins branches only at permanent pin pads. A
+mid-trace T-junction can be shorter still, so the opt-in `copper_attach`
+(`--router.attach.copper`) also offers passable cells inside routed same-net
+trace and via copper of the connection's component. Unlike pads, routed copper
+is not permanent: a parent route can be ripped, optimized away or re-simplified.
+Each attached route therefore records a `copper_dep` (owning route index and
+join cell), its anchor remains an endpoint pin already in the component, and
+every route-set mutation carries the dependency: rip-up expands to transitive
+dependents and refuses to hit a protected route, window repair includes
+dependents (dropping roots whose closure would move protected copper), the
+optimizer skips any route with a copper-attached child at candidate selection
+and acceptance, `octilinear_style` cleanup skips parent traces, neckdown
+recovery runs with copper attach off, and boards with any dense-bus link keep
+pad-only attach. A final output gate drops a branch whose owner copper no longer
+covers its join cell; release runs never emit stranded copper, and debug builds
+assert the same invariant at every commit point.
+
+The first evaluation keeps the feature opt-in. On D3-B (10 boards) it keeps
+10/10 Clean Pass with zero DRC/unconnected regressions and lowers mean
+wirelength 425.832 -> 424.959 mm (-0.20%), but raises mean vias 15.5 -> 16.1 and
+A* nodes 1.0% (76.74M vs 75.98M); per-board wirelength ranges from -7.24 to
++13.53 mm. On the failure fixtures it is neutral on the SMD demo, costs four
+extra passes and 40% more nodes on CONGFLOCK at the same routed count and DRC,
+and adds one pass and 3.1% nodes on Issue558 at the same 94/94 and zero DRC.
+With the flag off, routed counts, passes, nodes and DRC are identical to main on
+all three fixtures. The mixed wirelength/via result and fixture overhead are why
+the default stays off until the full base-247 and D* validation supports
+promotion; exact rows are in [Benchmarks and performance](benchmarks.md).
+
 ## Coarse G-Cell guidance is an opt-in variant
 
 Global coarse planning was added as an experiment, not as a new default. A new

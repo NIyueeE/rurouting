@@ -138,6 +138,22 @@ and in the last-mile window and dense-bus repairs, which keep the proven
 pin-to-pin routing. Two-pin nets, explicit `fromto` pairs and plane targets are
 unchanged.
 
+By default that extension uses pin pads only. The opt-in `copper_attach`
+(`--router.attach.copper`) also offers passable grid cells inside routed
+same-net trace copper and via shapes of the component as A* sources. The anchor
+stays an endpoint pin of the owning route that is already in the component, and
+each attached route records the owning route index and join cell. Dependency
+tracking then keeps the copper connected: rip-up expands its set to every
+transitive copper dependent, last-mile window repair includes dependents in its
+window, and the optimizer skips any route with a copper-attached dependent (the
+check is repeated at acceptance because a child can attach mid-pass). The
+`octilinear_style` cleanup skips parent routes, the neckdown recovery runs
+without copper attach, and boards with any `bus_group` or `bus_crossing` link
+keep pad-only attach so dense-bus lane planning and windows stay untouched. A
+final output gate drops any branch whose owner copper no longer covers its join
+cell rather than emitting stranded copper. See
+[Benchmarks and performance](benchmarks.md) for the opt-in measurements.
+
 Via selection is per net class: a class's `(circuit (use_via ...))` padstack is
 used when it spans the transition layers, and the first spanning definition is
 the fallback when no class selection exists. Existing DSN copper marked

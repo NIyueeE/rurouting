@@ -9,6 +9,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Opt-in copper-cell mid-trace attach for multi-pin nets (default off). The
+  main-round A* source set for an MST-decomposed multi-pin connection may now
+  also contain passable grid cells strictly inside routed same-net trace copper
+  (trace width) and inside via padstack shapes (per layer, relative to the via
+  center) of the connection's connected component; the lowest route index owns
+  a shared cell and the anchor stays an endpoint pin of the owning route that is
+  already in the component. Each attached route records the anchor pin and a
+  `copper_dep` (owner index + join cell), and component edges follow the real
+  anchor. Dependency tracking keeps attached branches connected: rip-up expands
+  to transitive copper dependents and refuses when that closure hits a
+  protected route, last-mile window repair includes dependents in its window
+  and drops roots whose closure hits protected routes, the optimizer skips any
+  route with a copper-attached dependent (re-checked at acceptance),
+  `octilinear_style` cleanup skips parent routes, the neckdown recovery runs
+  with copper attach disabled, and boards with any dense-bus link (`bus_group`
+  or `bus_crossing`) keep pad-only attach so lane planning and dense-bus
+  windows stay untouched. A final output gate drops a branch whose owner copper
+  no longer covers its join cell. New option `--router.attach.copper` (MCP
+  `copper_attach`, `RouteConfig.copper_attach`), echoed in requested and
+  effective options (`effective_options.copper_attach` is false when
+  `octilinear_style_enabled` is true). Default false; off runs are unchanged.
+  First evaluation: on D3-B (10 boards) it keeps 10/10 Clean Pass with zero
+  DRC/unconnected regressions and lowers mean wirelength 425.832 -> 424.959 mm
+  (-0.20%) but raises mean vias 15.5 -> 16.1 and A* nodes 1.0% (76.74M vs
+  75.98M), with per-board wirelength from -7.24 to +13.53 mm. On failure
+  fixtures it is neutral on the SMD demo, costs four extra passes and 40% more
+  nodes on CONGFLOCK at the same routed count/DRC, and adds one pass and 3.1%
+  nodes on Issue558 at the same 94/94 and zero DRC; the flag-off candidate is
+  identical to main on all three. The full base-247 and D* validation is still
+  pending, so the feature stays opt-in and default off.
+
 - Opt-in coarse G-Cell corridor guidance (experimental, default off). A new
   `src/gcell.rs` planner builds an adaptive 0.5/1.0 mm coarse grid from the
   board bbox, estimates conservative per-layer capacity from the initial fine
