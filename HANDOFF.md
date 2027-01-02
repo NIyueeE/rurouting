@@ -34,6 +34,35 @@ unreleased state after v0.4.0; the dense-bus/fan entries are authoritative for
 0.4.0, and earlier D3-C 9/10, 82/83, 77/83 and v0.2.5/v0.3.0 validation numbers
 record the state at the time of those changes.
 
+- Present-congestion dense-bus gate and 247 re-evaluation (2027-01-02, branch
+  `feat/present-widebus`, default off): present congestion/history is now
+  automatically gated off on any board with a crossing dense-bus group
+  (`present_congestion_dense_bus_gate`, any `bus_group` link; superset of the
+  `WIDE_CROSSING_BUS_LINKS` attach gate; covers 0033/0048/0049/0496 in the
+  247). Gated runs use flag-off maps/costs/feedback and report
+  `present_congestion_gated: true` (`present_congestion: false`,
+  `effective_options.present_congestion: false`); `0496` flag-on is now 83/83
+  Clean Pass, 0 unconnected/DRC, 631.113378 mm / 90 vias / 526 tracks,
+  901,444,922 A* nodes, byte-identical SES to main, and 0033/0048/0049 are
+  likewise SES-identical. Overuse feedback default is now
+  `present_congestion_history_step=0` (present-only), because history caused
+  the only 247-visible geometry regression (`0626` 1870.562525/118/570 with
+  history vs 1866.594253/118/571 off; present-only is identical to off) and
+  dominated the pre-gate 0496 regression (history-only 79/83, present-only
+  82/83). Full flag-on with history enabled: D2 128/128 field-identical (all
+  128 logs had 0 overuse deposits); D3-C 10/10, only `0473` 1276.900736
+  (+0.2 mm) and `0626` (+3.97 mm) differ, `0496` gated identical; D3-A
+  completed 32-board subset all SES-identical; default present-only routing+
+  SES checks on 49 selected boards (D2 16, D3-A 13 incl. 0083 and gated
+  0033/0048/0049, D3-B all 10, D3-C 9 non-0496) are byte-identical except
+  `0473`; `0496` harness flag-on gated identical. Failure fixtures with the
+  default present-only configuration: SMD demo 4/6 identical copper/nodes;
+  CONGFLOCK 5/10 identical copper and 12 passes like off; Issue558 94/94 with
+  127.1M nodes (-19%) but WL 9.760M (+6.8%) and 78 vias (off 9.142M/73), 0
+  DRC — no routed win. No board or fixture improves, so `present_congestion`
+  stays default-off and experimental; `0473` +0.2 mm is the only
+  default-config geometry change. Evidence dirs: `reference/scratch/runs/pfgate_*`,
+  `t21_*`, `/tmp/pf_fix`, `reference/scratch/runs/t21_d3c_present_only`.
 - Phase 2 rule-based roadmap increment integrated (2027-01-02, feature merges
   through `580a8fd`, unreleased after v0.4.0; PRs #69-#77). Merged: multi-pin A* attach,
   auto GPU map policy, parallel optimizer and 100k reachability, opt-in
@@ -142,7 +171,8 @@ record the state at the time of those changes.
   `ObstacleMap`, charges `present_congestion_weight * min(load, 16)` (default
   weight 8) only on foreign-occupied cells in soft/rip-up searches, and keeps
   hard search legal-only without present cost. Failed-round overuse feedback
-  deposits `present_congestion_history_step` (default 10) once per foreign
+  deposits `present_congestion_history_step` (default 10 at the time; now 0,
+  see the dense-bus gate entry above) once per foreign
   present corridor cell per round; memory estimate adds 2 bytes/layer-cell/
   class when enabled. GPU hybrid search (separate branch) must fall back to CPU
   while `soft && present_weight > 0 && !map.present.is_empty()`. Weight-8
@@ -160,8 +190,9 @@ record the state at the time of those changes.
   79/83 (417,078 deposits), weight 8/history 0 gives 82/83 with 1
   unconnected/DRC and 613.686241 / 84 / 511, so overuse history dominates
   and present-only still loses one connection. No single default avoids the
-  0496 regression; the option stays opt-in/default-off and is documented as
-  not recommended on dense-bus boards until a wide-bus gate is added. Weight
+  0496 regression; the option stayed opt-in/default-off at the time and is
+  now superseded by the dense-bus gate and history-step 0 default in the
+  entry above. Weight
   20 on 0473 caused 17 passes/3 rounds/337M nodes/164.9 s for 1237.891748 /
   84 vias; weight 20/history 0 still 19 passes/4 rounds/375M nodes/217 s,
   while weight 0/history 10 and weight 8/4 stayed 1 pass/~6 s; defaults are

@@ -264,7 +264,7 @@ impl Default for RouteConfig {
             history_band_pitches: 8,
             present_congestion: false,
             present_congestion_weight: 8,
-            present_congestion_history_step: 10,
+            present_congestion_history_step: 0,
             reachability_budget_cells: 100_000,
             optimizer_via_penalty_pitches: 10,
             optimizer_detour_threshold_percent: 50.0,

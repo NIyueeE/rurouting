@@ -598,7 +598,7 @@ impl Default for RouterOptions {
             history_step: 10,
             history_band_pitches: 8,
             present_congestion_weight: 8,
-            present_congestion_history_step: 10,
+            present_congestion_history_step: 0,
             reachability_budget_cells: 100_000,
             gpu_search_enabled: false,
             gpu_search_min_nodes: crate::gpu_search::DEFAULT_GPU_SEARCH_MIN_NODES,
@@ -684,6 +684,9 @@ pub struct RouteStats {
     pub negotiation_stopped: Option<String>,
     /// Whether present-congestion cost and overuse feedback were enabled.
     pub present_congestion: bool,
+    /// Whether the dense-bus gate suppressed a requested present-congestion
+    /// feature for this run.
+    pub present_congestion_gated: bool,
     /// Overuse history cell deposits made by present-congestion feedback.
     pub present_congestion_history_cells: u64,
     /// Grid pitch in board units.
@@ -1608,6 +1611,7 @@ fn stopped_before_maps(
     options: &RouterOptions,
     connections: &[Connection],
     status: RouteStatus,
+    present_gated: bool,
 ) -> RoutingResult {
     let unrouted: Vec<Unrouted> = connections
         .iter()
@@ -1637,7 +1641,8 @@ fn stopped_before_maps(
             teardrops_skipped: 0,
             negotiation_rounds: 0,
             negotiation_stopped: None,
-            present_congestion: options.map.present_congestion,
+            present_congestion: options.map.present_congestion && !present_gated,
+            present_congestion_gated: present_gated,
             present_congestion_history_cells: 0,
             grid_pitch: options.map.pitch.unwrap_or(0),
             grid_width: 0,
@@ -1702,9 +1707,22 @@ fn route_board_once(
     let pin_pads = board.pin_pads();
     let mut connections = build_connections(board, &pin_pads, options);
     let net_connections = connection_indices_by_net(&connections, board.nets.len());
+    let present_gated =
+        options.map.present_congestion && present_congestion_dense_bus_gate(&connections);
     if let Some(stop) = control.check_stop() {
-        return stopped_before_maps(board, options, &connections, stop);
+        return stopped_before_maps(board, options, &connections, stop, present_gated);
     }
+    // A gated attempt runs as if present congestion were never requested, so
+    // maps, soft-search costs, overuse feedback and GPU fallbacks all match the
+    // flag-off baseline. The stats record the requested-then-gated state.
+    let gated_options = present_gated.then(|| RouterOptions {
+        map: MapOptions {
+            present_congestion: false,
+            ..options.map.clone()
+        },
+        ..options.clone()
+    });
+    let options = gated_options.as_ref().unwrap_or(options);
     let direct_lengths = direct_lengths(board, &pin_pads, &connections);
     let via_links = build_via_links(board);
     let planes_by_net = plane_indices_by_net(board);
@@ -2141,6 +2159,7 @@ fn route_board_once(
         negotiation_rounds: rounds_used,
         negotiation_stopped,
         present_congestion: options.map.present_congestion,
+        present_congestion_gated: present_gated,
         present_congestion_history_cells,
         grid_pitch: grid.pitch,
         grid_width: grid.width,
@@ -8349,6 +8368,21 @@ struct AttachSources {
 /// repair from closing the last links (0496). Selected by the dense-bus model,
 /// not by board identity.
 const WIDE_CROSSING_BUS_LINKS: usize = 8;
+
+/// Returns true when the board has a structured crossing dense-bus group.
+///
+/// Present-congestion cost and overuse history are disabled on these boards
+/// when the option is requested: the dense-bus lane planner and last-mile
+/// repair are sensitive to added soft-path and corridor-history cost, and
+/// `0496` regressed from 83/83 to 79/83 (four unconnected connections and four
+/// DRC errors) with the feature active. The criterion is the dense-bus model
+/// (`bus_group`, set for crossing-group links and their wraps), not board
+/// identity, and is a superset of the wide-crossing-bus attach gate.
+fn present_congestion_dense_bus_gate(connections: &[Connection]) -> bool {
+    connections
+        .iter()
+        .any(|connection| connection.bus_group.is_some())
+}
 
 /// Returns the pad cells of every pin currently in `connection.from`'s connected
 /// component on the same net, or an empty list when the extension does not
@@ -16703,6 +16737,8 @@ mod tests {
         let on = route_board(&board, &enabled);
         assert!(!off.stats.present_congestion);
         assert!(on.stats.present_congestion);
+        assert!(!off.stats.present_congestion_gated);
+        assert!(!on.stats.present_congestion_gated);
         assert_eq!(off.stats.present_congestion_history_cells, 0);
         assert_eq!(on.stats.present_congestion_history_cells, 0);
         assert_eq!(off.traces, on.traces);
@@ -16760,6 +16796,7 @@ mod tests {
             negotiation_rounds: 2,
             max_passes: 2,
             history_band_pitches: 12,
+            present_congestion_history_step: 10,
             ..RouterOptions::default()
         };
         let first = route_board(&board, &base);
@@ -17258,5 +17295,44 @@ mod tests {
         assert_eq!(cancelled_stats.stop_reason.as_deref(), Some("cancelled"));
         assert_eq!(cancelled_stats.variants[0].status, "completed");
         assert_eq!(cancelled_stats.variants.len(), 1);
+    }
+
+    #[test]
+    fn dense_bus_gate_disables_present_congestion_and_matches_flag_off() {
+        let board = dense_bus_repair_board();
+        let off = RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: false,
+                pitch: Some(2_000),
+                present_congestion: false,
+                ..crate::grid::MapOptions::default()
+            },
+            optimizer: false,
+            max_threads: 1,
+            ..RouterOptions::default()
+        };
+        let on = RouterOptions {
+            map: crate::grid::MapOptions {
+                present_congestion: true,
+                ..off.map.clone()
+            },
+            ..off.clone()
+        };
+        let without = route_board(&board, &off);
+        let with = route_board(&board, &on);
+        assert!(
+            with.stats.present_congestion_gated,
+            "crossing dense-bus boards must report the present-congestion gate"
+        );
+        assert!(!with.stats.present_congestion);
+        assert_eq!(with.stats.present_congestion_history_cells, 0);
+        assert_eq!(with.traces, without.traces);
+        assert_eq!(with.vias, without.vias);
+        assert_eq!(with.stats.routed, without.stats.routed);
+        assert_eq!(with.stats.nodes, without.stats.nodes);
+        assert_eq!(
+            with.stats.negotiation_rounds,
+            without.stats.negotiation_rounds
+        );
     }
 }
