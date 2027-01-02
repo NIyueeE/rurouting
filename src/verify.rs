@@ -40,6 +40,51 @@ use crate::ses::{self, SesScale, SesSession};
 /// Schema identifier of the structured verification report.
 pub const SES_VERIFICATION_SCHEMA: &str = "rurouting-ses-verification/1";
 
+/// SES verification policy selected by `--verify_ses` / `verify_ses`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VerifySesMode {
+    /// Default: verify every routed run. A report or DRC request reports and
+    /// gates on the verification result; a bare `-do` route verifies silently
+    /// and gates only on verification failure, so DFM findings do not change
+    /// pure-route output or exit status.
+    #[default]
+    Auto,
+    /// Always verify, force routing when no output was requested, and gate on
+    /// both verification failure and non-clean DRC regardless of outputs.
+    Always,
+    /// Never verify.
+    Never,
+}
+
+impl VerifySesMode {
+    /// Canonical option value echoed by reports (`auto`, `always`, `never`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+
+    /// Parses `auto`, `always`/`true` or `never`/`false` (case-insensitive;
+    /// boolean synonyms `1`/`0`, `on`/`off` and `yes`/`no` are accepted).
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error for any other value.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Ok(Self::Auto),
+            "always" | "true" | "1" | "on" | "yes" => Ok(Self::Always),
+            "never" | "false" | "0" | "off" | "no" => Ok(Self::Never),
+            _ => Err(format!(
+                "invalid verify_ses mode '{value}': expected auto, always/true or never/false"
+            )),
+        }
+    }
+}
+
 const SECTION_HEADER: &str = "header";
 const SECTION_RESOLUTION: &str = "resolution";
 const SECTION_PLACEMENT: &str = "placement";
@@ -1894,12 +1939,37 @@ fn mismatch_json(entry: &Mismatch) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExpectedRoute, SES_VERIFICATION_SCHEMA, verify_ses};
+    use super::{ExpectedRoute, SES_VERIFICATION_SCHEMA, VerifySesMode, verify_ses};
     use crate::drc::check_board_with_options;
     use crate::engine::RouteConfig;
     use crate::model::{Board, Trace, Via};
     use crate::placement;
     use crate::ses::write_ses;
+
+    #[test]
+    fn verify_ses_mode_parses_modes_aliases_and_rejects_unknown() {
+        for (value, expected) in [
+            ("auto", VerifySesMode::Auto),
+            ("AUTO", VerifySesMode::Auto),
+            ("always", VerifySesMode::Always),
+            ("true", VerifySesMode::Always),
+            ("1", VerifySesMode::Always),
+            ("on", VerifySesMode::Always),
+            ("never", VerifySesMode::Never),
+            ("false", VerifySesMode::Never),
+            ("0", VerifySesMode::Never),
+            ("off", VerifySesMode::Never),
+            ("no", VerifySesMode::Never),
+        ] {
+            assert_eq!(VerifySesMode::parse(value), Ok(expected), "{value}");
+        }
+        assert!(VerifySesMode::parse("sometimes").is_err());
+        assert!(VerifySesMode::parse("").is_err());
+        assert_eq!(VerifySesMode::default(), VerifySesMode::Auto);
+        assert_eq!(VerifySesMode::Auto.as_str(), "auto");
+        assert_eq!(VerifySesMode::Always.as_str(), "always");
+        assert_eq!(VerifySesMode::Never.as_str(), "never");
+    }
 
     fn fixture(name: &str) -> String {
         let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
