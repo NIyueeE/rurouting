@@ -44,7 +44,7 @@ Agent workflow (DSN routing):
 2. Call layout_profile, or the separate hosted POST /layout-feedback endpoint, for the read-only deterministic static profile and layout_score. layout_score estimates the probability that the current router policy completes all residual connections within a finite time budget; it exposes the router policy, planned-grid A* work estimate and pressure factors. layout_score.optimization advises whether improving the input layout outside rurouting is worth considering; it is advisory triage, not a routability guarantee. rurouting routes the supplied layout and never moves parts.
 3. Call review for a route decision (route_now, route_with_tuning, inspect_input or fix_layout), recommended route options and a time budget. review is DSN routing guidance only; it does not recommend placement search, schematic generation or text-to-PCB. If layout_score says completion is unlikely, the agent may rework the input layout externally and re-run layout feedback before routing.
 4. Call route with the recommended options and the same design input. A route is successful only when status is completed, routing.unrouted is empty and drc.violations is empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. Report partial, cancelled, unrouted or DRC results explicitly. For long-running work, prefer job_submit with the same route arguments (plus artifacts=true for artifact jobs) and poll job_status; use job_stop or job_cancel to control it.
-5. Call drc when a separate confirmation is needed; drc does not route.
+5. Call drc when a separate confirmation is needed; drc does not route. Pass ses (path) or ses_text to verify an emitted SES independently against the design; route verify_ses=true (with optional ses_verification_output) re-reads the serialized SES, reruns exact DRC and compares it with the in-memory route.
 6. Call review again with route_result and/or drc_result to summarize outcomes, then retrieve SES/DRC/profile/review artifacts from the explicit output paths or, for artifact jobs, with job_artifacts and job_artifact. If route_summary.assessment is clean, report the clean outcome and do not reroute solely because high static risk keeps decision route_with_tuning (M0 keeps static-risk precedence; see issue #62 for the recorded limitation).
 
 Agent feedback and artifacts:
@@ -2039,6 +2039,7 @@ fn prepare_job_submission(
             "placement_report_output",
             "adjusted_dsn_output",
             "adjusted_pcb_output",
+            "ses_verification_output",
         ] {
             if prepared.get(key).is_some() {
                 return Err(JobSubmitError::BadRequest(format!(
