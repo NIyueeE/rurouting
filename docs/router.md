@@ -542,6 +542,20 @@ When enabled, each `route_board_once` attempt plans once, after the initial
 obstacle maps, pin states and initial connection order exist and before the
 first negotiation round:
 
+- **Structural and cost gates.** Before any coarse work, planning is skipped
+  on boards with at least 8 crossing dense-bus links (`gcell_gate_wide_bus`,
+  default true; the same wide-bus model that keeps multi-pin attach pin-only
+  on `0496`/`0033`) and on small/easy boards where the connection count is
+  below `gcell_min_connections` (default 24) and the fine obstacle grid has
+  fewer than `gcell_min_grid_cells` cells (default 3,000,000). Large sparse
+  boards such as `0083` and small boards above the connection threshold
+  (`0003`, `0005`) still plan. After negotiation, guides are dropped when the
+  plan needed more than `gcell_max_plan_iterations` (default 2) iterations, did
+  not converge, or exhausted its expansion budget (`0` disables the cost gate).
+  Dropped guides leave the detailed rounds baseline; `routing.gcell.skipped_reason`
+  and the CLI `gcell: skipped (...)` line report `wide crossing dense bus`,
+  `small board with few connections`, `coarse plan ...` or
+  `coarse expansion budget exhausted`.
 - **Coarse grid and capacity.** The grid covers the board bounding box with an
   adaptive 0.5 mm / 1.0 mm pitch (`gcell_target_cells`, default 20000). The
   pitch grows by 1.5x while the coarse cell count exceeds `gcell_max_cells`

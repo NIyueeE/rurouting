@@ -305,6 +305,21 @@ by default and is intended to be raced against baseline by the portfolio
 driver or compared per board; [Benchmarks and performance](benchmarks.md)
 records the per-board table and the D3-B harness result.
 
+The structural and cost gates were added after the full base-247 gated run.
+They keep `0496`/`0033` (wide crossing dense bus), small/easy boards (all D2,
+97/99 D3-A including `0099`) and slow or non-converged coarse plans (`0599`,
+`0626`) on baseline routing, leaving 21 of 247 boards guided. With gates,
+247/247 boards stay Clean Pass with zero DRC/unconnected; mean wirelength
+moves 289.522 -> 288.975 mm (-0.19%), vias 6.826 -> 6.943 (+1.72%), A* nodes
+7.72M -> 7.86M (+1.76%) and total wall time +4.1% on a loaded host. The wins
+remain real (`0083` -19.5% WL, `0400` -12.3%, `0473` -3.8%, `0423` -4.1%,
+`0003` -4.7%, `0005` -11%), but the aggregate trade is not a clear win and a
+few boards still regress sharply (`0520` 13.71M -> 71.65M nodes and 1 -> 8
+passes, `0448` vias 74 -> 101, `0546` vias 13 -> 23, plus `0571` WL +5% and
+D3-B `0004`/`0006`/`0009`). G-Cell stays off by default; the portfolio auto
+policy is the safe way to harvest the wins because it keeps the baseline
+champion unless the guided candidate scores better.
+
 ## Dense buses need layer planning
 
 A dense component pair can fan out through a channel that is only a couple of

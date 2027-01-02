@@ -250,6 +250,14 @@ pub struct RouteConfig {
     pub gcell_guide_bus_links: bool,
     /// Negotiation rounds that apply coarse corridors; 0 = all rounds.
     pub gcell_max_guided_rounds: u32,
+    /// Skip G-Cell on boards with a wide crossing dense bus.
+    pub gcell_gate_wide_bus: bool,
+    /// Connection count below which the small-board gate may skip planning.
+    pub gcell_min_connections: u64,
+    /// Fine-grid cell count below which the small-board gate may skip planning.
+    pub gcell_min_grid_cells: u64,
+    /// Maximum coarse negotiation iterations that still emit guides; 0 disables.
+    pub gcell_max_plan_iterations: u32,
 }
 
 impl Default for RouteConfig {
@@ -368,6 +376,10 @@ impl Default for RouteConfig {
             gcell_layer_agnostic: false,
             gcell_guide_bus_links: true,
             gcell_max_guided_rounds: 0,
+            gcell_gate_wide_bus: true,
+            gcell_min_connections: crate::gcell::DEFAULT_GCELL_MIN_CONNECTIONS,
+            gcell_min_grid_cells: crate::gcell::DEFAULT_GCELL_MIN_GRID_CELLS,
+            gcell_max_plan_iterations: crate::gcell::DEFAULT_GCELL_MAX_PLAN_ITERATIONS,
         }
     }
 }
@@ -743,6 +755,10 @@ impl RouteConfig {
                 layer_agnostic: self.gcell_layer_agnostic,
                 guide_bus_links: self.gcell_guide_bus_links,
                 max_guided_rounds: self.gcell_max_guided_rounds,
+                gate_wide_bus: self.gcell_gate_wide_bus,
+                min_connections: self.gcell_min_connections,
+                min_grid_cells: self.gcell_min_grid_cells,
+                max_plan_iterations: self.gcell_max_plan_iterations,
             },
             portfolio: self.portfolio_options(),
         }
