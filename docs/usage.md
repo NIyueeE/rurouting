@@ -538,7 +538,12 @@ entry is reported, and in `--ses` mode a changed entry is also treated as
 copper the session adds to the original board. Side flips are reported and not
 reconstructed. The exact geometry checks are the same `src/drc.rs` engine used
 by routing: independence is from routing state and the SES round-trip, not a
-second DRC implementation.
+second DRC implementation. Because the verifier applies the same resolved DFM
+options as the route, a dense via field can report via-hole clearance findings
+that KiCad's default DRC does not; for example the 0.4.0 `0496` SES reports
+`hole_clearance` findings at the default 250 um and none with
+`--hole_clearance_um 0`. That is a DFM policy difference, not a serializer
+drift; route-time verification still checks agreement with the in-memory DRC.
 
 ### Placement micro-adjustment search
 

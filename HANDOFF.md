@@ -49,9 +49,22 @@ record the state at the time of those changes.
   Default routing, SES bytes, DRC JSON and MCP result shape are unchanged when
   off. The exact DRC engine is shared (independence is from routing state and
   the SES round-trip); standalone `--ses` has no in-memory comparison.
-  Validation: see the verification bullet under Open and deferred threads and
-  the PR description; fixtures cover two_pin, fixed_copper_map,
-  routing_intent, two_layer, placement-adjusted and adjusted-input runs.
+  Validation (debug binary at `bed20fd` with `--router.gpu.enabled=false` for
+  the route runs): route-time verification agreed with the in-memory DRC with
+  0 mismatches on D2 synthetic `00000` (7 wires/2 vias), D3-A `0001` (3/0),
+  D3-B `0004` (38/38 routed, 56 wires/18 vias), D3-C `0473` (192/100) and
+  D* D2 `00000` placement search (2 moved components, 7/2); D2 `00000` SES
+  bytes were identical with the flag on/off and flag-off DRC JSON had no
+  `ses_verification`/`verify_ses` fields (the reviewer independently confirmed
+  `two_pin` SES and DRC JSON byte-identical to main `ecc8cc7`). Standalone
+  verification of the recorded 0.4.0 `0473` SES passed clean; the recorded
+  0.4.0 `0496` fan SES verified structurally (173 wires/90 vias, 0
+  mismatches) with 96 `hole_clearance` findings under the default 250 um DFM
+  (0 with hole clearances disabled), and the regression `0496` SES showed 95;
+  these are dense-via DFM policy findings that KiCad's default DRC does not
+  report, not round-trip drift. Tests: 10 verifier unit tests, 5 SES reader
+  tests, 3 new CLI tests, 3 new MCP tests; default and
+  `--no-default-features` test suites plus clippy are run before the PR.
 
 - Opt-in PathFinder-style present-congestion negotiation (2027-01-02, branch
   `feat/pathfinder-present`, default off): `--router.autorouter.present_congestion`

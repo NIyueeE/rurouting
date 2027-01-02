@@ -787,7 +787,10 @@ legalization in VLSI, adapted to PCB clearances and a KiCad-native flow.
   the design's via padstacks, reports placement side flips without
   reconstructing them, and in `--ses` mode treats a changed fixed-copper entry
   as copper the session adds to the original board (reported as a mismatch as
-  well). `.kicad_dru` evaluates `NetName`/`NetClass`
+  well). Because it applies the route's resolved DFM defaults, dense via fields
+  can produce via-hole clearance findings (for example the 0.4.0 `0496` SES at
+  the default 250 um hole clearance) that KiCad's default DRC does not; that is
+  a DFM policy difference, not SES drift. `.kicad_dru` evaluates `NetName`/`NetClass`
   conditions and applies other condition terms conservatively; `.kicad_pcb`
   reads setup minima, zone clearance floors and top-level copper `gr_text`
   keepouts but not thermal relief, antipad topology, copper zones or footprint
