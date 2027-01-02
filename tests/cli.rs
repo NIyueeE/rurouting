@@ -1223,6 +1223,10 @@ fn routing_intent_excludes_pour_and_fixed_nets_but_keeps_real_drc() -> Result<()
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end test covers baseline identity, opt-in/path mode and option validation"
+)]
 fn gpu_search_flag_is_opt_in_and_keeps_cpu_output() -> Result<(), Box<dyn Error>> {
     let run = |extra: &[&str], ses: &Path| -> Result<std::process::Output, Box<dyn Error>> {
         let mut command = Command::new(binary());
@@ -1305,9 +1309,14 @@ fn gpu_search_flag_is_opt_in_and_keeps_cpu_output() -> Result<(), Box<dyn Error>
             "{name}: opt-in search must keep two-pin routing output identical"
         );
         if name == "disabled-reason" {
+            let expected = if cfg!(feature = "gpu") {
+                "gpu_disabled"
+            } else {
+                "gpu_feature_missing"
+            };
             assert!(
-                stdout.contains("gpu_disabled"),
-                "disabled-reason: missing reason: {stdout}"
+                stdout.contains(expected),
+                "disabled-reason: missing reason {expected}: {stdout}"
             );
         }
         let _ = std::fs::remove_file(&ses);
