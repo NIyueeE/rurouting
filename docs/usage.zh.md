@@ -262,13 +262,14 @@ rurouting profile -de <design.dsn> [options]
 - `--router.autorouter.history_band_pitches <n>`:历史走廊半宽,以网格间距
   为单位(默认 8)。
 - `--router.autorouter.present_congestion <true|false>`:启用可选的软搜索/
-  拆线重布当前拥塞代价,并在协商轮中累加过度占用历史反馈;硬搜索仍保持
-  合法优先(默认 false)。模型与限制见[布线器](router.zh.md)。
+  拆线重布当前拥塞代价,可选在协商轮中累加过度占用历史反馈;硬搜索仍保持
+  合法优先,且该特性在密集总线板上自动关闭(默认 false)。模型与限制见
+  [布线器](router.zh.md)。
 - `--router.autorouter.present_congestion_weight <n>`:软搜索中每个异网占用
   单元的当前拥塞负载步进代价;每单元负载上限为 16(默认 8)。
 - `--router.autorouter.present_congestion_history_step <n>`:每轮在失败
   走廊中当前拥塞的异网单元上额外累加一次的历史代价;0 表示关闭该反馈
-  (默认 10)。
+  (默认 0)。
 - `--router.autorouter.reachability_budget_cells <n>`:反向可达性剪枝预算,
   以单元为单位;0 表示关闭剪枝(默认 100000)。
 - `--router.autorouter.priority_net_classes <a,b>`:优先布线的网类名,
@@ -461,6 +462,13 @@ rurouting profile -de <design.dsn> [options]
   `budget_exhausted`。
 - `--router.gcell.max_guided_rounds <n>`:应用粗走廊的协商轮数(默认 0,即
   每轮)。
+- `--router.gcell.gate_wide_bus <true|false>`:在含至少 8 条交叉密集总线
+  连接的板上跳过 G-Cell 规划(默认 true;`0496`、`0033`)。
+- `--router.gcell.min_connections <n>` 与 `--router.gcell.min_grid_cells <n>`:
+  小板门控;当连接数低于 `min_connections`(默认 24)且细网格单元数低于
+  `min_grid_cells`(默认 3000000)时跳过规划;任一项设为 `0` 即关闭对应条件。
+- `--router.gcell.max_plan_iterations <n>`:代价门控;当粗协商迭代数超过该值、
+  未收敛或耗尽预算时丢弃引导(默认 2;0 关闭门控)。
 - `--router.gcell.repair_guidance <true|false>`:允许在末段窗口与密集总线
   修复中使用粗引导(默认 false;软重试/拆线重布、优化器与缩颈恢复永不使用)。
 - `--router.gcell.enabled=true` 时 CLI 会在布线后打印 `gcell:` 摘要行(网格、
@@ -1146,7 +1154,8 @@ HTTP 传输是无状态的:不发放 `Mcp-Session-Id`,不提供 SSE 流,对 MCP 
   `grid_refinement_attempts`、`grid_refinement_skipped`、
   `sequential_retry_attempts`、`grid_pitch_reason`、优化器代价/候选与
   fanout/泪滴计数、`negotiation_stopped`、`present_congestion`、
-  `present_congestion_history_cells` 与 `style_traces`)、
+  `present_congestion_gated`、`present_congestion_history_cells` 与
+  `style_traces`)、
   `stop_reason`、未布通连接、DRC 报告、已写路径、
   `requested_options`、
   `effective_options`(最终自适应网格间距、工作线程数、应用标记、检查点

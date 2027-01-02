@@ -302,15 +302,16 @@ rurouting profile -de <design.dsn> [options]
 - `--router.autorouter.history_band_pitches <n>`: history corridor half-width
   in grid pitches (default 8).
 - `--router.autorouter.present_congestion <true|false>`: enable the opt-in
-  present-congestion cost for soft/rip-up searches with overuse history
-  feedback in negotiation rounds; hard search stays legal-only (default
-  false). See [router](router.md) for the model and limitations.
+  present-congestion cost for soft/rip-up searches, optionally with overuse
+  history feedback in negotiation rounds; hard search stays legal-only and
+  the feature is automatically gated off on dense-bus boards (default false).
+  See [router](router.md) for the model and limitations.
 - `--router.autorouter.present_congestion_weight <n>`: step cost per unit of
   present-congestion load on a foreign-occupied cell in a soft search; load is
   capped at 16 per cell (default 8).
 - `--router.autorouter.present_congestion_history_step <n>`: extra history
   deposited once per present-congested foreign corridor cell per round; 0
-  disables the feedback (default 10).
+  disables the feedback (default 0).
 - `--router.autorouter.reachability_budget_cells <n>`: reverse-reachability
   pruning budget in cells; 0 disables pruning (default 100000).
 - `--router.autorouter.priority_net_classes <a,b>`: comma-separated net class
@@ -542,6 +543,15 @@ rurouting profile -de <design.dsn> [options]
   `budget_exhausted`.
 - `--router.gcell.max_guided_rounds <n>`: number of negotiation rounds that
   apply coarse corridors (default 0 = every round).
+- `--router.gcell.gate_wide_bus <true|false>`: skip G-Cell planning on boards
+  with at least 8 crossing dense-bus links (default true; `0496`, `0033`).
+- `--router.gcell.min_connections <n>` and `--router.gcell.min_grid_cells <n>`:
+  small-board gate; skip planning when connections are below
+  `min_connections` (default 24) and fine-grid cells are below `min_grid_cells`
+  (default 3000000); `0` disables either condition.
+- `--router.gcell.max_plan_iterations <n>`: cost gate; drop guides when coarse
+  negotiation exceeds this many iterations, does not converge or exhausts its
+  budget (default 2; 0 disables the gate).
 - `--router.gcell.repair_guidance <true|false>`: allow coarse guidance in
   last-mile window and dense-bus repairs (default false; soft/rip-up, optimizer
   and neckdown recovery never use it).
@@ -1392,8 +1402,9 @@ tool results.
   return `status`, `success`, board/routing statistics (including `gpu_maps`,
   `grid_refinements`, `grid_refinement_attempts`,
   `grid_refinement_skipped`, `sequential_retry_attempts`, `grid_pitch_reason`,
-  optimizer cost/candidate and fanout/teardrop counts, `negotiation_stopped`
-  `present_congestion`, `present_congestion_history_cells` and
+  optimizer cost/candidate and fanout/teardrop counts, `negotiation_stopped`,
+  `present_congestion`, `present_congestion_gated`,
+  `present_congestion_history_cells` and
   `style_traces`), `stop_reason`, unrouted
   connections, the DRC report,
   written paths, `requested_options`, `effective_options` (final adaptive

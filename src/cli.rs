@@ -121,6 +121,10 @@ struct Cli {
     gcell_layer_agnostic: Option<bool>,
     gcell_guide_bus_links: Option<bool>,
     gcell_max_guided_rounds: Option<u32>,
+    gcell_gate_wide_bus: Option<bool>,
+    gcell_min_connections: Option<u64>,
+    gcell_min_grid_cells: Option<u64>,
+    gcell_max_plan_iterations: Option<u32>,
     checkpoint_on_best: Option<bool>,
     checkpoint_interval_ms: Option<u64>,
     checkpoint_drc: Option<bool>,
@@ -306,7 +310,7 @@ pub fn run(args: &[String]) -> ExitCode {
         history_band_pitches: cli.history_band_pitches.unwrap_or(8),
         present_congestion: cli.present_congestion.unwrap_or(false),
         present_congestion_weight: cli.present_congestion_weight.unwrap_or(8),
-        present_congestion_history_step: cli.present_congestion_history_step.unwrap_or(10),
+        present_congestion_history_step: cli.present_congestion_history_step.unwrap_or(0),
         reachability_budget_cells: cli.reachability_budget_cells.unwrap_or(100_000),
         optimizer_via_penalty_pitches: cli.optimizer_via_penalty_pitches.unwrap_or(10),
         optimizer_detour_threshold_percent: cli.optimizer_detour_threshold_percent.unwrap_or(50.0),
@@ -386,6 +390,16 @@ pub fn run(args: &[String]) -> ExitCode {
         gcell_layer_agnostic: cli.gcell_layer_agnostic.unwrap_or(false),
         gcell_guide_bus_links: cli.gcell_guide_bus_links.unwrap_or(true),
         gcell_max_guided_rounds: cli.gcell_max_guided_rounds.unwrap_or(0),
+        gcell_gate_wide_bus: cli.gcell_gate_wide_bus.unwrap_or(true),
+        gcell_min_connections: cli
+            .gcell_min_connections
+            .unwrap_or(crate::gcell::DEFAULT_GCELL_MIN_CONNECTIONS),
+        gcell_min_grid_cells: cli
+            .gcell_min_grid_cells
+            .unwrap_or(crate::gcell::DEFAULT_GCELL_MIN_GRID_CELLS),
+        gcell_max_plan_iterations: cli
+            .gcell_max_plan_iterations
+            .unwrap_or(crate::gcell::DEFAULT_GCELL_MAX_PLAN_ITERATIONS),
         checkpoint_on_best: cli.checkpoint_on_best.unwrap_or(false),
         checkpoint_interval_ms: cli.checkpoint_interval_ms.unwrap_or(0),
         checkpoint_drc: cli.checkpoint_drc.unwrap_or(false),
@@ -740,6 +754,8 @@ pub fn run(args: &[String]) -> ExitCode {
                 "present congestion: enabled ({} overuse history cell deposit(s))",
                 stats.present_congestion_history_cells
             );
+        } else if stats.present_congestion_gated {
+            println!("present congestion: gated on dense-bus board (requested)");
         }
         for round in &stats.rounds {
             if round.end_routed != round.best_routed
@@ -1699,6 +1715,22 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.gcell_max_guided_rounds =
                         Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "router.gcell.gate_wide_bus" => {
+                    cli.gcell_gate_wide_bus =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.gcell.min_connections" => {
+                    cli.gcell_min_connections =
+                        Some(parse_u64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.gcell.min_grid_cells" => {
+                    cli.gcell_min_grid_cells =
+                        Some(parse_u64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.gcell.max_plan_iterations" => {
+                    cli.gcell_max_plan_iterations =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
                 "router.autorouter.priority_net_classes" => {
                     cli.priority_net_classes =
                         split_list(&take_value(args, &mut index, inline, name)?);
@@ -2106,11 +2138,11 @@ OPTIONS:
                                             history corridor half-width in pitches (default 8)
   --router.autorouter.present_congestion <true|false>
                                             opt-in present-congestion cost for soft/rip-up
-                                            searches with overuse history feedback (default false)
+                                            searches; gated off on dense-bus boards (default false)
   --router.autorouter.present_congestion_weight <n>
                                             step cost per present-congestion load unit (default 8)
   --router.autorouter.present_congestion_history_step <n>
-                                            overuse history per failed-corridor cell (default 10; 0 = off)
+                                            overuse history per failed-corridor cell (default 0 = off)
   --router.autorouter.reachability_budget_cells <n>
                                             reverse-reachability pruning budget; 0 = off (default 100000)
   --router.optimizer.via_penalty_pitches <n>
@@ -2165,6 +2197,10 @@ OPTIONS:
   --router.gcell.guide_bus_links <true|false>
                                             guide dense-bus/layer-biased links (default true)
   --router.gcell.max_guided_rounds <n>      negotiation rounds that apply corridors; 0 = all (default 0)
+  --router.gcell.gate_wide_bus <true|false> skip G-Cell on wide crossing dense buses (default true)
+  --router.gcell.min_connections <n>        small-board gate connection threshold; 0 disables (default 24)
+  --router.gcell.min_grid_cells <n>         small-board gate fine-grid cell threshold; 0 disables (default 3000000)
+  --router.gcell.max_plan_iterations <n>    coarse iterations allowed before guides are dropped; 0 disables (default 2)
   --angle_restriction <45_degree|90_degree|any_angle>
                                             board-level trace angle policy (default 45_degree)
   --via_in_pad <true|false>                 allow via centers inside same-net SMD pads (default false)

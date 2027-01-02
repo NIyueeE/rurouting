@@ -74,7 +74,7 @@ Route behavior:
 - max_passes=0 removes the pass ceiling; max_ripups and the pass_no_*_limit guards bound each round, and routing.rounds reports end_routed, best_routed and stopped_by. keep_best_pass retains the best pass state for the optimizer.
 - Cost-model, optimizer, adaptive-grid, refinement, fanout/teardrop and octilinear policies are options (for example via_cost, foreign_net_penalty, history_step, history_band_pitches, present_congestion, present_congestion_weight, present_congestion_history_step, reachability_budget_cells, optimizer_via_penalty_pitches, optimizer_detour_threshold_percent, adaptive_grid_pitch_divisor, grid_refinement_factor, fanout_max_distance_cells, teardrop_width_ratio and octilinear_max_iterations); requested_options and effective_options echo them.
 - GPU policy is explicit through gpu_enabled, gpu_policy (auto/always/off), gpu_min_builds, gpu_auto_min_elements, gpu_auto_max_elements, gpu_adapter, gpu_backend, gpu_max_elements and gpu_max_tiles. Opt-in GPU hybrid search is controlled by gpu_search_enabled (default false), gpu_search_min_nodes (default 400000) and gpu_search_mode (prune default or path experimental): CPU A* runs up to the threshold, then an exact GPU reverse cost-to-go field prunes the continuing CPU A* (prune keeps the exact CPU path) or extracts the path (path; tie order can differ); unsupported modes fall back to CPU. routing.gpu_search reports attempts, routes, uploads, fallbacks, ms and reasons, and routing.nodes counts CPU pops only. The default auto policy keeps early map builds on the CPU and attempts the GPU only for later rebuilds inside the size window; gpu_policy=always attempts every eligible build and gpu_policy=off or gpu_enabled=false never uses the GPU. effective_options.gpu_fallback_reason, gpu_policy_reason, gpu_policy_skips and diagnostics explain CPU use, and /health reports the last actual GPU adapter/backend plus retained_jobs, max_retained_jobs and config-size limits.
-- Coarse G-Cell corridor guidance is opt-in and disabled by default. RouterOptions.gcell / MCP gcell_* arguments control the adaptive coarse grid (gcell_pitch_um, gcell_target_cells, gcell_max_cells), coarse PathFinder negotiation (gcell_max_iterations, gcell_present_weight, gcell_history_weight, gcell_via_cost, gcell_bend_cost, gcell_capacity_scale_permille, gcell_max_expansions, gcell_max_expansions_per_connection), corridor handoff (gcell_corridor_dilation, gcell_off_penalty_factor, gcell_min_corridor_cells, gcell_layer_agnostic, gcell_guide_bus_links) and repair/stage gating (gcell_repair_guidance, gcell_max_guided_rounds). The planner emits one soft corridor per mapped connection; the detailed A* charges a finite per-coarse-cell-entry penalty and never changes passability, angle rules, via slots or DRC. With gcell_enabled=false the planner is not called and SES/DRC/statistics are identical to a build without G-Cell apart from additive routing.gcell:null and gcell_* option fields. routing.gcell reports grid, capacity, mapped/corridor/skipped counts, iterations, overflow, convergence, budget state and emitted penalties.
+- Coarse G-Cell corridor guidance is opt-in and disabled by default. RouterOptions.gcell / MCP gcell_* arguments control the adaptive coarse grid (gcell_pitch_um, gcell_target_cells, gcell_max_cells), coarse PathFinder negotiation (gcell_max_iterations, gcell_present_weight, gcell_history_weight, gcell_via_cost, gcell_bend_cost, gcell_capacity_scale_permille, gcell_max_expansions, gcell_max_expansions_per_connection), corridor handoff (gcell_corridor_dilation, gcell_off_penalty_factor, gcell_min_corridor_cells, gcell_layer_agnostic, gcell_guide_bus_links), repair/stage gating (gcell_repair_guidance, gcell_max_guided_rounds) and structural/cost gates (gcell_gate_wide_bus, gcell_min_connections, gcell_min_grid_cells, gcell_max_plan_iterations). The structural gates skip planning (SES/DRC stay baseline, routing.gcell.skipped_reason reports why) on wide crossing dense buses (>= 8 crossing links) and on small boards with few connections (below both gcell_min_connections and gcell_min_grid_cells); the cost gate drops guides when coarse negotiation exceeds gcell_max_plan_iterations, does not converge or exhausts its expansion budget. The planner emits one soft corridor per mapped connection; the detailed A* charges a finite per-coarse-cell-entry penalty and never changes passability, angle rules, via slots or DRC. With gcell_enabled=false the planner is not called and SES/DRC/statistics are identical to a build without G-Cell apart from additive routing.gcell:null and gcell_* option fields. routing.gcell reports grid, capacity, mapped/corridor/skipped counts, iterations, overflow, convergence, budget state and emitted penalties.
 - The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. The optimizer runs only on completed routes; a partial or stopped snapshot reports optimizer_skipped_partial instead of implying optimization. GPU obstacle-map rasterization is auto-policed when built with the gpu feature: the first gpu_min_builds (default 8) map builds of a route stay on the CPU, and later rebuilds use the GPU only when the map is inside the gpu_auto_min_elements..gpu_auto_max_elements window and within gpu_max_elements/gpu_max_tiles. CPU is the fallback; GPU accelerates obstacle maps, and the opt-in gpu_search_enabled path accelerates long A* searches (default off).
 - angle_restriction defaults to 45_degree for newly routed copper; 90_degree and any_angle are explicit overrides. The rule is enforced while constructing and optimizing routes, not only in a post-pass. Fixed input traces outside the selected angle appear in fixed_non_octilinear_copper and are never rewritten; connections left unrouted under a non-any-angle rule report angle_restriction_unrouted.
 - Via DFM defaults are via_in_pad=false, via_touching_pad=false, hole_to_hole_clearance_um=250 and hole_clearance_um=250. DSN inputs can map drills with via_drills_um or default_via_drill_um; KiCad project net classes supply via_drill without extra mapping. Missing drill data reports via_drill_unknown and effective_options.via_dfm_checked=false instead of silently treating uncheckable holes as clean. via_dfm_fixed_copper defaults to warn: via DFM findings that exist entirely in fixed input copper are reported in drc.fixed_input_violations and do not block success, while new-copper findings stay in drc.violations; error and ignore are explicit alternatives. The drc tool returns input diagnostics, fixed_copper conversion counts and DRC effective_options (including via_dfm_checked).
@@ -3508,6 +3508,10 @@ fn pad_escape_options_schema() -> Value {
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the flat G-Cell option schema mirrors the public route policy surface"
+)]
 fn gcell_options_schema() -> Value {
     json!({
         "gcell_enabled": {
@@ -3601,6 +3605,25 @@ fn gcell_options_schema() -> Value {
             "type": "integer",
             "minimum": 0,
             "description": "Number of negotiation rounds that apply coarse corridors; 0 applies them in every round (default 0)."
+        },
+        "gcell_gate_wide_bus": {
+            "type": "boolean",
+            "description": "Skip G-Cell planning on boards with at least 8 crossing dense-bus links (default true; the dense-bus lane planner owns those boards)."
+        },
+        "gcell_min_connections": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Connection count below which the small-board gate may skip planning when the fine grid is also below gcell_min_grid_cells (default 24; 0 disables the gate)."
+        },
+        "gcell_min_grid_cells": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Fine-grid cell count below which the small-board gate may skip planning when connections are also below gcell_min_connections (default 3000000; 0 disables the gate)."
+        },
+        "gcell_max_plan_iterations": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Maximum coarse negotiation iterations that still emit guides; non-converged or slower plans drop their guides so detailed routing stays baseline (default 2; 0 disables the cost gate)."
         },
     })
 }
@@ -3710,7 +3733,7 @@ fn routing_options_schema() -> Value {
         },
         "present_congestion": {
             "type": "boolean",
-            "description": "Opt-in PathFinder-style present-congestion cost for soft/rip-up searches with overuse history feedback; hard search stays legal-only (default false)."
+            "description": "Opt-in PathFinder-style present-congestion cost for soft/rip-up searches; automatically gated off on dense-bus boards, hard search stays legal-only (default false)."
         },
         "present_congestion_weight": {
             "type": "integer",
@@ -3720,7 +3743,7 @@ fn routing_options_schema() -> Value {
         "present_congestion_history_step": {
             "type": "integer",
             "minimum": 0,
-            "description": "Extra history deposited once per present-congested failed-corridor cell per round; 0 disables the feedback (default 10)."
+            "description": "Extra history deposited once per present-congested failed-corridor cell per round; 0 disables the feedback (default 0 = off)."
         },
         "reachability_budget_cells": {
             "type": "integer",
@@ -4746,7 +4769,8 @@ fn route_output_schema() -> Value {
                     "optimizer_cost_before", "optimizer_cost_after", "fanout_vias",
                     "fanout_candidates", "fanout_skipped", "teardrops",
                     "teardrops_skipped", "negotiation_rounds", "negotiation_stopped",
-                    "present_congestion", "present_congestion_history_cells",
+                    "present_congestion", "present_congestion_gated",
+                    "present_congestion_history_cells",
                     "grid_pitch", "grid_pitch_reason", "grid_width", "grid_height", "gpu_maps",
                     "gpu_search", "grid_refinements", "grid_refinement_attempts",
                     "grid_refinement_skipped", "sequential_retry_attempts",
@@ -4773,6 +4797,7 @@ fn route_output_schema() -> Value {
                     "negotiation_rounds": {"type": "integer"},
                     "negotiation_stopped": {"type": ["string", "null"]},
                     "present_congestion": {"type": "boolean"},
+                    "present_congestion_gated": {"type": "boolean"},
                     "present_congestion_history_cells": {"type": "integer"},
                     "grid_pitch": {"type": "integer"},
                     "grid_pitch_reason": {
@@ -6398,6 +6423,18 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_u32(args, "gcell_max_guided_rounds")? {
         config.gcell_max_guided_rounds = value;
     }
+    if let Some(value) = arg_bool(args, "gcell_gate_wide_bus")? {
+        config.gcell_gate_wide_bus = value;
+    }
+    if let Some(value) = arg_u64(args, "gcell_min_connections")? {
+        config.gcell_min_connections = value;
+    }
+    if let Some(value) = arg_u64(args, "gcell_min_grid_cells")? {
+        config.gcell_min_grid_cells = value;
+    }
+    if let Some(value) = arg_u32(args, "gcell_max_plan_iterations")? {
+        config.gcell_max_plan_iterations = value;
+    }
     apply_dfm_args(args, &mut config)?;
     config.fixed_copper_nets = fixed_copper_map_from_args(args)?;
     if let Some(value) = arg_bool(args, "checkpoint_on_best")? {
@@ -6744,6 +6781,10 @@ fn requested_options_json(
         "gcell_layer_agnostic": config.gcell_layer_agnostic,
         "gcell_guide_bus_links": config.gcell_guide_bus_links,
         "gcell_max_guided_rounds": config.gcell_max_guided_rounds,
+        "gcell_gate_wide_bus": config.gcell_gate_wide_bus,
+        "gcell_min_connections": config.gcell_min_connections,
+        "gcell_min_grid_cells": config.gcell_min_grid_cells,
+        "gcell_max_plan_iterations": config.gcell_max_plan_iterations,
         "time_budget_ms": time_budget_ms,
         "memory_budget_mb": memory_budget_mb,
     })
@@ -6817,7 +6858,8 @@ fn effective_options_json(
         "foreign_net_penalty": config.foreign_net_penalty,
         "history_step": config.history_step,
         "history_band_pitches": config.history_band_pitches,
-        "present_congestion": config.present_congestion,
+        "present_congestion": routing.stats.present_congestion,
+        "present_congestion_gated": routing.stats.present_congestion_gated,
         "present_congestion_weight": config.present_congestion_weight,
         "present_congestion_history_step": config.present_congestion_history_step,
         "reachability_budget_cells": config.reachability_budget_cells,
@@ -6912,6 +6954,10 @@ fn effective_options_json(
         "gcell_layer_agnostic": config.gcell_layer_agnostic,
         "gcell_guide_bus_links": config.gcell_guide_bus_links,
         "gcell_max_guided_rounds": config.gcell_max_guided_rounds,
+        "gcell_gate_wide_bus": config.gcell_gate_wide_bus,
+        "gcell_min_connections": config.gcell_min_connections,
+        "gcell_min_grid_cells": config.gcell_min_grid_cells,
+        "gcell_max_plan_iterations": config.gcell_max_plan_iterations,
         "via_drills_resolved": dfm_coverage.0,
         "via_drills_total": dfm_coverage.1,
         "via_dfm_checked": dfm_coverage.0 == dfm_coverage.1,
@@ -7974,6 +8020,7 @@ fn run_route_with_prepared_inner(
             "negotiation_rounds": routing_stats.negotiation_rounds,
             "negotiation_stopped": routing_stats.negotiation_stopped,
             "present_congestion": routing_stats.present_congestion,
+            "present_congestion_gated": routing_stats.present_congestion_gated,
             "present_congestion_history_cells": routing_stats.present_congestion_history_cells,
             "grid_pitch": routing_stats.grid_pitch,
             "grid_width": routing_stats.grid_width,
@@ -8130,6 +8177,7 @@ fn interrupted_summary(
             "negotiation_rounds": 0,
             "negotiation_stopped": null,
             "present_congestion": false,
+            "present_congestion_gated": false,
             "present_congestion_history_cells": 0,
             "grid_pitch": 0,
             "grid_width": 0,
@@ -9388,10 +9436,21 @@ mod tests {
         for pointer in [
             "/requested_options/present_congestion",
             "/effective_options/present_congestion",
+            "/routing/present_congestion",
         ] {
             assert_eq!(
                 structured.pointer(pointer).and_then(Value::as_bool),
                 Some(true),
+                "{pointer}"
+            );
+        }
+        for pointer in [
+            "/effective_options/present_congestion_gated",
+            "/routing/present_congestion_gated",
+        ] {
+            assert_eq!(
+                structured.pointer(pointer).and_then(Value::as_bool),
+                Some(false),
                 "{pointer}"
             );
         }
@@ -10104,6 +10163,12 @@ mod tests {
         assert!(
             required.iter().any(|value| value == "present_congestion"),
             "route output schema missing present_congestion"
+        );
+        assert!(
+            required
+                .iter()
+                .any(|value| value == "present_congestion_gated"),
+            "route output schema missing present_congestion_gated"
         );
         assert!(
             required
@@ -14487,6 +14552,10 @@ mod tests {
                 "gcell_layer_agnostic": true,
                 "gcell_guide_bus_links": false,
                 "gcell_max_guided_rounds": 1,
+                "gcell_gate_wide_bus": false,
+                "gcell_min_connections": 0,
+                "gcell_min_grid_cells": 2_000_000,
+                "gcell_max_plan_iterations": 2,
             }),
         )?;
         let structured = result
@@ -14514,6 +14583,9 @@ mod tests {
             ("gcell_max_expansions_per_connection", 50_000),
             ("gcell_min_corridor_cells", 1_000),
             ("gcell_max_guided_rounds", 1),
+            ("gcell_min_connections", 0),
+            ("gcell_min_grid_cells", 2_000_000),
+            ("gcell_max_plan_iterations", 2),
         ] {
             assert_eq!(
                 structured
@@ -14546,6 +14618,7 @@ mod tests {
             ("gcell_repair_guidance", true),
             ("gcell_layer_agnostic", true),
             ("gcell_guide_bus_links", false),
+            ("gcell_gate_wide_bus", false),
         ] {
             assert_eq!(
                 structured
