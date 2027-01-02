@@ -231,6 +231,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   budget, upload reuse).
 ### Changed
 
+- SES verification now defaults to `auto` for routed runs (`--verify_ses
+  auto|true|false`, MCP `verify_ses: "auto"|true|false`; `true`/`false` remain
+  aliases for `always`/`never`). Every routed run re-reads the serialized SES,
+  reloads the design, reruns exact DRC and compares it with the in-memory
+  route. A bare CLI `-do` route verifies silently and gates only on verification
+  failure, so DRC findings such as the `0496` dense-via DFM findings do not
+  change pure-route output or exit status; `-drc`/`--ses_report` report the
+  result and gate on verification plus clean DRC; `true`/`always` keeps forcing
+  routing and the clean-DRC gate. MCP `route` always returns DRC, so it now
+  verifies by default and `success` requires verification to pass;
+  `verify_ses: false`/`never` restores the previous result shape.
+  `--ses_report` alone routes and verifies under `auto`; `--ses` stays
+  standalone and rejects explicit `always`/`never`. DRC reports and MCP
+  requested/effective options echo the policy string and
+  `effective_options.verify_ses_ran` (MCP `drc` with `ses`/`ses_text` reports
+  `"always"`/`true`); route and drc results keep adding `ses_verification` and
+  the `ses_*` reason codes. Overhead is the design reload, SES re-parse,
+  comparison and one extra exact DRC pass: standalone verification CPU measured
+  0-13 ms on D2, D3-A, D3-B, D3-C `0473` and the `0496` fan SES (about 13 ms for
+  `0473` and 10 ms for `0496`), and route-time auto-vs-never CPU deltas were
+  within scheduler noise (-0.14 s to +12 ms), while pure-route SES bytes, stdout
+  and exit status stay unchanged. Tests cover default auto, `false`/`never` disabling,
+  string modes, `--ses_report`/`--ses` validation, quiet pure-route exit
+  semantics with fixed-input DRC findings, schema publication and MCP echo;
+  targeted default validation is recorded in `HANDOFF.md`.
+
 - Reverse-reachability pruning now uses a 100,000-cell budget per search
   (previously 2,048). An unreachable target whose reverse component fits in the
   budget is rejected before A* expands the open component; searches that
