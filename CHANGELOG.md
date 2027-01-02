@@ -76,11 +76,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prints a `gpu search:` summary with mode and prune/path counts. Captured hot
   searches (24 per board, 359 total) show prune paths and costs identical 24/24
   on `0599`/`0626`/`0473`/`0496` and projected search-wall savings of
-  2.75x/2.14x/1.21x/3.27x at the 400000-node trigger. The default stays off;
-  flag-off routing, SES, DRC and existing stats are unchanged, and no GPU search
-  resources are initialized below the threshold. See the performance notes for
-  measured caveats (single-engine serialization, small-board init overhead,
-  budget, upload reuse) and full-board prune verification.
+  2.75x/2.14x/1.21x/3.27x at the 400000-node trigger. Full-board prune flag-on
+  runs reproduce flag-off SES and DRC JSON byte-for-byte on
+  `0626`/`0473`/`0599`/`0083`/`0496`; `0496` stays 83/83 in 38 passes at pitch
+  140 (nodes 901.44M -> ~603M, wall 747.9 -> 724-725 s; 40-41
+  `budget`/`lane_guide` fallbacks), and `0599` is faster than flag-off
+  (16.18 -> 13.75 s). Budget-boundary counters vary slightly across runs with
+  identical routing. The default stays off; flag-off routing, SES, DRC and
+  existing stats are unchanged, and no GPU search resources are initialized
+  below the threshold. See the performance notes for measured caveats
+  (single-engine serialization, small-board init overhead, budget, upload
+  reuse).
 ### Changed
 
 - Reverse-reachability pruning now uses a 100,000-cell budget per search

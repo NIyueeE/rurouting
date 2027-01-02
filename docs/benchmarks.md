@@ -742,12 +742,24 @@ search wall time at the 400000-node trigger fell from 25.75 to 7.89 s on
 `0496`, 15.99 to 5.82 s on `0599`, 12.77 to 5.96 s on `0626` and 5.94 to
 4.90 s on `0473` (the 400000-node prefix dominates `0473`). Full-board prune
 flag-on runs (default `on@400000`) reproduced the flag-off SES and DRC JSON
-byte-for-byte on `0626`, `0473`, `0599` and `0083`, with CPU A* nodes falling
-from 32.70M to 22.57M (`0626`), 16.81M to 12.52M (`0473`), 47.46M to 25.83M
-(`0599`, 2 `budget` fallbacks, 14 uploads) and 90.34M to 36.08M (`0083`); on
-`0599` prune was faster than flag-off in the paired run (13.75 s vs 16.18 s)
-while path mode had been about 1.9x slower. The full-board `0496` prune run and
-independent samples are the remaining verification.
+byte-for-byte on `0626`, `0473`, `0599`, `0083` and `0496`, with CPU A* nodes
+falling from 32.70M to 22.57M (`0626`), 16.81M to 12.52M (`0473`), 47.46M to
+25.83M (`0599`, 2 `budget` fallbacks, 14 uploads), 90.34M to 36.08M (`0083`) and
+901.44M to ~603M (`0496`; independent runs 603.94M/41 fallbacks and
+602.54M/40 fallbacks with identical routing, so budget-boundary counters are
+directional); on `0599` prune was faster than flag-off in the paired run
+(13.75 s vs 16.18 s) while path mode had been about 1.9x slower.
+`0496` prune finished in 38 passes at pitch 140 with the same optimizer result
+(weighted cost 7035560 -> 7026460), SES and DRC byte-identical to flag-off
+(491 attempts/450 fields/386 prunes/469 uploads/41 fallbacks
+[`budget`:33, `lane_guide`:8]; wall 725.2 s vs 747.9 s off; both internal DRC
+counts are 96 because the input itself is non-clean internally). Independent
+D2/D3 samples (`board_00000`, `board_00003`, `0024_memsarray`, `0001_maytal`,
+`0004_MOD`) were also SES-identical with DRC 0 at `on@400k` and `on@0`. Small
+boards can still be slower from one-time engine initialization (for example
+`board_00000` solo 1.18 -> 1.63 s, and an anomalous 14.4 s run under concurrent
+GPU load that did not reproduce); `gpu_search.ms` is diagnostic and includes
+initialization and contention.
 
 `gpu_search` reports `uploads` and fallback `reasons`; the
 [performance notes](performance-notes.md#gpu-hybrid-search) explain the

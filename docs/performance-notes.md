@@ -165,8 +165,15 @@ tie-broken negotiation passes: on the paired runs it lowered wirelength on
 structure (3 passes instead of 2) with +9% wirelength and 107 -> 143 vias, and
 on `0496` left 5 connections unrouted (78/83 vs 83/83). Prune mode removes that
 tie-break effect: full-board prune runs reproduced flag-off SES and DRC JSON
-byte-for-byte on `0626`, `0473`, `0599` and `0083` (nodes reduced 25-60%,
-`0599` faster than flag-off in the paired run).
+byte-for-byte on `0626`, `0473`, `0599`, `0083` and `0496`, the last with the
+same 83/83 routed, 38 passes, pitch-140 refinement and optimizer cost (nodes
+901.44M -> ~603M, wall 724-725 s vs 747.9 s; 40-41 fallbacks from
+`budget`:32-33 and `lane_guide`:8; budget-boundary counters differ slightly
+across runs with identical routing). On `0599` prune was faster than flag-off in the paired run.
+Small boards can still be slower from one-time engine initialization (for
+example `board_00000` solo 1.18 -> 1.63 s); an anomalous 14.4 s run under
+concurrent GPU load did not reproduce, so `gpu_search.ms` and wall times are
+diagnostic under load.
 
 Wall time depends on the CPU prefix, how many searches cross the threshold and
 concurrency. The shared per-selection engine mutex serializes GPU attempts from
