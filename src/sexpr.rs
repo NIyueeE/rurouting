@@ -150,24 +150,24 @@ impl<'a> Reader<'a> {
     fn read_quoted(&mut self) -> Result<String, ParseError> {
         let start = self.position;
         self.position += 1;
-        let mut result = String::new();
+        let mut bytes = Vec::new();
         while let Some(&byte) = self.bytes.get(self.position) {
             self.position += 1;
             match byte {
-                byte if byte == self.quote => return Ok(result),
+                byte if byte == self.quote => return Ok(decode_quoted_bytes(bytes)),
                 b'\\' => {
                     let Some(&escaped) = self.bytes.get(self.position) else {
                         return Err(ParseError::new("unfinished escape", self.position));
                     };
                     self.position += 1;
                     match escaped {
-                        b'n' => result.push('\n'),
-                        b'r' => result.push('\r'),
-                        b't' => result.push('\t'),
-                        other => result.push(char::from(other)),
+                        b'n' => bytes.push(b'\n'),
+                        b'r' => bytes.push(b'\r'),
+                        b't' => bytes.push(b'\t'),
+                        other => bytes.push(other),
                     }
                 }
-                _ => result.push(char::from(byte)),
+                _ => bytes.push(byte),
             }
         }
         Err(ParseError::new("unclosed quoted string", start))
@@ -189,9 +189,58 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Decodes quoted content as UTF-8, falling back to Latin-1 only when the
+/// accumulated bytes are not valid UTF-8 (for example legacy DSNs or escape
+/// bytes that split a multi-byte sequence). This keeps quoted strings byte-
+/// faithful to the input and consistent with `read_atom`, which already decodes
+/// UTF-8: non-ASCII quoted names must survive `write_name`/`parse_with_quote`
+/// round-trips instead of turning into Latin-1 mojibake.
+fn decode_quoted_bytes(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| error.into_bytes().into_iter().map(char::from).collect())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Sexp, parse};
+    use super::{Sexp, decode_quoted_bytes, parse};
+
+    #[test]
+    fn quoted_strings_preserve_utf8_names_and_escapes() -> Result<(), String> {
+        // Raw DSN bytes for the real logo image name: 7_2 D1 85 6_7mm (U+0445).
+        let name = "logo-beehive:logo-beehive-7_2х6_7mm";
+        assert!(
+            name.as_bytes()
+                .windows(2)
+                .any(|pair| pair == [0xD1u8, 0x85].as_slice()),
+            "fixture must carry the raw UTF-8 bytes"
+        );
+        let parsed = parse(&format!("(image \"{name}\")")).map_err(|e| e.to_string())?;
+        assert_eq!(parsed.atom_at(1), Some(name));
+
+        let parsed =
+            parse("(text \"café\\nsecond \\\"q\\\" \\\\ х\")").map_err(|e| e.to_string())?;
+        assert_eq!(parsed.atom_at(1), Some("café\nsecond \"q\" \\ х"));
+        Ok(())
+    }
+
+    #[test]
+    fn quoted_and_unquoted_names_decode_identically() -> Result<(), String> {
+        let quoted = parse("(image \"logo-хx\")").map_err(|e| e.to_string())?;
+        let unquoted = parse("(image logo-хx)").map_err(|e| e.to_string())?;
+        assert_eq!(quoted.atom_at(1), Some("logo-хx"));
+        assert_eq!(quoted.atom_at(1), unquoted.atom_at(1));
+        Ok(())
+    }
+
+    #[test]
+    fn quoted_decoder_falls_back_to_latin1_only_for_invalid_bytes() {
+        assert_eq!(decode_quoted_bytes(vec![0xD1, 0x85]), "\u{0445}");
+        assert_eq!(decode_quoted_bytes(vec![0xFF, 0x80]), "\u{00ff}\u{0080}");
+        assert_eq!(
+            decode_quoted_bytes(vec![b'a', 0xFF, 0xC3, 0x91]),
+            "a\u{00ff}\u{00c3}\u{0091}"
+        );
+    }
 
     #[test]
     fn parses_nested_scopes() -> Result<(), String> {

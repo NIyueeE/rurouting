@@ -11,7 +11,7 @@
 | `src/main.rs` | 二进制入口 |
 | `src/lib.rs` | 库入口与模块接线 |
 | `src/cli.rs` | 无头 CLI 解析、只读 `profile` 摘要与 DSN → 布线 → SES/DRC 流水线 |
-| `src/sexpr.rs` | S-expression 词法与语法解析,包括 `string_quote` |
+| `src/sexpr.rs` | S-expression 词法与语法解析,包括 `string_quote` 与带引号 UTF-8 字符串(无效字节回退 Latin-1) |
 | `src/dsn.rs` | Specctra DSN 读取器:structure、placement(含锁定)、library、network、wiring |
 | `src/model.rs` | 板、网络、网类、焊盘、过孔与禁布区模型 |
 | `src/connectivity.rs` | 对已有焊盘、走线、过孔和平面的并查集分析 |

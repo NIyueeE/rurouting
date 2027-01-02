@@ -34,6 +34,45 @@ unreleased state after v0.4.0; the dense-bus/fan entries are authoritative for
 0.4.0, and earlier D3-C 9/10, 82/83, 77/83 and v0.2.5/v0.3.0 validation numbers
 record the state at the time of those changes.
 
+- Fixed quoted-string UTF-8 decoding (task-26, 2027-01-02, unreleased after
+  v0.4.0; branch `fix/ses-quoted-utf8`). `src/sexpr.rs` `read_quoted`
+  accumulated each byte via `char::from(byte)` (Latin-1) while `read_atom`
+  decoded UTF-8 and `ses::write_name` wrote UTF-8. Four D3-A DSNs quote a
+  non-ASCII logo image name (`logo-beehive:logo-beehive-7_2х6_7mm` /
+  `...13_2х12_3mm`, raw bytes `D1 85` = U+0445), so in-memory placement images
+  became Latin-1 mojibake, were written as UTF-8 into SES, and were
+  double-decoded by the SES reader; default `verify_ses=auto` therefore made
+  direct CLI `-de <dsn> -do <ses>` exit 1 with `placement_image_mismatch` /
+  `placement_in_memory_mismatch` on `0003_kitspace_grove_adaptor`,
+  `0061_kitspace_temp_breakout`, `0074_kitspace_12V5A_breakout` and
+  `0094_kitspace_gas_sensor` (found by full-base validation of PR #79).
+  `read_quoted` now accumulates raw bytes (escapes inserted as bytes), decodes
+  UTF-8, and falls back to Latin-1 only for invalid byte sequences; quoted and
+  unquoted names decode identically. Validation: release build
+  `target-ses-quoted`, sha256 `d8edb218...`, on the four affected boards with
+  harness design paths: old binary exit 1 with 4 `placement_image_mismatch`/
+  `placement_in_memory_mismatch` findings, new binary exit 0 in quiet `-do`
+  and in `-do -drc` (report `verified: true`, `drc.agreement: true`, 0
+  mismatches, `drc_clean: true`, 0 DRC violations, effective `auto`/true),
+  and standalone `--ses` also verifies with 0 mismatches. Routing fields and
+  A* nodes are identical old vs new; the SES diff is exactly one component
+  image line per board (the logo component, now the unquoted faithful DSN UTF-8
+  name with raw `D1 85` bytes), and the normalized SES matches the recorded
+  `finalmain_d3a` baseline byte-for-byte. A 19-board sample (4 D2, 9 D3-A
+  including unquoted non-ASCII `0041`/`0048`, 3 D3-B, 3 D3-C including
+  `0571`/`0626`) all exit 0 with routing fields and A* nodes equal to
+  `finalmain_*`; non-affected SES are byte-identical and the affected four
+  differ only in the component image line. Evidence:
+  `reference/scratch/ses_quoted_validation/{results.json,run.log,sample/results.json,sample.log}`.
+  Tests: 3 new sexpr unit tests (quoted UTF-8 + escapes, quoted vs unquoted
+  decoding, Latin-1 fallback),
+  `ses::reader_tests::round_trips_non_ascii_quoted_and_unquoted_names` and
+  `verify::tests::quoted_non_ascii_image_name_round_trips_through_verify`;
+  targeted release runs pass and full `just verify` is green on the final tree
+  (fmt, docs gate, clippy, 332 lib + 27 CLI default tests, 303 lib + 27 CLI
+  `--no-default-features`). The other non-ASCII base DSNs (five D3-A and D3-C
+  `0571`/`0626`) carry UTF-8 only in unquoted `PN` atoms and are unchanged.
+
 - SES verification is now on by default for routed runs (task-22, 2027-01-02,
   unreleased after v0.4.0; branch `feat/verify-ses-default`, PR #79).
   `verify_ses` is tri-state: `auto` (default), `always`/`true` and
