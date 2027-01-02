@@ -176,10 +176,13 @@ Before a search (except plane-target searches), a bounded reverse reachability
 BFS starts from the target states and mirrors the forward orthogonal,
 diagonal-side and via passability rules. If it exhausts the target component
 without reaching a source, the search returns `None` without popping an A*
-state; if it reaches its 2048-cell budget, it assumes the target may be
-reachable and falls back to A*. It therefore never prunes a budget-exceeded or
-plane-target search, while trapped pads and keepout pockets fail in a few
-hundred cell visits instead of millions of A* expansions.
+state; if it reaches its 100,000-cell budget, it assumes the target may be
+reachable and falls back to A*. It therefore never prunes a budget-exceeded
+or plane-target search, while unreachable targets whose component fits in the
+budget are rejected before A* expands the open component; trapped pads and
+keepout pockets fail in a few hundred cell visits instead of millions of A*
+expansions. Because the precheck only rejects searches that would have failed,
+it never changes a routed path.
 
 A failed connection falls back to a soft search that may cross foreign nets at
 a high cost. The router then tests several rip-up neighbourhoods: the nets
@@ -281,7 +284,7 @@ A via adds `via_cost` (default 80), crossing a foreign net in a soft search
 adds `foreign_net_penalty` (default 200), and a failed connection deposits
 `history_step` (default 10) across a corridor half-width of
 `history_band_pitches` (default 8) grid pitches. Reverse-reachability pruning
-stops at `reachability_budget_cells` (default 2048; 0 disables pruning). All
+stops at `reachability_budget_cells` (default 100000; 0 disables pruning). All
 of these are route options and are echoed in requested/effective options.
 
 Within a negotiation round, the pass loop is controlled by named guards.
@@ -456,10 +459,20 @@ components.
 ## GPU obstacle rasterization
 
 The `gpu` Cargo feature is enabled by default and adds a `wgpu` 31 + WGSL
-compute path for clearance-aware obstacle maps. A default build attempts the
-GPU path by default; `--router.gpu.enabled=false` (or MCP `gpu_enabled: false`)
-keeps it on CPU. `cargo build --release --no-default-features` produces a
-CPU-only binary without `wgpu`/`pollster`.
+compute path for clearance-aware obstacle maps. The default build uses an
+`auto` GPU map policy: the first `gpu_min_builds` (default 8) map builds of a
+route run on the CPU, and later rebuilds attempt the GPU only when the map has
+between `gpu_auto_min_elements` and `gpu_auto_max_elements` layer-cells
+(defaults 1000000 and 20000000, with the upper bound also capped by
+`gpu_max_elements`). This keeps single-build boards from paying per-process GPU
+initialization and limits GPU work to rebuild-heavy boards in the
+measured-favorable size window. Build counts accumulate across every map build
+of the top-level route, including repair trials, optimizer rebuilds, sequential
+retry, refinement and pad-escape neckdown. `--router.gpu.policy always` (MCP
+`gpu_policy: always`) restores the unconditional attempt for A/B comparison;
+`off` or `--router.gpu.enabled=false` (MCP `gpu_enabled: false`) never uses the
+GPU. `cargo build --release --no-default-features` produces a CPU-only binary
+without `wgpu`/`pollster`.
 
 The GPU path enumerates Vulkan and DX12 adapters, ignores CPU/software
 adapters, requires `SHADER_INT64` and enough storage-buffer capacity, prefers
@@ -490,14 +503,25 @@ The GPU path falls back to CPU when the feature is absent, no hardware adapter
 with `SHADER_INT64` is found, limits are exceeded, coordinates leave the
 ±2^29 board-unit safe range, a map target exceeds `gpu_max_elements` (default
 40M layer-cells) or `gpu_max_tiles` (default 4M tiles), or an inflation is
-negative. There is no size or timing cutoff: when GPU
-rasterization is compiled in and enabled, every eligible map is attempted on
-the GPU, and CPU/rayon is used only as the fallback. Requesting the GPU path
-without rasterization prints a CLI note and reports zero GPU maps. CLI output adds
-`gpu: N obstacle map(s) rasterized`; MCP route results include `gpu_maps`, and
-`effective_options` reports the selected adapter/backend/device/driver and a
-`gpu_fallback_reason`. Each fallback reason is recorded in diagnostics, and
-`GET /health` reports the last GPU selection or failure plus
+negative. Under the `auto` policy, early builds and maps outside
+`gpu_auto_min_elements..gpu_auto_max_elements` are kept on the CPU by design;
+these are policy skips, not fallbacks. `--router.gpu.min_builds 0` and
+`--router.gpu.auto_min_elements`/`--router.gpu.auto_max_elements` override the
+policy window for experiments, and `always` bypasses the window entirely (the
+hard limits above still apply). Requesting the GPU path without rasterization
+prints a CLI note with the policy or fallback reason and reports zero GPU maps.
+CLI output adds `gpu: N obstacle map(s) rasterized`; MCP route results include
+`gpu_maps`, and `effective_options` reports `gpu_enabled`, the effective
+`gpu_policy`, `gpu_min_builds`, the auto window fields, `gpu_used`,
+`gpu_attempted`, the selected adapter/backend/device/driver, a
+`gpu_fallback_reason` for a failed GPU attempt, and `gpu_policy_skips` /
+`gpu_policy_reason` for builds kept on the CPU by the auto policy. `gpu_used`
+means at least one map build rasterized on the GPU (including intermediate
+repair/round rebuilds), while `routing.gpu_maps` and the CLI `gpu:` count the
+maps retained in the reported result. Diagnostics
+record each actual fallback (`gpu_fallback`), the adapter on success
+(`gpu_adapter`) and intentional CPU use (`gpu_policy_skipped`); `GET /health`
+reports the last actual GPU attempt or failure plus
 `retained_jobs`/`max_retained_jobs` and config-size limits. The signed
 ±2^29 board-unit range remains a fixed safety invariant.
 
@@ -722,7 +746,7 @@ legalization in VLSI, adapted to PCB clearances and a KiCad-native flow.
 - Negotiated congestion is a coarse grid-cell history heuristic, not a full
   PathFinder per-resource occupancy negotiation, so dense boards can still
   leave connections unrouted. A per-search `max_steps` limit can also make a
-  large search give up early. Reverse reachability pruning has a 2048-cell
+  large search give up early. Reverse reachability pruning has a 100,000-cell
   budget and no cross-connection cache; larger disconnected components still
   fall back to A*. Adaptive grid refinement uses up to `max_grid_refinements`
   finer levels (default two) only for the adaptive default pitch and replaces
@@ -734,11 +758,12 @@ legalization in VLSI, adapted to PCB clearances and a KiCad-native flow.
   minute single-threaded on the validation container).
 - GPU acceleration is part of the default build via the `gpu` feature and
   requires a Vulkan/DX12 adapter with
-  `SHADER_INT64`; GPU rasterization covers obstacle maps only. A*, rip-up,
-  optimizer, DRC and SES are CPU code, planes are applied on the CPU after GPU
-  rasterization, and CPU/rayon is only the fallback when the feature, adapter
-  or GPU limits are unavailable. There is no CUDA/OpenCL backend or multi-GPU
-  split.
+  `SHADER_INT64`; GPU rasterization covers obstacle maps only and by default
+  follows the `auto` map policy (early builds and out-of-window maps stay on
+  the CPU; `always` restores unconditional attempts). A*, rip-up, optimizer,
+  DRC and SES are CPU code, planes are applied on the CPU after GPU
+  rasterization, and CPU/rayon is the fallback when the feature, adapter or GPU
+  limits are unavailable. There is no CUDA/OpenCL backend or multi-GPU split.
 - MCP HTTP is stateless and JSON-only: no SSE streams, sessions/resumability,
   server-initiated requests, OAuth/OIDC or built-in TLS. Use a TLS reverse
   proxy for remote exposure and set `RURUTING_MCP_TOKEN`; only protocol

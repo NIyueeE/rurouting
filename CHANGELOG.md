@@ -27,6 +27,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   boards change copper; 194 are field-identical. D* placement rows were rerun
   with the same binary; Clean Pass stays 100% on all four D* splits.
 
+- Auto GPU map policy. The default GPU map path now keeps the first
+  `gpu_min_builds` (default 8) obstacle-map builds of a route on the CPU and
+  attempts the GPU only for later rebuilds whose size is inside
+  `gpu_auto_min_elements..gpu_auto_max_elements` (defaults 1M-20M layer-cells,
+  capped by `gpu_max_elements`), so single-build boards no longer pay
+  per-process `wgpu` initialization and GPU rasterization that made default
+  runs slower than CPU maps, while repair-heavy boards that rebuild maps dozens
+  of times keep the GPU acceleration. `--router.gpu.enabled` keeps its
+  boolean meaning (`false` forces CPU); new `--router.gpu.policy auto|always|off`,
+  `--router.gpu.min_builds`, `--router.gpu.auto_min_elements` and
+  `--router.gpu.auto_max_elements` options (MCP `gpu_policy`,
+  `gpu_min_builds`, `gpu_auto_min_elements`, `gpu_auto_max_elements`) control
+  the schedule. `always` restores the unconditional attempt for A/B
+  comparison and `off` disables GPU rasterization. `effective_options` adds
+  `gpu_policy`, the policy thresholds, `gpu_policy_skips` and
+  `gpu_policy_reason`; diagnostics add `gpu_policy_skipped` for builds kept
+  on the CPU by the auto policy and keep `gpu_fallback` for failed GPU
+  attempts. GPU maps remain byte-identical to CPU maps, so routing output is
+  unchanged.
+
+### Changed
+
+- Reverse-reachability pruning now uses a 100,000-cell budget per search
+  (previously 2,048). An unreachable target whose reverse component fits in the
+  budget is rejected before A* expands the open component; searches that
+  exceed the budget and plane targets keep their previous fallback behaviour,
+  so routed copper and Clean Pass are unchanged. On the base splits this cut
+  A* node totals by 32% on `0496`, 42% on the nine non-wide-bus D3-C boards,
+  22% on D3-A and D3-B, and 2% on D2, with lower wall time on boards dominated
+  by failed rescue or optimizer searches.
+  `--router.autorouter.reachability_budget_cells` still overrides the budget
+  (`0` disables pruning).
+- Parallel optimizer candidate search. The post-route optimizer now evaluates
+  up to four distinct-net candidates (normal and optional no-via searches) in
+  the existing worker pool against a batch-start map snapshot, then accepts
+  results sequentially in connection-index order with the existing cost and
+  conflict checks, retrying a conflicting candidate sequentially. Output is
+  byte-identical on 245 of 247 base boards; the two remaining boards differ by
+  at most 0.21% wirelength with the same vias and clean DRC. Optimizer stage
+  time falls 1.3-1.9x and total split wall time 1.08-1.33x on D2/D3-A/D3-B/D3-C;
+  `0496` is unchanged.
+
 ## [0.4.0] - 2027-01-01
 
 ### Added

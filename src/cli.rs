@@ -86,6 +86,10 @@ struct Cli {
     gpu_backend: Option<String>,
     gpu_max_elements: Option<u32>,
     gpu_max_tiles: Option<usize>,
+    gpu_policy: Option<String>,
+    gpu_min_builds: Option<u32>,
+    gpu_auto_min_elements: Option<u32>,
+    gpu_auto_max_elements: Option<u32>,
     octilinear_style: Option<bool>,
     gcell_enabled: Option<bool>,
     gcell_pitch_um: Option<f64>,
@@ -276,7 +280,7 @@ pub fn run(args: &[String]) -> ExitCode {
         foreign_net_penalty: cli.foreign_net_penalty.unwrap_or(200),
         history_step: cli.history_step.unwrap_or(10),
         history_band_pitches: cli.history_band_pitches.unwrap_or(8),
-        reachability_budget_cells: cli.reachability_budget_cells.unwrap_or(2048),
+        reachability_budget_cells: cli.reachability_budget_cells.unwrap_or(100_000),
         optimizer_via_penalty_pitches: cli.optimizer_via_penalty_pitches.unwrap_or(10),
         optimizer_detour_threshold_percent: cli.optimizer_detour_threshold_percent.unwrap_or(50.0),
         optimizer_no_via_retry: cli.optimizer_no_via_retry.unwrap_or(true),
@@ -305,6 +309,16 @@ pub fn run(args: &[String]) -> ExitCode {
         gpu_max_tiles: cli
             .gpu_max_tiles
             .unwrap_or(crate::grid::DEFAULT_GPU_MAX_TILES),
+        gpu_policy: cli.gpu_policy.unwrap_or_else(|| "auto".to_string()),
+        gpu_min_builds: cli
+            .gpu_min_builds
+            .unwrap_or(crate::grid::DEFAULT_GPU_MIN_BUILDS),
+        gpu_auto_min_elements: cli
+            .gpu_auto_min_elements
+            .unwrap_or(crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS),
+        gpu_auto_max_elements: cli
+            .gpu_auto_max_elements
+            .unwrap_or(crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS),
         octilinear_style: cli.octilinear_style.unwrap_or(false),
         gcell_enabled: cli.gcell_enabled.unwrap_or(false),
         gcell_pitch_um: cli.gcell_pitch_um,
@@ -609,10 +623,18 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         if stats.gpu_maps > 0 {
             println!("gpu: {} obstacle map(s) rasterized", stats.gpu_maps);
-        } else if cli.gpu.unwrap_or(cfg!(feature = "gpu")) {
+        } else if stats.gpu_status.used {
             eprintln!(
-                "note: GPU rasterization was not used (feature/adapter unavailable or map exceeds GPU limits); used CPU"
+                "note: GPU obstacle maps were used for intermediate trial/routing state, but the retained result uses CPU maps"
             );
+        } else if router_options.map.effective_gpu_policy() != crate::grid::GpuPolicy::Off {
+            let reason = stats
+                .gpu_status
+                .failure
+                .as_deref()
+                .or(stats.gpu_status.policy_reason.as_deref())
+                .unwrap_or("feature/adapter unavailable or map exceeds GPU limits");
+            eprintln!("note: GPU rasterization was not used ({reason}); used CPU");
         }
         for unrouted in result.unrouted.iter().take(20) {
             eprintln!(
@@ -1207,6 +1229,21 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.gpu_max_tiles =
                         Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "router.gpu.policy" => {
+                    cli.gpu_policy = Some(take_value(args, &mut index, inline, name)?);
+                }
+                "router.gpu.min_builds" => {
+                    cli.gpu_min_builds =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.gpu.auto_min_elements" => {
+                    cli.gpu_auto_min_elements =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.gpu.auto_max_elements" => {
+                    cli.gpu_auto_max_elements =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
                 "router.octilinear_style.enabled" => {
                     cli.octilinear_style =
                         Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
@@ -1548,7 +1585,7 @@ OPTIONS:
   --router.autorouter.history_band_pitches <n>
                                             history corridor half-width in pitches (default 8)
   --router.autorouter.reachability_budget_cells <n>
-                                            reverse-reachability pruning budget; 0 = off (default 2048)
+                                            reverse-reachability pruning budget; 0 = off (default 100000)
   --router.optimizer.via_penalty_pitches <n>
                                             optimizer via penalty in grid pitches (default 10)
   --router.optimizer.detour_threshold_percent <pct>
@@ -1619,7 +1656,11 @@ OPTIONS:
   --adjusted_pcb <file>                     write a KiCad PCB copy with accepted placement moves
   --router.autorouter.priority_net_classes <a,b>
                                             net classes routed first
-  --router.gpu.enabled <true|false>         GPU obstacle-map rasterization when built with the gpu feature (default true with the feature; CPU fallback)
+  --router.gpu.enabled <true|false>         attempt GPU obstacle-map rasterization when built with the gpu feature (default true; false forces CPU)
+  --router.gpu.policy <auto|always|off>     GPU map policy: auto keeps early builds on CPU and uses GPU only for rebuilds in the size window (default auto); always attempts every build; off disables
+  --router.gpu.min_builds <n>               map builds kept on CPU before the auto policy may attempt GPU (default 8; 0 = first build eligible)
+  --router.gpu.auto_min_elements <n>        auto-policy lower bound in layer-cells (default 1000000)
+  --router.gpu.auto_max_elements <n>        auto-policy upper bound in layer-cells (default 20000000; capped by max_elements)
   --router.gpu.adapter <name>               GPU adapter name substring or auto (default auto)
   --router.gpu.backend <auto|vulkan|dx12>   GPU backend selection (default auto)
   --router.gpu.max_elements <n>             maximum GPU layer-cells (default 40000000)

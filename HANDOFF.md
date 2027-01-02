@@ -61,6 +61,28 @@ record the state at the time of those changes.
   gate). Base evidence: `reference/scratch/runs/`; see the benchmarks doc for
   the tables.
 
+- Runtime, GPU and optimizer work (unreleased, after multi-pin attach):
+  (1) Auto GPU map policy: GPU maps are byte-identical to CPU, but map
+  rasterization is slower than CPU on small/medium boards (43-board paired
+  sample 32.09 s GPU vs 26.87 s CPU; per-process wgpu init 0.18-0.26 s typical,
+  up to 2.85 s under load). Default `auto` keeps the first 8 map builds of a
+  route on CPU and attempts GPU only for later rebuilds with 1M-20M
+  layer-cells; `--router.gpu.policy always|off` remains available. D2 128/128
+  SES identical and mean wall 1.53 s vs 1.97 s with unconditional GPU (CPU ref
+  1.374 s); D3-C nine 9.19 s vs 9.24 s CPU / 12.99 s unconditional; repair-heavy
+  `0004` 21.02 -> 16.63 s and `0024` 14.69 -> 13.72 s. (2) Reverse-reachability
+  budget 2048 -> 100000: unreachable target components within the budget are
+  rejected before A*; routed copper is unchanged. Base A* nodes: `0496`
+  1,327.86M -> 901.04M (-32%), D3-C nine -42%, D3-A -22%, D3-B -22%, D2 -2%;
+  `0496` 83/83 clean, same 631.113 mm/90 vias/526 tracks, 946.99 s -> 936.61 s.
+  (3) Parallel optimizer candidate search (cap 4 distinct-net candidates,
+  sequential accept, deterministic conflict retry): 245/247 base boards
+  byte-identical; `00090` +0.075 mm WL and `0473` -0.21% WL, both clean with
+  same vias; optimizer stage 1.3-1.9x faster, total split wall 1.27x D2, 1.19x
+  D3-A, 1.08x D3-B, 1.33x D3-C sample; `0496` identical. Evidence:
+  `reference/scratch/gpu_assessment.md`, `gpu_map_policy.md`,
+  `gpu_search_prototype.md`, `runs/optpar/REPORT.md`, `runs/reach100k_*`.
+
 - Dense-bus last mile is closed: the branch routes `0496` at **83/83** with
   clean DRC (0 unconnected, 0 error-level DRC) after the nested facing-row fan
   for four back links; D3-C and the D3-C* placement rerun are both 10/10.
@@ -541,10 +563,25 @@ that still need a home there:
   multi-pin attach: G-Cell diagnostics/corridor first, then PathFinder present
   congestion, then portfolio; keep every stage gated and rerun 247 base + D*
   before defaulting. The audit has exact hook points and risk notes.
+- GPU acceleration roadmap (2027-01-01): GPU map rasterization is exact but not
+  a speedup at current sizes; optimizer A* is the hottest stage (D2 78%,
+  `0520` 93%, `0599` 73%, `0083` 48%). Exact reverse reachability (stage 1) is
+  merged. Stage 2 is designed and prototyped in
+  `reference/scratch/gpu_search_prototype.md`: an exact obstacle-aware reverse
+  field matches CPU cost on 120/120, 60/60 and 35/35 captured searches and is
+  5.5-28.6x faster on hot searches; tie-broken paths can differ, so it needs a
+  regression pass. Recommended integration is an opt-in hybrid fallback for
+  >300-500k-node searches plus batched multi-query uploads for optimizer/round
+  batches and device-resident maps; do not replace CPU A* wholesale. G-Cell
+  increment 1 (branch `feat/gcell-corridor`, commit `4b6b9ba`, opt-in
+  default-off) is not merged: `0473` WL -10.2% but 3.5x nodes, `0599`/`0626`
+  WL +10.3%/+3.6%, and with it enabled D3-B is 9/10 and `0496` worse; tune
+  layer preference/penalties or use as a portfolio variant before enabling.
 - Placement search is opt-in and local; global auto-placement, side flips,
   component swaps and footprint-keepout-aware movement remain out of scope.
 - Full BGA escape/fanout and necked-width routing for dense pad fields.
-- GPU work beyond base map rasterization, and wider validation on Windows DX12.
+- Wider cross-adapter/Windows DX12 GPU validation; GPU search acceleration is
+  tracked in the GPU roadmap bullet above.
 - More ways to spend a large search budget only on the last few open
   connections.
 - `layout_score` calibration is intentionally lightweight; revisit its A*

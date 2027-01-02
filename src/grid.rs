@@ -6,6 +6,8 @@
 //! `EDGE_BLOCK` for board-edge clearance and `HARD_BLOCK` for keepouts,
 //! unconnected copper and impossible overlaps.
 
+use std::cell::RefCell;
+
 use rayon::ThreadPool;
 use rayon::prelude::*;
 
@@ -33,6 +35,59 @@ pub const DEFAULT_ADAPTIVE_PITCH_MAX_UM: f64 = 100.0;
 pub const DEFAULT_GPU_MAX_ELEMENTS: u32 = 40_000_000;
 /// Default tile cap for GPU rasterization.
 pub const DEFAULT_GPU_MAX_TILES: usize = 4_000_000;
+/// Default number of map builds a route performs on the CPU before the auto
+/// policy may attempt the GPU.
+pub const DEFAULT_GPU_MIN_BUILDS: u32 = 8;
+/// Default lower bound of the auto-policy element window in layer-cells.
+pub const DEFAULT_GPU_AUTO_MIN_ELEMENTS: u32 = 1_000_000;
+/// Default upper bound of the auto-policy element window in layer-cells.
+pub const DEFAULT_GPU_AUTO_MAX_ELEMENTS: u32 = 20_000_000;
+
+/// When obstacle-map rasterization may use the GPU.
+///
+/// The default `auto` policy keeps the first map builds on the CPU so a route
+/// that builds only one map never pays the per-process GPU initialization
+/// cost, then attempts the GPU only for rebuilds whose grid size lies in the
+/// measured-favorable window. `always` restores the unconditional attempt for
+/// A/B comparison and `off` disables the GPU path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum GpuPolicy {
+    /// CPU for early builds, then GPU only for rebuilds inside the window.
+    #[default]
+    Auto,
+    /// Attempt the GPU on every eligible map build, including the first.
+    Always,
+    /// Never attempt GPU rasterization.
+    Off,
+}
+
+impl GpuPolicy {
+    /// Parses a policy string.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error for an unsupported policy.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "always" => Ok(Self::Always),
+            "off" => Ok(Self::Off),
+            other => Err(format!(
+                "gpu_policy must be auto, always or off (got '{other}')"
+            )),
+        }
+    }
+
+    /// Stable lower-case name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Off => "off",
+        }
+    }
+}
 
 /// GPU backend selection for obstacle-map rasterization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -91,6 +146,150 @@ pub struct GpuStatus {
     pub driver: Option<String>,
     /// Why the GPU path was not used.
     pub failure: Option<String>,
+    /// Effective GPU map policy for this map build or route.
+    pub policy: GpuPolicy,
+    /// Map builds the auto policy kept on the CPU in this route.
+    pub policy_skips: u32,
+    /// Most recent reason the auto policy kept a map build on the CPU.
+    pub policy_reason: Option<String>,
+}
+
+/// Result of evaluating the GPU policy for one map build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpuPolicyDecision {
+    /// Attempt GPU rasterization for this build.
+    Attempt,
+    /// Keep this build on the CPU under the auto policy, with the reason.
+    AutoSkip(String),
+    /// GPU rasterization is disabled by configuration.
+    Disabled,
+}
+
+#[derive(Default)]
+struct GpuRouteState {
+    policy: GpuPolicy,
+    builds: u32,
+    attempted: bool,
+    used: bool,
+    adapter: Option<String>,
+    backend: Option<String>,
+    device_type: Option<String>,
+    driver: Option<String>,
+    failure: Option<String>,
+    policy_skips: u32,
+    policy_reason: Option<String>,
+}
+
+thread_local! {
+    static GPU_ROUTE_STATE: RefCell<GpuRouteState> = RefCell::new(GpuRouteState::default());
+}
+
+/// Resets the per-thread GPU map policy state for a new top-level route.
+pub fn reset_gpu_route_state(policy: GpuPolicy) {
+    GPU_ROUTE_STATE.with(|state| {
+        *state.borrow_mut() = GpuRouteState {
+            policy,
+            ..GpuRouteState::default()
+        };
+    });
+}
+
+/// Returns the GPU status aggregated over every map build of the current
+/// route on this thread, falling back to the supplied status when the route
+/// stopped before any map was built.
+#[must_use]
+pub fn route_gpu_status(fallback: &GpuStatus) -> GpuStatus {
+    GPU_ROUTE_STATE.with(|state| {
+        let state = state.borrow();
+        if state.builds == 0 {
+            let mut status = fallback.clone();
+            status.policy = state.policy;
+            return status;
+        }
+        GpuStatus {
+            attempted: state.attempted,
+            used: state.used,
+            adapter: state.adapter.clone(),
+            backend: state.backend.clone(),
+            device_type: state.device_type.clone(),
+            driver: state.driver.clone(),
+            failure: state.failure.clone(),
+            policy: state.policy,
+            policy_skips: state.policy_skips,
+            policy_reason: state.policy_reason.clone(),
+        }
+    })
+}
+
+fn note_gpu_map_build(policy: GpuPolicy) -> u32 {
+    GPU_ROUTE_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.policy = policy;
+        state.builds = state.builds.saturating_add(1);
+        state.builds
+    })
+}
+
+fn record_gpu_policy_skip(reason: &str) {
+    GPU_ROUTE_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.policy_skips = state.policy_skips.saturating_add(1);
+        state.policy_reason = Some(reason.to_string());
+    });
+}
+
+fn record_gpu_attempt(status: &GpuStatus) {
+    if !status.attempted {
+        return;
+    }
+    GPU_ROUTE_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.attempted = true;
+        state.adapter.clone_from(&status.adapter);
+        state.backend.clone_from(&status.backend);
+        state.device_type.clone_from(&status.device_type);
+        state.driver.clone_from(&status.driver);
+        state.used |= status.used;
+        if status.used {
+            state.failure = None;
+        } else if status.failure.is_some() {
+            state.failure.clone_from(&status.failure);
+        }
+    });
+}
+
+/// Evaluates the configured GPU policy for one map build.
+///
+/// `build_index` is one-based within the current route; `elements` is the map
+/// size in layer-cells (`layers * grid.cells()`).
+#[must_use]
+pub fn evaluate_gpu_policy(
+    options: &MapOptions,
+    build_index: u32,
+    elements: usize,
+) -> GpuPolicyDecision {
+    match options.effective_gpu_policy() {
+        GpuPolicy::Off => GpuPolicyDecision::Disabled,
+        GpuPolicy::Always => GpuPolicyDecision::Attempt,
+        GpuPolicy::Auto => {
+            if build_index < options.gpu_min_builds {
+                return GpuPolicyDecision::AutoSkip(format!(
+                    "auto GPU policy kept map build {build_index} of this route on the CPU because gpu_min_builds is {} (early builds stay on CPU)",
+                    options.gpu_min_builds
+                ));
+            }
+            let max_elements =
+                usize::try_from(options.gpu_auto_max_elements.min(options.gpu_max_elements))
+                    .unwrap_or(usize::MAX);
+            let min_elements = options.gpu_auto_min_elements as usize;
+            if elements < min_elements || elements > max_elements {
+                return GpuPolicyDecision::AutoSkip(format!(
+                    "auto GPU policy kept map build {build_index} on the CPU because {elements} layer-cells is outside the GPU-favorable window {min_elements}..={max_elements}"
+                ));
+            }
+            GpuPolicyDecision::Attempt
+        }
+    }
 }
 
 /// Why the adaptive pitch or a coarsened pitch was chosen.
@@ -150,6 +349,15 @@ pub struct MapOptions {
     pub gpu_max_elements: u32,
     /// Maximum GPU work tiles per rasterization.
     pub gpu_max_tiles: usize,
+    /// GPU rasterization policy when `gpu` is true: `auto`, `always` or `off`.
+    pub gpu_policy: GpuPolicy,
+    /// Map builds kept on the CPU before the auto policy may attempt the GPU
+    /// (0 attempts from the first build).
+    pub gpu_min_builds: u32,
+    /// Lower bound of the auto-policy element window in layer-cells.
+    pub gpu_auto_min_elements: u32,
+    /// Upper bound of the auto-policy element window in layer-cells.
+    pub gpu_auto_max_elements: u32,
 }
 
 impl Default for MapOptions {
@@ -167,6 +375,22 @@ impl Default for MapOptions {
             gpu_backend: GpuBackend::Auto,
             gpu_max_elements: DEFAULT_GPU_MAX_ELEMENTS,
             gpu_max_tiles: DEFAULT_GPU_MAX_TILES,
+            gpu_policy: GpuPolicy::Auto,
+            gpu_min_builds: DEFAULT_GPU_MIN_BUILDS,
+            gpu_auto_min_elements: DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+            gpu_auto_max_elements: DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+        }
+    }
+}
+
+impl MapOptions {
+    /// Effective GPU rasterization policy after applying the `gpu` switch.
+    #[must_use]
+    pub const fn effective_gpu_policy(&self) -> GpuPolicy {
+        if self.gpu {
+            self.gpu_policy
+        } else {
+            GpuPolicy::Off
         }
     }
 }
@@ -806,12 +1030,26 @@ fn build_mapset_inner(board: &Board, options: &MapOptions, pool: Option<&ThreadP
     let class_via_radii: Vec<i64> = (0..classes)
         .map(|class| class_via_radius(board, class, via_radius))
         .collect();
-    let mut gpu_status = GpuStatus::default();
+    let effective_policy = options.effective_gpu_policy();
+    let build_index = note_gpu_map_build(effective_policy);
+    let elements = layers.saturating_mul(grid.cells());
+    let decision = evaluate_gpu_policy(options, build_index, elements);
+    let mut gpu_status = GpuStatus {
+        policy: effective_policy,
+        ..GpuStatus::default()
+    };
+    if let GpuPolicyDecision::AutoSkip(reason) = &decision {
+        gpu_status.policy_skips = 1;
+        gpu_status.policy_reason = Some(reason.clone());
+        record_gpu_policy_skip(reason);
+    }
     #[cfg(feature = "gpu")]
-    if options.gpu {
+    if matches!(&decision, GpuPolicyDecision::Attempt) {
         let (maps, status) =
             crate::gpu::build_maps(board, options, grid, layers, classes, &inside, via_radius);
         gpu_status = status;
+        gpu_status.policy = effective_policy;
+        record_gpu_attempt(&gpu_status);
         if let Some(mut maps) = maps {
             if options.plane_as_obstacle {
                 for (class, map) in maps.iter_mut().enumerate() {
@@ -831,8 +1069,10 @@ fn build_mapset_inner(board: &Board, options: &MapOptions, pool: Option<&ThreadP
         }
     }
     #[cfg(not(feature = "gpu"))]
-    if options.gpu {
+    if matches!(&decision, GpuPolicyDecision::Attempt) {
         gpu_status = gpu_feature_missing_status(options);
+        gpu_status.policy = effective_policy;
+        record_gpu_attempt(&gpu_status);
     }
     let build = |class: usize| {
         let class_via = class_via_radius(board, class, via_radius);
@@ -895,6 +1135,7 @@ pub(crate) fn class_via_radius(board: &Board, class: usize, fallback: i64) -> i6
 fn gpu_feature_missing_status(options: &MapOptions) -> GpuStatus {
     GpuStatus {
         attempted: true,
+        policy: options.effective_gpu_policy(),
         failure: Some(format!(
             "this binary was built without the gpu feature (requested gpu_adapter={:?}, gpu_backend={}, gpu_max_elements={}, gpu_max_tiles={})",
             options.gpu_adapter,
@@ -1453,9 +1694,11 @@ mod tests {
 
     use super::{
         DEFAULT_ADAPTIVE_PITCH_DIVISOR, DEFAULT_ADAPTIVE_PITCH_MAX_UM,
-        DEFAULT_ADAPTIVE_PITCH_MIN_UM, DEFAULT_GPU_MAX_ELEMENTS, DEFAULT_GPU_MAX_TILES,
-        DEFAULT_MAX_CELLS_PER_LAYER, EDGE_BLOCK, GpuBackend, HARD_BLOCK, MapOptions,
-        build_grid_with_reason, build_mapset, net_value,
+        DEFAULT_ADAPTIVE_PITCH_MIN_UM, DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+        DEFAULT_GPU_AUTO_MIN_ELEMENTS, DEFAULT_GPU_MAX_ELEMENTS, DEFAULT_GPU_MAX_TILES,
+        DEFAULT_GPU_MIN_BUILDS, DEFAULT_MAX_CELLS_PER_LAYER, EDGE_BLOCK, GpuBackend, GpuPolicy,
+        GpuPolicyDecision, GpuStatus, HARD_BLOCK, MapOptions, build_grid_with_reason, build_mapset,
+        evaluate_gpu_policy, net_value, reset_gpu_route_state, route_gpu_status,
     };
 
     fn empty_board() -> Board {
@@ -1540,6 +1783,155 @@ mod tests {
                 .as_deref()
                 .is_some_and(|reason| reason.contains("built without the gpu feature"))
         );
+    }
+
+    #[test]
+    fn gpu_policy_defaults_and_parsing() {
+        assert_eq!(GpuPolicy::parse("auto"), Ok(GpuPolicy::Auto));
+        assert_eq!(GpuPolicy::parse("ALWAYS"), Ok(GpuPolicy::Always));
+        assert_eq!(GpuPolicy::parse("off"), Ok(GpuPolicy::Off));
+        assert!(GpuPolicy::parse("sometimes").is_err());
+        let defaults = MapOptions::default();
+        assert_eq!(defaults.gpu_policy, GpuPolicy::Auto);
+        assert_eq!(defaults.gpu_min_builds, DEFAULT_GPU_MIN_BUILDS);
+        assert_eq!(
+            defaults.gpu_auto_min_elements,
+            DEFAULT_GPU_AUTO_MIN_ELEMENTS
+        );
+        assert_eq!(
+            defaults.gpu_auto_max_elements,
+            DEFAULT_GPU_AUTO_MAX_ELEMENTS
+        );
+        assert_eq!(
+            defaults.effective_gpu_policy(),
+            if cfg!(feature = "gpu") {
+                GpuPolicy::Auto
+            } else {
+                GpuPolicy::Off
+            }
+        );
+    }
+
+    #[test]
+    fn gpu_auto_policy_is_lazy_and_uses_the_element_window() {
+        let options = MapOptions {
+            gpu: true,
+            gpu_policy: GpuPolicy::Auto,
+            gpu_min_builds: 8,
+            gpu_auto_min_elements: 1_000_000,
+            gpu_auto_max_elements: 20_000_000,
+            ..MapOptions::default()
+        };
+        assert!(matches!(
+            evaluate_gpu_policy(&options, 1, 5_000_000),
+            GpuPolicyDecision::AutoSkip(reason) if reason.contains("gpu_min_builds")
+        ));
+        assert!(matches!(
+            evaluate_gpu_policy(&options, 7, 5_000_000),
+            GpuPolicyDecision::AutoSkip(_)
+        ));
+        assert_eq!(
+            evaluate_gpu_policy(&options, 8, 5_000_000),
+            GpuPolicyDecision::Attempt
+        );
+        assert!(matches!(
+            evaluate_gpu_policy(&options, 8, 999_999),
+            GpuPolicyDecision::AutoSkip(reason) if reason.contains("outside")
+        ));
+        assert!(matches!(
+            evaluate_gpu_policy(&options, 8, 20_000_001),
+            GpuPolicyDecision::AutoSkip(reason) if reason.contains("outside")
+        ));
+        let capped = MapOptions {
+            gpu_max_elements: 5_000_000,
+            ..options.clone()
+        };
+        assert!(matches!(
+            evaluate_gpu_policy(&capped, 8, 6_000_000),
+            GpuPolicyDecision::AutoSkip(_)
+        ));
+        let off = MapOptions {
+            gpu_policy: GpuPolicy::Off,
+            ..options.clone()
+        };
+        assert_eq!(
+            evaluate_gpu_policy(&off, 8, 5_000_000),
+            GpuPolicyDecision::Disabled
+        );
+        let disabled = MapOptions {
+            gpu: false,
+            gpu_policy: GpuPolicy::Always,
+            ..options.clone()
+        };
+        assert_eq!(
+            evaluate_gpu_policy(&disabled, 1, 5_000_000),
+            GpuPolicyDecision::Disabled
+        );
+        let always = MapOptions {
+            gpu_policy: GpuPolicy::Always,
+            ..options.clone()
+        };
+        assert_eq!(
+            evaluate_gpu_policy(&always, 1, 5_000_000),
+            GpuPolicyDecision::Attempt
+        );
+        let zero_min = MapOptions {
+            gpu_min_builds: 0,
+            ..options.clone()
+        };
+        assert_eq!(
+            evaluate_gpu_policy(&zero_min, 1, 5_000_000),
+            GpuPolicyDecision::Attempt
+        );
+    }
+
+    #[test]
+    fn gpu_auto_policy_keeps_the_first_map_build_on_cpu() {
+        let board = empty_board();
+        let options = MapOptions {
+            gpu: true,
+            gpu_policy: GpuPolicy::Auto,
+            gpu_min_builds: 8,
+            ..MapOptions::default()
+        };
+        reset_gpu_route_state(options.effective_gpu_policy());
+        let maps = build_mapset(&board, &options);
+        assert_eq!(maps.gpu_maps, 0);
+        assert!(!maps.gpu_status.attempted);
+        assert!(!maps.gpu_status.used);
+        assert_eq!(maps.gpu_status.policy, GpuPolicy::Auto);
+        assert_eq!(maps.gpu_status.policy_skips, 1);
+        assert!(
+            maps.gpu_status
+                .policy_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("gpu_min_builds"))
+        );
+        let aggregate = route_gpu_status(&GpuStatus::default());
+        assert!(!aggregate.attempted);
+        assert!(!aggregate.used);
+        assert_eq!(aggregate.policy, GpuPolicy::Auto);
+        assert_eq!(aggregate.policy_skips, 1);
+        assert!(aggregate.policy_reason.is_some());
+    }
+
+    #[test]
+    fn gpu_off_policy_does_not_count_policy_skips() {
+        let board = empty_board();
+        let options = MapOptions {
+            gpu: false,
+            ..MapOptions::default()
+        };
+        reset_gpu_route_state(options.effective_gpu_policy());
+        let maps = build_mapset(&board, &options);
+        assert_eq!(maps.gpu_maps, 0);
+        assert_eq!(maps.gpu_status.policy, GpuPolicy::Off);
+        assert_eq!(maps.gpu_status.policy_skips, 0);
+        assert!(maps.gpu_status.policy_reason.is_none());
+        assert!(!maps.gpu_status.attempted);
+        let aggregate = route_gpu_status(&GpuStatus::default());
+        assert_eq!(aggregate.policy, GpuPolicy::Off);
+        assert_eq!(aggregate.policy_skips, 0);
     }
 
     #[test]
@@ -1847,6 +2239,10 @@ mod tests {
             gpu_max_elements: DEFAULT_GPU_MAX_ELEMENTS,
             gpu_max_tiles: DEFAULT_GPU_MAX_TILES,
             gpu: false,
+            gpu_policy: crate::grid::GpuPolicy::Auto,
+            gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+            gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+            gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
         };
         let sequential = build_mapset(&board, &options);
         let pool = rayon::ThreadPoolBuilder::new()
@@ -1946,6 +2342,10 @@ mod tests {
                 gpu_max_elements: DEFAULT_GPU_MAX_ELEMENTS,
                 gpu_max_tiles: DEFAULT_GPU_MAX_TILES,
                 gpu: false,
+                gpu_policy: crate::grid::GpuPolicy::Auto,
+                gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
             },
         );
         let grid = maps.grid;
@@ -2006,6 +2406,10 @@ mod tests {
                 gpu_max_elements: DEFAULT_GPU_MAX_ELEMENTS,
                 gpu_max_tiles: DEFAULT_GPU_MAX_TILES,
                 gpu: false,
+                gpu_policy: crate::grid::GpuPolicy::Auto,
+                gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
             },
         );
         let cell = maps
@@ -2277,6 +2681,10 @@ mod tests {
                 gpu_backend: GpuBackend::Auto,
                 gpu_max_elements: DEFAULT_GPU_MAX_ELEMENTS,
                 gpu_max_tiles: DEFAULT_GPU_MAX_TILES,
+                gpu_policy: crate::grid::GpuPolicy::Auto,
+                gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
             };
             let grid = super::build_grid(&board, &options);
             let layers = board.layers.len().max(1);

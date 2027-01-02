@@ -72,8 +72,8 @@ Route behavior:
 - stagnation_round_limit defaults to 2 consecutive non-improving negotiation rounds; 0 disables that early stop so negotiation_rounds and time_budget_ms bound the run.
 - max_passes=0 removes the pass ceiling; max_ripups and the pass_no_*_limit guards bound each round, and routing.rounds reports end_routed, best_routed and stopped_by. keep_best_pass retains the best pass state for the optimizer.
 - Cost-model, optimizer, adaptive-grid, refinement, fanout/teardrop and octilinear policies are options (for example via_cost, foreign_net_penalty, history_step, history_band_pitches, reachability_budget_cells, optimizer_via_penalty_pitches, optimizer_detour_threshold_percent, adaptive_grid_pitch_divisor, grid_refinement_factor, fanout_max_distance_cells, teardrop_width_ratio and octilinear_max_iterations); requested_options and effective_options echo them.
-- GPU policy is explicit through gpu_adapter, gpu_backend, gpu_max_elements and gpu_max_tiles; effective_options.gpu_fallback_reason and diagnostics explain CPU fallback, and /health reports the last selected adapter/backend plus retained_jobs, max_retained_jobs and config-size limits.
-- The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. The optimizer runs only on completed routes; a partial or stopped snapshot reports optimizer_skipped_partial instead of implying optimization. GPU obstacle-map rasterization is enabled by default when built with the gpu feature and falls back to CPU; it accelerates obstacle maps only.
+- GPU policy is explicit through gpu_enabled, gpu_policy (auto/always/off), gpu_min_builds, gpu_auto_min_elements, gpu_auto_max_elements, gpu_adapter, gpu_backend, gpu_max_elements and gpu_max_tiles. The default auto policy keeps early map builds on the CPU and attempts the GPU only for later rebuilds inside the size window; gpu_policy=always attempts every eligible build and gpu_policy=off or gpu_enabled=false never uses the GPU. effective_options.gpu_fallback_reason, gpu_policy_reason, gpu_policy_skips and diagnostics explain CPU use, and /health reports the last actual GPU adapter/backend plus retained_jobs, max_retained_jobs and config-size limits.
+- The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. The optimizer runs only on completed routes; a partial or stopped snapshot reports optimizer_skipped_partial instead of implying optimization. GPU obstacle-map rasterization is auto-policed when built with the gpu feature: the first gpu_min_builds (default 8) map builds of a route stay on the CPU, and later rebuilds use the GPU only when the map is inside the gpu_auto_min_elements..gpu_auto_max_elements window and within gpu_max_elements/gpu_max_tiles. CPU is the fallback; GPU accelerates obstacle maps only.
 - angle_restriction defaults to 45_degree for newly routed copper; 90_degree and any_angle are explicit overrides. The rule is enforced while constructing and optimizing routes, not only in a post-pass. Fixed input traces outside the selected angle appear in fixed_non_octilinear_copper and are never rewritten; connections left unrouted under a non-any-angle rule report angle_restriction_unrouted.
 - Via DFM defaults are via_in_pad=false, via_touching_pad=false, hole_to_hole_clearance_um=250 and hole_clearance_um=250. DSN inputs can map drills with via_drills_um or default_via_drill_um; KiCad project net classes supply via_drill without extra mapping. Missing drill data reports via_drill_unknown and effective_options.via_dfm_checked=false instead of silently treating uncheckable holes as clean. via_dfm_fixed_copper defaults to warn: via DFM findings that exist entirely in fixed input copper are reported in drc.fixed_input_violations and do not block success, while new-copper findings stay in drc.violations; error and ignore are explicit alternatives. The drc tool returns input diagnostics, fixed_copper conversion counts and DRC effective_options (including via_dfm_checked).
 - time_budget_ms is a cooperative wall-clock budget; when it expires route returns status partial with the best complete snapshot. graceful stop returns status partial with stop_reason=user_stop and writes the configured outputs; hard cancel remains no-output. memory_budget_mb is a soft admission/preflight budget.
@@ -834,8 +834,8 @@ impl RouteLogger {
             .pointer("/drc/violations")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        let gpu_requested = value
-            .pointer("/effective_options/gpu_enabled")
+        let gpu_attempted = value
+            .pointer("/effective_options/gpu_attempted")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let gpu_used = value
@@ -853,7 +853,7 @@ impl RouteLogger {
         let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.info(&format!(
             "{status} success={success} routed={routed}/{connections} unrouted={unrouted} drc={violations} gpu_used={gpu_used} gpu_fallback={} output={output} drc_output={drc_output} elapsed={elapsed}ms",
-            gpu_requested && !gpu_used
+            gpu_attempted && !gpu_used
         ));
     }
 
@@ -3611,7 +3611,7 @@ fn routing_options_schema() -> Value {
         "reachability_budget_cells": {
             "type": "integer",
             "minimum": 0,
-            "description": "Reverse-reachability pruning budget in cells; 0 disables pruning (default 2048)."
+            "description": "Reverse-reachability pruning budget in cells; 0 disables pruning (default 100000)."
         },
         "copper_to_edge_um": {
             "type": "number",
@@ -3746,6 +3746,26 @@ fn routing_options_schema() -> Value {
             "type": "integer",
             "minimum": 1,
             "description": "Maximum GPU work tiles per rasterization (default 4000000)."
+        },
+        "gpu_policy": {
+            "type": "string",
+            "enum": ["auto", "always", "off"],
+            "description": "GPU map policy: auto keeps early builds on CPU and uses GPU only for rebuilds in the size window (default auto); always attempts every eligible build; off disables GPU rasterization."
+        },
+        "gpu_min_builds": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of map builds kept on the CPU before the auto policy may attempt the GPU (default 8; 0 makes the first build eligible)."
+        },
+        "gpu_auto_min_elements": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Lower bound of the auto-policy GPU window in layer-cells (default 1000000)."
+        },
+        "gpu_auto_max_elements": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Upper bound of the auto-policy GPU window in layer-cells (default 20000000; capped by gpu_max_elements)."
         },
         "octilinear_style_enabled": {
             "type": "boolean",
@@ -5646,6 +5666,18 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_u32(args, "gpu_max_tiles")? {
         config.gpu_max_tiles = usize::try_from(value).map_err(|_| "gpu_max_tiles too large")?;
     }
+    if let Some(value) = arg_str(args, "gpu_policy") {
+        config.gpu_policy = value.to_string();
+    }
+    if let Some(value) = arg_u32(args, "gpu_min_builds")? {
+        config.gpu_min_builds = value;
+    }
+    if let Some(value) = arg_u32(args, "gpu_auto_min_elements")? {
+        config.gpu_auto_min_elements = value;
+    }
+    if let Some(value) = arg_u32(args, "gpu_auto_max_elements")? {
+        config.gpu_auto_max_elements = value;
+    }
     if let Some(value) = arg_bool(args, "octilinear_style_enabled")? {
         config.octilinear_style = value;
     }
@@ -5935,6 +5967,10 @@ fn requested_options_json(
         "gpu_backend": config.gpu_backend,
         "gpu_max_elements": config.gpu_max_elements,
         "gpu_max_tiles": config.gpu_max_tiles,
+        "gpu_policy": config.gpu_policy,
+        "gpu_min_builds": config.gpu_min_builds,
+        "gpu_auto_min_elements": config.gpu_auto_min_elements,
+        "gpu_auto_max_elements": config.gpu_auto_max_elements,
         "octilinear_style_enabled": config.octilinear_style,
         "octilinear_max_iterations": config.octilinear_max_iterations,
         "angle_restriction": config.angle_restriction,
@@ -5992,6 +6028,13 @@ fn effective_options_json(
         crate::router::AngleRestriction::parse(&config.angle_restriction).unwrap_or_default();
     let dfm = crate::engine::resolve_dfm_options(board, config);
     let dfm_coverage = dfm.drill_coverage(board);
+    let requested_gpu_policy =
+        crate::grid::GpuPolicy::parse(&config.gpu_policy).unwrap_or_default();
+    let gpu_policy = if config.gpu {
+        requested_gpu_policy
+    } else {
+        crate::grid::GpuPolicy::Off
+    };
     json!({
         "max_passes": config.max_passes,
         "max_ripups": config.max_ripups,
@@ -6053,18 +6096,24 @@ fn effective_options_json(
         "placement_max_rounds": config.placement.max_rounds,
         "placement_evaluation": config.placement.evaluation.as_str(),
         "placement_time_budget_ms": config.placement.time_budget_ms,
-        "gpu_enabled": config.gpu,
+        "gpu_enabled": gpu_policy != crate::grid::GpuPolicy::Off,
         "gpu_adapter": config.gpu_adapter,
         "gpu_backend": config.gpu_backend,
         "gpu_max_elements": config.gpu_max_elements,
         "gpu_max_tiles": config.gpu_max_tiles,
-        "gpu_used": routing.stats.gpu_maps > 0,
+        "gpu_policy": gpu_policy.as_str(),
+        "gpu_min_builds": config.gpu_min_builds,
+        "gpu_auto_min_elements": config.gpu_auto_min_elements,
+        "gpu_auto_max_elements": config.gpu_auto_max_elements,
+        "gpu_used": routing.stats.gpu_status.used,
         "gpu_attempted": routing.stats.gpu_status.attempted,
         "gpu_selected_adapter": routing.stats.gpu_status.adapter,
         "gpu_selected_backend": routing.stats.gpu_status.backend,
         "gpu_device_type": routing.stats.gpu_status.device_type,
         "gpu_driver": routing.stats.gpu_status.driver,
         "gpu_fallback_reason": routing.stats.gpu_status.failure,
+        "gpu_policy_skips": routing.stats.gpu_status.policy_skips,
+        "gpu_policy_reason": routing.stats.gpu_status.policy_reason,
         "octilinear_style_enabled": config.octilinear_style,
         "octilinear_max_iterations": config.octilinear_max_iterations,
         "angle_restriction": config.angle_restriction,
@@ -6790,15 +6839,31 @@ fn run_route_with_prepared_inner(
             ),
         ));
     }
-    if effective_config.gpu {
+    let requested_gpu_policy =
+        crate::grid::GpuPolicy::parse(&effective_config.gpu_policy).unwrap_or_default();
+    let gpu_policy = if effective_config.gpu {
+        requested_gpu_policy
+    } else {
+        crate::grid::GpuPolicy::Off
+    };
+    if gpu_policy != crate::grid::GpuPolicy::Off {
         let gpu = &routing.stats.gpu_status;
         if gpu.used {
             if let Some(adapter) = &gpu.adapter {
+                let policy_note = if gpu.policy_skips > 0 {
+                    format!(
+                        "; {} map build(s) before the window were kept on the CPU by the {} policy",
+                        gpu.policy_skips,
+                        gpu_policy.as_str()
+                    )
+                } else {
+                    String::new()
+                };
                 diagnostics.push(Diagnostic {
                     code: "gpu_adapter".to_string(),
                     severity: "info".to_string(),
                     message: format!(
-                        "GPU obstacle maps used adapter '{}' (backend {}, device {}, driver {})",
+                        "GPU obstacle maps used adapter '{}' (backend {}, device {}, driver {}){policy_note}",
                         adapter,
                         gpu.backend.as_deref().unwrap_or("unknown"),
                         gpu.device_type.as_deref().unwrap_or("unknown"),
@@ -6817,6 +6882,15 @@ fn run_route_with_prepared_inner(
                     "GPU rasterization was requested but not used; CPU fallback was used: {reason}"
                 ),
             ));
+        } else if let Some(reason) = gpu.policy_reason.as_deref() {
+            diagnostics.push(Diagnostic {
+                code: "gpu_policy_skipped".to_string(),
+                severity: "info".to_string(),
+                message: format!(
+                    "GPU rasterization was not attempted under the {} map policy: {reason}",
+                    gpu_policy.as_str()
+                ),
+            });
         }
     }
     let mut report = if routing.status == RouteStatus::Cancelled {
@@ -8195,6 +8269,10 @@ mod tests {
                 "gpu_backend": "dx12",
                 "gpu_max_elements": 123_456,
                 "gpu_max_tiles": 7_890,
+                "gpu_policy": "always",
+                "gpu_min_builds": 3,
+                "gpu_auto_min_elements": 1_000,
+                "gpu_auto_max_elements": 5_000,
                 "via_cost": 100,
                 "foreign_net_penalty": 300,
                 "history_step": 20,
@@ -8249,6 +8327,9 @@ mod tests {
             ("octilinear_max_iterations", 1),
             ("gpu_max_elements", 123_456),
             ("gpu_max_tiles", 7_890),
+            ("gpu_min_builds", 3),
+            ("gpu_auto_min_elements", 1_000),
+            ("gpu_auto_max_elements", 5_000),
         ] {
             assert_eq!(
                 structured
@@ -8319,6 +8400,19 @@ mod tests {
                 .pointer("/effective_options/gpu_backend")
                 .and_then(Value::as_str),
             Some("dx12")
+        );
+        assert_eq!(
+            structured
+                .pointer("/requested_options/gpu_policy")
+                .and_then(Value::as_str),
+            Some("always")
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/gpu_policy")
+                .and_then(Value::as_str),
+            Some("off"),
+            "gpu_enabled=false forces the effective policy off"
         );
         assert_eq!(
             structured
@@ -8420,6 +8514,7 @@ mod tests {
                 "max_threads": 1,
                 "gpu_enabled": true,
                 "gpu_max_elements": 1,
+                "gpu_policy": "always",
             }),
         )?;
         let structured = result
@@ -8452,6 +8547,89 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn route_reports_auto_gpu_policy_skip() -> Result<(), String> {
+        let result = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": true,
+            }),
+        )?;
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        assert_eq!(
+            structured
+                .pointer("/effective_options/gpu_enabled")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            structured
+                .pointer("/requested_options/gpu_policy")
+                .and_then(Value::as_str),
+            Some("auto")
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/gpu_policy")
+                .and_then(Value::as_str),
+            Some("auto")
+        );
+        assert_eq!(
+            structured
+                .pointer("/routing/gpu_maps")
+                .and_then(Value::as_u64),
+            Some(0),
+            "a single-build board must stay on the CPU under auto"
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/gpu_used")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/gpu_attempted")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            structured.pointer("/effective_options/gpu_fallback_reason"),
+            Some(&Value::Null)
+        );
+        assert!(
+            structured
+                .pointer("/effective_options/gpu_policy_skips")
+                .and_then(Value::as_u64)
+                .is_some_and(|skips| skips >= 1)
+        );
+        let reason = structured
+            .pointer("/effective_options/gpu_policy_reason")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing gpu_policy_reason".to_string())?;
+        assert!(
+            reason.contains("gpu_min_builds") || reason.contains("CPU"),
+            "unexpected policy reason: {reason}"
+        );
+        let diagnostics = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?;
+        assert!(diagnostics.iter().any(|entry| {
+            entry.get("code").and_then(Value::as_str) == Some("gpu_policy_skipped")
+                && entry
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|message| message.contains("auto map policy"))
+        }));
+        Ok(())
+    }
     #[test]
     fn route_reports_memory_estimate_breakdown() -> Result<(), String> {
         let result = call_tool_result(
@@ -8679,6 +8857,14 @@ mod tests {
         }
         let config = super::config_from_args(&json!({"gpu_enabled": true}))?;
         assert!(config.gpu);
+        assert!(super::config_from_args(&json!({"gpu_policy": "sometimes"})).is_err());
+        assert!(
+            super::config_from_args(&json!({
+                "gpu_auto_min_elements": 5,
+                "gpu_auto_max_elements": 4,
+            }))
+            .is_err()
+        );
         for property in [
             "max_grid_cells_per_layer",
             "max_grid_refinements",
@@ -8695,6 +8881,10 @@ mod tests {
             "gpu_backend",
             "gpu_max_elements",
             "gpu_max_tiles",
+            "gpu_policy",
+            "gpu_min_builds",
+            "gpu_auto_min_elements",
+            "gpu_auto_max_elements",
         ] {
             assert!(
                 route

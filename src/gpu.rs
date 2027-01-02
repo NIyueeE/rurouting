@@ -181,6 +181,7 @@ impl GpuContext {
             device_type: Some(self.details.device_type.clone()),
             driver: Some(self.details.driver.clone()),
             failure: None,
+            ..GpuStatus::default()
         }
     }
 

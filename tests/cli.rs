@@ -634,41 +634,70 @@ fn negotiated_routing_flags_are_parsed() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn gpu_flag_is_accepted_and_keeps_cpu_output() -> Result<(), Box<dyn Error>> {
+fn gpu_flag_and_policy_are_accepted_and_keep_cpu_output() -> Result<(), Box<dyn Error>> {
     let cpu_ses = temp_path("gpu-off", "ses");
-    let gpu_ses = temp_path("gpu-on", "ses");
-    let cpu = Command::new(binary())
-        .arg("-de")
-        .arg(fixture("two_pin.dsn"))
-        .arg("-do")
-        .arg(&cpu_ses)
-        .arg("--router.max_threads=1")
-        .arg("--router.gpu.enabled=false")
-        .output()?;
+    let run = |extra: &[&str], ses: &Path| -> Result<std::process::Output, Box<dyn Error>> {
+        let mut command = Command::new(binary());
+        command
+            .arg("-de")
+            .arg(fixture("two_pin.dsn"))
+            .arg("-do")
+            .arg(ses)
+            .arg("--router.max_threads=1");
+        for argument in extra {
+            command.arg(argument);
+        }
+        Ok(command.output()?)
+    };
+    let cpu = run(&["--router.gpu.enabled=false"], &cpu_ses)?;
     assert!(
         cpu.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&cpu.stderr)
     );
-    let gpu = Command::new(binary())
-        .arg("-de")
-        .arg(fixture("two_pin.dsn"))
-        .arg("-do")
-        .arg(&gpu_ses)
-        .arg("--router.max_threads=1")
-        .arg("--router.gpu.enabled=true")
-        .output()?;
+    let cpu_text = std::fs::read_to_string(&cpu_ses)?;
+    for (index, arguments) in [
+        vec!["--router.gpu.enabled=true"],
+        vec!["--router.gpu.enabled=true", "--router.gpu.policy=auto"],
+        vec!["--router.gpu.enabled=true", "--router.gpu.policy=always"],
+        vec!["--router.gpu.policy=off"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ses = temp_path(&format!("gpu-policy-{index}"), "ses");
+        let output = run(&arguments, &ses)?;
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{arguments:?} stderr: {stderr}");
+        assert_eq!(
+            cpu_text,
+            std::fs::read_to_string(&ses)?,
+            "{arguments:?} changed routing output"
+        );
+        if arguments.contains(&"--router.gpu.enabled=true")
+            && !arguments.contains(&"--router.gpu.policy=always")
+        {
+            assert!(
+                stderr.contains("gpu_min_builds"),
+                "auto policy note missing for {arguments:?}: {stderr}"
+            );
+        }
+        if arguments.contains(&"--router.gpu.policy=off") {
+            assert!(
+                !stderr.contains("note: GPU rasterization"),
+                "policy off should not print a GPU note: {stderr}"
+            );
+        }
+        let _ = std::fs::remove_file(&ses);
+    }
+    let invalid_ses = temp_path("gpu-policy-invalid", "ses");
+    let invalid = run(&["--router.gpu.policy=sometimes"], &invalid_ses)?;
+    assert!(!invalid.status.success());
     assert!(
-        gpu.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&gpu.stderr)
-    );
-    assert_eq!(
-        std::fs::read_to_string(&cpu_ses)?,
-        std::fs::read_to_string(&gpu_ses)?
+        String::from_utf8_lossy(&invalid.stderr).contains("gpu_policy must be auto, always or off")
     );
     let _ = std::fs::remove_file(&cpu_ses);
-    let _ = std::fs::remove_file(&gpu_ses);
+    let _ = std::fs::remove_file(&invalid_ses);
     Ok(())
 }
 
