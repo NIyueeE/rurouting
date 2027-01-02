@@ -421,6 +421,85 @@ There are no Clean Pass, unconnected or error-level DRC regressions; 53 of the
 D* placement rows below were rerun with the same binary; `0496` reuses the
 0.4.0 D3-C* row because the wide-bus gate makes its routing identical.
 
+### Present-congestion negotiation (opt-in)
+
+`--router.autorouter.present_congestion` is default-off (weight 8, load cap
+16, history step 10; see [Router algorithm](router.md#routing-algorithm)).
+The option is experimental and currently **not recommended on dense-bus
+boards**: on `0496` it regressed Clean Pass from 83/83 to 79/83. The flag-off
+rows below match the current main baseline (`reach100k_*` and `final_0496`;
+`0473` reflects the merged optimizer-parallel delta). Flag-on and flag-off
+used the same release binary and harness on the same host; wall times are
+indicative because validation jobs overlapped on a loaded host.
+
+Hard D3-C slice (flag-off vs flag-on, weight 8 defaults):
+
+| Board | Clean Pass | Unconn./DRC | WL mm (off -> on) | Vias | Tracks | A* nodes (off -> on) | Harness time s (off -> on) |
+|---|---:|---:|---|---:|---:|---|---|
+| 0473 | yes / yes | 0/0 | 1276.700736 -> 1276.900736 | 100 | 419 | 16,807,361 -> 16,867,737 | 6.36 -> 8.99 (back-to-back 6.37 -> 6.23) |
+| 0520 | yes / yes | 0/0 | 932.510546 (identical) | 40 | 251 | 13,714,924 (identical) | 4.61 -> 3.31 |
+| 0546 | yes / yes | 0/0 | 1806.855222 (identical) | 13 | 325 | 18,301,522 -> 18,304,708 | 8.98 -> 7.52 |
+| 0599 | yes / yes | 0/0 | 1529.213892 (identical) | 107 | 486 | 47,460,398 -> 47,657,149 | 17.54 -> 19.77 |
+| 0626 | yes / yes | 0/0 | 1866.594253 -> 1870.562525 | 118 | 571 -> 570 | 32,699,175 -> 32,843,959 | 12.34 -> 38.76 (back-to-back 11.83 -> 13.58) |
+
+All five boards route every connection in both modes. Only `0626` changes
+geometry materially (`+3.97 mm` wirelength, `-1` track); `0473` gains `0.2 mm`.
+The 0626 harness wall time (38.76 s) was host load: back-to-back direct runs
+were 11.83 s off and 13.58 s on with the same 3 passes and about 32.8M nodes.
+
+Flag-off identity and larger slices:
+
+| Slice | Boards | Mean WL / vias off | Mean WL / vias on | Field diffs off vs on | Clean Pass | Unconn./DRC |
+|---|---:|---|---|---:|---|---:|
+| D2 sample | 16 | 334.6172 / 4.0 | 334.6172 / 4.0 | 0 | 16/16 | 0/0 |
+| D3-A sample (incl. `0083`) | 13 | 101.718 / 3.769 | 101.718 / 3.769 | 0 | 13/13 | 0/0 |
+| D3-B all | 10 | 425.8317 / 15.5 | 425.8317 / 15.5 | 0 | 10/10 | 0/0 |
+| Hard D3-C slice | 5 | 1482.3749 / 75.6 | 1483.2086 / 75.6 | only `0626` | 5/5 | 0/0 |
+
+Every selected flag-off row matches the recorded current-main row exactly on
+routed/Clean Pass/unconnected/DRC/WL/vias/tracks (`0083` is `543.724476 mm`;
+`0496` is `631.113378 / 90 / 526`). `0083` wall time was 31.376 s off vs
+30.556 s on; D3-A/D2/D3-B wall-time sums were 78.6 -> 70.9 s, 30.2 -> 27.2 s
+and 58.0 -> 55.1 s (host noise).
+
+`0496` (dense crossing bus) is the exception:
+
+| Config | Routed | Clean Pass | Unconn. | DRC | WL mm | Vias | Tracks | A* nodes | Overuse deposits | Time s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| off | 83/83 | yes | 0 | 0 | 631.113378 | 90 | 526 | 901,444,922 | 0 | 739.05 |
+| on (w8, h10) | 79/83 | no | 4 | 4 | 659.786795 | 93 | 432 | 952,796,743 | 415,508 | 769.28 |
+| on, `history_step=0` | 82/83 | no | 1 | 1 | 613.686241 | 84 | 511 | 955,971,794 | 0 | 831.64 |
+| on, `weight=0` | 79/83 | no | 4 | 4 | 659.786795 | 93 | 432 | 943,932,169 | 417,078 | 726.87 |
+
+Flag-on unrouted: `Net-(P3-Pad1)`, `/LCD_SEG6`, `/LCD_COM3` and
+`Net-(C7-Pad1)`; with `history_step=0` only `Net-(P3-Pad1)` remains open.
+Overuse history feedback is the dominant cause (weight 0 with history enabled
+reproduces the 79/83 result), while present cost alone still loses one
+connection and improves wirelength/vias. No single default value avoids the
+regression: `history_step=0` still yields 82/83, and `weight=0` yields 79/83.
+The option therefore stays default-off and is documented as not recommended on
+dense-bus boards until a wide-bus gate is added.
+
+`0473` weight sensitivity (why defaults are weight 8 and cap 16):
+
+| Config (flag-on unless noted) | Passes / rounds | A* nodes | WL / vias / tracks | Time |
+|---|---:|---:|---|---|
+| off | 1 / 1 | 16,807,361 | 1276.700736 / 100 / 419 | 6.36 s harness (6.37 direct) |
+| weight 20, history 10 | 17 / 3 | 337,067,482 | 1237.891748 / 84 / 376 | 164.89 s |
+| weight 20, history 0 | 19 / 4 | 375,516,401 | not scored; same optimizer weighted cost as above | 217 s direct |
+| weight 0, history 10 | 1 / 1 | 16,807,361 | baseline geometry | about 6 s direct |
+| weight 8, history 10 (default) | 1 / 1 | 16,867,737 | 1276.900736 / 100 / 419 | 8.99 s harness (6.23 direct) |
+| weight 8, history 0 | 1 / 1 | 16,867,737 | baseline-like | about 6 s direct |
+| weight 4, history 0 | 1 / 1 | 16,837,635 | baseline-like | 14 s direct |
+
+Weight 20 in round-0 soft searches changed the soft path/rip set enough to
+leave connections open and enter extra rounds; disabling history (weight 20,
+history 0) still exploded, while history feedback alone (weight 0, history 10)
+and weight 8/4 stayed at one pass. Defaults were lowered to weight 8 and load
+cap 16. That tuning was done on the D3-C subset and does not generalize to
+`0496`: even at weight 8 the dense-bus board regressed, so the option remains
+experimental and default-off.
+
 ## Published PCBWorld-Bench results
 
 The table below is the PCBWorld paper's main **Table 3** (`@5` protocol:

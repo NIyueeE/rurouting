@@ -221,9 +221,10 @@ case-insensitively, that are routed before other classes in every round.
 `--router.autorouter.present_congestion=true` enables an opt-in, approximate
 PathFinder-style present-congestion price for the detailed A*. Each obstacle
 map then carries a per-layer, per-cell routed-copper load (`u16`): a routed
-trace or via increments the cells of its inflated clearance footprint (the
-same footprint used for the blocked map), while static board copper is not
-counted. The load surface is allocated only while the option is on (two bytes
+trace or via increments the cells of the trace-side clearance footprint used
+for the blocked trace map (clearance plus half the class width and the
+conservative one-pitch margin); vias use the same trace-side footprint, while
+static board copper is not counted. The load surface is allocated only while the option is on (two bytes
 per layer-cell per net class; the routing memory estimate includes it).
 Present cost is charged only in soft/rip-up searches and only on
 foreign-occupied cells (`blocked` value neither `0` nor the searching net), so
@@ -249,7 +250,9 @@ the original corridor history only. Defaults are off, weight 8 and history
 step 10. The GPU hybrid search (separate branch) must fall
 back to the CPU search while present cost is active
 (`soft && present_weight > 0 && !map.present.is_empty()`); coarse G-Cell
-guidance stacks with present cost or falls back by the same predicate.
+guidance stacks with present cost or falls back by the same predicate. The
+option is experimental and regressed the dense-bus board `0496`; see
+[benchmarks](benchmarks.md) and the limitations below.
 
 Before the first round, the router also plans layers for dense-component
 buses. Two components with at least eight pins that face each other form a
@@ -833,7 +836,10 @@ legalization in VLSI, adapted to PCB clearances and a KiCad-native flow.
   searches and corridor-based overuse history, but it does not allow temporary
   foreign-cell sharing, does not model per-resource capacity and keeps hard
   search legal-only; higher weights or history steps can trade wall time for
-  congestion avoidance. A per-search `max_steps` limit can also make a
+  congestion avoidance. The option is experimental and currently not
+  recommended on dense-bus boards: on `0496` it regressed from 83/83 Clean
+  Pass to 79/83 with four unconnected connections and four DRC errors (see
+  [benchmarks](benchmarks.md)). A per-search `max_steps` limit can also make a
   large search give up early. Reverse reachability pruning has a 100,000-cell
   budget and no cross-connection cache; larger disconnected components still
   fall back to A*. Adaptive grid refinement uses up to `max_grid_refinements`
