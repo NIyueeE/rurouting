@@ -61,7 +61,12 @@ record the state at the time of those changes.
   `coarse_guided: self.coarse.is_some()` in the hook with fallback/identity
   tests (`gpu_search_falls_back_when_present_congestion_is_active`,
   `gpu_search_keeps_present_congestion_routing`,
-  `gpu_search_falls_back_when_coarse_guidance_is_active`). The merged tree keeps
+  `gpu_search_falls_back_when_coarse_guidance_is_active`). With G-Cell enabled
+  most guided searches fall back while unguided ones still prune (`0473`: 102 of
+  164 attempts fell back, 53 pruned); with present congestion enabled soft
+  searches fall back while hard searches prune (`0546`: 6 of 669 fell back, 655
+  pruned); SES was identical to the CPU run in both (`review/final_gpu`). The
+  merged tree keeps
   prune default, path experimental, and the task-14 evidence above. Post-merge
   verification on `rurouting-gpu-search-merged-final` (sha `0cac2d07...`):
   flag-off SES matched `main` on `two_pin` and D2 `board_00000`; prune flag-on/off

@@ -505,7 +505,11 @@ A* 不同;配对实测运行改变了协商 pass 与布线代价(见
 的首个回退原因在 `gpu_search.reasons` 中记一次;回退后又在 CPU 上成功的搜索仍
 报告 `fallbacks` 与该原因。请求了 GPU 搜索但实际被禁用时,`enabled` 为 false,
 `reasons` 给出原因:`gpu_feature_missing`(构建未带 `gpu`)、`gpu_disabled`
-(`gpu_enabled=false`)、`gpu_policy_off` 或 `gpu_search_disabled`。
+(`gpu_enabled=false`)、`gpu_policy_off` 或 `gpu_search_disabled`。启用 G-Cell 时,多数受引导搜索会回退
+(`coarse_guidance`),未受引导搜索仍可 prune;启用 `present_congestion` 时,软搜索
+回退(`present_congestion`),硬搜索仍可 prune。在同时启用 G-Cell、当前拥塞与 GPU
+搜索的 `0473` 上,164 次尝试中 102 次回退、53 次 prune,且 SES 与 CPU 运行一致;
+在启用当前拥塞的 `0546` 上,669 次尝试中 6 次回退、655 次 prune。
 
 `routing.gpu_search` 报告 `enabled`、`searches`、`fields`、`pruned`、`routes`、
 `uploads`、`fallbacks`、`ms` 与按原因统计的 `reasons`。`fields` 统计完成的精确场

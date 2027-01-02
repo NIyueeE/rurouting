@@ -699,7 +699,13 @@ search that falls back and later succeeds on the CPU still reports `fallbacks`
 and that reason. When GPU search is requested but effectively disabled,
 `enabled` is false and `reasons` explains why: `gpu_feature_missing` (built
 without `gpu`), `gpu_disabled` (`gpu_enabled=false`), `gpu_policy_off` or
-`gpu_search_disabled`.
+`gpu_search_disabled`. With G-Cell enabled, most guided searches fall back
+(`coarse_guidance`) while unguided searches can still prune; with
+`present_congestion` enabled, soft searches fall back (`present_congestion`)
+while hard searches still prune. On `0473` with G-Cell, present congestion and
+GPU search all enabled, 102 of 164 attempts fell back and 53 pruned, with SES
+identical to the CPU run; on `0546` with present congestion, 6 of 669 attempts
+fell back and 655 pruned.
 
 `routing.gpu_search` reports `enabled`, `searches`, `fields`, `pruned`,
 `routes`, `uploads`, `fallbacks`, `ms` and per-reason `reasons` counts.
