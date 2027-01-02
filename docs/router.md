@@ -213,10 +213,26 @@ later routes prefer to avoid repeatedly contested corridors. The router keeps
 the round with the most routed connections; consecutive rounds without an
 improvement stop the loop early after
 `--router.autorouter.stagnation_round_limit` rounds (default 2; `0` disables
-the early stop and leaves the round cap and time budget in control).
+that early stop; the round cap, time budget and oscillation detection below
+remain in control).
 `--router.autorouter.negotiation_rounds` sets the round cap (default 4; `1`
 disables negotiation). When stagnation stops the loop, `negotiation_stopped`
 reports `"stagnation"` with the rounds used and best routed count.
+`--router.autorouter.oscillation_detection` (default true) independently
+tracks the sorted failed-connection set of every round. When non-improving
+rounds repeat the same failed set or alternate between two failed sets for
+`--router.autorouter.oscillation_round_limit` matches (default 2; `0`
+disables the early stop), negotiation stops early with
+`negotiation_stopped: "oscillation"`, a structured `oscillation` object
+(`pattern` `repeated` or `alternating`, `round`, `matches`,
+`failed_connections`, `rounds_without_improvement`) and a
+`negotiation_oscillated` diagnostic. A round that improves the best routed
+count resets the pattern, and the stagnation check runs first, so the default
+`stagnation_round_limit` of 2 keeps the existing `"stagnation"` stop and
+default routing results unchanged. The detector only shortens runs whose
+failed set keeps repeating without progress, for example when stagnation is
+disabled or set high; set `oscillation_detection` to false or
+`oscillation_round_limit` to 0 to disable it.
 `--router.autorouter.priority_net_classes` lists net class names, matched
 case-insensitively, that are routed before other classes in every round.
 
@@ -279,9 +295,12 @@ connection it ranks foreign routes by distance to the connection's pin
 corridor, takes the nearest eight within 2 mm, removes them and re-routes the
 window: the failed connection first, then the rest by pin distance, with the
 A* search and the existing local rip-up allowed; a connection that fails again
-is promoted to the front of the next window round (at most three). The window
-is committed only when every connection in it routes, so the best route state
-is never regressed. On `0496` this recovers one more dense-bus link (81/83).
+is promoted to the front of the next window round (at most three). A window
+round whose promoted order repeats an order already tried in that window stops
+early, because identical orders repeat identical deterministic searches. The
+window is committed only when every connection in it routes, so the best route
+state is never regressed. On `0496` this recovers one more dense-bus link
+(81/83).
 Boards that route everything in the round loop never enter the repair.
 
 When the round loop and the local window repair still leave at most two
@@ -316,6 +335,26 @@ recovery close `/P3`, `/Net-(C1-Pad1)` and the displaced
 layout routes `/Net-(C1-Pad1)` directly under the QFN on B.Cu, while `/P3`
 and `/Net-(P4-Pad1)` use the left corridor with vias and `/LCD_SEG13` stays
 on its deep source via.
+
+When the baseline configuration above cannot close a window, the router tries
+deterministic alternate window configurations for connections still open after
+the baseline window repair and, when it ran, the dense-bus repair:
+`--router.autorouter.window_repair_alternates` (default false; opt-in) enables
+a wider 4 mm window of up to 12 foreign routes, a narrower 1 mm window of up to 6,
+foreign-first, reverse-length and corridor-rank orderings, and a bounded exact
+enumeration of at most 12 orderings for windows of at most four connections.
+All alternate trials of one routing attempt share a deterministic budget of 20
+trials divided fairly across configurations; they respect the time budget and
+cancellation between trials, use no new solver dependency, and commit through
+the same all-or-nothing window gate. On the SMD demo, CONGFLOCK, Issue558 and
+`bm06` failure fixtures the variants recovered no additional connections while
+adding A* work, so they stay opt-in; boards closed by the baseline repair do not
+run alternates, and boards that route everything in the round loop enter no
+repair at all.
+`routing.window_repair_recovered` and `routing.dense_bus_recovered` report
+recovered connections, `routing.window_repair_alternate_recovered` isolates
+the alternate contribution, and `routing.window_repair_variants` lists each
+configuration with its attempts and recoveries.
 
 The step-cost model uses 10 for an orthogonal step and 14 for a diagonal step.
 A via adds `via_cost` (default 80), crossing a foreign net in a soft search

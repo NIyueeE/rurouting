@@ -29,6 +29,8 @@ struct Cli {
     pass_no_ripup_limit: Option<u32>,
     pass_no_improvement_limit: Option<u32>,
     cycle_detection: Option<bool>,
+    oscillation_detection: Option<bool>,
+    oscillation_round_limit: Option<u32>,
     keep_best_pass: Option<bool>,
     max_threads: Option<usize>,
     optimizer: Option<bool>,
@@ -47,6 +49,7 @@ struct Cli {
     teardrops: Option<bool>,
     negotiation_rounds: Option<u32>,
     stagnation_round_limit: Option<u32>,
+    window_repair_alternates: Option<bool>,
     max_steps: Option<u64>,
     via_cost: Option<u32>,
     foreign_net_penalty: Option<u32>,
@@ -259,6 +262,8 @@ pub fn run(args: &[String]) -> ExitCode {
         pass_no_ripup_limit: cli.pass_no_ripup_limit.unwrap_or(1),
         pass_no_improvement_limit: cli.pass_no_improvement_limit.unwrap_or(0),
         cycle_detection: cli.cycle_detection.unwrap_or(true),
+        oscillation_detection: cli.oscillation_detection.unwrap_or(true),
+        oscillation_round_limit: cli.oscillation_round_limit.unwrap_or(2),
         keep_best_pass: cli.keep_best_pass.unwrap_or(false),
         grid_pitch_um: cli.grid_pitch_um,
         max_grid_cells_per_layer: cli.max_grid_cells_per_layer.unwrap_or(4_000_000),
@@ -280,6 +285,7 @@ pub fn run(args: &[String]) -> ExitCode {
         teardrops: cli.teardrops.unwrap_or(false),
         negotiation_rounds: cli.negotiation_rounds.unwrap_or(4),
         stagnation_round_limit: cli.stagnation_round_limit.unwrap_or(2),
+        window_repair_alternates: cli.window_repair_alternates.unwrap_or(false),
         max_steps: cli.max_steps.unwrap_or(10_000_000),
         angle_restriction: cli
             .angle_restriction
@@ -662,6 +668,16 @@ pub fn run(args: &[String]) -> ExitCode {
         if let Some(reason) = &stats.negotiation_stopped {
             println!("negotiation: stopped early by {reason}");
         }
+        if let Some(oscillation) = &stats.oscillation {
+            println!(
+                "oscillation: {} failed set over {} round(s) without improvement, {} match(es) at round {}, {} failed connection(s)",
+                oscillation.pattern.as_str(),
+                oscillation.rounds_without_improvement,
+                oscillation.matches,
+                oscillation.round,
+                oscillation.failed_connections,
+            );
+        }
         if let Some(gcell) = &stats.gcell {
             if let Some(reason) = &gcell.skipped_reason {
                 println!("gcell: skipped ({reason})");
@@ -734,6 +750,29 @@ pub fn run(args: &[String]) -> ExitCode {
                     round.stopped_by.as_str()
                 );
             }
+        }
+        if stats.window_repair_recovered > 0 || !stats.window_repair_variants.is_empty() {
+            let attempts: usize = stats
+                .window_repair_variants
+                .iter()
+                .map(|variant| variant.attempts)
+                .sum();
+            println!(
+                "window repair: {} connection(s) recovered ({} alternate) in {} trial(s)",
+                stats.window_repair_recovered, stats.window_repair_alternate_recovered, attempts,
+            );
+            for variant in &stats.window_repair_variants {
+                println!(
+                    "window repair[{}]: {} trial(s), {} recovered",
+                    variant.variant, variant.attempts, variant.recovered
+                );
+            }
+        }
+        if stats.dense_bus_recovered > 0 {
+            println!(
+                "dense-bus repair: {} connection(s) recovered",
+                stats.dense_bus_recovered
+            );
         }
         if stats.grid_refinement_attempts > 0 || stats.grid_refinement_skipped > 0 {
             println!(
@@ -1400,6 +1439,14 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.cycle_detection =
                         Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "router.autorouter.oscillation_detection" => {
+                    cli.oscillation_detection =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.oscillation_round_limit" => {
+                    cli.oscillation_round_limit =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
                 "router.autorouter.keep_best_pass" => {
                     cli.keep_best_pass =
                         Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
@@ -1470,6 +1517,10 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 "router.autorouter.stagnation_round_limit" => {
                     cli.stagnation_round_limit =
                         Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.window_repair_alternates" => {
+                    cli.window_repair_alternates =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
                 }
                 "router.autorouter.max_steps" => {
                     cli.max_steps = Some(parse_u64(&take_value(args, &mut index, inline, name)?)?);
@@ -2027,6 +2078,10 @@ OPTIONS:
                                             non-improving passes before ending a round (default 0 = off)
   --router.autorouter.cycle_detection <true|false>
                                             stop a round on a repeated full state (default true)
+  --router.autorouter.oscillation_detection <true|false>
+                                            stop negotiation early on repeated or alternating failed sets (default true)
+  --router.autorouter.oscillation_round_limit <n>
+                                            repeated/alternating failed sets without improvement that stop negotiation (default 2; 0 = off)
   --router.autorouter.keep_best_pass <true|false>
                                             return the best pass of a round (default false)
   -mt, --router.max_threads <n>             worker threads (0/auto = all available)
@@ -2052,6 +2107,8 @@ OPTIONS:
   --router.autorouter.negotiation_rounds <n> negotiated congestion rounds (default 4; 1 = off)
   --router.autorouter.stagnation_round_limit <n>
                                             stop after n stagnant rounds (default 2; 0 = off)
+  --router.autorouter.window_repair_alternates <true|false>
+                                            opt-in alternate window repair configurations after the baseline (default false)
   --router.autorouter.max_steps <n>         deterministic per-search step limit (default 10000000; 0 = unlimited)
   --router.autorouter.via_cost <n>          via step cost (default 80)
   --router.autorouter.foreign_net_penalty <n>

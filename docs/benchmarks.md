@@ -1064,6 +1064,59 @@ baseline timeouts, and improved all four `DAC2020_bm06` variants from 52/57 to
 57/57. A 20-fixture default-thread comparison also had zero regressions,
 including the `bm06` and `Issue558` completion gains above.
 
+### Failed-set oscillation and alternate window repair
+
+This increment was measured against the `finalmain` baseline (main `54dfda8`)
+with a release build and the same harness/container. Failure fixtures ran plain
+default routing (`-de ... -do ... -drc ...`); the determinism-relevant counter is
+A* nodes, since wall clocks are load-sensitive. Routed counts and DRC are
+unchanged on every fixture: default window rounds now stop when their promoted
+order repeats, and oscillation detection only acts on non-improving repeated or
+alternating failed sets.
+
+| Fixture | Routed (base -> new) | New-copper / fixed-input DRC | A* nodes (base -> new) |
+|---------|----------------------|------------------------------|------------------------|
+| `Issue508-SMD-routing-issue-demo.dsn` | 4/6 -> 4/6 | 0 / 0 -> 0 / 0 | 7,227,286 -> 5,115,624 (-29%) |
+| `PCBench-retroreflectors-CONGFLOCK.dsn` | 5/10 -> 5/10 | 0 / 9 -> 0 / 9 | 182,088 -> 91,194 (-50%) |
+| `Issue508-DAC2020_bm06.dsn` | 82/89 -> 82/89 | 0 / 0 -> 0 / 0 | 63,453,166 -> 49,448,954 (-22%) |
+| `Issue558-dev-board.dsn` | 94/94 -> 94/94 | 0 / 0 -> 0 / 0 | 157,072,166 -> 153,556,332 (-2.2%) |
+| `PCBench-SMDBreakouts-smd-breakout-quad.dsn` | 64/64 -> 64/64 | 0 / 0 -> 0 / 0 | 1,284,583 -> 1,284,583 (identical) |
+| `Issue508-DAC2020_bm07.dsn` | 86/86 -> 86/86 | 0 / 0 -> 0 / 0 | 35,316,205 -> 35,316,205 (identical) |
+| `Bga-escape-false-positive-garland-4layer.dsn` | 38/38 -> 38/38 | 0 / 0 -> 0 / 0 | 32,688,591 -> 32,688,591 (identical) |
+
+`BGA_Escape_Test_HARD_v2.dsn` and `Bga-partial-escape-garland-4layer.dsn` did not
+complete within a 300 s cap under the concurrent load and are not part of the
+comparison.
+
+Oscillation spin configuration (`stagnation_round_limit=0`,
+`negotiation_rounds=10`, alternates off) versus the baseline binary:
+
+| Fixture | Rounds (base -> new) | Passes | A* nodes | Routed / DRC |
+|---------|----------------------|--------|----------|--------------|
+| SMD demo | 10 -> 3 | 39 -> 11 | 18,514,553 -> 5,115,624 | 4/6, 0 DRC both |
+| CONGFLOCK | 10 -> 3 | 40 -> 12 | 282,363 -> 91,194 | 5/10, 9 fixed-input DRC both |
+
+The new runs report `negotiation_stopped: "oscillation"` (pattern `repeated`,
+2 matches at round 3, 2 and 5 failed connections). With
+`oscillation_detection=false` CONGFLOCK returns to 10 rounds and 40 passes. At
+the default `stagnation_round_limit=2`, both fixtures stop with the existing
+`"stagnation"` reason at round 3, matching the baseline.
+
+Opt-in alternate window repair (`window_repair_alternates=true`) attempted 22
+trials on the SMD demo, 25 on CONGFLOCK and 27 on `bm06` and recovered zero
+connections on any fixture; A* nodes rose from 5,115,624 to 19,285,961 (SMD),
+91,194 to 364,824 (CONGFLOCK), 49,448,954 to 73,493,372 (`bm06`) and
+153,556,332 to 163,085,438 (`Issue558`, alternates ran on a coarse attempt).
+`bga_fp` entered no repair. The opt-in default is therefore off; the variants
+and their `routing.window_repair_variants` counters remain available.
+
+A pre-merge D3-B split run (10 boards, same harness and KiCad 9.0.8)
+was 10/10 Clean Pass and field-identical to `finalmain_d3b` (mean wall 6.72 ->
+5.94 s under load). The D3-C hard-board run reached `0400`, `0423`, `0448` and
+`0473` clean (`0473` 92/92 Clean Pass) before being stopped for the PR; full
+247/D* validation, including `0496`, `0599`, `0626` and `0083`, runs as the
+post-merge validation.
+
 ## Scoring method
 
 For each board `score.py` does the following:

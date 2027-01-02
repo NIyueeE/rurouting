@@ -70,7 +70,7 @@ Route behavior:
 - route is synchronous and long-running; avoid starting overlapping routes for the same board. stdio clients can send notifications/cancelled (hard cancel, no output); HTTP clients can use the async /jobs contract with status, POST /jobs/<id>/stop (graceful stop, finalizes DRC/output and retains the best snapshot) and /cancel endpoints, or the MCP job_submit/job_status/job_stop/job_cancel/job_artifacts/job_artifact tools. HTTP /mcp itself is stateless synchronous JSON; job state is shared server-side.
 - Omit grid_pitch_um to keep adaptive grid refinement. max_threads=0 requests all available logical processors, bounded by server limits.
 - max_grid_refinements bounds automatic finer-grid levels (0 disables them); max_grid_cells_per_layer caps the grid and selects the finest feasible pitch under that cap.
-- stagnation_round_limit defaults to 2 consecutive non-improving negotiation rounds; 0 disables that early stop so negotiation_rounds and time_budget_ms bound the run.
+- stagnation_round_limit defaults to 2 consecutive non-improving negotiation rounds; 0 disables that early stop. oscillation_detection (default true) separately stops negotiation when non-improving rounds repeat or alternate their failed-connection set for oscillation_round_limit matches (default 2; 0 disables it), reporting negotiation_stopped oscillation, routing.oscillation and a negotiation_oscillated diagnostic. Window repair tries deterministic alternate configurations after the baseline and dense-bus repairs only when the opt-in window_repair_alternates is true (default false); routing.window_repair_recovered, window_repair_alternate_recovered, window_repair_variants and dense_bus_recovered report repair outcomes.
 - max_passes=0 removes the pass ceiling; max_ripups and the pass_no_*_limit guards bound each round, and routing.rounds reports end_routed, best_routed and stopped_by. keep_best_pass retains the best pass state for the optimizer.
 - Cost-model, optimizer, adaptive-grid, refinement, fanout/teardrop and octilinear policies are options (for example via_cost, foreign_net_penalty, history_step, history_band_pitches, present_congestion, present_congestion_weight, present_congestion_history_step, reachability_budget_cells, optimizer_via_penalty_pitches, optimizer_detour_threshold_percent, adaptive_grid_pitch_divisor, grid_refinement_factor, fanout_max_distance_cells, teardrop_width_ratio and octilinear_max_iterations); requested_options and effective_options echo them.
 - GPU policy is explicit through gpu_enabled, gpu_policy (auto/always/off), gpu_min_builds, gpu_auto_min_elements, gpu_auto_max_elements, gpu_adapter, gpu_backend, gpu_max_elements and gpu_max_tiles. Opt-in GPU hybrid search is controlled by gpu_search_enabled (default false), gpu_search_min_nodes (default 400000) and gpu_search_mode (prune default or path experimental): CPU A* runs up to the threshold, then an exact GPU reverse cost-to-go field prunes the continuing CPU A* (prune keeps the exact CPU path) or extracts the path (path; tie order can differ); unsupported modes fall back to CPU. routing.gpu_search reports attempts, routes, uploads, fallbacks, ms and reasons, and routing.nodes counts CPU pops only. The default auto policy keeps early map builds on the CPU and attempts the GPU only for later rebuilds inside the size window; gpu_policy=always attempts every eligible build and gpu_policy=off or gpu_enabled=false never uses the GPU. effective_options.gpu_fallback_reason, gpu_policy_reason, gpu_policy_skips and diagnostics explain CPU use, and /health reports the last actual GPU adapter/backend plus retained_jobs, max_retained_jobs and config-size limits.
@@ -3832,6 +3832,19 @@ fn routing_options_schema() -> Value {
             "minimum": 0,
             "description": "Consecutive negotiation rounds without improvement that stop the loop; 0 disables the early stop (default 2)."
         },
+        "oscillation_detection": {
+            "type": "boolean",
+            "description": "Stop negotiation early when non-improving rounds repeat or alternate their failed-connection set (default true)."
+        },
+        "oscillation_round_limit": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Repeated or alternating failed sets without improvement that stop negotiation; 0 disables the early stop (default 2)."
+        },
+        "window_repair_alternates": {
+            "type": "boolean",
+            "description": "Opt-in: try deterministic alternate window configurations after the baseline window repair leaves connections open (default false)."
+        },
         "max_steps": {
             "type": "integer",
             "minimum": 0,
@@ -4741,6 +4754,9 @@ fn route_output_schema() -> Value {
                     "optimizer_cost_before", "optimizer_cost_after", "fanout_vias",
                     "fanout_candidates", "fanout_skipped", "teardrops",
                     "teardrops_skipped", "negotiation_rounds", "negotiation_stopped",
+                    "oscillation", "window_repair_recovered",
+                    "window_repair_alternate_recovered", "window_repair_variants",
+                    "dense_bus_recovered",
                     "present_congestion", "present_congestion_history_cells",
                     "grid_pitch", "grid_pitch_reason", "grid_width", "grid_height", "gpu_maps",
                     "gpu_search", "grid_refinements", "grid_refinement_attempts",
@@ -4767,6 +4783,42 @@ fn route_output_schema() -> Value {
                     "teardrops_skipped": {"type": "integer"},
                     "negotiation_rounds": {"type": "integer"},
                     "negotiation_stopped": {"type": ["string", "null"]},
+                    "oscillation": {
+                        "oneOf": [
+                            {"type": "null"},
+                            {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                    "pattern", "round", "matches",
+                                    "failed_connections", "rounds_without_improvement"
+                                ],
+                                "properties": {
+                                    "pattern": {"type": "string", "enum": ["repeated", "alternating"]},
+                                    "round": {"type": "integer"},
+                                    "matches": {"type": "integer"},
+                                    "failed_connections": {"type": "integer"},
+                                    "rounds_without_improvement": {"type": "integer"}
+                                }
+                            }
+                        ]
+                    },
+                    "window_repair_recovered": {"type": "integer"},
+                    "window_repair_alternate_recovered": {"type": "integer"},
+                    "window_repair_variants": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["variant", "attempts", "recovered"],
+                            "properties": {
+                                "variant": {"type": "string"},
+                                "attempts": {"type": "integer"},
+                                "recovered": {"type": "integer"}
+                            }
+                        }
+                    },
+                    "dense_bus_recovered": {"type": "integer"},
                     "present_congestion": {"type": "boolean"},
                     "present_congestion_history_cells": {"type": "integer"},
                     "grid_pitch": {"type": "integer"},
@@ -6148,6 +6200,15 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_bool(args, "cycle_detection")? {
         config.cycle_detection = value;
     }
+    if let Some(value) = arg_bool(args, "oscillation_detection")? {
+        config.oscillation_detection = value;
+    }
+    if let Some(value) = arg_u32(args, "oscillation_round_limit")? {
+        config.oscillation_round_limit = value;
+    }
+    if let Some(value) = arg_bool(args, "window_repair_alternates")? {
+        config.window_repair_alternates = value;
+    }
     if let Some(value) = arg_bool(args, "keep_best_pass")? {
         config.keep_best_pass = value;
     }
@@ -6625,6 +6686,8 @@ fn requested_options_json(
         "pass_no_ripup_limit": config.pass_no_ripup_limit,
         "pass_no_improvement_limit": config.pass_no_improvement_limit,
         "cycle_detection": config.cycle_detection,
+        "oscillation_detection": config.oscillation_detection,
+        "oscillation_round_limit": config.oscillation_round_limit,
         "keep_best_pass": config.keep_best_pass,
         "grid_pitch_um": config.grid_pitch_um,
         "max_grid_cells_per_layer": config.max_grid_cells_per_layer,
@@ -6666,6 +6729,7 @@ fn requested_options_json(
         "teardrop_max_width_um": config.teardrop_max_width_um,
         "negotiation_rounds": config.negotiation_rounds,
         "stagnation_round_limit": config.stagnation_round_limit,
+        "window_repair_alternates": config.window_repair_alternates,
         "max_steps": config.max_steps,
         "priority_net_classes": config.priority_net_classes,
         "ignore_net_classes": config.ignore_net_classes,
@@ -6786,6 +6850,8 @@ fn effective_options_json(
         "pass_no_ripup_limit": config.pass_no_ripup_limit,
         "pass_no_improvement_limit": config.pass_no_improvement_limit,
         "cycle_detection": config.cycle_detection,
+        "oscillation_detection": config.oscillation_detection,
+        "oscillation_round_limit": config.oscillation_round_limit,
         "keep_best_pass": config.keep_best_pass,
         "grid_pitch_um": grid_pitch_um,
         "grid_pitch": routing.stats.grid_pitch,
@@ -6828,6 +6894,7 @@ fn effective_options_json(
         "teardrop_max_width_um": config.teardrop_max_width_um,
         "negotiation_rounds": config.negotiation_rounds,
         "stagnation_round_limit": config.stagnation_round_limit,
+        "window_repair_alternates": config.window_repair_alternates,
         "max_steps": config.max_steps,
         "priority_net_classes": config.priority_net_classes,
         "ignore_net_classes": config.ignore_net_classes,
@@ -7435,6 +7502,21 @@ fn run_route_with_prepared_inner(
             ),
         });
     }
+    if let Some(oscillation) = &routing.stats.oscillation {
+        diagnostics.push(Diagnostic {
+            code: "negotiation_oscillated".to_string(),
+            severity: "info".to_string(),
+            message: format!(
+                "negotiation stopped after {} round(s) at routed {}/{} because the {} failed-set pattern matched {} time(s) without improvement (oscillation_round_limit={})",
+                routing.stats.negotiation_rounds,
+                routing.stats.routed,
+                routing.stats.connections,
+                oscillation.pattern.as_str(),
+                oscillation.matches,
+                effective_config.oscillation_round_limit
+            ),
+        });
+    }
     if let Some(portfolio) = &routing.stats.portfolio {
         diagnostics.push(Diagnostic {
             code: "portfolio_summary".to_string(),
@@ -7953,6 +8035,29 @@ fn run_route_with_prepared_inner(
             "teardrops_skipped": routing_stats.teardrops_skipped,
             "negotiation_rounds": routing_stats.negotiation_rounds,
             "negotiation_stopped": routing_stats.negotiation_stopped,
+            "oscillation": routing_stats.oscillation.as_ref().map(|oscillation| {
+                json!({
+                    "pattern": oscillation.pattern.as_str(),
+                    "round": oscillation.round,
+                    "matches": oscillation.matches,
+                    "failed_connections": oscillation.failed_connections,
+                    "rounds_without_improvement": oscillation.rounds_without_improvement,
+                })
+            }),
+            "window_repair_recovered": routing_stats.window_repair_recovered,
+            "window_repair_alternate_recovered": routing_stats.window_repair_alternate_recovered,
+            "dense_bus_recovered": routing_stats.dense_bus_recovered,
+            "window_repair_variants": routing_stats
+                .window_repair_variants
+                .iter()
+                .map(|variant| {
+                    json!({
+                        "variant": variant.variant,
+                        "attempts": variant.attempts,
+                        "recovered": variant.recovered,
+                    })
+                })
+                .collect::<Vec<Value>>(),
             "present_congestion": routing_stats.present_congestion,
             "present_congestion_history_cells": routing_stats.present_congestion_history_cells,
             "grid_pitch": routing_stats.grid_pitch,
@@ -8106,6 +8211,11 @@ fn interrupted_summary(
             "teardrops_skipped": 0,
             "negotiation_rounds": 0,
             "negotiation_stopped": null,
+            "oscillation": null,
+            "window_repair_recovered": 0,
+            "window_repair_alternate_recovered": 0,
+            "dense_bus_recovered": 0,
+            "window_repair_variants": [],
             "present_congestion": false,
             "present_congestion_history_cells": 0,
             "grid_pitch": 0,
@@ -11048,6 +11158,7 @@ mod tests {
                 "max_steps": 1,
                 "negotiation_rounds": 4,
                 "stagnation_round_limit": 0,
+                "oscillation_detection": false,
                 "gpu_enabled": false,
             }),
         )?;
@@ -11075,6 +11186,62 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn route_reports_oscillation_stop_and_can_disable_it() -> Result<(), String> {
+        let oscillated = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "max_steps": 1,
+                "negotiation_rounds": 6,
+                "stagnation_round_limit": 0,
+                "gpu_enabled": false,
+            }),
+        )?;
+        let structured = oscillated
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        assert_eq!(
+            structured
+                .pointer("/routing/negotiation_rounds")
+                .and_then(Value::as_u64),
+            Some(3)
+        );
+        assert_eq!(
+            structured
+                .pointer("/routing/negotiation_stopped")
+                .and_then(Value::as_str),
+            Some("oscillation")
+        );
+        assert_eq!(
+            structured
+                .pointer("/routing/oscillation/pattern")
+                .and_then(Value::as_str),
+            Some("repeated")
+        );
+        assert_eq!(
+            structured
+                .pointer("/routing/oscillation/round")
+                .and_then(Value::as_u64),
+            Some(3)
+        );
+        assert_eq!(
+            structured
+                .pointer("/routing/oscillation/matches")
+                .and_then(Value::as_u64),
+            Some(2)
+        );
+        let diagnostics = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?;
+        assert!(diagnostics.iter().any(|entry| {
+            entry.get("code").and_then(Value::as_str) == Some("negotiation_oscillated")
+        }));
+        Ok(())
+    }
     #[test]
     fn route_reports_round_diagnostics_and_round_policy_options() -> Result<(), String> {
         let result = call_tool_result(

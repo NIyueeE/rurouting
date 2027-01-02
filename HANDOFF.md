@@ -34,6 +34,42 @@ unreleased state after v0.4.0; the dense-bus/fan entries are authoritative for
 0.4.0, and earlier D3-C 9/10, 82/83, 77/83 and v0.2.5/v0.3.0 validation numbers
 record the state at the time of those changes.
 
+- M5 oscillation detection + alternate window repair (2027-01-02, branch
+  `feat/repair-variants`, unreleased after v0.4.0). Oscillation detection is
+  default on: each negotiation round records its sorted failed-connection set,
+  and non-improving rounds that repeat the same set or alternate between two
+  sets for `oscillation_round_limit` matches (default 2) stop early with
+  `routing.negotiation_stopped: "oscillation"`, structured `routing.oscillation`
+  (`pattern`, `round`, `matches`, `failed_connections`,
+  `rounds_without_improvement`) and a `negotiation_oscillated` diagnostic.
+  Stagnation precedence and default `stagnation_round_limit=2` keep default
+  results unchanged; `oscillation_detection` and `oscillation_round_limit` are
+  echoed in requested/effective options. On spin configs
+  (`stagnation_round_limit=0`, ten rounds) the SMD demo drops from 10 rounds/39
+  passes/18.51M A* nodes to 3/11/5.12M and CONGFLOCK from 10/40/282k to 3/12/91k
+  at the same routed/DRC; `oscillation_detection=false` restores all ten
+  rounds. Default baseline window repair now ends a window round when its
+  promoted order repeats (identical deterministic searches), leaving copper
+  unchanged and cutting A* nodes on failure fixtures: SMD 7.23M -> 5.12M,
+  CONGFLOCK 182k -> 91k, `bm06` 63.45M -> 49.45M, `Issue558` 157.07M ->
+  153.56M; clean/no-repair fixtures are node-identical. The opt-in
+  `--router.autorouter.window_repair_alternates` (default false) adds six
+  deterministic alternate window configs (wide 4 mm/12, narrow 1 mm/6,
+  foreign-first, reverse-length, corridor-rank, bounded exact order
+  enumeration for windows of at most four connections) under a shared 20-trial
+  budget divided fairly across configs with the same commit gate; trials on
+  SMD/CONGFLOCK/`bm06`/`Issue558` recovered no extra connections while adding
+  A* nodes, so it stays opt-in. New routing stats:
+  `window_repair_recovered`, `window_repair_alternate_recovered`,
+  `window_repair_variants` and `dense_bus_recovered` (CLI and MCP). Unit tests
+  cover repeated/alternating tracker patterns, oscillation stop/disable,
+  alternate recovery after baseline failure, inert alternates when baseline
+  recovers, and order enumeration; MCP schema/output, CLI parsing and bilingual
+  router/usage/benchmarks/performance docs are updated. A pre-merge D3-B split
+  run was 10/10 Clean Pass and field-identical to `finalmain_d3b`; full 247/D*
+  validation is deferred to the post-merge validation run. Evidence under
+  `reference/scratch/repair_variants/`.
+
 - Phase 2 rule-based roadmap increment integrated (2027-01-02, feature merges
   through `580a8fd`, unreleased after v0.4.0; PRs #69-#77). Merged: multi-pin A* attach,
   auto GPU map policy, parallel optimizer and 100k reachability, opt-in
