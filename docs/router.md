@@ -616,7 +616,48 @@ clearance violations, as they are in a full DRC. Pass
 `src/ses.rs` writes the placement, the used via padstacks and one
 `network_out` net entry with `wire` paths and `via` entries. Existing protected
 copper carries `(type protect)`; newly routed copper does not. Coordinates and
-widths are in board units, using the resolution of the input file.
+widths are in board units, using the resolution of the input file. The same
+module also parses that grammar: `session`, `base_design`, placement
+components and places (including `lock_type position`), both resolution
+scopes, `parser`, `library_out` padstacks and `network_out` wires/vias with
+quoted names and protect markers. SES units are converted to board units
+physically from the declared resolution; identical resolutions scale by one.
+
+## Independent SES verification
+
+`src/verify.rs` implements the opt-in independent check behind CLI
+`--verify_ses`/`--ses` and MCP `route.verify_ses`/`drc.ses`/`drc.ses_text`.
+It reloads the original design from its source, re-parses the serialized SES
+and reconstructs the placement-adjusted board by applying the SES placement
+with the same pose/pad transform as placement search. The SES placement is
+compared with the in-memory post-placement board, so placement-search moves
+are legal when they round-trip and are reported as mismatches when they do
+not; side flips are reported and not reconstructed.
+
+Fixed and routed copper are separated by matching SES wires and vias
+one-to-one to the reloaded board's existing copper by net, layer, width and
+points (wires) or net, padstack and center (vias). An exact match including the
+protect marker is tried first; a geometry-only match then detects protect
+drift without double-counting. Matched entries stay in the board's fixed
+copper and are excluded from the routed arrays, so the exact DRC engine sees
+pre-existing copper once even when it is unprotected. Unmatched fixed copper is
+reported as missing or changed, unmatched SES copper is passed to DRC as newly
+routed copper, and protect markers, padstack shapes, resolution, `base_design`
+and placement are checked as structured mismatches.
+
+The verifier runs `drc::check_board_with_options` with the same resolved
+`RouteConfig` as the route (copper-to-edge, DFM, via drill mapping,
+fixed-copper map, ignored classes and routing intent) and scopes ignored
+classes the same way. It then compares the full violation multisets for
+`violations`, `fixed_input_violations` and `ignored_class_violations`, the
+category counts, `items_checked` and `fixed_input_dfm_findings` with the
+in-memory DRC report. The geometry engine is the shared exact `src/drc.rs`
+implementation, not a second DRC engine; independence comes from reloading
+the design and re-parsing the SES instead of reusing routing state. Standalone
+`--ses` verification has no in-memory route to compare and reports the
+structural and exact DRC checks only. The report schema is
+`rurouting-ses-verification/1`; see [Usage](usage.md#independent-ses-verification)
+for the CLI and MCP surface.
 
 ## Placement micro-adjustment search
 
@@ -740,7 +781,16 @@ legalization in VLSI, adapted to PCB clearances and a KiCad-native flow.
   the optimizer re-routes or straightens candidates. Fanout uses a heuristic
   ring search rather than full BGA escape logic, and teardrops are widened
   straight stubs rather than tapered polygons.
-- No initial `.ses` session input. `.kicad_dru` evaluates `NetName`/`NetClass`
+- No routing from an initial `.ses` session; `.ses` is accepted only as
+  verification input. The verifier shares the exact `src/drc.rs` geometry
+  engine and does not implement a second DRC. It expects `library_out` to match
+  the design's via padstacks, reports placement side flips without
+  reconstructing them, and in `--ses` mode treats a changed fixed-copper entry
+  as copper the session adds to the original board (reported as a mismatch as
+  well). Because it applies the route's resolved DFM defaults, dense via fields
+  can produce via-hole clearance findings (for example the 0.4.0 `0496` SES at
+  the default 250 um hole clearance) that KiCad's default DRC does not; that is
+  a DFM policy difference, not SES drift. `.kicad_dru` evaluates `NetName`/`NetClass`
   conditions and applies other condition terms conservatively; `.kicad_pcb`
   reads setup minima, zone clearance floors and top-level copper `gr_text`
   keepouts but not thermal relief, antipad topology, copper zones or footprint

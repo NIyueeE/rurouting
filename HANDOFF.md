@@ -27,12 +27,44 @@ what is still open.
 - Remote: `https://github.com/NIyueeE/rurouting`; pushes to `main` run CI;
   releases are tag-driven.
 
-## Current state (2027-01-01)
+## Current state (2027-01-02)
 
 The bullets below are chronological. The first bullet records the current
 unreleased state after v0.4.0; the dense-bus/fan entries are authoritative for
 0.4.0, and earlier D3-C 9/10, 82/83, 77/83 and v0.2.5/v0.3.0 validation numbers
 record the state at the time of those changes.
+
+- Independent SES DRC verifier (unreleased, module 8): `src/ses.rs` now reads
+  the SES it writes (quoted names, resolution scopes, `library_out` padstacks,
+  protected/unprotected fixed wires and vias, locks and placement) and
+  `src/verify.rs` reloads the original design, reconstructs placement-search
+  moves from the SES placement, matches SES copper one-to-one against existing
+  board copper (fixed/new split, protect drift), reruns
+  `drc::check_board_with_options` with the route's resolved options and compares
+  placement, routed copper, padstacks, violation multisets/counts,
+  `items_checked` and `fixed_input_dfm_findings` with the in-memory route.
+  User surface: CLI `--verify_ses true`, `--ses <file>`, `--ses_report
+  <file>`; MCP `route.verify_ses`/`ses_verification_output` and
+  `drc.ses`/`drc.ses_text`; report schema `rurouting-ses-verification/1`.
+  Default routing, SES bytes, DRC JSON and MCP result shape are unchanged when
+  off. The exact DRC engine is shared (independence is from routing state and
+  the SES round-trip); standalone `--ses` has no in-memory comparison.
+  Validation (debug binary at `bed20fd` with `--router.gpu.enabled=false` for
+  the route runs): route-time verification agreed with the in-memory DRC with
+  0 mismatches on D2 synthetic `00000` (7 wires/2 vias), D3-A `0001` (3/0),
+  D3-B `0004` (38/38 routed, 56 wires/18 vias), D3-C `0473` (192/100) and
+  D* D2 `00000` placement search (2 moved components, 7/2); D2 `00000` SES
+  bytes were identical with the flag on/off and flag-off DRC JSON had no
+  `ses_verification`/`verify_ses` fields (the reviewer independently confirmed
+  `two_pin` SES and DRC JSON byte-identical to main `ecc8cc7`). Standalone
+  verification of the recorded 0.4.0 `0473` SES passed clean; the recorded
+  0.4.0 `0496` fan SES verified structurally (173 wires/90 vias, 0
+  mismatches) with 96 `hole_clearance` findings under the default 250 um DFM
+  (0 with hole clearances disabled), and the regression `0496` SES showed 95;
+  these are dense-via DFM policy findings that KiCad's default DRC does not
+  report, not round-trip drift. Tests: 10 verifier unit tests, 5 SES reader
+  tests, 3 new CLI tests, 3 new MCP tests; default and
+  `--no-default-features` test suites plus clippy are run before the PR.
 
 - Opt-in PathFinder-style present-congestion negotiation (2027-01-02, branch
   `feat/pathfinder-present`, default off): `--router.autorouter.present_congestion`
@@ -580,11 +612,14 @@ that still need a home there:
   recommended first increments are diagnostics-only, then opt-in corridor
   guidance), full PathFinder present-congestion occupancy, copper-cell
   mid-trace attach, push-and-shove (currently a documented non-goal), CP-SAT or
-  local exact repair, portfolio racing, diff-pair packing/meander, and an SES
-  reader for an independent DSN-to-SES DRC check. Recommended next order after
-  multi-pin attach: G-Cell diagnostics/corridor first, then PathFinder present
-  congestion, then portfolio; keep every stage gated and rerun 247 base + D*
-  before defaulting. The audit has exact hook points and risk notes.
+  local exact repair, portfolio racing, and diff-pair packing/meander. The SES
+  reader and independent DSN-to-SES exact DRC verifier (module 8) are now
+  implemented opt-in (`--verify_ses`/`--ses`, MCP `route.verify_ses` and
+  `drc.ses`/`ses_text`); default routing/SES output is unchanged. Recommended
+  next order after multi-pin attach: G-Cell diagnostics/corridor first, then
+  PathFinder present congestion, then portfolio; keep every stage gated and
+  rerun 247 base + D* before defaulting. The audit has exact hook points and
+  risk notes.
 - GPU acceleration roadmap (2027-01-01): GPU map rasterization is exact but not
   a speedup at current sizes; optimizer A* is the hottest stage (D2 78%,
   `0520` 93%, `0599` 73%, `0083` 48%). Exact reverse reachability (stage 1) is
