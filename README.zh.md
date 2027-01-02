@@ -65,7 +65,10 @@ back 连接打包为嵌套扇出后布通 83/83 条连接,没有非连通性 DRC
   [代理布线指南](docs/agent.zh.md)。
 - GPU 障碍图栅格化由 `gpu` Cargo feature 提供,默认使用 auto 建图策略:
   早期建图留在 CPU,只有后续重建位于尺寸窗口内时才尝试 GPU;没有受支持的
-  适配器时自动回退 CPU。
+  适配器时自动回退 CPU。 可选的 GPU 混合搜索
+  (`--router.gpu.search_enabled`)还可在 CPU 前缀之后为长搜索计算精确的 A*
+  cost-to-go 场;默认 `prune` 模式保持 CPU 路径,`path` 提取为实验性,回退为
+  CPU;该功能默认关闭。
 - 路由策略可通过 CLI、MCP 与 `rurouting-job/1` 配置:轮/pass 保护条件、
   成本模型、优化器、自适应网格/细化、fanout 与泪滴几何、octilinear 清理、
   角度限制、过孔 DFM 与钻孔映射、GPU 策略/适配器/后端/上限,以及服务器作业

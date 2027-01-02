@@ -795,6 +795,86 @@ GPU use to rebuild-heavy boards in the favorable size window; the
 `--router.gpu.min_builds`, `gpu_auto_min_elements` and
 `gpu_auto_max_elements` options override the thresholds.
 
+### Opt-in GPU hybrid search
+
+`--router.gpu.search_enabled true` (MCP `gpu_search_enabled: true`) enables the
+Stage 2 GPU hybrid search; it is off by default and flag-off routing is
+unchanged. `gpu_search_mode` selects `prune` (default) or `path`
+(experimental). The paired runs below used the RTX 2060 validation host (load
+~20-40, benchmark DSN + `.kicad_pro` + `.kicad_pcb` inputs, default threads,
+`--router.gpu.enabled=true --router.gpu.search_enabled=true
+--router.gpu.search_min_nodes=400000`); the table is path mode. Wirelength and
+vias come from the SES; each mode ran once, so wall times are directional and
+host-load dependent. Flag-off runs are byte-identical to the `main` baseline on
+these boards (SES, routing stats and DRC JSON).
+
+| Board | Mode | Wall | A* nodes | GPU attempts/fields/routes/uploads/fallbacks | WL mm | Vias | Routed | Internal DRC | SES vs off |
+|-------|------|------|----------|----------------------------------------------|-------|------|--------|--------------|------------|
+| `0473` | CPU | 9.16 s | 16.81M | — | 1276.70 | 100 | 92/92 | 0 | baseline |
+| `0473` | path | 6.84 s | 12.21M | 13/13/12/12/0 | 1266.12 | 100 | 92/92 | 0 | differs |
+| `0083` | CPU | 28.40 s | 90.34M | — | 543.72 | 15 | 17/17 | 0 | baseline |
+| `0083` | path | 20.24 s | 34.03M | 49/49/47/32/0 | 511.27 | 16 | 17/17 | 0 | differs |
+| `0626` | CPU | 13.38 s | 32.70M | — | 1866.59 | 118 | 210/210 | 0 | baseline |
+| `0626` | path | 16.02 s | 22.04M | 14/14/10/8/0 | 1866.59 | 118 | 210/210 | 0 | identical |
+| `0599` | CPU | 14.27 s | 47.46M | — | 1529.21 | 107 | 141/141 | 0 | baseline |
+| `0599` | path | 29.48 s | 40.42M | 39/36/32/28/3 (`budget` 3) | 1667.79 | 143 | 141/141 | 0 | differs |
+| `0496` | CPU | 747.9 s | 901.44M | — | 631.114 | 90 | 83/83 | 96 | baseline |
+| `0496` | path | 580.1 s | 481.99M | 382/355/315/372/27 (`budget` 27) | 620.098 | 95 | 78/83 | 92 | differs |
+
+Two alternating-order repeats confirmed deterministic outcomes and the same
+picture: `0473` and `0626` wall times are load-noise dominated, `0083` is
+faster (26.8-27.3 s -> 20.3-26.0 s), and `0599` is consistently slower
+(13.3-13.9 s -> 24.9-27.6 s) with the same node/SES/fallback counts. Path mode
+lowers wirelength on `0473` and `0083` (at +1 via on `0083`), leaves `0626`
+byte-identical, and on `0599` changes the negotiation structure (3 passes vs 2)
+and raises wirelength/vias. `0496` is the hardest case: the flag-off baseline
+routes 83/83 in 38 passes (901.4M nodes, pitch 140 refinement accepted 2/2, 40
+optimizer candidates), while path mode routes only 78/83 (5 unrouted) in 34
+passes (482.0M nodes, pitch 190 refinement accepted 1/2, 73 optimizer
+candidates); wall is ~168 s shorter and internal router DRC is 92 vs 96. Both
+internal counts are non-clean on this input; the benchmark's Clean Pass is
+scored by the KiCad harness, not the router's `-drc` count. The path-mode
+regression is therefore the routed count and negotiation/refinement outcome,
+not a DRC increase.
+
+Prune mode (the default) keeps CPU A* tie order and paths. On captured replays
+of the hottest searches (24 per board, 359 searches total) prune returned
+identical paths and costs 24/24 on `0599`, `0626`, `0473` and `0496`; projected
+search wall time at the 400000-node trigger fell from 25.75 to 7.89 s on
+`0496`, 15.99 to 5.82 s on `0599`, 12.77 to 5.96 s on `0626` and 5.94 to
+4.90 s on `0473` (the 400000-node prefix dominates `0473`). Full-board prune
+flag-on runs (default `on@400000`) reproduced the flag-off SES and DRC JSON
+byte-for-byte on `0626`, `0473`, `0599`, `0083` and `0496`, with CPU A* nodes
+falling from 32.70M to 22.57M (`0626`), 16.81M to 12.52M (`0473`), 47.46M to
+25.83M (`0599`, 2 `budget` fallbacks, 14 uploads), 90.34M to 36.08M (`0083`) and
+901.44M to ~603M (`0496`; independent runs 603.94M/41 fallbacks and
+602.54M/40 fallbacks with identical routing, so budget-boundary counters are
+directional); on `0599` prune was faster than flag-off in the paired run
+(13.75 s vs 16.18 s) while path mode had been about 1.9x slower.
+`0496` prune finished in 38 passes at pitch 140 with the same optimizer result
+(weighted cost 7035560 -> 7026460), SES and DRC byte-identical to flag-off
+(491 attempts/450 fields/386 prunes/469 uploads/41 fallbacks
+[`budget`:33, `lane_guide`:8]; wall 725.2 s vs 747.9 s off; both internal DRC
+counts are 96 because the input itself is non-clean internally). Independent
+D2/D3 samples (`board_00000`, `board_00003`, `0024_memsarray`, `0001_maytal`,
+`0004_MOD`) were also SES-identical with DRC 0 at `on@400k` and `on@0`. Small
+boards can still be slower from one-time engine initialization (for example
+`board_00000` solo 1.18 -> 1.63 s, and an anomalous 14.4 s run under concurrent
+GPU load that did not reproduce); `gpu_search.ms` is diagnostic and includes
+initialization and contention. After syncing main (PathFinder present
+congestion + SES verifier + G-Cell + the PathFinder follow-up), the merged
+binary reproduced the same prune flag-on/off SES and DRC JSON identity on
+`0626`/`0473`/`0599`/`0083` (A* nodes 22.57M/12.52M/25.83M/36.08M; 2 `budget`
+fallbacks on `0599`), and flag-off SES matched `main` on `two_pin` and D2
+`board_00000`. Present-congestion and G-Cell coarse-guided searches fall back
+to CPU with reasons `present_congestion`/`coarse_guidance`, and router tests
+assert the CPU routing identity for each.
+
+`gpu_search` reports `uploads` and fallback `reasons`; the
+[performance notes](performance-notes.md#gpu-hybrid-search) explain the
+mechanism (single-engine serialization, path tie order, GPU work budget,
+upload reuse) and why the feature stays opt-in and off by default.
+
 The v0.2.5 rerun (main after issues #40-#48; v0.3.0 keeps routing defaults and
 SES geometry unchanged) finished D2 128/128, D3-A 99/99, D3-B 10/10 and D3-C
 9/10 Clean Pass. D2/D3-A/D3-B remain

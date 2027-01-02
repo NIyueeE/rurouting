@@ -450,11 +450,93 @@ CLI `gpu:` 统计报告结果中保留的映射数。诊断会记录
 `retained_jobs`/`max_retained_jobs` 与配置大小限制。±2^29 板级单位范围仍是
 固定安全不变量。
 
-只有基础障碍图栅格化在 GPU 上执行;A*、拆线重布、优化器、DRC 和 SES 写出仍为
-精确 CPU 代码。该 feature 不依赖 CUDA toolkit;每次路由选择一个适配器,
+默认只有基础障碍图栅格化在 GPU 上执行;A*、拆线重布、优化器、DRC 和 SES 写出仍为
+精确 CPU 代码。下方可选的 GPU 混合搜索只把 A* 代价场计算移到 GPU,CPU 搜索仍作为
+精确回退与校验器。该 feature 不依赖 CUDA toolkit;每次路由选择一个适配器,
 不会把工作拆分到多个 GPU。已对
 `x86_64-pc-windows-msvc` 与 `x86_64-unknown-linux-musl` 做交叉编译检查;
 运行时验证使用 RTX 2060 宿主机上的 Linux Vulkan。
+
+## GPU 混合搜索
+
+GPU 混合搜索是面向高开销 A* 搜索的可选 Stage 2 路径;CPU A* 仍是默认路径与唯一
+回退。在带 `gpu` feature 的构建中,同时启用 GPU 建图(`gpu_enabled=true` 且策略
+不为 `off`)后,用 `--router.gpu.search_enabled true`(MCP
+`gpu_search_enabled: true`)开启;该选项默认关闭,关闭时路径不变。一次搜索先运行
+普通 CPU A*,在弹出 `gpu_search_min_nodes` 个节点(默认 400000)之前不会切换。
+阈值按 CPU 弹出数计,因此短搜索以及可达性剪枝已在 CPU 上判定的失败搜索会直接在
+CPU 完成,不会接触 GPU 或初始化 `wgpu` 搜索资源。首次尝试支付一次性引擎与 shader
+初始化成本,因此在小板上默认阈值可能慢于 CPU A*;`gpu_search_min_nodes`(0 用于
+小板与测试)可调整卸载时机。`--router.gpu.search_mode`(MCP `gpu_search_mode`)
+选择 `prune`(默认)或 `path`(实验性)。
+
+### Prune 模式(默认)
+
+`src/gpu_search.rs` 在与障碍图栅格化相同的 `wgpu` 设备上计算搜索图的精确反向
+cost-to-go 场(`src/gpu_search.wgsl`)。该场建模 CPU 搜索图的硬/软可通行性、10/14
+步长代价、45/90 度对角规则与拐角规则、过孔连接、层惩罚、历史代价、异网惩罚与
+`forbid_vias`,以及精确的源/目标集合(包括 attach 源与软模式下的阻塞源)。交接时
+返回该场与最优代价界 `C = min dist[source]`;当目标分量耗尽仍未到达任何源时,界
+不可达并返回 `NotFound`,与 CPU A* 失败一致。继续运行的 CPU A* 保留其堆、octile
+启发式、父指针与松弛顺序,并剪枝任何满足 `g + dist[state] > C` 的弹出或松弛
+(未到达的状态会被剪枝)。最优路径上的每个状态都满足 `g + dist <= C`,因此剪枝
+不会移除最优路径;又因平局顺序属于 CPU,最终路径与未剪枝 CPU 搜索一致。这消除了
+路径提取带来的平局驱动走线变化。剪枝前会用回读场在主机侧校验该界;不一致或回读
+失败会回退 CPU A*。全局步数或时间预算仍约束剪枝后的 CPU A*;由于入队状态更少,
+剪枝可在未剪枝 CPU A* 会耗尽步数的情形下于 `max_steps` 内完成,因此受
+`max_steps` 限制的开启/关闭结果在边界上可能不同。
+
+### Path 模式(实验性)
+
+`gpu_search_mode=path` 按固定方向/过孔顺序从场中提取完整路径,并在接受前用 CPU
+规则(`path_cost`)重新校验每条转移。该路径对该搜索最优,但固定平局顺序可能与 CPU
+A* 不同;配对实测运行改变了协商 pass 与布线代价(见
+[基准](benchmarks.zh.md#可选的-gpu-混合搜索))。
+
+所有不支持或无法定论的情形都会回退到 CPU A* 循环,保留其堆与状态并正常继续:
+平面目标(`plane_targets`)、lane/via 引导(`lane_guide`、`via_guide`)、G-Cell 粗
+引导(`coarse_guidance`,由 `Searcher::coarse` 检测)、PathFinder present 拥塞代价(`present_congestion`,由 `Searcher::present_congestion_active` 检测)、
+零代价过孔(`zero_cost_via`)、空或过大的网格(`empty_grid`,超过 16M 层单元为
+`too_large`,超过 31 层为 `too_many_layers`)、形状不匹配(`map_shape`、
+`history_shape`)、缺失或不支持的设备(`device_unavailable`、
+`engine_init_failed`)、前沿溢出(`overflow`)、场未收敛(`unresolved`)、代价达到
+饱和值(`cost_overflow`)、超出 GPU 工作预算(`budget`)、路径或界未通过校验
+(`path_invalid`)、设备/回读失败(`device_error`)以及取消(`cancelled`)。每次搜索
+的首个回退原因在 `gpu_search.reasons` 中记一次;回退后又在 CPU 上成功的搜索仍
+报告 `fallbacks` 与该原因。请求了 GPU 搜索但实际被禁用时,`enabled` 为 false,
+`reasons` 给出原因:`gpu_feature_missing`(构建未带 `gpu`)、`gpu_disabled`
+(`gpu_enabled=false`)、`gpu_policy_off` 或 `gpu_search_disabled`。启用 G-Cell 时,多数受引导搜索会回退
+(`coarse_guidance`),未受引导搜索仍可 prune;启用 `present_congestion` 时,软搜索
+回退(`present_congestion`),硬搜索仍可 prune。在同时启用 G-Cell、当前拥塞与 GPU
+搜索的 `0473` 上,164 次尝试中 102 次回退、53 次 prune,且 SES 与 CPU 运行一致;
+在启用当前拥塞的 `0546` 上,669 次尝试中 6 次回退、655 次 prune。
+
+`routing.gpu_search` 报告 `enabled`、`searches`、`fields`、`pruned`、`routes`、
+`uploads`、`fallbacks`、`ms` 与按原因统计的 `reasons`。`fields` 统计完成的精确场
+(prune 模式的路由界、path 模式的提取路径或已证明不可达);`pruned` 统计把界交给
+继续 CPU A* 的 prune 交接次数(交接计数:受步数或时间预算影响,搜索仍可能无路径
+结束);`routes` 统计 path 提取或重叠捷径返回的路径;`uploads` 统计地图快照与
+历史上传。`routing.nodes` 与 `search_steps` 仍只统计 CPU 弹出(被剪枝的弹出在剪枝
+检查前已计数),GPU 场工作量体现在 `gpu_search` 而非 `nodes`。`max_steps` 限制 CPU
+弹出;GPU 工作量另按剩余 CPU 步数预算的 4 倍(`remaining_steps * 4` 个前沿项)
+限制,因为前沿项与 CPU 弹出不是同一单位。超出时以 `budget` 原因回退,CPU A* 按
+原有剩余步数预算继续。当 GPU 搜索已启用或有尝试/原因时,CLI 打印一行
+`gpu search: enabled=..., mode=..., N attempt(s), F field(s), P prune(s),
+R path(s), U upload(s), B fallback(s), T ms reasons [...]`。
+
+搜索引擎按设备选择(`backend` + `adapter`)进程级共享,在首次 GPU 尝试时惰性
+创建,并被后续尝试、细化层与顺序重试复用。它保存已编译 pipeline、按 `MapSet`
+快照 id/版本索引的最多三个网类地图快照缓存,以及按已见最大状态空间(上限 16M
+层单元)分配的工作缓冲(进程生命周期内保留)。GPU 尝试在调度与回读场期间持有引擎
+互斥锁,因此并发 worker 与同一服务器上的并发路由的 GPU 场会串行执行;尝试前后的
+CPU A* 不被阻塞。地图快照与历史的上传计入 `uploads`,在快照 id/版本和历史值未变
+时跳过;`MapSet::clone`(修复、试验与软重试地图)会分配新的快照 id,因此这些地图
+会重新上传。GPU 搜索已启用且 GPU 仍可用时,`memory_estimate_bytes` 包含
+`gpu_search` 分项,覆盖工作缓冲、最多三个网类地图快照、历史、prune 模式下每个活跃
+worker 持有的 prune 场(每 worker 每层单元 4 字节)与辅助余量;它是预检估算而非
+强制限制,不含一次性 pipeline/shader 内存。`gpu_search.ms` 是 GPU 尝试的墙钟时间,
+首次尝试包含一次性引擎初始化与 shader 编译,以及等待引擎互斥锁的时间,因此只作
+诊断,不代表确定性工作量。
 
 ## 设计规则检查
 

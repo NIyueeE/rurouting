@@ -460,6 +460,19 @@ rurouting profile -de <design.dsn> [options]
   auto).
 - `--router.gpu.max_elements <n>` and `--router.gpu.max_tiles <n>`: GPU
   layer-cell and work-tile ceilings (defaults 40000000 and 4000000).
+- `--router.gpu.search_enabled <true|false>`: opt-in GPU hybrid search for
+  long A* searches (default false). It runs CPU A* up to
+  `gpu_search_min_nodes`, then computes an exact reverse cost-to-go field on
+  the shared GPU device and extracts the path; every unsupported or invalid
+  case falls back to CPU A*. It requires the `gpu` feature and enabled GPU
+  map rasterization (`gpu_enabled=true`, `gpu_policy` other than `off`).
+- `--router.gpu.search_min_nodes <n>`: CPU A* node threshold before a search
+  may switch to the GPU field (default 400000).
+- `--router.gpu.search_mode <prune|path>`: GPU search hand-off mode (default
+  `prune`): `prune` returns the exact cost-to-go field and optimal bound to the
+  continuing CPU A*, which keeps its heuristic, tie order and parent pointers and
+  therefore the CPU path; `path` extracts the route from the field (experimental;
+  its fixed tie order can differ from CPU A*).
 - `--router.gcell.enabled <true|false>`: opt-in coarse G-Cell corridor
   guidance (default false). With `false` the planner is not called and the
   routing output is identical to a build without G-Cell; `routing.gcell` is
@@ -518,6 +531,10 @@ those finer-grid retries but keeps the same-grid sequential retry. With
 the optional octilinear cleanup
 enabled, a changed result prints
 `style: N trace(s) rewritten with octilinear segments`.
+When GPU hybrid search is enabled, has attempts or records a disabled/skip
+reason, the CLI prints one bounded `gpu search: enabled=..., mode=...,
+N attempt(s), F field(s), P prune(s), R path(s), U upload(s), B fallback(s),
+T ms reasons [...]` line; flag-off runs print nothing.
 Fixed input traces outside the active angle rule print a `fixed copper:`
 warning; missing DSN drill data prints a `via drill data is missing` warning.
 Fixed-copper map conversions print `fixed copper: ...`; unknown or unconvertible
@@ -817,6 +834,9 @@ do not belong in the file.
   "gpu_min_builds": 8,
   "gpu_auto_min_elements": 1000000,
   "gpu_auto_max_elements": 20000000,
+  "gpu_search_enabled": false,
+  "gpu_search_min_nodes": 400000,
+  "gpu_search_mode": "prune",
   "optimizer_enabled": true,
   "fanout_enabled": false,
   "teardrops_enabled": false,
@@ -1011,12 +1031,20 @@ counts the maps retained in the reported result), the
 selected GPU `gpu_selected_adapter`, `gpu_selected_backend`,
 `gpu_device_type` and `gpu_driver`, `gpu_fallback_reason` for a failed GPU
 attempt, and `gpu_policy_skips`/`gpu_policy_reason` when the auto policy keeps
-map builds on the CPU.
+map builds on the CPU. `requested_options` echoes `gpu_search_enabled`, `gpu_search_min_nodes` and
+`gpu_search_mode`; `effective_options.gpu_search_enabled` is true only when GPU
+search was actually enabled for the run, and `routing.gpu_search` reports
+`enabled`, `searches`, `fields`, `pruned`, `routes`, `uploads`, `fallbacks`,
+`ms` and per-reason `reasons` counts (see [GPU hybrid
+search](router.md#gpu-hybrid-search)). `routing.nodes` and `search_steps`
+count CPU pops only.
 It also echoes the resolved `angle_restriction`, `via_in_pad`,
 `via_touching_pad`, `via_dfm_fixed_copper`, fixed-copper map, hole clearances
 and drill mapping, and adds `fixed_non_octilinear_copper`,
 `via_drills_resolved`, `via_drills_total` and `via_dfm_checked`.
-`memory_estimate_bytes` gives the preflight estimate breakdown. Diagnostics
+`memory_estimate_bytes` gives the preflight estimate breakdown, including a
+`gpu_search` component for device buffers held by GPU hybrid search and the
+per-worker prune field in prune mode (0 when disabled). Diagnostics
 include bounded `optimizer_summary`, `fanout_summary` and `teardrop_summary`
 entries with candidate, improved and skipped counts, plus
 `grid_refinement_summary`, `grid_pitch_selected` and `sequential_retry` when
@@ -1332,7 +1360,8 @@ MCP job tools (`job_submit`, `job_status`, `job_stop`, `job_cancel`,
 [Agent routing](agent.md). The CLI also exposes a read-only
 `rurouting profile -de <design>` summary of the BoardProfile and layout score
 without routing. GPU rasterization uses the auto map policy by default in the
-default build and covers obstacle maps only; CPU is the fallback.
+default build and covers obstacle maps only; an opt-in GPU hybrid search can
+take over long A* searches, and CPU is the fallback.
 
 Not implemented: a native GUI, a general-purpose REST API, schematic
 generation, text-to-PCB or netlist synthesis, geometric push-and-shove, global

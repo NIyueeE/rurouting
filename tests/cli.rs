@@ -1225,6 +1225,116 @@ fn routing_intent_excludes_pour_and_fixed_nets_but_keeps_real_drc() -> Result<()
 #[test]
 #[expect(
     clippy::too_many_lines,
+    reason = "one end-to-end test covers baseline identity, opt-in/path mode and option validation"
+)]
+fn gpu_search_flag_is_opt_in_and_keeps_cpu_output() -> Result<(), Box<dyn Error>> {
+    let run = |extra: &[&str], ses: &Path| -> Result<std::process::Output, Box<dyn Error>> {
+        let mut command = Command::new(binary());
+        command
+            .arg("-de")
+            .arg(fixture("two_pin.dsn"))
+            .arg("-do")
+            .arg(ses)
+            .arg("--router.max_threads=1")
+            .arg("--router.optimizer.enabled=false");
+        for argument in extra {
+            command.arg(argument);
+        }
+        Ok(command.output()?)
+    };
+    let baseline_ses = temp_path("gpu-search-baseline", "ses");
+    let baseline = run(&["--router.gpu.enabled=false"], &baseline_ses)?;
+    assert!(
+        baseline.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&baseline.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&baseline.stdout).contains("gpu search:"),
+        "the gpu search line must not appear when the flag is off"
+    );
+    let baseline_text = std::fs::read_to_string(&baseline_ses)?;
+    let cases: [(&str, &[&str]); 4] = [
+        (
+            "disabled-reason",
+            &[
+                "--router.gpu.enabled=false",
+                "--router.gpu.search_enabled=true",
+                "--router.gpu.search_min_nodes=0",
+            ],
+        ),
+        (
+            "opt-in",
+            &[
+                "--router.gpu.enabled=true",
+                "--router.gpu.policy=auto",
+                "--router.gpu.search_enabled=true",
+                "--router.gpu.search_min_nodes=0",
+            ],
+        ),
+        (
+            "fallback",
+            &[
+                "--router.gpu.enabled=true",
+                "--router.gpu.policy=auto",
+                "--router.gpu.adapter=no-such-adapter-cli",
+                "--router.gpu.search_enabled=true",
+                "--router.gpu.search_min_nodes=0",
+            ],
+        ),
+        (
+            "path-mode",
+            &[
+                "--router.gpu.enabled=true",
+                "--router.gpu.policy=auto",
+                "--router.gpu.search_enabled=true",
+                "--router.gpu.search_min_nodes=0",
+                "--router.gpu.search_mode=path",
+            ],
+        ),
+    ];
+    for (name, arguments) in cases {
+        let ses = temp_path(&format!("gpu-search-{name}"), "ses");
+        let output = run(arguments, &ses)?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{name}: {stderr}");
+        assert!(
+            stdout.contains("gpu search:"),
+            "{name}: missing gpu search line: {stdout}"
+        );
+        assert_eq!(
+            baseline_text,
+            std::fs::read_to_string(&ses)?,
+            "{name}: opt-in search must keep two-pin routing output identical"
+        );
+        if name == "disabled-reason" {
+            let expected = if cfg!(feature = "gpu") {
+                "gpu_disabled"
+            } else {
+                "gpu_feature_missing"
+            };
+            assert!(
+                stdout.contains(expected),
+                "disabled-reason: missing reason {expected}: {stdout}"
+            );
+        }
+        let _ = std::fs::remove_file(&ses);
+    }
+    let invalid_ses = temp_path("gpu-search-mode-invalid", "ses");
+    let invalid = run(&["--router.gpu.search_mode=bogus"], &invalid_ses)?;
+    assert!(!invalid.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("gpu_search_mode must be prune or path")
+    );
+    let _ = std::fs::remove_file(&invalid_ses);
+    let _ = std::fs::remove_file(&baseline_ses);
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
     reason = "the flag-off identity test compares every G-Cell option against a default run"
 )]
 fn gcell_flags_are_parsed_and_default_off_is_byte_identical() -> Result<(), Box<dyn Error>> {
