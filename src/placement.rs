@@ -1866,6 +1866,7 @@ fn probe_options(options: &RouterOptions, evaluation: PlacementEvaluation) -> Ro
     probe.optimizer = false;
     probe.optimizer_passes = 0;
     probe.octilinear_style = false;
+    probe.gcell.enabled = false;
     probe.max_passes = probe.max_passes.min(4);
     probe
 }
@@ -3254,5 +3255,20 @@ mod tests {
         board.pads[1].net = None;
         let required = pad_pair_clearance(&board, &board.pads[0], &board.pads[1]);
         assert_eq!(required, 2_000);
+    }
+
+    #[test]
+    fn probe_options_disable_gcell_for_quick_evaluation() {
+        let options = RouterOptions {
+            gcell: crate::gcell::GcellOptions {
+                enabled: true,
+                ..crate::gcell::GcellOptions::default()
+            },
+            ..RouterOptions::default()
+        };
+        let quick = probe_options(&options, PlacementEvaluation::Quick);
+        assert!(!quick.gcell.enabled);
+        let full = probe_options(&options, PlacementEvaluation::Full);
+        assert!(full.gcell.enabled);
     }
 }

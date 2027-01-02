@@ -568,7 +568,7 @@ fn default_pitch(board: &Board, options: &MapOptions) -> (i64, GridPitchReason) 
     )
 }
 
-fn board_bbox(board: &Board) -> BBox {
+pub(crate) fn board_bbox(board: &Board) -> BBox {
     let mut bbox: Option<BBox> = None;
     for outline in &board.outlines {
         for point in outline {
