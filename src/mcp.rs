@@ -3733,7 +3733,7 @@ fn routing_options_schema() -> Value {
         },
         "present_congestion": {
             "type": "boolean",
-            "description": "Opt-in PathFinder-style present-congestion cost for soft/rip-up searches with overuse history feedback; hard search stays legal-only (default false)."
+            "description": "Opt-in PathFinder-style present-congestion cost for soft/rip-up searches; automatically gated off on dense-bus boards, hard search stays legal-only (default false)."
         },
         "present_congestion_weight": {
             "type": "integer",
@@ -3743,7 +3743,7 @@ fn routing_options_schema() -> Value {
         "present_congestion_history_step": {
             "type": "integer",
             "minimum": 0,
-            "description": "Extra history deposited once per present-congested failed-corridor cell per round; 0 disables the feedback (default 10)."
+            "description": "Extra history deposited once per present-congested failed-corridor cell per round; 0 disables the feedback (default 0 = off)."
         },
         "reachability_budget_cells": {
             "type": "integer",
@@ -4765,7 +4765,8 @@ fn route_output_schema() -> Value {
                     "optimizer_cost_before", "optimizer_cost_after", "fanout_vias",
                     "fanout_candidates", "fanout_skipped", "teardrops",
                     "teardrops_skipped", "negotiation_rounds", "negotiation_stopped",
-                    "present_congestion", "present_congestion_history_cells",
+                    "present_congestion", "present_congestion_gated",
+                    "present_congestion_history_cells",
                     "grid_pitch", "grid_pitch_reason", "grid_width", "grid_height", "gpu_maps",
                     "gpu_search", "grid_refinements", "grid_refinement_attempts",
                     "grid_refinement_skipped", "sequential_retry_attempts",
@@ -4792,6 +4793,7 @@ fn route_output_schema() -> Value {
                     "negotiation_rounds": {"type": "integer"},
                     "negotiation_stopped": {"type": ["string", "null"]},
                     "present_congestion": {"type": "boolean"},
+                    "present_congestion_gated": {"type": "boolean"},
                     "present_congestion_history_cells": {"type": "integer"},
                     "grid_pitch": {"type": "integer"},
                     "grid_pitch_reason": {
@@ -6848,7 +6850,8 @@ fn effective_options_json(
         "foreign_net_penalty": config.foreign_net_penalty,
         "history_step": config.history_step,
         "history_band_pitches": config.history_band_pitches,
-        "present_congestion": config.present_congestion,
+        "present_congestion": routing.stats.present_congestion,
+        "present_congestion_gated": routing.stats.present_congestion_gated,
         "present_congestion_weight": config.present_congestion_weight,
         "present_congestion_history_step": config.present_congestion_history_step,
         "reachability_budget_cells": config.reachability_budget_cells,
@@ -8008,6 +8011,7 @@ fn run_route_with_prepared_inner(
             "negotiation_rounds": routing_stats.negotiation_rounds,
             "negotiation_stopped": routing_stats.negotiation_stopped,
             "present_congestion": routing_stats.present_congestion,
+            "present_congestion_gated": routing_stats.present_congestion_gated,
             "present_congestion_history_cells": routing_stats.present_congestion_history_cells,
             "grid_pitch": routing_stats.grid_pitch,
             "grid_width": routing_stats.grid_width,
@@ -8164,6 +8168,7 @@ fn interrupted_summary(
             "negotiation_rounds": 0,
             "negotiation_stopped": null,
             "present_congestion": false,
+            "present_congestion_gated": false,
             "present_congestion_history_cells": 0,
             "grid_pitch": 0,
             "grid_width": 0,
@@ -9422,10 +9427,21 @@ mod tests {
         for pointer in [
             "/requested_options/present_congestion",
             "/effective_options/present_congestion",
+            "/routing/present_congestion",
         ] {
             assert_eq!(
                 structured.pointer(pointer).and_then(Value::as_bool),
                 Some(true),
+                "{pointer}"
+            );
+        }
+        for pointer in [
+            "/effective_options/present_congestion_gated",
+            "/routing/present_congestion_gated",
+        ] {
+            assert_eq!(
+                structured.pointer(pointer).and_then(Value::as_bool),
+                Some(false),
                 "{pointer}"
             );
         }
@@ -10138,6 +10154,12 @@ mod tests {
         assert!(
             required.iter().any(|value| value == "present_congestion"),
             "route output schema missing present_congestion"
+        );
+        assert!(
+            required
+                .iter()
+                .any(|value| value == "present_congestion_gated"),
+            "route output schema missing present_congestion_gated"
         );
         assert!(
             required

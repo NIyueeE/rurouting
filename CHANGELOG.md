@@ -103,16 +103,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on the obstacle maps and charges a non-negative present-congestion price
   (`present_congestion_weight`, default 8, load capped at 16) on foreign-cell
   step and via costs in soft/rip-up searches only; hard search keeps
-  legal-only routing and is unchanged. Failed connections also deposit
-  `present_congestion_history_step` (default 10) once per present-congested
-  foreign corridor cell per round. The load surface is allocated only when
-  the option is on (+2 bytes per layer-cell per net class, included in the
-  routing memory estimate). Route results echo `present_congestion` and
-  `present_congestion_history_cells`; CLI and MCP expose the three options.
-  Default-off routing is byte/field-identical. The option is experimental and
-  currently not recommended on dense-bus boards: enabling it on `0496`
-  regressed Clean Pass from 83/83 to 79/83 (four unconnected connections and
-  four DRC errors).
+  legal-only routing and is unchanged. Failed connections can optionally
+  deposit `present_congestion_history_step` (default 0, disabled; set a
+  positive value for experimental overuse feedback) once per
+  present-congested foreign corridor cell per round. The feature is
+  automatically gated off on boards with a crossing dense-bus group
+  (`present_congestion_dense_bus_gate`); gated runs use flag-off maps, costs
+  and feedback, match flag-off byte-for-byte and report
+  `present_congestion_gated: true`, so `0496` stays 83/83 Clean Pass with
+  identical SES, node count and geometry. The load surface is allocated only
+  when active (+2 bytes per layer-cell per net class, included in the routing
+  memory estimate). Route results echo `present_congestion`,
+  `present_congestion_gated` and `present_congestion_history_cells`; CLI and
+  MCP expose the three options. Default-off routing is byte/field-identical.
+  The feature remains experimental: with the default present-only
+  configuration the only base-247 geometry change is `0473` (+0.2 mm
+  wirelength), and failure fixtures do not improve.
 
 - Multi-pin A* attach. Main-round searches for spanning-tree connections of
   multi-pin nets now add the pad cells of every pin in the connection's current

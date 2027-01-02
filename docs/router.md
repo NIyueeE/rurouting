@@ -249,11 +249,24 @@ skipped. Failed-first ordering and best-round/legal-result retention are
 unchanged. `present_congestion_weight=0` keeps the feedback while disabling
 the present price; `present_congestion_history_step=0` keeps the price with
 the original corridor history only. Defaults are off, weight 8 and history
-step 10. The GPU hybrid search (separate branch) must fall
-back to the CPU search while present cost is active
+step 0: overuse feedback is disabled unless a positive history step is set,
+because it caused the only 247-board geometry change (`0626`) and dominated
+the pre-gate dense-bus regression. The GPU hybrid search falls back to the CPU
+search while present cost is active
 (`soft && present_weight > 0 && !map.present.is_empty()`); coarse G-Cell
-guidance stacks with present cost or falls back by the same predicate. The
-option is experimental and regressed the dense-bus board `0496`; see
+guidance stacks with present cost or falls back by the same predicate.
+
+Present congestion is automatically gated off on boards with a structured
+crossing dense bus: `present_congestion_dense_bus_gate` matches any connection
+assigned to a dense-bus group, a superset of the wide-crossing-bus attach
+gate. A gated run uses flag-off maps, search costs and feedback, reports
+`present_congestion: false` and `present_congestion_gated: true` (and
+`effective_options.present_congestion: false` with the same gated flag), and is
+byte-identical to flag-off; on `0496` the flag-on run now reproduces 83/83
+Clean Pass with the exact baseline SES, node count and geometry, where the
+pre-gate feature regressed to 79/83. The option remains experimental and
+default-off: the only 247-board geometry change with the default configuration
+is `0473` (+0.2 mm wirelength), and no failure fixture improves. See
 [benchmarks](benchmarks.md) and the limitations below.
 
 Before the first round, the router also plans layers for dense-component
@@ -1119,12 +1132,15 @@ legalization in VLSI, adapted to PCB clearances and a KiCad-native flow.
   PathFinder per-resource occupancy negotiation, so dense boards can still
   leave connections unrouted. The opt-in `present_congestion` option adds a
   non-negative present-cost approximation for foreign cells in soft/rip-up
-  searches and corridor-based overuse history, but it does not allow temporary
-  foreign-cell sharing, does not model per-resource capacity and keeps hard
-  search legal-only; higher weights or history steps can trade wall time for
-  congestion avoidance. The option is experimental and currently not
-  recommended on dense-bus boards: on `0496` it regressed from 83/83 Clean
-  Pass to 79/83 with four unconnected connections and four DRC errors (see
+  searches (and optional corridor-based overuse history), but it does not allow
+  temporary foreign-cell sharing, does not model per-resource capacity and
+  keeps hard search legal-only. It is automatically gated off on boards with a
+  crossing dense-bus group, so `0496` and other dense-bus boards run the
+  baseline unchanged; before that gate `0496` regressed from 83/83 Clean Pass
+  to 79/83 with four unconnected connections and four DRC errors. The option
+  stays experimental and default-off, history feedback is off by default
+  (`present_congestion_history_step=0`), and higher weights or history steps
+  can trade wall time for congestion avoidance (see
   [benchmarks](benchmarks.md)). A per-search `max_steps` limit can also make a
   large search give up early. Reverse reachability pruning has a 100,000-cell
   budget and no cross-connection cache; larger disconnected components still
