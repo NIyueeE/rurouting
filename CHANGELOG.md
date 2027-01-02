@@ -92,7 +92,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the option is on (+2 bytes per layer-cell per net class, included in the
   routing memory estimate). Route results echo `present_congestion` and
   `present_congestion_history_cells`; CLI and MCP expose the three options.
-  Default-off routing is byte/field-identical.
+  Default-off routing is byte/field-identical. The option is experimental and
+  currently not recommended on dense-bus boards: enabling it on `0496`
+  regressed Clean Pass from 83/83 to 79/83 (four unconnected connections and
+  four DRC errors).
 
 - Multi-pin A* attach. Main-round searches for spanning-tree connections of
   multi-pin nets now add the pad cells of every pin in the connection's current

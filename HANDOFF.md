@@ -66,28 +66,39 @@ record the state at the time of those changes.
   tests, 3 new CLI tests, 3 new MCP tests; default and
   `--no-default-features` test suites plus clippy are run before the PR.
 
-- Opt-in PathFinder-style present-congestion negotiation (2027-01-02, branch
-  `feat/pathfinder-present`, default off): `--router.autorouter.present_congestion`
-  keeps an optional per-layer/per-cell routed-copper load (`Vec<u16>`, same
-  clearance footprint as `blocked`; allocated only when enabled) on
+- Opt-in PathFinder-style present-congestion negotiation (2027-01-02; PR #72
+  merged `043de0a`; follow-up docs/validation PR from `main` `2760474`; default
+  off): `--router.autorouter.present_congestion`
+  keeps an optional per-layer/per-cell routed-copper load (`Vec<u16>`, the
+  trace-side clearance footprint with the same one-pitch margin as `blocked`;
+  allocated only when enabled) on
   `ObstacleMap`, charges `present_congestion_weight * min(load, 16)` (default
   weight 8) only on foreign-occupied cells in soft/rip-up searches, and keeps
   hard search legal-only without present cost. Failed-round overuse feedback
   deposits `present_congestion_history_step` (default 10) once per foreign
   present corridor cell per round; memory estimate adds 2 bytes/layer-cell/
   class when enabled. GPU hybrid search (separate branch) must fall back to CPU
-  while `soft && present_weight > 0 && !map.present.is_empty()`. Weight-8 hard
-  D3-C slice (0473/0520/0546/0599/0626): flag-off fields match current main
-  (0473 1276.700736 mm / 100 vias / 419 tracks includes the optimizer-parallel
-  delta); flag-on keeps 5/5 Clean Pass, 0 unconnected/DRC, 0473 1276.900736 /
-  100 / 419 (harness 6.36 -> 8.99 s; back-to-back 6.37 vs 6.23 s), 0520/0546/
-  0599 geometry identical, 0626 1870.562525 / 118 / 570 vs 1866.594253 / 118 /
-  571 (back-to-back 11.83 vs 13.58 s). Weight 20 (original default) on 0473
-  caused 17 passes/3 rounds/337M nodes/164.9 s for 1237.891748 / 84 vias;
-  weight 20 with history step 0 still 19 passes/4 rounds/375M nodes/217 s,
-  while weight 0/history 10 and weight 8/4 stayed 1 pass/~6 s. Remaining
-  validation (0083, D2/D3-A/D3-B samples, 0496/dense, main-binary flag-off
-  comparison) pending; option remains opt-in/default-off.
+  while `soft && present_weight > 0 && !map.present.is_empty()`. Weight-8
+  validation: hard D3-C slice flag-off/flag-on both 5/5 Clean Pass, 0
+  unconnected/DRC; flag-off matches current main (0473 1276.700736 / 100 /
+  419 includes the optimizer-parallel delta; `0496` off 83/83,
+  631.113378 / 90 / 526, 739 s). Flag-on: 0473 1276.900736 / 100 / 419
+  (harness 6.36 -> 8.99 s; back-to-back 6.37 vs 6.23 s), 0520/0546/0599
+  identical, 0626 1870.562525 / 118 / 570 vs 1866.594253 / 118 / 571
+  (back-to-back 11.83 vs 13.58 s); D2 sample 16/16, D3-A sample 13/13
+  (including 0083), D3-B all 10/10 and hard D3-C 5/5 are all field-identical
+  off vs on except the 0626 delta. **0496 dense-bus regression**: flag-on
+  79/83, 4 unconnected + 4 DRC, 659.786795 / 93 / 432 with 415,508 overuse
+  deposits vs 83/83 off; cause diagnostics: weight 0/history 10 reproduces
+  79/83 (417,078 deposits), weight 8/history 0 gives 82/83 with 1
+  unconnected/DRC and 613.686241 / 84 / 511, so overuse history dominates
+  and present-only still loses one connection. No single default avoids the
+  0496 regression; the option stays opt-in/default-off and is documented as
+  not recommended on dense-bus boards until a wide-bus gate is added. Weight
+  20 on 0473 caused 17 passes/3 rounds/337M nodes/164.9 s for 1237.891748 /
+  84 vias; weight 20/history 0 still 19 passes/4 rounds/375M nodes/217 s,
+  while weight 0/history 10 and weight 8/4 stayed 1 pass/~6 s; defaults are
+  weight 8 and load cap 16. Validation dirs: `reference/scratch/runs/pf_*`.
 - Multi-pin A* attach (unreleased, after v0.4.0): main-round connections of
   MST-decomposed multi-pin nets add the pad cells of every pin in the
   connection's current connected component to the A* source set, so branches
