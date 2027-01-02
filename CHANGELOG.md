@@ -445,7 +445,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   G-Cell gates and present-congestion gating (opt-in/off; present overuse
   history default 0), copper-cell attach opt-in off, BGA escape opt-in off,
   explicit `rurouting-diff-pairs/1` diff pairs (auto only with metadata), and
-  the quoted-string UTF-8 fix. Full validation: all 247 base boards + `0496`
+  the quoted-string UTF-8 fix. Full validation: all 247 base boards (including `0496`)
   and all four D* splits are Clean Pass with 0 unconnected/0 DRC, and
   `compare_phase3.py` reports no regressions or unexpected changes. Base
   geometry changes exactly on the portfolio-auto winners (D3-A

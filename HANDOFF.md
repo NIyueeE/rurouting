@@ -48,7 +48,7 @@ unreleased state after v0.4.0;
   `off`, explicit `rurouting-diff-pairs/1` diff pairs (auto only with
   metadata), and the quoted-string UTF-8 fix (`fix/ses-quoted-utf8`
   `e0a65a3`). Superseded PRs #81/#83/#84 are closed; their commits are
-  preserved in #85. **Validation (full base 247 + 0496, full D* 247, all
+  preserved in #85. **Validation (full base 247 including `0496`, full D* 247, all
   default options):** every split Clean Pass, 0 unconnected, 0 DRC;
   `compare_phase3.py` verdict COMPLETE — no regressions or unexpected changes.
   Base geometry changes exactly on the portfolio-auto winners: D3-A
@@ -66,8 +66,9 @@ unreleased state after v0.4.0;
   base D3-A `0051` changed — placement/routing interaction), D3-B*
   `0003`/`0005`/`0010` (`0005` placement fallback False->True, moved 2->0,
   split fallbacks 2->3), D3-C* `0400`/`0423` (all other rows including
-  `0473`/`0496` match the combined baseline; `0496` placement was rerun:
-  0 moved, fallback true, 1910 s). Reports:
+  `0473`/`0496` match the combined baseline geometry; `0496` placement was
+  rerun: 0 moved, fallback true, 1910 s; its SES differs from the combined row
+  only in the `host_version` metadata line). Reports:
   `reference/scratch/runs/finalp3_report.md`, `finalp3_comparison.txt`,
   `reference/scratch/finalp3/D_STAR_P3_REPORT.md`,
   `reference/scratch/finalp3_audit/summary.md`,

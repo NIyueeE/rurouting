@@ -809,8 +809,8 @@ are under `reference/scratch/runs/finalp3_*`, `reference/scratch/finalp3/`,
 `reference/scratch/bga_diffpair/POSTMERGE_VALIDATION.md` and
 `reference/scratch/gpu_search/review/AUTO_GATE_REPORT.md`.
 
-**Base splits (default options): all 247 boards and `0496` are 100% Clean
-Pass with 0 unconnected and 0 DRC.** Geometry changes exactly on the
+**Base splits (default options): all 247 boards (including `0496`) are 100%
+Clean Pass with 0 unconnected and 0 DRC.** Geometry changes exactly on the
 portfolio-auto G-Cell winners (D3-A `0048`/`0050`/`0051`/`0083`, D3-B
 `0003`/`0005`/`0010`, D3-C `0400`/`0423`/`0473`); D2 and `0496`
 rows/SES are identical to the previous main. Four D3-A boards
@@ -826,7 +826,7 @@ new additive verification diagnostics).
 | D3-B | 10 | 10/10 | 0/0 | 425.832 -> 422.108 | 15.500 -> 15.000 | 112.1 -> 111.6 | 75.98M -> 56.76M (-25.3%) |
 | D3-C non-0496 | 9 | 9/9 | 0/0 | 1205.123 -> 1188.007 | 77.556 -> 74.889 | 375.7 -> 379.1 | 168.59M -> 116.82M (-30.7%) |
 | `0496` | 1 | 1/1 | 0/0 | 631.113 -> 631.113 | 90.0 | 526.0 | 901.44M -> 586.98M (-34.9%) |
-| **Total 247 + 0496** | 248 | 248/248 | 0/0 | - | - | - | 1906.70M -> 1184.63M (-37.9%) |
+| **Total 247 (including `0496`)** | 247 | 247/247 | 0/0 | - | - | - | 1906.70M -> 1184.63M (-37.9%) |
 
 Changed rows (before -> after): D3-A `0048` 66.278859 -> 62.636325 mm;
 `0050` 95.887065 -> 97.313097 mm, vias 8 -> 6; `0051` 100.882871 ->
@@ -868,7 +868,9 @@ unchanged on D2* (2048/256), D3-A* (1013/148) and D3-B* (132/17); D3-B*
 expected consequence of the auto G-Cell route now winning on that board.
 
 **Verification and audit.** Independent SES verification passed on every
-expected geometry-changing board and on `0496` (0 mismatches, 0 DRC); the
+expected geometry-changing board and on `0496` (0 mismatches, 0 DRC; audit
+coverage 15/15 base expected boards and 15/15 D* expected boards, no pending
+rows); the
 four formerly failing D3-A boards (`0003`/`0061`/`0074`/`0094`) now exit
 0 under default `-do` with `verified: true` and 0 mismatches, and their SES
 differs from the previous record only in the logo image-name line. Standalone
