@@ -359,6 +359,17 @@ pass 提升保留的最佳值,回调就会在该协商轮内部提供快照,轮�
 启用后,每次 `route_board_once` 尝试只在初始障碍图、引脚状态与初始连接顺序
 就绪之后、第一轮协商之前规划一次:
 
+- **结构与代价门控。** 在任何粗规划之前,含至少 8 条交叉密集总线连接的板
+  (`gcell_gate_wide_bus`,默认 true;与让多引脚附着在 `0496`/`0033` 上保持
+  仅引脚布线的宽总线模型相同)会跳过规划;连接数低于
+  `gcell_min_connections`(默认 24)且细障碍图单元数低于
+  `gcell_min_grid_cells`(默认 3,000,000)的小型/简单板也会跳过。大而稀疏的
+  `0083` 以及连接数高于阈值的小板(`0003`、`0005`)仍会规划。粗协商之后,若
+  规划所需迭代数超过 `gcell_max_plan_iterations`(默认 2)、未收敛或耗尽扩展
+  预算(`0` 关闭代价门控),则丢弃全部走廊引导。丢弃引导后详细轮次与基线一致;
+  `routing.gcell.skipped_reason` 与 CLI `gcell: skipped (...)` 行会报告原因
+  (`wide crossing dense bus`、`small board with few connections`、
+  `coarse plan ...` 或 `coarse expansion budget exhausted`)。
 - **粗网格与容量。** 网格覆盖板包围盒,自适应 0.5 mm / 1.0 mm 间距
   (`gcell_target_cells`,默认 20000);当粗单元数超过 `gcell_max_cells`
   (默认 65536)或单个粗单元窄于最宽活动网类的走线节距时,间距按 1.5 倍增大。
