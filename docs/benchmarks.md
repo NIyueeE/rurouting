@@ -649,8 +649,10 @@ baseline fallback keeps the rule safe by construction.
 ### Combined validation after the opt-in feature set
 
 The unreleased opt-in stages — G-Cell corridor guidance, present-congestion
-negotiation, GPU hybrid search, portfolio racing and the SES round-trip
-verifier — default to off. A release build of `main` after the runtime,
+negotiation, GPU hybrid search and portfolio racing — default to off. The SES
+round-trip verifier recorded here was later made default-on for routed runs
+(`verify_ses=auto`; see
+[Usage](usage.md#independent-ses-verification)). A release build of `main` after the runtime,
 optimizer, reachability, G-Cell, SES-DRC, PathFinder, GPU hybrid search and
 portfolio merges was run with default options through the same harness and
 KiCad 9.0.8 scorer. All

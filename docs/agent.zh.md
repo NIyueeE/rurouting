@@ -133,7 +133,7 @@ drc/status -> review/artifacts`。每一步都使用相同的设计输入;若调
 | `rurouting-profile/1` | 板级画像 | `layout_profile.profile`、`inspect.layout`、`review.profile` |
 | `rurouting-layout-score/1` | 布局评分 | 每个 BoardProfile 内嵌的 `layout_score` |
 | `rurouting-manifest/1` | 运行 manifest | 每个路由/评审工具结果中的 `manifest` 与 `manifest_output` 文件 |
-| `rurouting-ses-verification/1` | SES 校验报告 | `verify_ses=true` 时的 `route.ses_verification`、提供 `ses`/`ses_text` 时的 `drc.ses_verification`,以及 `ses_verification_output` / CLI `--ses_report` 文件 |
+| `rurouting-ses-verification/1` | SES 校验报告 | 校验运行时的 `route.ses_verification`(默认 `verify_ses=auto`)、提供 `ses`/`ses_text` 时的 `drc.ses_verification`,以及 `ses_verification_output` / CLI `--ses_report` 文件 |
 
 代理层不改变默认路由策略或布线输出几何。
 
@@ -154,11 +154,15 @@ drc/status -> review/artifacts`。每一步都使用相同的设计输入;若调
 `layout_profile` 增加 `profile`;`review` 增加 `decision`、`summary`、`profile`、
 `route_plan`、`issues`、`next_actions`、`drc_summary` 与 `route_summary`。每个
 BoardProfile 都包含 `layout_score`。既有的 route 与 DRC 语义(`status`、
-`success`、`unrouted`、DRC 发现、`wrote`)不变,只增加元数据字段。`route` 上
-可选的 `verify_ses: true` 会增加 `ses_verification`(提供 `ses_verification_output`
-时还有 `wrote.ses_verification`),并要求 `success` 同时满足校验通过;`drc`
-在提供 `ses` 或 `ses_text` 时增加 `ses_verification`。未使用这些选项时,默认
-结果形状不变。
+`success`、`unrouted`、DRC 发现、`wrote`)不变,只增加元数据字段。`route`
+默认校验(`verify_ses=auto`):增加 `ses_verification`(提供
+`ses_verification_output` 时还有 `wrote.ses_verification`,否则为 null),回显
+`requested_options.verify_ses`/`effective_options.verify_ses`(`auto`、`always`
+或 `never`)与 `effective_options.verify_ses_ran`,并要求 `success` 同时满足校验
+通过。`verify_ses: false`/`never` 关闭校验并恢复校验前的结果形状;
+`verify_ses: true`/`always` 即使无输出也强制校验。`drc` 在提供 `ses` 或
+`ses_text` 时增加 `ses_verification`,并报告
+`effective_options.verify_ses: "always"` 与 `verify_ses_ran: true`。
 
 `POST /layout-feedback` 返回相同的 `layout_profile` 结果形状(`rurouting-agent/1`
 信封、`tool: "layout_profile"`、含 `layout_score` 的 `profile`、`manifest` 以及
@@ -170,9 +174,9 @@ BoardProfile 都包含 `layout_score`。既有的 route 与 DRC 语义(`status`�
   `route_failed`、`route_clean`、`route_unrouted_connections`、
   `route_unreachable_connections`、`route_drc_violations`、
   `route_fixed_input_drc`、`route_new_copper_drc`、
-  `route_fixed_input_violations`,以及 `verify_ses=true` 时的 `ses_verified` 或
-  `ses_verification_failed` 和 `ses_verification_mismatch`/
-  `ses_verification_drc_mismatch`;
+  `route_fixed_input_violations`,以及校验运行(默认 `verify_ses=auto` 或显式
+  启用)时的 `ses_verified` 或 `ses_verification_failed` 和
+  `ses_verification_mismatch`/`ses_verification_drc_mismatch`;
 - drc:`drc_clean`、`drc_violations`、`drc_fixed_input_violations`、
   `drc_new_copper_violations`、`drc_fixed_input_clearance_violations`、
   `drc_via_dfm_checked`、`drc_via_dfm_unchecked`,以及提供 `ses`/`ses_text`
@@ -475,12 +479,14 @@ job snapshot(见[作业工具响应](#作业工具响应))并管理仅路由作�
   [Review 决策与指导](#review-决策与指导)。
 - `route`:现有 route 工具。字段、成功规则、partial/停止/取消语义与布局研发选项
   均不变;结果增加公共信封、manifest 与可选 `manifest_output`。可选的
-  `verify_ses=true`(以及可选的 `ses_verification_output`)会重新读取序列化后的
-  SES,运行独立的精确 DRC 与内存比较并增加 `ses_verification`;此时 `success`
-  还要求校验通过。route 也接受组合竞赛字段 `portfolio_enabled`、
-  `portfolio_auto`、`portfolio_variants` 与 `portfolio_max_variants`。竞赛默认
-  以自动模式开启:baseline 先运行,G-Cell 只在结构上困难的板上运行,因此当
-  G-Cell 未严格胜出时布线输出保持与 baseline 等价;详见
+  默认校验(`verify_ses=auto`,以及可选的 `ses_verification_output`)会重新读取
+  序列化后的 SES,运行独立的精确 DRC 与内存比较并增加 `ses_verification`;
+  此时 `success` 还要求校验通过。`verify_ses=false`/`never` 关闭校验;
+  `verify_ses=true`/`always` 保持显式启用。route 也接受组合竞赛字段
+  `portfolio_enabled`、`portfolio_auto`、`portfolio_variants` 与
+  `portfolio_max_variants`。竞赛默认以自动模式开启:baseline 先运行,G-Cell
+  只在结构上困难的板上运行,因此当 G-Cell 未严格胜出时布线输出保持与
+  baseline 等价;详见
   [使用指南](usage.zh.md#执行生命周期)与
   [布线器架构](router.zh.md#组合竞赛默认自动)。长任务可用 `job_submit` 以相同
   参数异步提交。
@@ -899,8 +905,8 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
 同一次调用中的路径必须互不相同:`review` 拒绝相等的 `output`、`profile_output` 与
 `manifest_output`;`layout_profile` 与 `drc` 拒绝 `output == manifest_output`;
 `route` 拒绝 `manifest_output` 等于其 `wrote` 中任何已写输出(SES、DRC、布局报告、
-调整后的 DSN/PCB、SES 校验报告)。`ses_verification_output` 需要
-`verify_ses=true`。冲突会在写文件前作为参数错误返回。`route` 的
+调整后的 DSN/PCB、SES 校验报告)。`ses_verification_output` 需要校验已启用
+(`verify_ses` 不是 `false`/`never`)。冲突会在写文件前作为参数错误返回。`route` 的
 `include_session: true` 会在结果中返回 SES 文本,不依赖文件。
 
 六个 job 工具是控制面包装,不接受输出或 manifest 参数。`job_submit` 仅在
@@ -928,7 +934,7 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
 | `teardrops_enabled` | `false` |
 | `octilinear_style_enabled` | `false` |
 | `placement_enabled` | `false` |
-| `verify_ses` | `false` |
+| `verify_ses` | `auto` |
 | 自适应网格细化 | 最多 2 层更细网格 |
 | GPU 混合搜索(`gpu_search_enabled`、`gpu_search_min_nodes`、`gpu_search_mode`) | 关闭，400000 个节点，`prune` |
 
@@ -964,8 +970,9 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
   数据、未检查封装体以及固定输入发现都会限制路由器 DRC 的结论范围。独立 SES
   校验器共享同一套精确 `src/drc.rs` 引擎,检查序列化 SES 与重新加载设计之间的
   往返一致性;它不是第二套 DRC 实现,也不替代外部 KiCad 签核。独立的
-  `drc` + `ses`/`ses_text` 没有可比较的内存路由;route 时的 `verify_ses` 有。
-  关闭该选项时,route、SES 字节、DRC JSON 与默认 MCP 结果形状不变。
+  `drc` + `ses`/`ses_text` 没有可比较的内存路由;route 时校验有。仅 `-do` 的
+  CLI 路由会静默校验,不改变 SES 字节或纯路由输出/退出状态;
+  `verify_ses=false`/`never` 恢复校验前的形状。
 - **默认规则约束输出。** 与放宽覆盖相比,45 度规则、过孔 DFM 默认值与固定铜保留
   可能增加线长或留下未布通连接。覆盖是调用方的选择,不是 review 默认值。
 - **传输与作业限制。** `POST /jobs` 只接受 `route`;`drc`、`inspect`、

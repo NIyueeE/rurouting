@@ -1595,13 +1595,89 @@ fn route_verify_ses_reports_agreement_and_keeps_default_outputs() -> Result<(), 
         String::from_utf8_lossy(&baseline.stderr)
     );
     let baseline_ses_bytes = std::fs::read(&baseline_ses)?;
+    let baseline_stdout = String::from_utf8_lossy(&baseline.stdout);
+    assert!(
+        baseline_stdout.contains("ses verification:"),
+        "default -drc verification must report: {baseline_stdout}"
+    );
     let baseline_drc_value: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&baseline_drc)?)?;
-    assert!(baseline_drc_value.get("ses_verification").is_none());
+    assert_eq!(
+        baseline_drc_value["effective_options"]["verify_ses"],
+        json!("auto")
+    );
+    assert_eq!(
+        baseline_drc_value["effective_options"]["verify_ses_ran"],
+        json!(true)
+    );
+    let baseline_verification = baseline_drc_value
+        .get("ses_verification")
+        .ok_or("default -drc report missing ses_verification")?;
+    assert_eq!(baseline_verification["verified"], json!(true));
+    assert_eq!(baseline_verification["drc"]["agreement"], json!(true));
+    assert_eq!(baseline_verification["counts"]["mismatches"], json!(0));
+
+    let disabled_ses = temp_path("verify-disabled", "ses");
+    let disabled_drc = temp_path("verify-disabled", "json");
+    let disabled = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("-do")
+        .arg(&disabled_ses)
+        .arg("-drc")
+        .arg(&disabled_drc)
+        .arg("--verify_ses")
+        .arg("false")
+        .arg("--router.gpu.enabled=false")
+        .output()?;
     assert!(
-        baseline_drc_value
-            .pointer("/effective_options/verify_ses")
-            .is_none()
+        disabled.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&disabled.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&disabled_ses)?,
+        baseline_ses_bytes,
+        "verify_ses must not change emitted SES bytes"
+    );
+    assert!(
+        !String::from_utf8_lossy(&disabled.stdout).contains("ses verification:"),
+        "verify_ses=false must not verify"
+    );
+    let disabled_drc_value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&disabled_drc)?)?;
+    assert!(disabled_drc_value.get("ses_verification").is_none());
+    assert_eq!(
+        disabled_drc_value["effective_options"]["verify_ses"],
+        json!("never")
+    );
+    assert_eq!(
+        disabled_drc_value["effective_options"]["verify_ses_ran"],
+        json!(false)
+    );
+
+    let quiet_ses = temp_path("verify-quiet", "ses");
+    let quiet = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("-do")
+        .arg(&quiet_ses)
+        .arg("--router.gpu.enabled=false")
+        .output()?;
+    assert!(
+        quiet.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&quiet.stderr)
+    );
+    assert_eq!(std::fs::read(&quiet_ses)?, baseline_ses_bytes);
+    let quiet_stdout = String::from_utf8_lossy(&quiet.stdout);
+    assert!(
+        !quiet_stdout.contains("ses verification:"),
+        "a bare auto route must verify silently: {quiet_stdout}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&quiet.stderr).contains("ses verification"),
+        "a bare auto route must not print verification diagnostics"
     );
 
     let ses_path = temp_path("verify-on", "ses");
@@ -1637,7 +1713,14 @@ fn route_verify_ses_reports_agreement_and_keeps_default_outputs() -> Result<(), 
     );
     let drc_value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&drc_path)?)?;
     let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report_path)?)?;
-    assert_eq!(drc_value["effective_options"]["verify_ses"], json!(true));
+    assert_eq!(
+        drc_value["effective_options"]["verify_ses"],
+        json!("always")
+    );
+    assert_eq!(
+        drc_value["effective_options"]["verify_ses_ran"],
+        json!(true)
+    );
     assert_eq!(drc_value["ses_verification"], report);
     assert_eq!(report["schema"], "rurouting-ses-verification/1");
     assert_eq!(report["status"], "passed");
@@ -1678,26 +1761,173 @@ fn route_verify_ses_reports_agreement_and_keeps_default_outputs() -> Result<(), 
     assert_eq!(report_without_output["verified"], json!(true));
     assert_eq!(report_without_output["drc"]["agreement"], json!(true));
 
+    let report_auto = temp_path("verify-report-auto", "json");
+    let report_auto_run = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("--ses_report")
+        .arg(&report_auto)
+        .arg("--router.gpu.enabled=false")
+        .output()?;
+    assert!(
+        report_auto_run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&report_auto_run.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&report_auto_run.stdout).contains("ses verification:"),
+        "--ses_report alone must route and verify by default"
+    );
+    assert!(!String::from_utf8_lossy(&report_auto_run.stdout).contains("no output requested"));
+    let report_auto_value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report_auto)?)?;
+    assert_eq!(report_auto_value["verified"], json!(true));
+    assert_eq!(report_auto_value["drc"]["agreement"], json!(true));
+
     let invalid = Command::new(binary())
         .arg("-de")
         .arg(fixture("two_pin.dsn"))
         .arg("--ses_report")
         .arg(temp_path("verify-invalid", "json"))
+        .arg("--verify_ses")
+        .arg("false")
         .output()?;
     assert_eq!(invalid.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&invalid.stderr)
-            .contains("--ses_report requires --ses <file> or --verify_ses true")
+            .contains("--ses_report requires --ses <file> or an enabled verification")
     );
+
+    let invalid_mode = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("--verify_ses")
+        .arg("sometimes")
+        .output()?;
+    assert_eq!(invalid_mode.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid_mode.stderr).contains("invalid verify_ses mode"));
 
     for path in [
         &baseline_ses,
         &baseline_drc,
+        &disabled_ses,
+        &disabled_drc,
+        &quiet_ses,
         &ses_path,
         &drc_path,
         &report_path,
         &report_only,
+        &report_auto,
     ] {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
+}
+
+#[test]
+fn route_verify_ses_auto_keeps_pure_route_exit_and_output_semantics() -> Result<(), Box<dyn Error>>
+{
+    let pure_ses = temp_path("verify-auto-pure", "ses");
+    let pure = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("routing_intent/board.dsn"))
+        .arg("-do")
+        .arg(&pure_ses)
+        .arg("-inc")
+        .arg("SKIP")
+        .arg("--router.gpu.enabled=false")
+        .output()?;
+    assert!(
+        pure.status.success(),
+        "auto verification must not fail a pure -do route on DRC findings: {}",
+        String::from_utf8_lossy(&pure.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&pure.stdout).contains("ses verification:"),
+        "pure -do auto verification stays silent: {}",
+        String::from_utf8_lossy(&pure.stdout)
+    );
+    let pure_ses_bytes = std::fs::read(&pure_ses)?;
+
+    let disabled_ses = temp_path("verify-auto-disabled", "ses");
+    let disabled = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("routing_intent/board.dsn"))
+        .arg("-do")
+        .arg(&disabled_ses)
+        .arg("-inc")
+        .arg("SKIP")
+        .arg("--verify_ses")
+        .arg("false")
+        .arg("--router.gpu.enabled=false")
+        .output()?;
+    assert!(
+        disabled.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&disabled.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&disabled_ses)?,
+        pure_ses_bytes,
+        "auto verification must not change emitted SES bytes"
+    );
+    assert!(!String::from_utf8_lossy(&disabled.stdout).contains("ses verification:"));
+
+    let drc_path = temp_path("verify-auto-drc", "json");
+    let with_drc = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("routing_intent/board.dsn"))
+        .arg("-do")
+        .arg(&pure_ses)
+        .arg("-drc")
+        .arg(&drc_path)
+        .arg("-inc")
+        .arg("SKIP")
+        .arg("--router.gpu.enabled=false")
+        .output()?;
+    assert_eq!(
+        with_drc.status.code(),
+        Some(1),
+        "a -drc request keeps its clean-DRC gate"
+    );
+    assert_eq!(std::fs::read(&pure_ses)?, pure_ses_bytes);
+    let drc_value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&drc_path)?)?;
+    assert_eq!(drc_value["effective_options"]["verify_ses"], json!("auto"));
+    assert_eq!(
+        drc_value["effective_options"]["verify_ses_ran"],
+        json!(true)
+    );
+    assert_eq!(drc_value["ses_verification"]["verified"], json!(true));
+    assert_eq!(
+        drc_value["ses_verification"]["drc"]["agreement"],
+        json!(true)
+    );
+    assert_eq!(drc_value["ses_verification"]["drc_clean"], json!(false));
+    assert!(
+        !drc_value["violations"].as_array().is_none_or(Vec::is_empty),
+        "fixed-input DRC findings stay reported"
+    );
+
+    let forced_ses = temp_path("verify-auto-forced", "ses");
+    let forced = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("routing_intent/board.dsn"))
+        .arg("-do")
+        .arg(&forced_ses)
+        .arg("--verify_ses")
+        .arg("true")
+        .arg("-inc")
+        .arg("SKIP")
+        .arg("--router.gpu.enabled=false")
+        .output()?;
+    assert_eq!(
+        forced.status.code(),
+        Some(1),
+        "explicit true keeps the clean-DRC gate"
+    );
+    assert!(String::from_utf8_lossy(&forced.stdout).contains("ses verification:"));
+
+    for path in [&pure_ses, &disabled_ses, &drc_path, &forced_ses] {
         let _ = std::fs::remove_file(path);
     }
     Ok(())
@@ -1762,7 +1992,14 @@ fn standalone_ses_verification_checks_fixed_copper_vias_and_mutations() -> Resul
     assert_eq!(report["drc"]["in_memory"], json!(null));
     assert_eq!(report["drc"]["counts"]["ses"]["items_checked"], json!(12));
     let drc_value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&drc_path)?)?;
-    assert_eq!(drc_value["effective_options"]["verify_ses"], json!(true));
+    assert_eq!(
+        drc_value["effective_options"]["verify_ses"],
+        json!("always")
+    );
+    assert_eq!(
+        drc_value["effective_options"]["verify_ses_ran"],
+        json!(true)
+    );
     assert_eq!(drc_value["ses_verification"], report);
     assert_eq!(drc_value["violations"], json!([]));
 

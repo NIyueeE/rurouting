@@ -44,7 +44,7 @@ Agent workflow (DSN routing):
 2. Call layout_profile, or the separate hosted POST /layout-feedback endpoint, for the read-only deterministic static profile and layout_score. layout_score estimates the probability that the current router policy completes all residual connections within a finite time budget; it exposes the router policy, planned-grid A* work estimate and pressure factors. layout_score.optimization advises whether improving the input layout outside rurouting is worth considering; it is advisory triage, not a routability guarantee. rurouting routes the supplied layout and never moves parts.
 3. Call review for a route decision (route_now, route_with_tuning, inspect_input or fix_layout), recommended route options and a time budget. review is DSN routing guidance only; it does not recommend placement search, schematic generation or text-to-PCB. If layout_score says completion is unlikely, the agent may rework the input layout externally and re-run layout feedback before routing.
 4. Call route with the recommended options and the same design input. A route is successful only when status is completed, routing.unrouted is empty and drc.violations is empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. Report partial, cancelled, unrouted or DRC results explicitly. For long-running work, prefer job_submit with the same route arguments (plus artifacts=true for artifact jobs) and poll job_status; use job_stop or job_cancel to control it.
-5. Call drc when a separate confirmation is needed; drc does not route. Pass ses (path) or ses_text to verify an emitted SES independently against the design; route verify_ses=true (with optional ses_verification_output) re-reads the serialized SES, reruns exact DRC and compares it with the in-memory route.
+5. Call drc when a separate confirmation is needed; drc does not route. Pass ses (path) or ses_text to verify an emitted SES independently against the design. route verifies by default (verify_ses=auto: it re-reads the serialized SES, reruns exact DRC and compares it with the in-memory route); verify_ses=false/never disables verification, verify_ses=true/always forces it even without route outputs, and ses_verification_output writes the report.
 6. Call review again with route_result and/or drc_result to summarize outcomes, then retrieve SES/DRC/profile/review artifacts from the explicit output paths or, for artifact jobs, with job_artifacts and job_artifact. If route_summary.assessment is clean, report the clean outcome and do not reroute solely because high static risk keeps decision route_with_tuning (M0 keeps static-risk precedence; see issue #62 for the recorded limitation).
 
 Agent feedback and artifacts:
@@ -3146,7 +3146,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "route",
             "title": "Route PCB",
-            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Optional router-guided placement micro-adjustment (placement_enabled=true) nudges movable components within placement_radius_um while keeping DSN/KiCad-locked and placement_fixed_components immovable; candidates are judged by real routing, the result includes a placement report and moved components, and placement_report_output/adjusted_dsn_output/adjusted_pcb_output write the report and adjusted design copies. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. A supplied routing-intent.json (easyeda-routing-intent/1) or inline routing_intent declares pourNets and fixedObstacleNets: those nets are excluded from routing targets, routing.unrouted and failed connections, but their copper remains a physical obstacle in the map and real DRC (even when their class is also in ignore_net_classes); __ROUTING_NO_NET_OBSTACLES__ is always a fixed no-connect obstacle. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Results include pin_escape (connections with no passable pin cell on the returned grid, plus unreachable_pin_refs and an optional pad_escape preview), routing.reachable_connections/routing.unreachable_connections and reason_codes that separate route_unreachable_connections, route_fixed_input_drc and route_new_copper_drc; DRC entries carry pad component/pin references, class/class2 net-class names and new_copper/fixed-input plus same-footprint/placement-fixable counts. pad_escape_width_um sets an absolute local pad-escape neckdown width; unset keeps the 90% class-width neckdown. Routing, placement, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint, GPU policy and G-Cell options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names. Coarse G-Cell guidance is opt-in (gcell_enabled=false by default) and reports its optional statistics in routing.gcell (null when disabled). Portfolio racing defaults to the auto policy (portfolio_enabled=true): the baseline always runs first, the G-Cell variant runs only when structural baseline evidence says the board is hard and safe, and the champion keeps the best deterministic score; routing.portfolio is null when portfolio_enabled=false. Opt-in verify_ses=true re-reads the serialized SES after routing and runs the independent verifier (fresh design reload, SES reparse, exact DRC) against the in-memory route, returning ses_verification and failing success on mismatch; ses_verification_output writes the report. Default false leaves routing and SES output unchanged.",
+            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Optional router-guided placement micro-adjustment (placement_enabled=true) nudges movable components within placement_radius_um while keeping DSN/KiCad-locked and placement_fixed_components immovable; candidates are judged by real routing, the result includes a placement report and moved components, and placement_report_output/adjusted_dsn_output/adjusted_pcb_output write the report and adjusted design copies. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. A supplied routing-intent.json (easyeda-routing-intent/1) or inline routing_intent declares pourNets and fixedObstacleNets: those nets are excluded from routing targets, routing.unrouted and failed connections, but their copper remains a physical obstacle in the map and real DRC (even when their class is also in ignore_net_classes); __ROUTING_NO_NET_OBSTACLES__ is always a fixed no-connect obstacle. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Results include pin_escape (connections with no passable pin cell on the returned grid, plus unreachable_pin_refs and an optional pad_escape preview), routing.reachable_connections/routing.unreachable_connections and reason_codes that separate route_unreachable_connections, route_fixed_input_drc and route_new_copper_drc; DRC entries carry pad component/pin references, class/class2 net-class names and new_copper/fixed-input plus same-footprint/placement-fixable counts. pad_escape_width_um sets an absolute local pad-escape neckdown width; unset keeps the 90% class-width neckdown. Routing, placement, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint, GPU policy and G-Cell options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names. Coarse G-Cell guidance is opt-in (gcell_enabled=false by default) and reports its optional statistics in routing.gcell (null when disabled). Portfolio racing defaults to the auto policy (portfolio_enabled=true): the baseline always runs first, the G-Cell variant runs only when structural baseline evidence says the board is hard and safe, and the champion keeps the best deterministic score; routing.portfolio is null when portfolio_enabled=false. SES verification is on by default (verify_ses=auto): after routing it re-reads the serialized SES and runs the independent verifier (fresh design reload, SES reparse, exact DRC) against the in-memory route, returning ses_verification and failing success on mismatch; ses_verification_output writes the report. verify_ses=true/always forces verification when no route output is requested; verify_ses=false/never disables it and leaves routing and SES output unchanged. Verification never changes emitted SES bytes.",
             "inputSchema": route_input_schema(),
             "outputSchema": route_output_schema(),
             "annotations": {
@@ -3990,13 +3990,14 @@ fn class_options_schema() -> Value {
 fn ses_verification_options_schema() -> Value {
     json!({
         "verify_ses": {
-            "type": "boolean",
-            "description": "After routing, re-read the serialized SES and run the independent exact DRC and in-memory comparison. Adds ses_verification to the result and fails success when verification fails (default false, so default routing output is unchanged)."
+            "type": ["boolean", "string"],
+            "enum": [true, false, "auto", "always", "never"],
+            "description": "SES verification policy. 'auto' (default) verifies every routed run: a DRC or SES report request reports and gates on the verification result and clean DRC, while a bare route verifies silently and gates only on verification failure. true/'always' forces routing when no output is requested and always reports/gates on DRC; false/'never' disables verification. Verification never changes emitted SES bytes."
         },
         "ses_verification_output": {
             "type": "string",
             "minLength": 1,
-            "description": "Optional output path for the JSON ses-verification/1 report; requires verify_ses=true."
+            "description": "Optional output path for the JSON ses-verification/1 report; requires verification to be enabled (verify_ses is not false/'never')."
         },
     })
 }
@@ -6141,6 +6142,9 @@ fn describe_types(expected: &Value) -> String {
 )]
 fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     let mut config = RouteConfig::default();
+    if let Some(value) = arg_verify_ses_mode(args, "verify_ses")? {
+        config.verify_ses = value;
+    }
     if let Some(value) = arg_u32(args, "max_passes")? {
         config.max_passes = value;
     }
@@ -6656,6 +6660,7 @@ fn requested_options_json(
         "pass_no_improvement_limit": config.pass_no_improvement_limit,
         "cycle_detection": config.cycle_detection,
         "keep_best_pass": config.keep_best_pass,
+        "verify_ses": config.verify_ses.as_str(),
         "grid_pitch_um": config.grid_pitch_um,
         "max_grid_cells_per_layer": config.max_grid_cells_per_layer,
         "max_grid_refinements": config.max_grid_refinements,
@@ -6798,6 +6803,7 @@ fn effective_options_json(
     threads: usize,
     estimated_memory_mb: Option<u64>,
     memory_estimate: Option<RoutingMemoryEstimate>,
+    verify_ses_ran: bool,
 ) -> Value {
     let grid_pitch_um = grid_pitch_micrometres(routing.stats.grid_pitch, board);
     let angle =
@@ -6819,6 +6825,8 @@ fn effective_options_json(
         "pass_no_improvement_limit": config.pass_no_improvement_limit,
         "cycle_detection": config.cycle_detection,
         "keep_best_pass": config.keep_best_pass,
+        "verify_ses": config.verify_ses.as_str(),
+        "verify_ses_ran": verify_ses_ran,
         "grid_pitch_um": grid_pitch_um,
         "grid_pitch": routing.stats.grid_pitch,
         "grid_pitch_reason": routing.stats.grid_pitch_reason.as_str(),
@@ -7096,10 +7104,13 @@ fn run_route_with_prepared_inner(
     let placement_report_output = arg_str(args, "placement_report_output");
     let adjusted_dsn_output = arg_str(args, "adjusted_dsn_output");
     let adjusted_pcb_output = arg_str(args, "adjusted_pcb_output");
-    let verify_ses = arg_bool(args, "verify_ses")?.unwrap_or(false);
+    let verify_mode = config.verify_ses;
+    let verify_ses = verify_mode != verify::VerifySesMode::Never;
     let ses_verification_output = arg_str(args, "ses_verification_output");
     if ses_verification_output.is_some() && !verify_ses {
-        return Err("'ses_verification_output' requires verify_ses=true".to_string());
+        return Err(
+            "'ses_verification_output' requires verification; verify_ses is 'never'".to_string(),
+        );
     }
     if let Some(manifest) = agent::manifest_output_path(args) {
         for (name, path) in [
@@ -8048,16 +8059,15 @@ fn run_route_with_prepared_inner(
             effective_threads,
             estimated_mb,
             memory_estimate,
+            ses_verification_value.is_some(),
         ),
         "diagnostics": diagnostics_json(&diagnostics),
     });
     if include_session && let Some(text) = ses_text {
         summary["session"] = json!(text);
     }
-    if verify_ses {
+    if verify_mode != verify::VerifySesMode::Never {
         summary["wrote"]["ses_verification"] = json!(wrote_ses_verification);
-        summary["requested_options"]["verify_ses"] = json!(true);
-        summary["effective_options"]["verify_ses"] = json!(true);
     }
     if let Some(value) = &ses_verification_value {
         summary["ses_verification"] = value.clone();
@@ -8113,6 +8123,10 @@ fn interrupted_summary(
     diagnostic_code: &str,
     diagnostic_message: &str,
 ) -> Value {
+    let mut effective_options = requested_options_json(config, None, None);
+    if let Some(object) = effective_options.as_object_mut() {
+        object.insert("verify_ses_ran".to_string(), json!(false));
+    }
     json!({
         "status": status,
         "stop_reason": stop_reason,
@@ -8173,7 +8187,7 @@ fn interrupted_summary(
         "fixed_copper": engine::fixed_copper_json(&FixedCopperSummary::default()),
         "wrote": {"session": null, "drc": null},
         "requested_options": requested_options_json(config, None, None),
-        "effective_options": requested_options_json(config, None, None),
+        "effective_options": effective_options,
         "diagnostics": [{
             "code": diagnostic_code,
             "severity": "warning",
@@ -8256,7 +8270,8 @@ fn run_drc_tool(args: &Value) -> Result<Value, String> {
     if verification.is_some()
         && let Some(object) = effective_options.as_object_mut()
     {
-        object.insert("verify_ses".to_string(), json!(true));
+        object.insert("verify_ses".to_string(), json!("always"));
+        object.insert("verify_ses_ran".to_string(), json!(true));
     }
     result["effective_options"] = effective_options;
     if let Some(verification) = &verification {
@@ -8751,6 +8766,21 @@ fn arg_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
             .as_bool()
             .map(Some)
             .ok_or_else(|| format!("'{key}' must be a boolean")),
+    }
+}
+
+fn arg_verify_ses_mode(args: &Value, key: &str) -> Result<Option<verify::VerifySesMode>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(flag)) => Ok(Some(if *flag {
+            verify::VerifySesMode::Always
+        } else {
+            verify::VerifySesMode::Never
+        })),
+        Some(Value::String(text)) => verify::VerifySesMode::parse(text).map(Some),
+        Some(_) => Err(format!(
+            "'{key}' must be a boolean or one of auto, always, never"
+        )),
     }
 }
 
@@ -14681,9 +14711,9 @@ mod tests {
     #[test]
     #[expect(
         clippy::too_many_lines,
-        reason = "one test covers default-off shape, route-time verification, artifacts and option validation"
+        reason = "one test covers default auto verification, disabling, explicit verification, artifacts and option validation"
     )]
-    fn route_verify_ses_is_opt_in_and_returns_schema_valid_report() -> Result<(), String> {
+    fn route_verify_ses_defaults_to_auto_and_can_be_disabled() -> Result<(), String> {
         let base = call_tool_result(
             "route",
             &json!({
@@ -14697,12 +14727,86 @@ mod tests {
             .get("structuredContent")
             .ok_or("base route missing structuredContent")?;
         validate_schema(&route_output_schema(), base_structured, "route")?;
-        assert!(base_structured.get("ses_verification").is_none());
-        assert!(base_structured.pointer("/wrote/ses_verification").is_none());
+        assert_eq!(
+            base_structured.pointer("/ses_verification/verified"),
+            Some(&json!(true)),
+            "default route must verify"
+        );
+        assert_eq!(
+            base_structured.pointer("/ses_verification/drc/agreement"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            base_structured.pointer("/requested_options/verify_ses"),
+            Some(&json!("auto"))
+        );
+        assert_eq!(
+            base_structured.pointer("/effective_options/verify_ses"),
+            Some(&json!("auto"))
+        );
+        assert_eq!(
+            base_structured.pointer("/effective_options/verify_ses_ran"),
+            Some(&json!(true))
+        );
+        assert!(base_structured.pointer("/wrote/ses_verification").is_some());
         let base_session = base_structured
             .get("session")
             .and_then(Value::as_str)
             .ok_or("base route missing session")?;
+        let base_codes = base_structured
+            .get("reason_codes")
+            .and_then(Value::as_array)
+            .ok_or("base route missing reason_codes")?;
+        assert!(
+            base_codes.iter().any(|code| code == "ses_verified"),
+            "{base_codes:?}"
+        );
+
+        let disabled = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "include_session": true,
+                "verify_ses": false,
+            }),
+        )?;
+        assert_eq!(disabled.get("isError"), Some(&json!(false)), "{disabled}");
+        let disabled_structured = disabled
+            .get("structuredContent")
+            .ok_or("disabled route missing structuredContent")?;
+        validate_schema(&route_output_schema(), disabled_structured, "route")?;
+        assert!(disabled_structured.get("ses_verification").is_none());
+        assert!(
+            disabled_structured
+                .pointer("/wrote/ses_verification")
+                .is_none()
+        );
+        assert_eq!(
+            disabled_structured.pointer("/requested_options/verify_ses"),
+            Some(&json!("never"))
+        );
+        assert_eq!(
+            disabled_structured.pointer("/effective_options/verify_ses"),
+            Some(&json!("never"))
+        );
+        assert_eq!(
+            disabled_structured.pointer("/effective_options/verify_ses_ran"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            disabled_structured.get("session").and_then(Value::as_str),
+            Some(base_session),
+            "verify_ses=false must not change the emitted SES"
+        );
+        let disabled_codes = disabled_structured
+            .get("reason_codes")
+            .and_then(Value::as_array)
+            .ok_or("disabled route missing reason_codes")?;
+        assert!(
+            !disabled_codes.iter().any(|code| code == "ses_verified"),
+            "{disabled_codes:?}"
+        );
 
         let directory = temp_dir("ses-verify")?;
         let report_path = directory.join("verify.json");
@@ -14712,7 +14816,7 @@ mod tests {
                 "design": fixture("two_pin.dsn"),
                 "max_threads": 1,
                 "include_session": true,
-                "verify_ses": true,
+                "verify_ses": "always",
                 "ses_verification_output": report_path.display().to_string(),
             }),
         )?;
@@ -14749,10 +14853,14 @@ mod tests {
         );
         assert_eq!(
             structured.pointer("/requested_options/verify_ses"),
-            Some(&json!(true))
+            Some(&json!("always"))
         );
         assert_eq!(
             structured.pointer("/effective_options/verify_ses"),
+            Some(&json!("always"))
+        );
+        assert_eq!(
+            structured.pointer("/effective_options/verify_ses_ran"),
             Some(&json!(true))
         );
         assert_eq!(
@@ -14800,10 +14908,23 @@ mod tests {
             &json!({
                 "design": fixture("two_pin.dsn"),
                 "max_threads": 1,
+                "verify_ses": "never",
                 "ses_verification_output": report_path.display().to_string(),
             }),
         )?;
         assert_eq!(invalid.get("isError"), Some(&json!(true)));
+        let invalid_mode = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "verify_ses": "sometimes",
+            }),
+        );
+        assert!(
+            invalid_mode.is_err(),
+            "invalid verify_ses mode must be rejected: {invalid_mode:?}"
+        );
         let _ = fs::remove_dir_all(&directory);
         Ok(())
     }
@@ -14857,6 +14978,10 @@ mod tests {
         );
         assert_eq!(
             by_path_structured.pointer("/effective_options/verify_ses"),
+            Some(&json!("always"))
+        );
+        assert_eq!(
+            by_path_structured.pointer("/effective_options/verify_ses_ran"),
             Some(&json!(true))
         );
         assert_eq!(
@@ -14989,10 +15114,12 @@ mod tests {
     fn ses_verification_options_are_published_in_schemas() -> Result<(), String> {
         let route = tool_definition("route")?;
         assert_eq!(
-            route
-                .pointer("/inputSchema/properties/verify_ses/type")
-                .and_then(Value::as_str),
-            Some("boolean")
+            route.pointer("/inputSchema/properties/verify_ses/type"),
+            Some(&json!(["boolean", "string"]))
+        );
+        assert_eq!(
+            route.pointer("/inputSchema/properties/verify_ses/enum"),
+            Some(&json!([true, false, "auto", "always", "never"]))
         );
         assert!(
             route
