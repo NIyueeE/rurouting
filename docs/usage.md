@@ -249,16 +249,27 @@ rurouting profile -de <design.dsn> [options]
   900000 ms budget.
 - `-do <file>`: write a Specctra SES.
 - `-drc <file>`: write a JSON clearance report. With `-do` the report includes
-  the newly routed copper; without it the report checks the input board. With
-  `--verify_ses true` the report also embeds `ses_verification`; in `--ses`
-  mode it reports the reloaded SES DRC with `ses_verification`.
-- `--verify_ses <true|false>`: after routing, re-read the emitted SES and run
-  the independent exact DRC and in-memory comparison (default false; see
-  [Independent SES verification](#independent-ses-verification)).
+  the newly routed copper; without it the report checks the input board. The
+  report echoes `effective_options.verify_ses` and `verify_ses_ran`; when
+  verification ran it also embeds `ses_verification`, and in `--ses` mode it
+  reports the reloaded SES DRC with `ses_verification`.
+- `--verify_ses <auto|true|false>`: SES verification policy (default `auto`;
+  `always`/`never` and the boolean aliases `true`/`false`, `1`/`0`,
+  `on`/`off`, `yes`/`no` are accepted). `auto` verifies every routed run:
+  a `-drc` or `--ses_report` request reports and gates on verification and
+  clean DRC, while a bare `-do` route verifies silently and gates only on
+  verification failure, so initial-copper or DFM findings do not change
+  pure-route output or exit status. `true`/`always` forces routing and always
+  reports and gates on clean DRC; `false`/`never` disables verification. See
+  [Independent SES verification](#independent-ses-verification).
 - `--ses <file>`: verify an existing SES against `-de` without routing
-  (verification-only; rejects `-do`, placement and checkpoint outputs).
-- `--ses_report <file>`: write the `rurouting-ses-verification/1` JSON report
-  (requires `--verify_ses true` or `--ses`).
+  (verification-only; rejects `-do`, placement and checkpoint outputs, and
+  explicit `--verify_ses true`/`always` or `false`/`never`; the default
+  `auto` is accepted).
+- `--ses_report <file>`: write the `rurouting-ses-verification/1` JSON report.
+  With `--ses` it reports that standalone check; otherwise it routes and
+  verifies under the selected policy and requires verification to be enabled
+  (`--verify_ses false`/`never` is an error).
 - `-mp`, `--router.autorouter.max_passes <n>`: routing passes per negotiation
   round (default 10; 0 removes the pass ceiling).
 - `--router.autorouter.max_ripups <n>`: rip-up events allowed per round
@@ -574,30 +585,51 @@ checkpoint remains usable. Graceful stop is an async HTTP job operation.
 
 ### Independent SES verification
 
-The route-time DRC checks the in-memory board and routed objects; the opt-in
-verifier re-reads the serialized SES and checks it against the original design:
+The route-time DRC checks the in-memory board and routed objects; the
+independent verifier re-reads the serialized SES and checks it against the
+original design. It runs by default (`verify_ses=auto`) on every routed run:
 
-- `--verify_ses true` runs after routing and re-reads the SES written by `-do`
-  (or the in-memory serialization when `-do` is not supplied). It reloads the
-  original design from `-de`, parses the SES with the `src/ses.rs` reader,
-  applies the SES placement to reconstruct placement-search moves, classifies
-  pre-existing board copper versus newly routed copper one-to-one, and runs the
-  exact DRC engine with the same resolved DFM, copper-to-edge, fixed-copper
-  map, `ignore_net_classes` and routing-intent options as the route. It then
+- `--verify_ses` selects the policy. `auto` (default) verifies every routed
+  run. With `-drc` or `--ses_report` the result is reported and the command
+  gates on verification and clean DRC; a bare `-do` route verifies silently (no
+  extra stdout/stderr, SES bytes unchanged) and gates only on verification
+  failure, so DRC findings such as the 0496 DFM findings below do not change
+  pure-route output or exit status. `true`/`always` forces routing even
+  without `-do` and always reports and gates on clean DRC; `false`/`never`
+  disables verification and restores the pre-verification output shape.
+- Verification re-reads the SES written by `-do` (or the in-memory
+  serialization when `-do` is not supplied). It reloads the original design
+  from `-de`, parses the SES with the `src/ses.rs` reader, applies the SES
+  placement to reconstruct placement-search moves, classifies pre-existing
+  board copper versus newly routed copper one-to-one, and runs the exact DRC
+  engine with the same resolved DFM, copper-to-edge, fixed-copper map,
+  `ignore_net_classes` and routing-intent options as the route. It then
   compares the reloaded placement, routed wires/vias, `library_out` padstacks
   and DRC report (violation multisets, category counts, `items_checked` and
-  `fixed_input_dfm_findings`) with the in-memory route. A structural mismatch,
-  DRC disagreement or blocking SES DRC violation makes the command exit
-  nonzero; verification does not change routing or the emitted SES bytes.
+  `fixed_input_dfm_findings`) with the in-memory route. A structural mismatch
+  or DRC disagreement fails the command; verification does not change routing
+  or the emitted SES bytes.
 - `--ses <file>` verifies an existing SES against `-de` without routing. There
   is no in-memory route to compare, so this mode reports the independent
   structural, placement, fixed/routed-copper and exact DRC checks only
   (`drc.agreement` and `drc.in_memory` are null). It exits nonzero when
   verification fails or the reloaded SES DRC has blocking violations.
-- `--ses_report <file>` writes the structured JSON report. With
-  `--verify_ses true`, `-drc` also embeds the same object as
-  `ses_verification` and echoes `effective_options.verify_ses: true`. When the
-  flag is off, route, SES and DRC output are unchanged.
+- `--ses_report <file>` writes the structured JSON report; `-drc` embeds the
+  same object as `ses_verification` and echoes `effective_options.verify_ses`
+  (the policy) and `verify_ses_ran` (`true` when verification ran). The DRC
+  report echoes the policy even when verification did not run, for example
+  `-drc` alone reports `auto` with `verify_ses_ran: false`. With
+  `--verify_ses false`/`never`, route, SES and DRC output keep the
+  pre-verification shape.
+- MCP `route` verifies by default (`verify_ses=auto`) because its result
+  always includes DRC: `ses_verification` is returned, `success` requires
+  verification to pass, and `reason_codes` include `ses_verified` or the
+  failure/mismatch codes. Pass `verify_ses: false` (or `"never"`) to skip
+  verification, or `true`/`"always"` to force routing and reporting without
+  outputs. `drc` with `ses`/`ses_text` always verifies and reports
+  `effective_options.verify_ses: "always"` with `verify_ses_ran: true`.
+  Requested and effective options echo the policy as `auto`, `always` or
+  `never`.
 
 In `--ses` mode `-drc <file>` writes the reloaded SES DRC report (with
 `ses_verification`), and the command rejects `-do`, placement and checkpoint
@@ -614,7 +646,11 @@ entry is reported, and in `--ses` mode a changed entry is also treated as
 copper the session adds to the original board. Side flips are reported and not
 reconstructed. The exact geometry checks are the same `src/drc.rs` engine used
 by routing: independence is from routing state and the SES round-trip, not a
-second DRC implementation. Because the verifier applies the same resolved DFM
+second DRC implementation. Verification CPU measured 0-13 ms standalone over
+the D2, D3-A, D3-B, D3-C `0473` and `0496` samples (about 13 ms for `0473`
+and 10 ms for the `0496` fan SES); route-time auto-vs-never CPU deltas were
+within scheduler noise (-0.14 s to +12 ms), and SES bytes and exit status stayed
+identical. Because the verifier applies the same resolved DFM
 options as the route, a dense via field can report via-hole clearance findings
 that KiCad's default DRC does not; for example the 0.4.0 `0496` SES reports
 `hole_clearance` findings at the default 250 um and none with
@@ -708,8 +744,9 @@ and the six job tools (`job_submit`, `job_status`, `job_stop`, `job_cancel`,
 `job_artifacts`, `job_artifact`). Routing/review results use the shared
 `rurouting-agent/1` envelope; job tools return the shared job snapshot (a
 completed job's `result` carries the route envelope and manifest). `route`
-accepts opt-in `verify_ses`/`ses_verification_output`, and `drc` accepts an
-SES to verify through `ses` (path) or `ses_text` (inline); see
+verifies by default (`verify_ses=auto`) and accepts
+`ses_verification_output`; `verify_ses: false`/`never` disables verification.
+`drc` accepts an SES to verify through `ses` (path) or `ses_text` (inline); see
 [Independent SES verification](#independent-ses-verification). The full agent
 contract is in [Agent routing](agent.md).
 
@@ -1410,9 +1447,10 @@ routes only automatic targets: `routing-intent.json` can declare pour-deferred
 nets and fixed physical obstacles that stay in the obstacle map and real DRC
 without being routed or reported as unrouted. It
 can optionally refine the existing placement with bounded router-guided moves
-(disabled by default; not a global placer). It writes SES and DRC JSON, can independently re-verify an emitted SES
-against the design with the opt-in `--verify_ses`/`--ses` CLI modes and the
-MCP `route`/`drc` verification options, and exposes the same engine through
+(disabled by default; not a global placer). It writes SES and DRC JSON,
+verifies the emitted SES against the design by default (`--verify_ses auto` and
+`--ses` CLI modes, MCP `route`/`drc` verification options), and exposes the same
+engine through
 the CLI and MCP server. The MCP server also
 exposes the read-only DSN-routing agent workflow (`inspect.layout`,
 `layout_profile`, `review`) with the shared `rurouting-agent/1` envelope,

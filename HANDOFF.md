@@ -34,6 +34,55 @@ unreleased state after v0.4.0; the dense-bus/fan entries are authoritative for
 0.4.0, and earlier D3-C 9/10, 82/83, 77/83 and v0.2.5/v0.3.0 validation numbers
 record the state at the time of those changes.
 
+- SES verification is now on by default for routed runs (task-22, 2027-01-02,
+  unreleased after v0.4.0; branch `feat/verify-ses-default`).
+  `verify_ses` is tri-state: `auto` (default), `always`/`true` and
+  `never`/`false` (the boolean aliases keep their old meanings). Every routed
+  run verifies the serialized SES against a fresh design reload. `auto` is
+  quiet for a bare CLI `-do` route (no added stdout/stderr, SES bytes
+  unchanged) and gates only on verification failure, so DRC findings such as
+  the `0496` dense-via DFM findings keep pure-route output and exit 0;
+  `-drc`/`--ses_report` report `ses_verification`, echo
+  `effective_options.verify_ses` (mode string) and `verify_ses_ran`, and gate
+  on verification plus clean DRC. `true`/`always` keeps forcing routing and
+  the clean-DRC gate; `false`/`never` disables verification. `--ses_report`
+  alone now routes and verifies under `auto`; `--ses` stays standalone and
+  rejects explicit `always`/`never` (auto is accepted). MCP `route` always
+  returns DRC, so it now verifies by default: `ses_verification` and `ses_*`
+  reason codes are present, `success` requires verification, and
+  requested/effective options echo the mode plus `verify_ses_ran`;
+  `verify_ses: false`/`never` restores the prior result shape. MCP `drc` with
+  `ses`/`ses_text` always verifies and reports `"always"`/`true`.
+  Overhead: standalone verification CPU measured 0-13 ms (D2 1.7 ms, D3-A
+  2.2 ms, D3-B 4.1 ms, D3-C `0473` 12.6 ms, `0496` fan SES 9.6 ms); route-time
+  auto-vs-never CPU deltas (3 runs each) were within scheduler noise (-0.14 s to
+  +12 ms, the +12 ms being 0.1% on `0473`), with wall clocks dominated by host
+  load (`reference/scratch/verify_default_measure/final/results.json`).
+  Validation: release build (target-verify-default, sha256
+  `05cb9211...`) targeted default runs were identical to the recorded
+  main/combined baselines in rows, SES bytes and A* nodes with 0 DRC and 0
+  unconnected: D3-B full 10/10, D2 sample 32/32, D3-A sample 16/16, D3-C
+  non-0496 9/9, full `0496` 1/1 (83/83, 631.113378 mm, 90 vias, 526 tracks,
+  855.8 s under load, exit 0) and D* placement spots `00090`, `0083`,
+  `0003`, `0473` (moves 2/1/2/2). Standalone verification of the produced
+  `0496` SES: verified, 0 mismatches, 96 `hole_clearance` findings
+  (`drc_clean` false), matching the recorded fan SES; the pure `-do` run
+  still exited 0, while `--verify_ses true`/`-drc` keep the clean-DRC gate
+  (covered by the `routing_intent` fixture: 3 fixed-input findings, auto
+  `-do` exit 0 vs `-drc`/explicit-true exit 1). MCP stdio smoke: default
+  route `auto`/`auto`/`verify_ses_ran=true`, `ses_verified`, verified true;
+  `verify_ses:false` gives `never`/false, no `ses_verification`/
+  `ses_verified`, identical session; `ses_verification_output` writes the
+  report; `drc` with `ses_text` reports `always`/true and `ses_verified`;
+  invalid mode rejected. Compare output:
+  `reference/scratch/verify_default_measure/compare_targeted.txt`; overhead:
+  `reference/scratch/verify_default_measure/final/results.json`.
+  Tests: 326 lib + 27 CLI (release), plus the default and
+  `--no-default-features` `just verify` suites.
+  Full evidence:
+  `reference/scratch/verify_default_measure/` and
+  `reference/scratch/runs/verifydef_*`.
+
 - Phase 2 rule-based roadmap increment integrated (2027-01-02, feature merges
   through `580a8fd`, unreleased after v0.4.0; PRs #69-#77). Merged: multi-pin A* attach,
   auto GPU map policy, parallel optimizer and 100k reachability, opt-in
@@ -41,8 +90,9 @@ record the state at the time of those changes.
   opt-in G-Cell corridor guidance (plus the shared optimizer single-cell
   guard), opt-in GPU hybrid search (prune default; path experimental) and
   opt-in portfolio racing (`baseline`/`gcell`). All new stages except the
-  attach/optimizer/runtime fixes default to off; default routing, SES and DRC
-  are unchanged. Combined default validation: D2 128/128, D3-A 99/99, D3-B
+  attach/optimizer/runtime fixes and the default-on SES verification (first
+  bullet) default to off; default routing, SES and DRC are unchanged. Combined
+  default validation: D2 128/128, D3-A 99/99, D3-B
   10/10, D3-C 10/10 and `0496` 83/83 are field/SES/node-identical to the
   post-attach combined baseline with 0 DRC/unconnected; D* 128/128, 99/99,
   10/10, 10/10 with 245/247 rows field-identical (board_00090 +0.075 mm;
@@ -132,6 +182,9 @@ record the state at the time of those changes.
   report, not round-trip drift. Tests: 10 verifier unit tests, 5 SES reader
   tests, 3 new CLI tests, 3 new MCP tests; default and
   `--no-default-features` test suites plus clippy are run before the PR.
+  Default-policy follow-up (task-22): verification is now default-on for
+  routed runs (`verify_ses=auto`); see the first current-state bullet and
+  [Usage](docs/usage.md#independent-ses-verification).
 
 - Opt-in PathFinder-style present-congestion negotiation (2027-01-02; PR #72
   merged `043de0a`; follow-up docs/validation PR #76 merged from `main`
@@ -614,6 +667,15 @@ record the state at the time of those changes.
 
 ## Decisions
 
+- SES verification is default-on for routed runs (`verify_ses=auto`), not
+  opt-in: measurement shows 0-11 ms CPU standalone and one extra in-memory DRC
+  plus design reload per route, so there is no reason to hide it. `-drc`,
+  `--ses_report` and MCP `route` report and gate on verification plus clean
+  DRC; a bare CLI `-do` route verifies silently and gates only on verification
+  failure so 0496-class DFM findings and pure-route output/exit semantics are
+  preserved. Explicit `true`/`always` keeps forcing routing and the clean-DRC
+  gate; `false`/`never` restores the pre-verification shape. Requested/
+  effective options echo the policy string and whether verification ran.
 - The README is a landing page. Detailed material belongs in one docs page,
   with links from the entry, so readers can stop at the depth they need.
 - The CLI and MCP server are the supported interfaces. There is no GUI and no
@@ -686,7 +748,8 @@ that still need a home there:
   DRC sweep), 2-MST, detailed A*, cycle/stagnation/window repair, the exact DRC
   engine, multi-pin attach, opt-in soft/rip-up present-congestion cost, opt-in
   G-Cell corridor guidance, opt-in portfolio racing (`baseline`/`gcell`) and
-  the opt-in SES round-trip verifier (module 8) are implemented. Still open or
+  the SES round-trip verifier (module 8; now default-on for routed runs, first
+  current-state bullet) are implemented. Still open or
   partial: full per-resource PathFinder present occupancy with temporary
   sharing/legalization, copper-cell mid-trace attach, push-and-shove (currently
   a documented non-goal), CP-SAT or local exact repair, BGA escape/fanout,
