@@ -145,6 +145,60 @@ the GPU win (for example `0004` 21.02 -> 16.63 s and `0024` 14.69 -> 13.72 s).
 `--router.gpu.policy always` restores the old unconditional attempt, and
 `off` forces CPU.
 
+## GPU hybrid search
+
+Stage 2 GPU search is measured in
+[benchmarks](benchmarks.md#opt-in-gpu-hybrid-search); this section explains the
+mechanism and why the mode split matters. Once a search passes the CPU prefix
+(`gpu_search_min_nodes`, default 400000 pops), the exact reverse cost-to-go
+field replaces the rest of that search's A* work. In prune mode (default) the
+field only supplies the optimal bound `C` and per-state cost-to-go; the
+continuing CPU A* keeps its heap, octile heuristic, parent pointers and
+relaxation order and prunes pops/relaxations with `g + dist[state] > C`, so
+the route is identical to the CPU search and the saved work is the tail of each
+expensive search (captured hot searches: identical paths/costs 24/24 on
+`0599`, `0626`, `0473` and `0496`; projected search wall at the 400000-node
+trigger 2.75x, 2.14x, 1.21x and 3.27x). In path mode the full path is extracted
+in a fixed direction/via order, which is optimal per search but can change
+tie-broken negotiation passes: on the paired runs it lowered wirelength on
+`0473` and `0083`, left `0626` byte-identical, changed `0599`'s negotiation
+structure (3 passes instead of 2) with +9% wirelength and 107 -> 143 vias, and
+on `0496` left 5 connections unrouted (78/83 vs 83/83). Prune mode removes that
+tie-break effect: full-board prune runs reproduced flag-off SES and DRC JSON
+byte-for-byte on `0626`, `0473`, `0599`, `0083` and `0496`, the last with the
+same 83/83 routed, 38 passes, pitch-140 refinement and optimizer cost (nodes
+901.44M -> ~603M, wall 724-725 s vs 747.9 s; 40-41 fallbacks from
+`budget`:32-33 and `lane_guide`:8; budget-boundary counters differ slightly
+across runs with identical routing). On `0599` prune was faster than flag-off in the paired run.
+Small boards can still be slower from one-time engine initialization (for
+example `board_00000` solo 1.18 -> 1.63 s); an anomalous 14.4 s run under
+concurrent GPU load did not reproduce, so `gpu_search.ms` and wall times are
+diagnostic under load.
+
+Wall time depends on the CPU prefix, how many searches cross the threshold and
+concurrency. The shared per-selection engine mutex serializes GPU attempts from
+parallel optimizer/route batches; each attempt includes upload time on cache
+misses, and the first attempt includes one-time engine/shader initialization
+(about 0.2-0.5 s typical, more under load; `gpu_search.ms` includes those
+waits). On small boards the default threshold can therefore be slower than CPU
+A*: in path-mode samples `board_00000` took 1.74 -> 4.44 s (2 fields),
+`0001_maytal` 2.06 -> 2.84 s and `board_00003` 1.30 -> 1.36 s with identical
+SES, while `0024_memsarray` improved 14.57 -> 13.05 s (5 fields) and
+`0004_MOD` 19.41 -> 18.47 s (11 fields); `min_nodes=0` offloads many searches
+and is much slower on real boards (e.g. `0024` 46.2 s / 291 fields). The GPU
+work budget allows four frontier entries per remaining CPU step; `0599` hit
+`budget` three times in path mode (CPU A* then resumed with its original
+budget). Upload counts (28 for 39 searches on `0599`, 32 for 49 on `0083`) show
+the class-map cache hitting on unchanged snapshot id/version and re-uploading
+when a cloned repair/trial map gets a new snapshot id. Prune mode keeps the
+field (4 bytes per layer-cell) in the active `Searcher` while it prunes, so
+parallel workers can hold one field each; the preflight
+`memory_estimate_bytes.gpu_search` includes that per-worker cost, the work
+buffers, up to three class map snapshots, history and an auxiliary margin.
+Engine buffers remain resident for the process; one-time pipeline/shader memory
+is not in the estimate. The feature stays opt-in and off by default: prune mode
+is the quality-preserving choice and path mode remains experimental.
+
 ## Multi-pin branches attach to the nearest connected pad
 
 A multi-pin net is decomposed into two-pin spanning-tree connections, but the

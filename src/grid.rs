@@ -7,6 +7,7 @@
 //! unconnected copper and impossible overlaps.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::ThreadPool;
 use rayon::prelude::*;
@@ -754,7 +755,7 @@ impl ObstacleMap {
 }
 
 /// The obstacle maps for every net class.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct MapSet {
     /// Shared grid.
     pub grid: Grid,
@@ -770,6 +771,34 @@ pub struct MapSet {
     pub gpu_status: GpuStatus,
     /// Via DFM policy active for this map set.
     dfm: DfmOptions,
+    /// Unique identity of this map snapshot, used to invalidate device caches.
+    pub(crate) snapshot_id: u64,
+    /// Monotonic mutation counter, bumped by every map mutation.
+    pub(crate) snapshot_version: u64,
+}
+
+/// Allocates a process-unique map-set snapshot identity.
+fn next_snapshot_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Clone for MapSet {
+    fn clone(&self) -> Self {
+        // Clones are mutated independently, so they must never share a cache
+        // identity with the map they were cloned from.
+        Self {
+            grid: self.grid,
+            maps: self.maps.clone(),
+            via_radius: self.via_radius,
+            class_via_radii: self.class_via_radii.clone(),
+            gpu_maps: self.gpu_maps,
+            gpu_status: self.gpu_status.clone(),
+            dfm: self.dfm.clone(),
+            snapshot_id: next_snapshot_id(),
+            snapshot_version: self.snapshot_version,
+        }
+    }
 }
 
 impl MapSet {
@@ -791,6 +820,7 @@ impl MapSet {
         let Some(net) = board.nets.get(trace.net) else {
             return;
         };
+        self.snapshot_version = self.snapshot_version.wrapping_add(1);
         let shape = Shape::Path {
             points: trace.points.clone(),
             radius: trace.width / 2,
@@ -838,6 +868,7 @@ impl MapSet {
         if board.nets.get(via.net).is_none() {
             return;
         }
+        self.snapshot_version = self.snapshot_version.wrapping_add(1);
         let shape = Shape::Circle {
             center: via.center,
             radius: definition.radius,
@@ -894,6 +925,7 @@ impl MapSet {
     /// detour for a displaced foreign connection searches around them instead
     /// of treating their copper as ordinary foreign copper.
     pub fn add_blocked_copper(&mut self, board: &Board, traces: &[Trace], vias: &[Via]) {
+        self.snapshot_version = self.snapshot_version.wrapping_add(1);
         for trace in traces {
             let Some(net) = board.nets.get(trace.net) else {
                 continue;
@@ -971,6 +1003,7 @@ impl MapSet {
     /// class map. Existing placed vias get their drill keepout rasterized so
     /// later via transitions cannot overlap their holes.
     pub fn apply_dfm(&mut self, board: &Board, dfm: &DfmOptions) {
+        self.snapshot_version = self.snapshot_version.wrapping_add(1);
         self.dfm = dfm.clone();
         if !dfm.via_touching_pad || !dfm.via_in_pad {
             let grid = self.grid;
@@ -1121,6 +1154,8 @@ fn build_mapset_inner(board: &Board, options: &MapOptions, pool: Option<&ThreadP
                 gpu_maps: classes,
                 gpu_status,
                 dfm: DfmOptions::default(),
+                snapshot_id: next_snapshot_id(),
+                snapshot_version: 0,
             };
         }
     }
@@ -1159,6 +1194,8 @@ fn build_mapset_inner(board: &Board, options: &MapOptions, pool: Option<&ThreadP
         gpu_maps: 0,
         gpu_status,
         dfm: DfmOptions::default(),
+        snapshot_id: next_snapshot_id(),
+        snapshot_version: 0,
     }
 }
 

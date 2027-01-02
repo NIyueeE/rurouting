@@ -34,6 +34,48 @@ unreleased state after v0.4.0; the dense-bus/fan entries are authoritative for
 0.4.0, and earlier D3-C 9/10, 82/83, 77/83 and v0.2.5/v0.3.0 validation numbers
 record the state at the time of those changes.
 
+- Opt-in GPU hybrid search (Stage 2, unreleased): `feat/gpu-search-hybrid` adds
+  `--router.gpu.search_enabled` / `--router.gpu.search_min_nodes` (default off /
+  400000) and `--router.gpu.search_mode` (`prune` default, `path` experimental;
+  MCP equivalents and requested/effective echo). Prune computes an exact reverse
+  cost-to-go field on the shared wgpu device and hands `C = min dist[source]` to
+  the continuing CPU A*, which keeps its heap, octilinear heuristic, parent
+  pointers and tie order and prunes `g + dist > C`, preserving CPU paths; path
+  mode extracts the route in a fixed tie order. Every unsupported/device/limit/
+  budget/validation case falls back to CPU A*. `routing.gpu_search` (`pruned`
+  added) and `memory_estimate_bytes.gpu_search` (including the per-worker prune
+  field) are additive; flag-off output is unchanged (byte-identical SES vs main).
+  Evidence: captured hot searches (24/board, 359 total) path/cost identical 24/24
+  on all four sets with projected search-wall savings 2.75x/2.14x/1.21x/3.27x at
+  the 400000 trigger (`review/PRUNE_MODE_EVAL.md`). Path-mode paired runs
+  documented `0599` (2x slower, WL/vias changed) and `0496` (78/83 vs 83/83,
+  pitch 190 vs 140, internal router DRC 92 vs 96, both non-clean) regressions;
+  path mode is experimental. Full-board prune flag-on runs reproduce flag-off
+  SES and DRC JSON byte-for-byte on `0626`, `0473`, `0599`, `0083` and `0496`
+  (`0496` 83/83, 38 passes, pitch 140; nodes 901.44M -> ~603M; wall 724-725 s
+  vs 747.9 s off; 40-41 `budget`/`lane_guide` fallbacks with identical
+  routing); independent D2/D3 samples are SES-identical. Merged main `2760474`
+  (PathFinder + SES-DRC verifier), `b978e99` (G-Cell) and `ffab002`
+  (PathFinder follow-up docs/footprint), wiring BOTH
+  `present_congestion: self.present_congestion_active(map, soft)` and
+  `coarse_guided: self.coarse.is_some()` in the hook with fallback/identity
+  tests (`gpu_search_falls_back_when_present_congestion_is_active`,
+  `gpu_search_keeps_present_congestion_routing`,
+  `gpu_search_falls_back_when_coarse_guidance_is_active`). With G-Cell enabled
+  most guided searches fall back while unguided ones still prune (`0473`: 102 of
+  164 attempts fell back, 53 pruned); with present congestion enabled soft
+  searches fall back while hard searches prune (`0546`: 6 of 669 fell back, 655
+  pruned); SES was identical to the CPU run in both (`review/final_gpu`). The
+  merged tree keeps
+  prune default, path experimental, and the task-14 evidence above. Post-merge
+  verification on `rurouting-gpu-search-merged-final` (sha `0cac2d07...`):
+  flag-off SES matched `main` on `two_pin` and D2 `board_00000`; prune flag-on/off
+  SES and DRC JSON stayed byte-identical on `0626`/`0473`/`0599`/`0083` (nodes
+  22.57M/12.52M/25.83M/36.08M; 2 `budget` fallbacks on `0599`); present and
+  coarse fallback tests pass. Default stays off.
+  Evidence directories: `reference/scratch/gpu_search/review/` (gpu-profiler)
+  and `reference/scratch/gpu_search/measure/` (gpu-astar).
+
 - Independent SES DRC verifier (unreleased, module 8): `src/ses.rs` now reads
   the SES it writes (quoted names, resolution scopes, `library_out` padstacks,
   protected/unprotected fixed wires and vias, locks and placement) and

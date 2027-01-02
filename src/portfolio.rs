@@ -222,6 +222,21 @@ pub struct PortfolioVariantStats {
     pub elapsed_ms: u64,
     /// Whether the variant enabled the G-Cell corridor planner.
     pub gcell: bool,
+    /// Whether GPU hybrid search was enabled for this variant.
+    pub gpu_search_enabled: bool,
+    /// GPU hybrid-search searches attempted by this variant.
+    pub gpu_search_searches: usize,
+    /// Exact GPU fields completed by this variant.
+    pub gpu_search_fields: usize,
+    /// Routes returned from a GPU-extracted path.
+    pub gpu_search_routes: usize,
+    /// Prune-mode hand-offs to the continuing CPU A*.
+    pub gpu_search_pruned: usize,
+    /// GPU search attempts that fell back to CPU A*.
+    pub gpu_search_fallbacks: usize,
+    /// GPU search wall-clock milliseconds. Diagnostic only; never used for
+    /// selection.
+    pub gpu_search_ms: u64,
 }
 
 impl PortfolioVariantStats {
@@ -241,6 +256,13 @@ impl PortfolioVariantStats {
             "gpu_maps": self.gpu_maps,
             "elapsed_ms": self.elapsed_ms,
             "gcell": self.gcell,
+            "gpu_search_enabled": self.gpu_search_enabled,
+            "gpu_search_searches": self.gpu_search_searches,
+            "gpu_search_fields": self.gpu_search_fields,
+            "gpu_search_routes": self.gpu_search_routes,
+            "gpu_search_pruned": self.gpu_search_pruned,
+            "gpu_search_fallbacks": self.gpu_search_fallbacks,
+            "gpu_search_ms": self.gpu_search_ms,
         })
     }
 }
@@ -272,6 +294,19 @@ pub struct PortfolioStats {
     pub total_nodes: u64,
     /// Sum of GPU-rasterized obstacle maps across attempted variants.
     pub total_gpu_maps: usize,
+    /// Sum of GPU hybrid-search searches across attempted variants.
+    pub total_gpu_search_searches: usize,
+    /// Sum of exact GPU fields across attempted variants.
+    pub total_gpu_search_fields: usize,
+    /// Sum of GPU-extracted routes across attempted variants.
+    pub total_gpu_search_routes: usize,
+    /// Sum of prune-mode hand-offs across attempted variants.
+    pub total_gpu_search_pruned: usize,
+    /// Sum of GPU search fallbacks across attempted variants.
+    pub total_gpu_search_fallbacks: usize,
+    /// Sum of GPU search wall-clock milliseconds. Diagnostic only; never used
+    /// for selection.
+    pub total_gpu_search_ms: u64,
     /// Per-variant outcomes in deterministic racing order.
     pub variants: Vec<PortfolioVariantStats>,
 }
@@ -291,6 +326,12 @@ impl PortfolioStats {
             "total_elapsed_ms": self.total_elapsed_ms,
             "total_nodes": self.total_nodes,
             "total_gpu_maps": self.total_gpu_maps,
+            "total_gpu_search_searches": self.total_gpu_search_searches,
+            "total_gpu_search_fields": self.total_gpu_search_fields,
+            "total_gpu_search_routes": self.total_gpu_search_routes,
+            "total_gpu_search_pruned": self.total_gpu_search_pruned,
+            "total_gpu_search_fallbacks": self.total_gpu_search_fallbacks,
+            "total_gpu_search_ms": self.total_gpu_search_ms,
             "variants": self
                 .variants
                 .iter()
@@ -358,6 +399,12 @@ pub(crate) fn route_board_portfolio(
     let mut total_elapsed_ms = 0_u64;
     let mut total_nodes = 0_u64;
     let mut total_gpu_maps = 0_usize;
+    let mut total_gpu_search_searches = 0_usize;
+    let mut total_gpu_search_fields = 0_usize;
+    let mut total_gpu_search_routes = 0_usize;
+    let mut total_gpu_search_pruned = 0_usize;
+    let mut total_gpu_search_fallbacks = 0_usize;
+    let mut total_gpu_search_ms = 0_u64;
     let mut variants_run = 0_usize;
     control.report(RoutePhase::Grid, None, None, None, None, None, None);
     for (index, &variant) in variants.iter().enumerate() {
@@ -400,10 +447,28 @@ pub(crate) fn route_board_portfolio(
             gpu_maps: result.stats.gpu_maps,
             elapsed_ms,
             gcell: matches!(variant, PortfolioVariant::Gcell),
+            gpu_search_enabled: result.stats.gpu_search.enabled,
+            gpu_search_searches: result.stats.gpu_search.searches,
+            gpu_search_fields: result.stats.gpu_search.fields,
+            gpu_search_routes: result.stats.gpu_search.routes,
+            gpu_search_pruned: result.stats.gpu_search.pruned,
+            gpu_search_fallbacks: result.stats.gpu_search.fallbacks,
+            gpu_search_ms: result.stats.gpu_search.ms,
         };
         total_elapsed_ms = total_elapsed_ms.saturating_add(elapsed_ms);
         total_nodes = total_nodes.saturating_add(result.stats.nodes);
         total_gpu_maps = total_gpu_maps.saturating_add(result.stats.gpu_maps);
+        total_gpu_search_searches =
+            total_gpu_search_searches.saturating_add(result.stats.gpu_search.searches);
+        total_gpu_search_fields =
+            total_gpu_search_fields.saturating_add(result.stats.gpu_search.fields);
+        total_gpu_search_routes =
+            total_gpu_search_routes.saturating_add(result.stats.gpu_search.routes);
+        total_gpu_search_pruned =
+            total_gpu_search_pruned.saturating_add(result.stats.gpu_search.pruned);
+        total_gpu_search_fallbacks =
+            total_gpu_search_fallbacks.saturating_add(result.stats.gpu_search.fallbacks);
+        total_gpu_search_ms = total_gpu_search_ms.saturating_add(result.stats.gpu_search.ms);
         variants_run = variants_run.saturating_add(1);
         let outcome = result.status;
         summaries.push(stats.clone());
@@ -457,6 +522,12 @@ pub(crate) fn route_board_portfolio(
         total_elapsed_ms,
         total_nodes,
         total_gpu_maps,
+        total_gpu_search_searches,
+        total_gpu_search_fields,
+        total_gpu_search_routes,
+        total_gpu_search_pruned,
+        total_gpu_search_fallbacks,
+        total_gpu_search_ms,
         variants: summaries,
     });
     champion.result.status = resolved_status(champion.result.status, stop_status);

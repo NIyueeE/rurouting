@@ -406,6 +406,17 @@ rurouting profile -de <design.dsn> [options]
 - `--router.gpu.backend <auto|vulkan|dx12>`:GPU 后端选择(默认 auto)。
 - `--router.gpu.max_elements <n>` 与 `--router.gpu.max_tiles <n>`:GPU
   层单元数与工作瓦片数上限(默认 40000000 与 4000000)。
+- `--router.gpu.search_enabled <true|false>`:对长 A* 搜索启用可选的 GPU 混合
+  搜索(默认 false)。先用 CPU A* 运行到 `gpu_search_min_nodes`,再在共享
+  GPU 设备上计算精确反向 cost-to-go 场并提取路径;所有不支持或无效情形都会
+  回退 CPU A*。需要 `gpu` feature 且启用 GPU 建图(`gpu_enabled=true`,
+  `gpu_policy` 不为 `off`)。
+- `--router.gpu.search_min_nodes <n>`:搜索可切换到 GPU 场之前的 CPU A* 节点
+  阈值(默认 400000)。
+- `--router.gpu.search_mode <prune|path>`:GPU 搜索交接模式(默认
+  `prune`):`prune` 把精确 cost-to-go 场与最优界交给继续运行的 CPU A*,后者保留
+  启发式、平局顺序与父指针,因此保持 CPU 路径;`path` 从场中提取路径(实验性;
+  固定平局顺序可能与 CPU A* 不同)。
 - `--router.gcell.enabled <true|false>`:可选的粗粒度 G-Cell 走廊引导(默认
   false)。为 `false` 时不调用规划器,布线输出与无 G-Cell 的构建一致;
   `routing.gcell` 为 `null`,`gcell_*` 选项回显默认值。
@@ -453,6 +464,9 @@ rurouting profile -de <design.dsn> [options]
 找到可行的中间层。显式 `--router.grid_pitch_um` 会禁用自动细网格重试,但仍
 保留同网格顺序重试。启用可选 octilinear 清理且结果有改写
 时会打印 `style: N trace(s) rewritten with octilinear segments`。
+GPU 混合搜索已启用、有尝试或记录了禁用/跳过原因时,CLI 会打印一行有界的
+`gpu search: enabled=..., mode=..., N attempt(s), F field(s), P prune(s),
+R path(s), U upload(s), B fallback(s), T ms reasons [...]`;关闭时不会打印。
 不符合当前角度规则的固定输入走线会打印 `fixed copper:` 警告;DSN 缺少钻孔
 数据时会打印 `via drill data is missing` 警告。固定铜映射转换会打印
 `fixed copper: ...`;未知或无法转换的键会打印警告。`-drc` 写出的 JSON 报告
@@ -699,6 +713,9 @@ route 参数名,未知字段和不支持的 schema 版本会被拒绝,凭据不�
   "gpu_min_builds": 8,
   "gpu_auto_min_elements": 1000000,
   "gpu_auto_max_elements": 20000000,
+  "gpu_search_enabled": false,
+  "gpu_search_min_nodes": 400000,
+  "gpu_search_mode": "prune",
   "optimizer_enabled": true,
   "fanout_enabled": false,
   "teardrops_enabled": false,
@@ -753,6 +770,11 @@ CLI 一节列出的所有路由选项(包括成本模型、优化器、自适应
 优化器计数、`rounds`、`gcell`)描述冠军变体;`routing.portfolio.total_*`
 汇总已尝试变体的工作量。`portfolio_summary` 诊断携带冠军、变体数量、总工作量
 与竞赛停止原因。
+  每个变体与组合总计还带有 GPU 混合搜索计数(`gpu_search_enabled`、
+  `gpu_search_searches`、`gpu_search_fields`、`gpu_search_routes`、
+  `gpu_search_pruned`、`gpu_search_fallbacks`、`gpu_search_ms`;总计使用
+  `total_gpu_search_*` 前缀),因此可在 baseline 的 GPU 工作量旁看到 G-Cell 候选
+  因粗走廊引导而回退的情况;`gpu_search_ms` 仅用于诊断,绝不参与选择。
 
 ### 执行生命周期
 
@@ -887,12 +909,19 @@ pass 状态,优化器会在这个保留状态上运行。
 中保留的映射数)、选中的
 `gpu_selected_adapter`/`gpu_selected_backend`/`gpu_device_type`/`gpu_driver`,
 真实 GPU 尝试失败时的 `gpu_fallback_reason`,以及 auto 策略把建图留在 CPU 时的
-`gpu_policy_skips`/`gpu_policy_reason`。`memory_estimate_bytes` 给出
-预检内存估算的分项;其 `portfolio` 字段为每个额外选中变体预留 8 MiB 用于
-保留的冠军铜(顺序竞赛同时只保留一套障碍图与搜索缓冲,因此 `maps`、
-`history` 与 `worker_search` 不会倍增),`portfolio_variants` 报告选中的
-变体数。准入仍会拒绝估算超过其生效 `memory_budget_mb` 的作业;请降低
-`portfolio_max_variants` 或提高预算。它还会回显解析后的 `angle_restriction`、
+`gpu_policy_skips`/`gpu_policy_reason`。`requested_options` 回显
+`gpu_search_enabled`、`gpu_search_min_nodes` 与 `gpu_search_mode`;
+`effective_options.gpu_search_enabled` 仅在实际启用 GPU 搜索时为 true,
+`routing.gpu_search` 报告 `enabled`、`searches`、`fields`、`pruned`、`routes`、
+`uploads`、`fallbacks`、`ms` 与按原因统计的 `reasons`(见
+[GPU 混合搜索](router.zh.md#gpu-混合搜索))。`routing.nodes` 与 `search_steps`
+只统计 CPU 弹出。`memory_estimate_bytes` 给出预检内存估算的分项,其中
+`gpu_search` 为 GPU 混合搜索占用的设备缓冲与 prune 模式下每 worker 的 prune 场
+(禁用时为 0);其 `portfolio` 字段为每个额外选中变体预留 8 MiB 用于保留的冠军铜
+(顺序竞赛同时只保留一套障碍图与搜索缓冲,因此 `maps`、`history`、`worker_search`
+与 `gpu_search` 不会倍增),`portfolio_variants` 报告选中的变体数。准入仍会拒绝
+估算超过其生效 `memory_budget_mb` 的作业;请降低 `portfolio_max_variants` 或提高
+预算。它还会回显解析后的 `angle_restriction`、
 `via_in_pad`、`via_touching_pad`、`via_dfm_fixed_copper`、固定铜网表、
 钻孔间距与钻孔映射,并增加 `fixed_non_octilinear_copper`、
 `via_drills_resolved`、`via_drills_total` 与 `via_dfm_checked`。诊断包含
@@ -1159,7 +1188,8 @@ MCP `route`/`drc` 校验选项对照设计独立复核写出的 SES,并通过 CL
 `job_status`、`job_stop`、`job_cancel`、`job_artifacts`、`job_artifact`);
 见[代理布线指南](agent.zh.md)。CLI 还提供只读的 `rurouting profile -de
 <design>`,用于输出 BoardProfile 与
-布局评分的简短摘要且不布线。默认构建使用 auto GPU 策略且只覆盖障碍图;CPU 是
+布局评分的简短摘要且不布线。默认构建使用 auto GPU 策略且只覆盖障碍图;可选的
+GPU 混合搜索可接管长 A* 搜索;CPU 是
 回退路径。
 
 尚未实现:native GUI、通用 REST API、原理图生成、文本转 PCB 或网表综合、几何

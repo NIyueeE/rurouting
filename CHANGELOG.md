@@ -173,6 +173,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   vias). `0496` was not re-run as a portfolio race; see
   `docs/benchmarks.md` for the tables.
 
+- Opt-in GPU hybrid search (Stage 2). `--router.gpu.search_enabled true` (MCP
+  `gpu_search_enabled: true`) runs CPU A* up to `gpu_search_min_nodes` (default
+  400000) and then uses an exact reverse cost-to-go field on the shared `wgpu`
+  device. `--router.gpu.search_mode` (MCP `gpu_search_mode`) selects `prune`
+  (default) or `path` (experimental): prune passes the optimal bound
+  `C = min dist[source]` and per-state cost-to-go back to the continuing CPU A*,
+  which keeps its heap, octile heuristic, parent pointers and tie order and
+  prunes pops/relaxations with `g + dist[state] > C`, so the route matches CPU
+  A*; an unreachable `C` returns NotFound. Path mode extracts the route in a
+  fixed direction/via order (re-validated against CPU rules) whose tie order can
+  differ from CPU A*: paired runs lowered wirelength on `0473`/`0083`, kept
+  `0626` identical, changed `0599` (3 passes vs 2, wirelength +9%, vias
+  107 -> 143, 3 `budget` fallbacks) and left `0496` at 78/83 vs 83/83 (34 vs 38
+  passes, pitch 190 vs 140, refinement accepted 1/2 vs 2/2, 73 vs 40 optimizer
+  candidates; internal router DRC 92 vs 96, both non-clean on that input, where
+  Clean Pass is harness-scored), so path mode is experimental only. The field
+  models hard/soft passability, step/via/layer/history/foreign costs, angle and
+  corner rules and attach/blocked sources; plane targets, lane/via guides, coarse
+  G-Cell guidance, PathFinder present congestion, zero-cost vias and every
+  device/limit/budget/validation failure fall back to CPU A* with its state
+  intact. `routing.gpu_search` adds `pruned` (prune hand-offs) beside `enabled`,
+  `searches`, `fields`, `routes`, `uploads`, `fallbacks`, `ms` and `reasons`;
+  `routing.nodes`/`search_steps` count CPU pops only. `requested_options`/
+  `effective_options` echo `gpu_search_enabled`, `gpu_search_min_nodes` and
+  `gpu_search_mode`; `memory_estimate_bytes` adds `gpu_search` (work buffers,
+  map snapshots, history and the per-worker prune field in prune mode); the CLI
+  prints a `gpu search:` summary with mode and prune/path counts. Captured hot
+  searches (24 per board, 359 total) show prune paths and costs identical 24/24
+  on `0599`/`0626`/`0473`/`0496` and projected search-wall savings of
+  2.75x/2.14x/1.21x/3.27x at the 400000-node trigger. Full-board prune flag-on
+  runs reproduce flag-off SES and DRC JSON byte-for-byte on
+  `0626`/`0473`/`0599`/`0083`/`0496`; `0496` stays 83/83 in 38 passes at pitch
+  140 (nodes 901.44M -> ~603M, wall 747.9 -> 724-725 s; 40-41
+  `budget`/`lane_guide` fallbacks), and `0599` is faster than flag-off
+  (16.18 -> 13.75 s). Budget-boundary counters vary slightly across runs with
+  identical routing. The default stays off; flag-off routing, SES, DRC and
+  existing stats are unchanged, and no GPU search resources are initialized
+  below the threshold. Present-congestion searches (PathFinder) and G-Cell
+  coarse-guided searches fall back to CPU through
+  `Searcher::present_congestion_active` and `Searcher::coarse.is_some()`
+  (`present_congestion` / `coarse_guidance`), with router tests asserting
+  fallback reasons and CPU routing identity. See the performance notes for
+  measured caveats (single-engine serialization, small-board init overhead,
+  budget, upload reuse).
 ### Changed
 
 - Reverse-reachability pruning now uses a 100,000-cell budget per search
