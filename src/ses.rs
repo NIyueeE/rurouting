@@ -1219,6 +1219,48 @@ mod reader_tests {
     }
 
     #[test]
+    fn round_trips_non_ascii_quoted_and_unquoted_names() {
+        let mut board = rich_board();
+        let image = "logo-beehive:logo-beehive-7_2х6_7mm";
+        assert!(
+            image
+                .as_bytes()
+                .windows(2)
+                .any(|pair| pair == [0xD1u8, 0x85].as_slice()),
+            "fixture must carry the raw UTF-8 bytes"
+        );
+        board.components[0].image = image.to_string();
+        board.components[0].places[0].reference = "G*** х".to_string();
+        board.components[0].places[1].reference = "REF**_5".to_string();
+        board.components.push(ComponentPlacement {
+            image: "logo beehive 13_2х12_3mm".to_string(),
+            places: vec![Place {
+                reference: "G2".to_string(),
+                x: 1_000,
+                y: 2_000,
+                front: true,
+                rotation: 0.0,
+                fixed: false,
+            }],
+        });
+        let text = write_ses(&board, &[], &[], "non-ascii");
+        // A name without whitespace is written as an atom; the spaced one is
+        // quoted, and both must survive parsing as the original UTF-8 text.
+        assert!(text.contains("(component logo-beehive:logo-beehive-7_2х6_7mm\n"));
+        assert!(text.contains("(component \"logo beehive 13_2х12_3mm\"\n"));
+        assert!(text.contains("(place \"G*** х\" "));
+        assert!(!text.contains('Ã'));
+        assert!(!text.contains('Â'));
+        let session = parse_ses(&text).unwrap_or_else(|error| panic!("parse: {error}\n{text}"));
+        assert_eq!(session.components.len(), 2);
+        assert_eq!(session.components[0].image, image);
+        assert_eq!(session.components[0].places[0].reference, "G*** х");
+        assert_eq!(session.components[0].places[1].reference, "REF**_5");
+        assert_eq!(session.components[1].image, "logo beehive 13_2х12_3mm");
+        assert_eq!(session.components[1].places[0].reference, "G2");
+    }
+
+    #[test]
     fn scales_foreign_resolutions_physically() {
         let board = rich_board();
         let identity = SesScale::new(board.resolution, &board);

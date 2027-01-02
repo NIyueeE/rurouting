@@ -485,6 +485,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Quoted S-expression strings now preserve UTF-8. `src/sexpr.rs` `read_quoted`
+  accumulated bytes as Latin-1 chars while `read_atom` decoded UTF-8 and
+  `ses::write_name` wrote UTF-8, so DSNs with quoted non-ASCII names (raw
+  `D1 85` in four D3-A logo images, `logo-beehive:logo-beehive-7_2х6_7mm`)
+  became mojibake in memory and were double-decoded on SES re-read. Quoted
+  content is now accumulated as bytes and decoded as UTF-8, with Latin-1
+  fallback only when the bytes are not valid UTF-8; `\n`, `\r`, `\t`,
+  `\"` and `\\` escapes are preserved. This changes the in-memory and
+  exported SES image-name bytes for `0003_kitspace_grove_adaptor`,
+  `0061_kitspace_temp_breakout`, `0074_kitspace_12V5A_breakout` and
+  `0094_kitspace_gas_sensor` to the faithful DSN text and fixes the default
+  `verify_ses=auto` regression where direct CLI `-de <dsn> -do <ses>` exited 1
+  with `placement_image_mismatch`. Routing geometry is unchanged; the other
+  non-ASCII base DSNs carry UTF-8 only in unquoted `PN` atoms and are untouched.
+
 - Optimizer passes no longer accept a candidate that reduces to a single fine
   cell. Multi-pin attach sources can include the target pad, so A* could return
   a one-cell path that replaced a routed connection's copper with an empty path

@@ -11,7 +11,7 @@ scaffold and kept its lint policy and release pipeline.
 | `src/main.rs` | binary entry point |
 | `src/lib.rs` | library entry and module wiring |
 | `src/cli.rs` | headless CLI parsing, the read-only `profile` summary and the DSN → route → SES/DRC pipeline |
-| `src/sexpr.rs` | S-expression tokenizer and parser, including `string_quote` |
+| `src/sexpr.rs` | S-expression tokenizer and parser, including `string_quote` and UTF-8 quoted strings with Latin-1 fallback for invalid bytes |
 | `src/dsn.rs` | Specctra DSN reader: structure, placement (including locks), library, network, wiring |
 | `src/model.rs` | board, net, net-class, pad, via and keepout model |
 | `src/connectivity.rs` | union-find over existing pads, traces, vias and planes |

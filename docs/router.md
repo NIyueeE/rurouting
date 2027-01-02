@@ -14,7 +14,9 @@ For installation, input formats, the CLI and the MCP server, see
 ## Pipeline
 
 1. `src/sexpr.rs` tokenizes the S-expression grammar, including the DSN
-   `string_quote` setting.
+   `string_quote` setting. Quoted strings preserve their UTF-8 bytes (Latin-1
+   fallback only for invalid byte sequences), matching unquoted atoms and the
+   SES writer, so non-ASCII quoted names round-trip unchanged.
 2. `src/dsn.rs` turns the parsed scopes into the board model in
    `src/model.rs`: layers, outline, pads, nets, net classes, vias, keepouts,
    planes and existing wiring.

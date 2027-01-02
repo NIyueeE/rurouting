@@ -12,7 +12,9 @@
 ## 流水线
 
 1. `src/sexpr.rs` 对 S-expression 语法做词法解析,包括 DSN 的
-   `string_quote` 设置。
+   `string_quote` 设置。带引号字符串保留其 UTF-8 字节(仅对无效字节序列回退
+   Latin-1),与不带引号原子和 SES 写出器一致,因此带引号的非 ASCII 名称可原样
+   往返。
 2. `src/dsn.rs` 把解析出的作用域转成 `src/model.rs` 中的板级模型:层、
    板框、焊盘、网络、网类、过孔、禁布区、平面和已有布线。
 3. `src/grid.rs` 为每个网类构建一张带间距的障碍图;启用 `gpu` feature 时
