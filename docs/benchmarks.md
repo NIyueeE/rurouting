@@ -42,7 +42,9 @@ in `bench/pcbworld/score.py`.
 D3-A 99/99, D3-B 10/10 and D3-C 10/10 — with zero error-level KiCad DRC
 records. The table immediately below is the v0.2.5 baseline kept for
 comparison; the 0.4.0 runs, including the D3-C per-board split and the D3-C*
-placement rerun, follow in later sections.
+placement rerun, follow in later sections. The unreleased opt-in stages keep
+these defaults; their combined base and D* validation is in [Combined
+validation after the opt-in feature set](#combined-validation-after-the-opt-in-feature-set).
 
 | Split | Boards | Clean Pass | Unconn. | DRV | Routability | Pot. | Mean WL | Mean vias | Mean time |
 |-------|--------|------------|---------|-----|-------------|------|---------|-----------|-----------|
@@ -145,7 +147,9 @@ three concurrent harness invocations with identical settings and merged for
 wall-clock time in the 0.4.0 run. The rows below were refreshed with the
 multi-pin attach binary; the D3-C* `0496` row is the 0.4.0 placement row
 because its routing is gated pin-only and identical (same SES apart from
-`host_version`).
+`host_version`). The combined validation section below refreshes these search
+rows for the current main; only `board_00090` (+0.075 mm) and `0473` (-8.52%)
+differ.
 
 | Split | Boards | Fixed | Baseline CP | Search CP | Mean WL baseline → search | Mean vias baseline → search | Fallbacks | Moved boards | Mean time baseline → search |
 |-------|-------:|------:|------------:|----------:|---------------------------:|----------------------------:|----------:|-------------:|----------------------------:|
@@ -578,6 +582,52 @@ the guard rejects single-cell optimizer candidates, after which `0003` was
 clean. `0496` was not re-run as a portfolio race because each variant takes
 10+ minutes; its G-Cell candidate is not a reliable cost winner, and the
 baseline fallback keeps the rule safe by construction.
+
+### Combined validation after the opt-in feature set
+
+The unreleased opt-in stages — G-Cell corridor guidance, present-congestion
+negotiation, GPU hybrid search, portfolio racing and the SES round-trip
+verifier — default to off. A release build of `main` after the runtime,
+optimizer, reachability, G-Cell, SES-DRC, PathFinder, GPU hybrid search and
+portfolio merges was run with default options through the same harness and
+KiCad 9.0.8 scorer. All
+five base runs are field-identical, SES-byte-identical and A* node-identical
+to the combined baseline recorded after multi-pin attach, GPU policy, parallel
+optimizer and reachability; no default routing changed.
+
+| Split | Boards | Clean Pass | Unconn. | DRV | Mean WL | Mean vias |
+|-------|-------:|------------|---------|-----|---------|-----------|
+| D2 | 128 | 128/128 | 0 | 0 | 342.158 mm | 3.727 |
+| D3-A | 99 | 99/99 | 0 | 0 | 121.011 mm | 2.687 |
+| D3-B | 10 | 10/10 | 0 | 0 | 425.832 mm | 15.500 |
+| D3-C | 10 | 10/10 | 0 | 0 | 1147.722 mm | 78.800 |
+
+`0496` alone stays at 83/83 Clean Pass, 0 unconnected and 0 error-level KiCad
+DRC, 631.113378 mm, 90 vias, 526 tracks, 901,444,922 A* nodes and 30 GPU maps;
+its SES is byte-identical to the 0.4.0 recording. Wall times were measured
+under a loaded shared host (mean D2 1.57 s, D3-A 1.77 s, D3-B 5.21 s, `0496`
+739.97 s) and are not a clean speed comparison; the earlier quiet-host numbers
+remain in the sections above.
+
+The D* placement rows were refreshed on the combined binary as well; 245 of
+247 rows are field-identical to the multi-pin attach rows, and the two expected
+geometry changes remain: `D2*` `board_00090` +0.075 mm and `D3-C*` `0473`
+-103.635 mm (-8.52%, 98 -> 92 vias, 412 -> 394 tracks). The `0496` row is reused
+because base routing and its SES are byte-identical. Spot checks on the full
+feature-set main matched these rows for D2* `00090`, D3-A* `0083`, D3-B*
+`0003` and D3-C* `0473`, and a full-feature default-off `0496` run reproduced
+the identical SES.
+
+| Split | Boards | Clean Pass | Mean WL baseline -> search | Mean vias baseline -> search | Fallbacks | Moved boards |
+|-------|-------:|------------|---------------------------:|----------------------------:|----------:|-------------:|
+| D2* | 128 | 128/128 | 342.158 -> 341.571 mm | 3.727 -> 3.648 | 2 | 126 |
+| D3-A* | 99 | 99/99 | 121.011 -> 120.219 mm | 2.687 -> 2.556 | 10 | 70 |
+| D3-B* | 10 | 10/10 | 425.832 -> 423.831 mm | 15.500 -> 15.800 | 2 | 7 |
+| D3-C* | 10 | 10/10 | 1147.722 -> 1127.325 mm | 78.800 -> 77.700 | 4 | 6 |
+
+D* search wall times (10.40 s, 7.68 s, 53.11 s, 305.65 s) were collected while
+other jobs loaded the host and are directional only; compare these rows on
+Clean Pass, geometry and fallback/moved counts.
 
 ## Published PCBWorld-Bench results
 

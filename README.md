@@ -84,6 +84,14 @@ D3-B* 10/10, D3-C* 10/10; fixed parts never moved).
   for long searches after a CPU prefix; the default `prune` mode keeps the CPU
   path, `path` extraction is experimental, and CPU is the fallback. It is off
   by default.
+- Other opt-in engine stages, all off by default: coarse G-Cell corridor
+  guidance (`--router.gcell.enabled`), approximate PathFinder-style
+  present-congestion cost for soft/rip-up searches
+  (`--router.autorouter.present_congestion`, experimental and not recommended
+  on dense-bus boards), and deterministic sequential portfolio racing
+  (`--router.portfolio.enabled`, `baseline` vs `gcell`). See
+  [Router architecture](docs/router.md) and
+  [Benchmarks and performance](docs/benchmarks.md).
 - Route policy is configurable through the CLI, MCP and `rurouting-job/1`:
   round/pass guards, cost model, optimizer, adaptive grid/refinement, fanout
   and teardrop geometry, angle restriction, via DFM and drill mapping,
