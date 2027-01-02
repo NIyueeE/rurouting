@@ -581,6 +581,10 @@ and manage route-only jobs. `POST /layout-feedback` returns the
   `verify_ses=true` (with optional `ses_verification_output`) re-reads the
   serialized SES, runs the independent exact DRC and in-memory comparison and
   adds `ses_verification`; `success` then also requires verification to pass.
+  Route also accepts the opt-in portfolio fields `portfolio_enabled`,
+  `portfolio_variants` and `portfolio_max_variants`; see
+  [Usage](usage.md#execution-lifecycle) and
+  [Router architecture](router.md#portfolio-racing-opt-in).
   For long runs, `job_submit` accepts the same arguments asynchronously.
 - `drc`: the existing DRC tool. It checks an input board (or a design with
   fixed-copper mapping) without routing, accepts `ignore_net_classes` to move
@@ -1040,6 +1044,8 @@ and the manifest itself are never listed as their own artifacts.
   terminates the process, and the last valid checkpoint remains usable.
 - **Memory budget.** `memory_budget_mb` is a deterministic admission and
   grid/search preflight budget, not an OS hard limit.
+   With portfolio racing enabled, the estimate reserves one retained champion
+   result per extra selected variant, not extra map or search buffers.
 - **Checkpoints.** For long runs, `checkpoint_on_best`,
   `checkpoint_interval_ms`, `checkpoint_drc`, `checkpoint_output` and
   `checkpoint_drc_output` persist the live global-best snapshot atomically

@@ -108,6 +108,9 @@ struct Cli {
     gcell_corridor_dilation: Option<u32>,
     gcell_off_penalty_factor: Option<f64>,
     gcell_capacity_scale_permille: Option<u32>,
+    portfolio_enabled: Option<bool>,
+    portfolio_variants: Vec<String>,
+    portfolio_max_variants: Option<usize>,
     gcell_target_cells: Option<usize>,
     gcell_max_cells: Option<usize>,
     gcell_max_expansions: Option<u64>,
@@ -357,6 +360,18 @@ pub fn run(args: &[String]) -> ExitCode {
         gcell_corridor_dilation: cli.gcell_corridor_dilation.unwrap_or(1),
         gcell_off_penalty_factor: cli.gcell_off_penalty_factor.unwrap_or(0.5),
         gcell_capacity_scale_permille: cli.gcell_capacity_scale_permille.unwrap_or(1000),
+        portfolio_enabled: cli.portfolio_enabled.unwrap_or(false),
+        portfolio_variants: if cli.portfolio_variants.is_empty() {
+            crate::portfolio::DEFAULT_PORTFOLIO_VARIANTS
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect()
+        } else {
+            cli.portfolio_variants.clone()
+        },
+        portfolio_max_variants: cli
+            .portfolio_max_variants
+            .unwrap_or(crate::portfolio::DEFAULT_PORTFOLIO_MAX_VARIANTS),
         gcell_target_cells: cli.gcell_target_cells.unwrap_or(20_000),
         gcell_max_cells: cli.gcell_max_cells.unwrap_or(65_536),
         gcell_max_expansions: cli.gcell_max_expansions.unwrap_or(20_000_000),
@@ -665,6 +680,37 @@ pub fn run(args: &[String]) -> ExitCode {
                     gcell.unrouted_connections,
                     gcell.skipped_short_connections + gcell.skipped_bus_connections,
                     gcell.base_cost,
+                );
+            }
+        }
+        if let Some(portfolio) = &stats.portfolio {
+            println!(
+                "portfolio: {}/{} variant(s) run, truncated {}, winner {} (index {}, completed {}), stop {}",
+                portfolio.variants_run,
+                portfolio.variants_configured,
+                portfolio.variants_truncated,
+                portfolio.winner,
+                portfolio.winner_index,
+                portfolio.champion_completed,
+                portfolio.stop_reason.as_deref().unwrap_or("none"),
+            );
+            for variant in &portfolio.variants {
+                println!(
+                    "portfolio[{}] {}: {}/{} routed, {} repair, cost {}, {} A* node(s), {} pass(es), {} GPU map(s), {} GPU search(es)/{} field(s)/{} fallback(s), {} ms, status {}",
+                    variant.index,
+                    variant.name,
+                    variant.routed,
+                    variant.connections,
+                    variant.repair_recovered,
+                    variant.route_cost,
+                    variant.nodes,
+                    variant.passes,
+                    variant.gpu_maps,
+                    variant.gpu_search_searches,
+                    variant.gpu_search_fields,
+                    variant.gpu_search_fallbacks,
+                    variant.elapsed_ms,
+                    variant.status,
                 );
             }
         }
@@ -1571,6 +1617,18 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.gcell_capacity_scale_permille =
                         Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "router.portfolio.enabled" => {
+                    cli.portfolio_enabled =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.portfolio.variants" => {
+                    cli.portfolio_variants =
+                        split_list(&take_value(args, &mut index, inline, name)?);
+                }
+                "router.portfolio.max_variants" => {
+                    cli.portfolio_max_variants =
+                        Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
+                }
                 "router.gcell.target_cells" => {
                     cli.gcell_target_cells =
                         Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
@@ -2045,6 +2103,9 @@ OPTIONS:
   --router.gcell.corridor_dilation <n>      corridor near-ring radius in cells (default 1)
   --router.gcell.off_penalty_factor <n>     off-corridor entry penalty multiplier (default 0.5)
   --router.gcell.capacity_scale_permille <n> coarse capacity scale in permille (default 1000)
+  --router.portfolio.enabled <true|false>   opt-in deterministic portfolio racing (default false)
+  --router.portfolio.variants <a,b>         ordered variants to race: baseline,gcell (default baseline,gcell)
+  --router.portfolio.max_variants <n>       maximum variants run per route, 1-8 (default 4)
   --router.gcell.target_cells <n>           adaptive 0.5 mm cell budget (default 20000)
   --router.gcell.max_cells <n>              hard per-layer coarse-cell cap (default 65536)
   --router.gcell.max_expansions <n>         deterministic coarse A* expansion budget (default 20000000)

@@ -214,6 +214,12 @@ pub struct RouteConfig {
     pub gcell_off_penalty_factor: f64,
     /// Capacity scale in permille.
     pub gcell_capacity_scale_permille: u32,
+    /// Enable opt-in deterministic portfolio racing across router variants.
+    pub portfolio_enabled: bool,
+    /// Ordered variant names considered by portfolio racing.
+    pub portfolio_variants: Vec<String>,
+    /// Maximum number of variants run by one route.
+    pub portfolio_max_variants: usize,
     /// Adaptive coarse-cell budget that keeps the 0.5 mm pitch.
     pub gcell_target_cells: usize,
     /// Hard per-layer coarse-cell cap.
@@ -237,7 +243,7 @@ pub struct RouteConfig {
 impl Default for RouteConfig {
     #[expect(
         clippy::too_many_lines,
-        reason = "the flat default table documents every route option in one place"
+        reason = "the flat default mirrors the public route option surface"
     )]
     fn default() -> Self {
         Self {
@@ -331,6 +337,12 @@ impl Default for RouteConfig {
             gcell_corridor_dilation: 1,
             gcell_off_penalty_factor: 0.5,
             gcell_capacity_scale_permille: 1000,
+            portfolio_enabled: false,
+            portfolio_variants: crate::portfolio::DEFAULT_PORTFOLIO_VARIANTS
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
+            portfolio_max_variants: crate::portfolio::DEFAULT_PORTFOLIO_MAX_VARIANTS,
             gcell_target_cells: 20_000,
             gcell_max_cells: 65_536,
             gcell_max_expansions: 20_000_000,
@@ -469,6 +481,7 @@ impl RouteConfig {
         self.validate_dfm()?;
         self.validate_checkpoint_paths()?;
         self.validate_gcell()?;
+        self.validate_portfolio()?;
         self.placement.validate()?;
         if self.placement.enabled && (self.checkpoint_on_best || self.checkpoint_interval_ms > 0) {
             return Err(
@@ -507,6 +520,42 @@ impl RouteConfig {
         }
         if self.gcell_max_expansions == 0 {
             return Err("gcell_max_expansions must be at least 1".to_string());
+        }
+        Ok(())
+    }
+
+    fn validate_portfolio(&self) -> Result<(), String> {
+        if self.portfolio_variants.is_empty() {
+            return Err("portfolio_variants must include at least one variant".to_string());
+        }
+        if self.portfolio_variants.len() > crate::portfolio::MAX_PORTFOLIO_VARIANTS {
+            return Err(format!(
+                "portfolio_variants supports at most {} variants",
+                crate::portfolio::MAX_PORTFOLIO_VARIANTS
+            ));
+        }
+        if self.portfolio_max_variants == 0
+            || self.portfolio_max_variants > crate::portfolio::MAX_PORTFOLIO_VARIANTS
+        {
+            return Err(format!(
+                "portfolio_max_variants must be between 1 and {}",
+                crate::portfolio::MAX_PORTFOLIO_VARIANTS
+            ));
+        }
+        let parsed = crate::portfolio::parse_variant_names(&self.portfolio_variants)?;
+        if parsed.first() != Some(&crate::portfolio::PortfolioVariant::Baseline) {
+            return Err(
+                "portfolio_variants must start with 'baseline' so the race always includes the baseline fallback"
+                    .to_string(),
+            );
+        }
+        for (index, variant) in parsed.iter().enumerate() {
+            if parsed[..index].contains(variant) {
+                return Err(format!(
+                    "portfolio_variants lists '{}' more than once",
+                    variant.name()
+                ));
+            }
         }
         Ok(())
     }
@@ -676,6 +725,16 @@ impl RouteConfig {
                 guide_bus_links: self.gcell_guide_bus_links,
                 max_guided_rounds: self.gcell_max_guided_rounds,
             },
+            portfolio: self.portfolio_options(),
+        }
+    }
+
+    fn portfolio_options(&self) -> crate::portfolio::PortfolioOptions {
+        crate::portfolio::PortfolioOptions {
+            enabled: self.portfolio_enabled,
+            variants: crate::portfolio::parse_variant_names(&self.portfolio_variants)
+                .unwrap_or_else(|_| vec![crate::portfolio::PortfolioVariant::Baseline]),
+            max_variants: self.portfolio_max_variants,
         }
     }
 }
@@ -1123,6 +1182,10 @@ fn extension(path: &Path) -> String {
 /// Deterministic soft memory estimate for one routing job.
 ///
 /// The estimate covers obstacle maps, history and per-worker search buffers.
+/// A sequential portfolio does not multiply maps or search buffers: only one
+/// candidate is active at a time. It reserves one retained result per extra
+/// selected variant because the champion's traces and vias stay alive while
+/// the next candidate runs.
 /// It is used as a preflight admission check, not as an OS-enforced limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoutingMemoryEstimate {
@@ -1136,6 +1199,10 @@ pub struct RoutingMemoryEstimate {
     pub gpu_search_bytes: u64,
     /// Fixed overhead.
     pub fixed_bytes: u64,
+    /// Retained champion result reserve for portfolio racing.
+    pub portfolio_bytes: u64,
+    /// Selected portfolio variants accounted for by the reserve.
+    pub portfolio_variants: usize,
     /// Rounded-up total in MiB.
     pub total_mb: u64,
 }
@@ -1193,11 +1260,19 @@ pub fn estimate_routing_memory_breakdown(
         0
     };
     let fixed_bytes = 16 * 1024 * 1024_u64;
+    let portfolio_variants = if options.portfolio.enabled {
+        options.portfolio.selected_variants().len().max(1)
+    } else {
+        1
+    };
+    let retained_results = u64::try_from(portfolio_variants.saturating_sub(1)).unwrap_or(u64::MAX);
+    let portfolio_bytes = retained_results.saturating_mul(crate::portfolio::RETAINED_RESULT_BYTES);
     let total_bytes = map_bytes
         .saturating_add(history_bytes)
         .saturating_add(searcher_bytes)
         .saturating_add(gpu_search_bytes)
-        .saturating_add(fixed_bytes);
+        .saturating_add(fixed_bytes)
+        .saturating_add(portfolio_bytes);
     let total_mb = total_bytes
         .saturating_add((1024 * 1024) - 1)
         .div_euclid(1024 * 1024);
@@ -1207,6 +1282,8 @@ pub fn estimate_routing_memory_breakdown(
         searcher_bytes,
         gpu_search_bytes,
         fixed_bytes,
+        portfolio_bytes,
+        portfolio_variants,
         total_mb,
     }
 }

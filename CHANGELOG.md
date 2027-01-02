@@ -49,7 +49,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by default as a portfolio/opt-in variant; details in `docs/router.md`,
   `docs/usage.md`, `docs/benchmarks.md` and `docs/performance-notes.md`.
 
-
 - Opt-in independent DSN-to-SES exact verification. `src/ses.rs` now reads the
   SES grammar it writes (session/base_design, placement with locks and
   rotation, placement/routes resolutions, `library_out` padstacks,
@@ -135,6 +134,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on the CPU by the auto policy and keep `gpu_fallback` for failed GPU
   attempts. GPU maps remain byte-identical to CPU maps, so routing output is
   unchanged.
+
+- Opt-in deterministic portfolio racing across router-option variants.
+  `--router.portfolio.enabled` (MCP `portfolio_enabled`) runs an ordered,
+  deterministic variant list sequentially and returns the champion chosen by
+  `(routed descending, repair_recovered ascending, route_cost ascending,
+  variant_index ascending)`, never by wall time. The registry ships `baseline`
+  (configured options with the opt-in G-Cell corridor planner disabled) and
+  `gcell` (G-Cell guidance enabled) and is extensible to PathFinder later.
+  `baseline` always runs first and is the fallback the other variants must
+  beat; `--router.portfolio.variants` selects and orders the list and
+  `--router.portfolio.max_variants` truncates it deterministically to 1-8
+  entries (`variants_truncated`). Non-winners run under `for_probe()` with the
+  shared deadline, cancellation and stop flags and no callbacks; each variant
+  resets and aggregates the thread-local GPU map policy exactly like a
+  standalone route; only the champion replays round progress and offers one
+  final checkpoint snapshot. Only completed variants are eligible: an
+  interrupted race reports the stop status while preserving the best completed
+  champion (`champion_completed`), and reaching `max_variants` with all
+  variants complete is a normal completed run. `routing.portfolio` reports
+  per-variant routed/repair/cost/nodes/passes/GPU maps/elapsed/status,
+  winner, truncation, stop reason and summed totals; top-level routing counters
+  describe the champion. `requested_options`/`effective_options` echo the
+  portfolio fields, `effective_options.portfolio_selected_variants` gives the
+  resolved sequence, and `memory_estimate_bytes.portfolio` reserves one
+  retained champion result per extra variant without multiplying maps or
+  search buffers (sequential racing keeps one map set/search pool live).
+  Placement quick probes disable portfolio racing. Default off; flag-off
+  output is byte-identical to the single-route path. Validation on 15 boards
+  (D2 4, D3-A 3, D3-B 4, hard `0083`/`0473`/`0599`/`0626`) through the
+  PCBWorld harness: race clean 15/15, baseline won 8 and G-Cell won 7, flag-off
+  and baseline-only SES byte-identical to main on all 15, hard-slice wall
+  153.4 s vs 56.6 s. Selection assumes each variant's router-reported
+  `routed`/`repair_recovered`/`route_cost` is physically connected and
+  DRC-clean and does not rerun connectivity or DRC on the emitted SES; the
+  D3-B `0003_sensorboard_DiffIR` failure seen before G-Cell's optimizer
+  single-cell guard was fixed by that guard (re-run clean at 191.670 mm, 15
+  vias). `0496` was not re-run as a portfolio race; see
+  `docs/benchmarks.md` for the tables.
+  With GPU hybrid search on (`gpu_search_enabled=true`,
+  `gpu_search_min_nodes=0`), flag-off/baseline-only SES stayed byte-identical
+  to main and the race produced the same champion/SES as with GPU search off;
+  the G-Cell variant's GPU searches fell back on `coarse_guidance` and
+  per-variant `gpu_search_*` counters plus `total_gpu_search_*` totals are
+  reported in `routing.portfolio`.
 
 - Opt-in GPU hybrid search (Stage 2). `--router.gpu.search_enabled true` (MCP
   `gpu_search_enabled: true`) runs CPU A* up to `gpu_search_min_nodes` (default
