@@ -1866,6 +1866,10 @@ fn probe_options(options: &RouterOptions, evaluation: PlacementEvaluation) -> Ro
     probe.optimizer = false;
     probe.optimizer_passes = 0;
     probe.octilinear_style = false;
+    // Probes skip the expensive optional stages; copper-cell attach is one of
+    // them, so a base run that enables it keeps probe placement cheap and the
+    // full evaluation still uses the configured value.
+    probe.copper_attach = false;
     probe.gcell.enabled = false;
     probe.portfolio.enabled = false;
     probe.max_passes = probe.max_passes.min(4);

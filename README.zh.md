@@ -81,7 +81,8 @@ back 连接打包为嵌套扇出后布通 83/83 条连接,没有非连通性 DRC
   等价。always 模式(`portfolio_auto=false`)运行每个选中变体;见
   [布线器架构](docs/router.zh.md)与[基准与性能](docs/benchmarks.zh.md)。
 - 其他可选引擎阶段(全部默认关闭):粗粒度 G-Cell 走廊引导
-  (`--router.gcell.enabled`),以及仅用于软/拆线搜索的近似 PathFinder 风格当前
+  (`--router.gcell.enabled`)、多引脚网络的铜单元中途接入
+  (`--router.attach.copper`)、仅用于软/拆线搜索的近似 PathFinder 风格当前
   拥塞代价(`--router.autorouter.present_congestion`,实验性,不建议用于密集
   总线板)。
 - 路由策略可通过 CLI、MCP 与 `rurouting-job/1` 配置:轮/pass 保护条件、

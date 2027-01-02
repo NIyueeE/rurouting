@@ -102,7 +102,8 @@ D3-B* 10/10, D3-C* 10/10; fixed parts never moved).
   races every selected variant; see [Router architecture](docs/router.md) and
   [Benchmarks and performance](docs/benchmarks.md).
 - Other opt-in engine stages, all off by default: coarse G-Cell corridor
-  guidance (`--router.gcell.enabled`) and approximate PathFinder-style
+  guidance (`--router.gcell.enabled`), copper-cell mid-trace attach for
+  multi-pin nets (`--router.attach.copper`), approximate PathFinder-style
   present-congestion cost for soft/rip-up searches
   (`--router.autorouter.present_congestion`, experimental and not recommended
   on dense-bus boards).

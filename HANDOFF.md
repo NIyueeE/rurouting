@@ -262,6 +262,33 @@ record the state at the time of those changes.
   placement-image encoding round-trip (reproduced with flag-off and the
   verify-default binary; drc-verifier follow-up), not GPU.
 
+- Opt-in copper-cell mid-trace attach (2027-01-02, branch
+  `feat/copper-attach` (b784765) merged into `integration/phase3`, unreleased, default off): main-round A*
+  for MST multi-pin connections may start on passable cells inside routed
+  same-net trace/via copper of the connection's component, not only component
+  pads. `RouteCopper` records `copper_dep` (owner route + join cell) and the
+  anchor pin; rip-up expands to transitive copper dependents (refusing if the
+  closure hits protected routes), repair windows expand to dependents, the
+  optimizer skips routes with copper-attached children, `octilinear_style`
+  cleanup skips parents, neckdown recovery disables copper attach, and any
+  board with a dense-bus link keeps pad-only attach. A final output gate drops
+  any branch whose owner copper no longer covers its join cell; debug builds
+  assert the invariant at every route-set commit. New options
+  `--router.attach.copper` / MCP `copper_attach` (requested/effective echo;
+  effective false when `octilinear_style` is on). Unit tests cover trace/via
+  copper rasterization, lowest-index owner, component anchors, T-junction
+  shortening, rip-up cascade/protect refusal, optimizer parent skip,
+  45/90-degree, determinism, plane-target exclusion, dense-bus/octilinear
+  gates, validator/drop gate and flag-off identity. First evidence: D3-B
+  opt-in 10/10 Clean Pass, 0 DRC/unconnected, mean WL 425.832 -> 424.959 mm
+  (-0.20%), but vias 15.5 -> 16.1 and A* nodes +1.0%; fixtures SMD neutral,
+  CONGFLOCK +4 passes/+40% nodes at same 5/10 and 9 DRC, Issue558 +1 pass/+3.1%
+  nodes at same 94/94 and 0 DRC; flag-off candidate identical to main on all
+  three fixtures, and on D3-B `0001`/`0002`/`0003`/`0005` its SES and DRC JSON
+  were byte-identical to main. Full base-247 and D* validation still pending;
+  keep default off.
+  Evidence: `reference/scratch/runs/copper_d3b` and
+  `reference/scratch/runs/copper_fixtures`.
 - Phase 2 rule-based roadmap increment integrated (2027-01-02, feature merges
   through `580a8fd`, unreleased after v0.4.0; PRs #69-#77). Merged: multi-pin A* attach,
   auto GPU map policy, parallel optimizer and 100k reachability, opt-in

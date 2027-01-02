@@ -341,6 +341,47 @@ error 级 DRC 回退;247 块板中 53 块铜线发生变化,194 块逐字段一�
 搜索行使用同一二进制重跑;`0496` 复用 0.4.0 的 D3-C* 行,因为宽总线门控使
 其布线完全相同。
 
+### 铜单元中途接入（可选）
+
+`--router.attach.copper`（MCP `copper_attach`，默认 false）会把该连接所在
+连通分量内已布同网走线/过孔铜中的可通行网格单元加入多引脚源集合;依赖规则与
+板级门控见[布线算法](router.zh.md#布线算法)。该功能默认不开启:当前已评测
+切片线长略降,但过孔与测试样例的搜索量上升,完整的 247 板验证仍待进行。
+
+D3-B（全部 10 块板,一次 flag-on harness 运行,与当前 main 的
+`finalmain_d3b` 行对比;墙钟时间与其他验证任务重叠,仅供参考）:
+
+| 模式 | Clean Pass | 未连通 | DRC | 平均线长 | 平均过孔 | 平均耗时 | A* 节点 |
+|------|------------|-------:|----:|----------|----------|----------|----------|
+| 当前 main（off） | 10/10 | 0 | 0 | 425.832 mm | 15.5 | 6.72 s | 75,980,807 |
+| `--router.attach.copper=true` | 10/10 | 0 | 0 | 424.959 mm | 16.1 | 5.34 s | 76,739,499 |
+
+10 行的铜线全部变化;没有 Clean Pass、未连通或 DRC 回退。平均线长下降
+0.872 mm（-0.20%）,但平均过孔增加 0.6（+3.9%）,A* 节点增加 1.0%。分板线长
+变化从 -7.24 mm（`0007`）到 +13.53 mm（`0009`）;过孔变化为 `0004`
+18 -> 15、`0005` 10 -> 9、`0006` 10 -> 13、`0007` 2 -> 4、`0008`
+18 -> 19、`0009` 48 -> 49、`0010` 13 -> 16,其余三块不变。线长/过孔的
+混合结果与下方测试样例的开销,是该选项保持默认关闭的原因;是否提升为默认由
+lead 在完整 base-247 与 D* 验证后决定。
+
+测试样例（直接 CLI,同一 release 二进制,默认选项对比
+`--router.attach.copper=true`）:
+
+| 样例 | 模式 | 已布 | pass 数 | A* 节点 | DRC 违规 |
+|------|------|------|--------:|---------|---------:|
+| `Issue508-SMD-routing-issue-demo` | main / off | 4/6 | 11 | 7,227,286 | 0 |
+| `Issue508-SMD-routing-issue-demo` | copper on | 4/6 | 11 | 7,227,286 | 0 |
+| `PCBench-retroreflectors-CONGFLOCK` | main / off | 5/10 | 12 | 182,088 | 9 |
+| `PCBench-retroreflectors-CONGFLOCK` | copper on | 5/10 | 16 | 254,982 | 9 |
+| `Issue558-dev-board` | main / off | 94/94 | 18 | 157,072,866 | 0 |
+| `Issue558-dev-board` | copper on | 94/94 | 19 | 161,996,584 | 0 |
+
+SMD 样例不变;CONGFLOCK 保持相同已布数量与相同的 9 个既有问题,但多 4 个
+pass、节点多 40%;Issue558 保持 94/94 与 0 DRC,多 1 个 pass、节点多 3.1%
+（墙钟 119 s 对 113 s）。关闭该 flag 的候选二进制在三个样例上的已布数量、
+pass 数、节点数与 DRC 均与 main 逐项一致;在 D3-B 的 `0001`、`0002`、`0003`
+与 `0005` 上,其 SES 与 DRC JSON 也与 main 逐字节一致,pass 数与 A* 节点相同。
+
 ### 当前拥塞协商（可选，密集总线门控）
 
 `--router.autorouter.present_congestion` 仍属实验性且默认关闭(权重 8、负载上限 16、历史步进 0)。在具有交叉密集总线组的板上会自动关闭(`present_congestion_dense_bus_gate`,匹配任何 `bus_group` 连接;247 板中为 0033/0048/0049/0496)。被门控的运行与 flag-off 逐字节一致,并报告 `present_congestion_gated: true`(`present_congestion: false`、`effective_options.present_congestion: false`)。flag-off 基线为 `finalmain_*`/`finalbase_*`;验证任务在负载较高的主机上重叠运行,墙钟时间仅供参考。

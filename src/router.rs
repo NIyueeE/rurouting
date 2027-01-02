@@ -568,6 +568,11 @@ pub struct RouterOptions {
     pub octilinear_max_iterations: u32,
     /// Rewrite final traces into clearance-checked octilinear segments.
     pub octilinear_style: bool,
+    /// Opt-in copper-cell mid-trace attach: multi-pin connections may start on
+    /// routed same-net trace/via copper of their connected component, not just
+    /// on component pin pads. Dependency tracking keeps attached branches from
+    /// being stranded by rip-up, repair or the optimizer.
+    pub copper_attach: bool,
     /// Board-level trace angle policy.
     pub angle_restriction: AngleRestriction,
     /// Via manufacturing and drill constraints.
@@ -657,6 +662,7 @@ impl Default for RouterOptions {
             max_steps: 10_000_000,
             priority_net_classes: Vec::new(),
             octilinear_style: false,
+            copper_attach: false,
             angle_restriction: AngleRestriction::FortyFiveDegree,
             dfm: DfmOptions::default(),
             gcell: crate::gcell::GcellOptions::default(),
@@ -666,6 +672,12 @@ impl Default for RouterOptions {
 }
 
 impl RouterOptions {
+    /// True when copper-cell mid-trace attach is active: requested and not
+    /// combined with the octilinear style pass, which rewrites parent traces.
+    fn copper_attach_active(&self) -> bool {
+        self.copper_attach && !self.octilinear_style
+    }
+
     /// Present-congestion cost weight active for soft searches. Zero when the
     /// feature is disabled or the map has no occupancy surface.
     fn soft_present_weight(&self) -> u32 {
@@ -1491,6 +1503,9 @@ fn apply_neckdown_fallback(
     recovery_options.fanout = false;
     recovery_options.teardrops = false;
     recovery_options.octilinear_style = false;
+    // The neckdown pass widens and may re-simplify every trace afterwards, so
+    // copper-cell attach is turned off for this recovery attempt.
+    recovery_options.copper_attach = false;
     recovery_options.gcell.enabled = false;
     recovery_options.portfolio.enabled = false;
     let mut recovery =
@@ -2509,6 +2524,15 @@ fn route_board_once(
     } else {
         0
     };
+    if options.copper_attach {
+        // Final safety gate: never emit a route that starts on copper its owner
+        // no longer has. A violation is a construction bug; debug runs assert,
+        // release runs drop the affected branch (and its dependents) instead of
+        // emitting stranded copper.
+        let dropped = drop_invalid_copper_attachments(board, &grid, &mut routes);
+        debug_assert_eq!(dropped, 0, "copper attach invariant violated at output");
+        debug_assert_copper_dependencies(board, &grid, &routes);
+    }
     let mut traces = fanout_traces.clone();
     let mut vias = fanout_vias.clone();
     let mut unrouted = Vec::new();
@@ -2891,6 +2915,7 @@ impl RoundContext<'_> {
                             reachability_budget: options.reachability_budget_cells,
                             angle_restriction: options.angle_restriction,
                             coarse_guidance: guided_round,
+                            copper_attach: options.copper_attach_active(),
                         };
                         let candidate = route_connection_with_attach(
                             &env,
@@ -2937,6 +2962,7 @@ impl RoundContext<'_> {
                         reachability_budget: options.reachability_budget_cells,
                         angle_restriction: options.angle_restriction,
                         coarse_guidance: guided_round,
+                        copper_attach: options.copper_attach_active(),
                     };
                     let results = parallel_candidates(
                         &env,
@@ -3011,6 +3037,7 @@ impl RoundContext<'_> {
                         reachability_budget: options.reachability_budget_cells,
                         angle_restriction: options.angle_restriction,
                         coarse_guidance: guided_round,
+                        copper_attach: options.copper_attach_active(),
                     };
                     let candidate = route_connection_with_attach(
                         &env,
@@ -3082,6 +3109,7 @@ impl RoundContext<'_> {
                         reachability_budget: options.reachability_budget_cells,
                         angle_restriction: options.angle_restriction,
                         coarse_guidance: guided_round,
+                        copper_attach: options.copper_attach_active(),
                     };
                     if let Some(copper) = route_connection_with_attach(
                         &env,
@@ -3209,6 +3237,7 @@ impl RoundContext<'_> {
             }
             maps = rebuilt;
         }
+        debug_assert_copper_dependencies(board, &maps.grid, &routes);
         RoundOutcome {
             routes,
             passes,
@@ -3449,6 +3478,7 @@ struct RouteEnv<'a> {
     reachability_budget: usize,
     angle_restriction: AngleRestriction,
     coarse_guidance: bool,
+    copper_attach: bool,
 }
 
 struct RipupArgs<'a> {
@@ -3559,6 +3589,7 @@ fn parallel_candidates(
                     reachability_budget,
                     angle_restriction,
                     coarse_guidance: env.coarse_guidance,
+                    copper_attach: env.copper_attach,
                 };
                 let copper = route_connection_with_attach(
                     &thread_env,
@@ -3702,6 +3733,7 @@ fn optimizer_parallel_batch(
                     reachability_budget,
                     angle_restriction,
                     coarse_guidance: env.coarse_guidance,
+                    copper_attach: env.copper_attach,
                 };
                 let copper = route_connection_with_attach(
                     &thread_env,
@@ -3857,6 +3889,7 @@ fn soft_retry_protected(
             reachability_budget: args.options.reachability_budget_cells,
             angle_restriction: args.options.angle_restriction,
             coarse_guidance: false,
+            copper_attach: args.options.copper_attach_active(),
         };
         let attach = if attach_allowed {
             attach_source_states(
@@ -3895,6 +3928,7 @@ fn soft_retry_protected(
                 searcher,
                 ripups,
                 attach_allowed,
+                protect,
             )
         {
             return true;
@@ -3923,6 +3957,7 @@ fn soft_retry_protected(
             searcher,
             ripups,
             attach_allowed,
+            protect,
         ) {
             return true;
         }
@@ -3943,10 +3978,19 @@ fn apply_ripup_and_route(
     searcher: &mut Searcher,
     ripups: &mut u32,
     attach_allowed: bool,
+    protect: &[usize],
 ) -> bool {
-    let mut ripped: Vec<usize> = rip_indices
-        .iter()
-        .copied()
+    // Anything copper-attached to a ripped route, directly or transitively,
+    // must be ripped too: its start copper is about to disappear. A protected
+    // dependent cannot move, so the whole attempt is refused instead of
+    // committing a state that strands it.
+    let roots: Vec<usize> = rip_indices.iter().copied().collect();
+    let closure = copper_dependent_closure(routes, &roots);
+    if closure.iter().any(|index| protect.contains(index)) {
+        return false;
+    }
+    let mut ripped: Vec<usize> = closure
+        .into_iter()
         .filter(|&index| routes.get(index).is_some_and(Option::is_some))
         .collect();
     if ripped.is_empty() {
@@ -4027,6 +4071,7 @@ fn attempt_ripup_and_route(
             reachability_budget: args.options.reachability_budget_cells,
             angle_restriction: args.options.angle_restriction,
             coarse_guidance: false,
+            copper_attach: args.options.copper_attach_active(),
         };
         route_connection_for_attempt(
             &env,
@@ -4062,6 +4107,7 @@ fn attempt_ripup_and_route(
             reachability_budget: args.options.reachability_budget_cells,
             angle_restriction: args.options.angle_restriction,
             coarse_guidance: false,
+            copper_attach: args.options.copper_attach_active(),
         };
         let Some(restored_copper) = route_connection_for_attempt(
             &env,
@@ -4086,6 +4132,7 @@ fn attempt_ripup_and_route(
     }
     *maps = trial_maps;
     routes[connection_index] = Some(copper);
+    debug_assert_copper_dependencies(args.board, &maps.grid, routes);
     true
 }
 fn route_copper_length(route: &RouteCopper) -> i64 {
@@ -4638,6 +4685,7 @@ fn run_window_trial(
                 reachability_budget: args.options.reachability_budget_cells,
                 angle_restriction: args.options.angle_restriction,
                 coarse_guidance: args.options.gcell.repair_guidance,
+                copper_attach: args.options.copper_attach_active(),
             };
             // Last-mile window repair stays pin-only so it re-negotiates the
             // same candidate source set as the baseline repair pass.
@@ -4691,6 +4739,7 @@ fn run_window_trial(
             routes[i] = round_routes[i].take();
         }
         *maps = round_maps;
+        debug_assert_copper_dependencies(args.board, &maps.grid, routes);
     }
     succeeded
 }
@@ -4728,15 +4777,45 @@ fn repair_window_connections(
         if control.check_stop().is_some() {
             break;
         }
-        let mut window = ranked_foreign_connections(args, index, routes, &grid, radius);
-        window.retain(|&other| !protect.contains(&other));
-        window.truncate(config.max_window.max(1));
-        if window.is_empty() {
+        let ranked = ranked_foreign_connections(args, index, routes, &grid, radius);
+        // Copper-attached dependents must move with their owner, so a window
+        // root brings its transitive dependents. Drop a root whose closure
+        // reaches a protected route: a protected route cannot be re-routed.
+        let mut window_roots: Vec<usize> = Vec::new();
+        let mut window_all: Vec<usize> = vec![index];
+        for other in ranked {
+            if protect.contains(&other) || window_roots.len() >= config.max_window.max(1) {
+                continue;
+            }
+            let closure = copper_dependent_closure(routes, &[other]);
+            if closure.iter().any(|&member| protect.contains(&member)) {
+                continue;
+            }
+            window_roots.push(other);
+            for member in closure {
+                if !window_all.contains(&member) {
+                    window_all.push(member);
+                }
+            }
+        }
+        // The failed connection has no committed copper, so it cannot own
+        // dependents in a valid state; expand its closure defensively and
+        // refuse the window if that would move a protected route.
+        let failed_closure = copper_dependent_closure(routes, &[index]);
+        if failed_closure
+            .iter()
+            .any(|&member| protect.contains(&member))
+        {
             continue;
         }
-        let mut window_all = Vec::with_capacity(window.len() + 1);
-        window_all.push(index);
-        window_all.extend(window);
+        for member in failed_closure {
+            if !window_all.contains(&member) {
+                window_all.push(member);
+            }
+        }
+        if window_roots.is_empty() {
+            continue;
+        }
         let direct_length = |i: usize| window_direct_length(args, &grid, i);
         let orders = window_trial_orders(config.order, &window_all, index, &direct_length);
         for order in orders {
@@ -6583,6 +6662,7 @@ fn route_window_connection(
         reachability_budget: args.options.reachability_budget_cells,
         angle_restriction: args.options.angle_restriction,
         coarse_guidance: args.options.gcell.repair_guidance,
+        copper_attach: args.options.copper_attach_active(),
     };
     // Dense-bus trial windows stay pin-only like the rest of the repair stage.
     if let Some(copper) = route_connection(
@@ -7179,6 +7259,7 @@ impl OptimizerContext<'_> {
             reachability_budget: self.options.reachability_budget_cells,
             angle_restriction: self.options.angle_restriction,
             coarse_guidance: false,
+            copper_attach: self.options.copper_attach_active(),
         }
     }
 
@@ -7192,6 +7273,12 @@ impl OptimizerContext<'_> {
             let Some(current) = route.as_ref() else {
                 continue;
             };
+            // A route that owns copper-attached branches cannot move: it would
+            // strand them. This is re-checked at acceptance because a child can
+            // attach to a parent midway through a pass.
+            if route_has_copper_dependents(routes, index) {
+                continue;
+            }
             let has_vias = !current.vias.is_empty();
             let too_long = self
                 .direct_lengths
@@ -7237,6 +7324,11 @@ impl OptimizerContext<'_> {
         let Some(current) = routes.get(index).and_then(Option::as_ref).cloned() else {
             return false;
         };
+        // A route with a copper-attached dependent may have acquired it after
+        // the candidate list was built; moving it now would strand the child.
+        if route_has_copper_dependents(routes, index) {
+            return false;
+        }
         let Some(mut candidate) = candidate else {
             return false;
         };
@@ -7280,6 +7372,7 @@ impl OptimizerContext<'_> {
             .saturating_add(current.vias.len().saturating_sub(candidate.vias.len()));
         maps.add_copper(self.board, &candidate.traces, &candidate.vias);
         routes[index] = Some(candidate);
+        debug_assert_copper_dependencies(self.board, &maps.grid, routes);
         summary.improved += 1;
         true
     }
@@ -7475,7 +7568,22 @@ fn octilinear_style_cleanup(
     };
     let mut changed = 0_usize;
     let mut stop = None;
-    for route in routes.iter_mut().flatten() {
+    // A route that owns copper-attached branches is not rewritten: its child
+    // starts on the parent trace, and while simplification preserves endpoints
+    // a parent shortcut could bypass the child's join point. Leaf traces keep
+    // their endpoints fixed, so simplifying them cannot detach them.
+    let copper_parents: BTreeSet<usize> = routes
+        .iter()
+        .flatten()
+        .filter_map(|route| route.copper_dep.map(|dependency| dependency.owner))
+        .collect();
+    for (index, route) in routes.iter_mut().enumerate() {
+        let Some(route) = route.as_mut() else {
+            continue;
+        };
+        if copper_parents.contains(&index) {
+            continue;
+        }
         if control.hard_cancelled() {
             stop = Some(RouteStatus::Cancelled);
             break;
@@ -7518,6 +7626,7 @@ fn octilinear_style_cleanup(
             }
         }
     }
+    debug_assert_copper_dependencies(board, &maps.grid, routes);
     (changed, stop)
 }
 
@@ -7617,6 +7726,20 @@ fn route_state_hash(routes: &[Option<RouteCopper>], pending: &[usize]) -> u64 {
             mix_i64(&mut hash, via.center.x);
             mix_i64(&mut hash, via.center.y);
         }
+        match route.copper_dep {
+            Some(dependency) => {
+                mix(&mut hash, 1);
+                mix(
+                    &mut hash,
+                    u64::try_from(dependency.owner).unwrap_or(u64::MAX),
+                );
+                mix(
+                    &mut hash,
+                    u64::try_from(dependency.cell).unwrap_or(u64::MAX),
+                );
+            }
+            None => mix(&mut hash, 0),
+        }
     }
     mix(&mut hash, u64::MAX);
     mix(&mut hash, u64::try_from(pending.len()).unwrap_or(u64::MAX));
@@ -7630,9 +7753,24 @@ fn route_state_hash(routes: &[Option<RouteCopper>], pending: &[usize]) -> u64 {
 struct RouteCopper {
     traces: Vec<Trace>,
     vias: Vec<Via>,
-    /// Pin whose pad actually starts this route when the search attached to a
-    /// different pin in the source component; `None` means the declared `from`.
+    /// Pin that physically anchors this route in its net's connected component
+    /// when it is not the declared `from`: either the pad that actually started
+    /// the path, or the endpoint pin of the route whose copper the path joined.
+    /// `None` means the declared `from` is the anchor.
     attach_source: Option<PinKey>,
+    /// Copper dependency of a mid-trace attach: the owning committed route and
+    /// the grid state on that route's copper where this route starts. `None`
+    /// for pad-started routes.
+    copper_dep: Option<CopperDependency>,
+}
+
+/// One route's mid-trace attachment to another committed route's copper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CopperDependency {
+    /// Index of the committed route whose copper this route starts on.
+    owner: usize,
+    /// Linear grid state `(layer, cell)` where the route joins the owner.
+    cell: usize,
 }
 
 /// Builds the lightweight connection views consumed by the coarse planner.
@@ -9446,10 +9584,37 @@ impl<'a> CommittedCopper<'a> {
 
 /// Pad cells of the pins in `connection.from`'s connected component, plus the
 /// component pins in deterministic order (`from` first, then discovery order).
+/// With copper attach active, `states` also carries passable grid cells of the
+/// component routes' own copper and `copper_owners` maps each such state to the
+/// lowest-index owning route that covers it. `owner_anchors` gives the
+/// component endpoint pin that a route's copper physically anchors to.
 #[derive(Default)]
 struct AttachSources {
     states: Vec<usize>,
     pins: Vec<PinKey>,
+    copper_owners: Vec<(usize, usize)>,
+    owner_anchors: Vec<(usize, PinKey)>,
+}
+
+impl AttachSources {
+    /// Lowest-index owner route whose copper covers `state`, when the state is
+    /// a copper source.
+    fn copper_owner(&self, state: usize) -> Option<usize> {
+        self.copper_owners
+            .binary_search_by_key(&state, |&(candidate, _)| candidate)
+            .ok()
+            .map(|index| self.copper_owners[index].1)
+    }
+
+    /// Component pin that the given owner route's copper physically connects
+    /// to; the chosen anchor is always an endpoint pin of the owner route that
+    /// is already in the component.
+    fn owner_anchor(&self, owner: usize) -> Option<&PinKey> {
+        self.owner_anchors
+            .binary_search_by_key(&owner, |&(candidate, _)| candidate)
+            .ok()
+            .map(|index| &self.owner_anchors[index].1)
+    }
 }
 
 /// Boards with at least this many crossing dense-bus links keep the baseline
@@ -9489,11 +9654,17 @@ fn present_congestion_dense_bus_gate(connections: &[Connection]) -> bool {
 /// copper and every committed route preserves the connection between its actual
 /// source pad and target pad across later rip-up or optimizer re-routes, so
 /// attaching a branch to any pin pad in the component can never be stranded on
-/// copper that a later pass removes. Trace/via centerline copper is deliberately
-/// not used as a source for that reason.
+/// copper that a later pass removes. By default only pads are used. With
+/// `copper_attach` active, cells inside routed same-net trace/via copper of the
+/// component are also sources; those routes record a copper dependency and
+/// every later pass keeps it valid (see `RouteCopper::copper_dep`).
 /// Last-mile repair and dense-bus recovery route with an empty attach source
 /// set, so their renegotiation stays pin-only while the main rounds, retries and
 /// optimizer use this extension.
+#[expect(
+    clippy::too_many_lines,
+    reason = "component discovery and copper source collection stay in one deterministic pass"
+)]
 fn attach_source_states(
     env: &RouteEnv<'_>,
     connection_index: usize,
@@ -9563,35 +9734,99 @@ fn attach_source_states(
             break;
         }
     }
+    // Copper-cell mid-trace attach. Disabled on every board with a dense-bus
+    // link: the lane planner and dense-bus windows expect their copper to stay
+    // untouched, and those boards keep the existing pad-only attachment. The
+    // component loop above is closed over pin-target routes; a committed route
+    // whose actual source pin is in the component also joins the component
+    // through its own copper (including plane-target trunks, whose plane end is
+    // not a pin). Its copper cells become attach sources, and the owning route
+    // index is recorded so rip-up, repair and the optimizer can track the
+    // dependency.
+    let copper_allowed = env.copper_attach
+        && !env
+            .connections
+            .iter()
+            .any(|candidate| candidate.bus_crossing || candidate.bus_group.is_some());
+    let mut copper_owners: Vec<(usize, usize)> = Vec::new();
+    let mut owner_anchors: Vec<(usize, PinKey)> = Vec::new();
+    if copper_allowed {
+        let mut owner_by_state: BTreeMap<usize, usize> = BTreeMap::new();
+        for &index in indices {
+            let Some(peer) = env.connections.get(index) else {
+                continue;
+            };
+            if peer.net != connection.net || peer.lane_guide.is_some() || peer.via_guide.is_some() {
+                continue;
+            }
+            let Some(route) = committed.route(index) else {
+                continue;
+            };
+            // A route that starts on another pad or on component copper is
+            // anchored to that pin; its copper connects that anchor to its
+            // target. Routes whose actual source is outside the component do
+            // not belong to it.
+            let actual_from = route.attach_source.as_ref().unwrap_or(&peer.from);
+            if !component.contains(actual_from) {
+                continue;
+            }
+            let target = match &peer.to {
+                ConnectionTarget::Pin(pin) => Some(pin),
+                ConnectionTarget::Plane => None,
+            };
+            // The anchor is an owner endpoint pin already in the component;
+            // prefer the declared `from` when it is one of them so the route
+            // records no separate attach source.
+            let anchor = if actual_from == &connection.from || target == Some(&connection.from) {
+                connection.from.clone()
+            } else {
+                actual_from.clone()
+            };
+            owner_anchors.push((index, anchor));
+            for state in route_copper_states(env.board, &env.maps.grid, route, connection.net) {
+                owner_by_state
+                    .entry(state)
+                    .and_modify(|owner| *owner = (*owner).min(index))
+                    .or_insert(index);
+            }
+        }
+        owner_anchors.sort_by_key(|&(index, _)| index);
+        copper_owners = owner_by_state.into_iter().collect();
+        copper_owners.sort_unstable();
+    }
     let mut states = Vec::new();
     for pin in &component {
         if let Some(cells) = env.pin_states.get(pin) {
             states.extend(cells.iter().copied());
         }
     }
+    states.extend(copper_owners.iter().map(|&(state, _)| state));
     states.sort_unstable();
     states.dedup();
     AttachSources {
         states,
         pins: component,
+        copper_owners,
+        owner_anchors,
     }
 }
 
 /// Maps a chosen source state back to the pin pad that contains it. The
 /// declared `from` pin wins when its pad holds the state; otherwise the first
 /// component pin in deterministic order that contains it is the actual source.
+/// Returns `None` when the state is copper rather than a component pin pad.
 fn source_pin_for_state(
     env: &RouteEnv<'_>,
     connection: &Connection,
     attach: &AttachSources,
     state: usize,
-) -> PinKey {
+) -> Option<PinKey> {
     if env
         .pin_states
         .get(&connection.from)
         .is_some_and(|states| states.binary_search(&state).is_ok())
     {
-        return connection.from.clone();
+        return Some(connection.from.clone());
     }
     for pin in &attach.pins {
         if env
@@ -9599,10 +9834,280 @@ fn source_pin_for_state(
             .get(pin)
             .is_some_and(|states| states.binary_search(&state).is_ok())
         {
-            return pin.clone();
+            return Some(pin.clone());
         }
     }
-    connection.from.clone()
+    None
+}
+
+/// Grid states covered by the copper of one route on its net: trace copper
+/// cells strictly inside the trace width and via copper cells on every layer of
+/// the via shape. Sorted and deduplicated.
+fn route_copper_states(
+    board: &Board,
+    grid: &crate::grid::Grid,
+    route: &RouteCopper,
+    net: usize,
+) -> Vec<usize> {
+    let cells = grid.cells();
+    let layers = board.layers.len();
+    let mut states = Vec::new();
+    for trace in &route.traces {
+        if trace.net != net || trace.layer >= layers || trace.points.len() < 2 {
+            continue;
+        }
+        let reach = trace_reach(trace);
+        let mut bbox = BBox::new(trace.points[0], trace.points[0]);
+        for &point in &trace.points[1..] {
+            bbox = bbox.union(BBox::new(point, point));
+        }
+        let Some((x0, x1, y0, y1)) = grid.bbox_cells(bbox.expanded(reach)) else {
+            continue;
+        };
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let cell = y * grid.width + x;
+                if trace_covers_point(trace, grid.center(cell)) {
+                    states.push(trace.layer * cells + cell);
+                }
+            }
+        }
+    }
+    for via in &route.vias {
+        if via.net != net {
+            continue;
+        }
+        let Some(definition) = board.vias.get(via.def) else {
+            continue;
+        };
+        for (layer, shape) in &definition.shapes {
+            if *layer >= layers {
+                continue;
+            }
+            let Some((x0, x1, y0, y1)) = grid.bbox_cells(via_shape_bbox(shape, via.center)) else {
+                continue;
+            };
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let cell = y * grid.width + x;
+                    if via_shape_contains(shape, via.center, grid.center(cell)) {
+                        states.push(*layer * cells + cell);
+                    }
+                }
+            }
+        }
+    }
+    states.sort_unstable();
+    states.dedup();
+    states
+}
+
+/// Strict interior reach of a trace: the copper edge itself is excluded so a
+/// mid-trace attach point is always inside the owner's copper, not merely
+/// touching its boundary. A trace narrower than one grid cell keeps its
+/// centerline cells.
+fn trace_reach(trace: &Trace) -> i64 {
+    let half = trace.width.max(1) / 2;
+    if trace.width >= 2 {
+        (half - 1).max(0)
+    } else {
+        0
+    }
+}
+
+fn trace_covers_point(trace: &Trace, point: Point) -> bool {
+    if trace.points.len() < 2 {
+        return false;
+    }
+    let reach = trace_reach(trace);
+    trace.points.windows(2).any(|pair| match pair {
+        [first, second] => point_segment_within(point, *first, *second, reach),
+        _ => false,
+    })
+}
+
+/// True when the point lies strictly inside a via copper shape. The padstack
+/// shapes are relative to the via center. Polygon via shapes keep their filled
+/// area (the router models them as pads).
+fn via_shape_contains(shape: &Shape, center: Point, point: Point) -> bool {
+    shape.contains_inflated(Point::new(point.x - center.x, point.y - center.y), -1)
+}
+
+/// Bounding box of a via padstack shape translated to the via center.
+fn via_shape_bbox(shape: &Shape, center: Point) -> BBox {
+    let bbox = shape.bbox();
+    BBox::new(
+        Point::new(bbox.min.x + center.x, bbox.min.y + center.y),
+        Point::new(bbox.max.x + center.x, bbox.max.y + center.y),
+    )
+}
+
+/// True when the route's own copper covers the linear grid state (layer, cell).
+fn route_covers_state(
+    board: &Board,
+    grid: &crate::grid::Grid,
+    route: &RouteCopper,
+    state: usize,
+) -> bool {
+    let cells = grid.cells();
+    if cells == 0 {
+        return false;
+    }
+    let layer = state / cells;
+    let cell = state % cells;
+    if layer >= board.layers.len() || cell >= cells {
+        return false;
+    }
+    let point = grid.center(cell);
+    if route
+        .traces
+        .iter()
+        .any(|trace| trace.layer == layer && trace_covers_point(trace, point))
+    {
+        return true;
+    }
+    route.vias.iter().any(|via| {
+        board.vias.get(via.def).is_some_and(|definition| {
+            definition.shapes.iter().any(|(via_layer, shape)| {
+                *via_layer == layer && via_shape_contains(shape, via.center, point)
+            })
+        })
+    })
+}
+
+/// Transitive closure of roots under copper dependencies: every route in the
+/// result is a root or depends directly or transitively on a route in the
+/// result. Sorted and deduplicated.
+fn copper_dependent_closure(routes: &[Option<RouteCopper>], roots: &[usize]) -> Vec<usize> {
+    let mut closure: BTreeSet<usize> = roots.iter().copied().collect();
+    loop {
+        let mut grew = false;
+        for (index, route) in routes.iter().enumerate() {
+            let Some(owner) = route
+                .as_ref()
+                .and_then(|route| route.copper_dep.map(|dependency| dependency.owner))
+            else {
+                continue;
+            };
+            if closure.contains(&owner) && closure.insert(index) {
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    closure.into_iter().collect()
+}
+
+/// True when any committed route is copper-attached to the given route's copper.
+fn route_has_copper_dependents(routes: &[Option<RouteCopper>], index: usize) -> bool {
+    routes.iter().flatten().any(|route| {
+        route
+            .copper_dep
+            .is_some_and(|dependency| dependency.owner == index)
+    })
+}
+
+/// Verifies the copper-dependency invariant: every `copper_dep` points to a
+/// distinct committed owner whose copper still covers the recorded attach cell,
+/// and the child's own copper covers that cell too. A violation means a branch
+/// would be stranded on copper that a later pass removed.
+fn validate_copper_dependencies(
+    board: &Board,
+    grid: &crate::grid::Grid,
+    routes: &[Option<RouteCopper>],
+) -> Result<(), String> {
+    for (index, route) in routes.iter().enumerate() {
+        let Some(route) = route else {
+            continue;
+        };
+        let Some(dependency) = route.copper_dep else {
+            continue;
+        };
+        if dependency.owner == index || dependency.owner >= routes.len() {
+            return Err(format!(
+                "route {index} depends on invalid owner {}",
+                dependency.owner
+            ));
+        }
+        let Some(owner) = routes[dependency.owner].as_ref() else {
+            return Err(format!(
+                "route {index} depends on uncommitted route {}",
+                dependency.owner
+            ));
+        };
+        if !route_covers_state(board, grid, owner, dependency.cell) {
+            return Err(format!(
+                "route {index} attach cell {} is not covered by owner {}",
+                dependency.cell, dependency.owner
+            ));
+        }
+        if !route_covers_state(board, grid, route, dependency.cell) {
+            return Err(format!(
+                "route {index} attach cell {} is not covered by its own copper",
+                dependency.cell
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Removes every route whose copper dependency is invalid, plus every route
+/// that transitively depends on one, so a stranded branch can never be emitted
+/// even if a future mutation path breaks the invariant. Returns the number of
+/// dropped routes. With a correct construction this is always zero.
+fn drop_invalid_copper_attachments(
+    board: &Board,
+    grid: &crate::grid::Grid,
+    routes: &mut [Option<RouteCopper>],
+) -> usize {
+    let mut invalid: Vec<usize> = Vec::new();
+    for (index, route) in routes.iter().enumerate() {
+        let Some(route) = route else {
+            continue;
+        };
+        let Some(dependency) = route.copper_dep else {
+            continue;
+        };
+        let owner_valid = dependency.owner != index
+            && dependency.owner < routes.len()
+            && routes[dependency.owner]
+                .as_ref()
+                .is_some_and(|owner| route_covers_state(board, grid, owner, dependency.cell));
+        let child_valid = route_covers_state(board, grid, route, dependency.cell);
+        if !owner_valid || !child_valid {
+            invalid.push(index);
+        }
+    }
+    if invalid.is_empty() {
+        return 0;
+    }
+    let closure = copper_dependent_closure(routes, &invalid);
+    let mut dropped = 0_usize;
+    for index in closure {
+        if let Some(route) = routes.get_mut(index)
+            && route.take().is_some()
+        {
+            dropped += 1;
+        }
+    }
+    dropped
+}
+
+/// Debug-gated invariant check for route-set commits. Construction keeps the
+/// invariant, so release builds do not pay for geometric re-validation; tests
+/// and debug runs catch any regression.
+fn debug_assert_copper_dependencies(
+    board: &Board,
+    grid: &crate::grid::Grid,
+    routes: &[Option<RouteCopper>],
+) {
+    debug_assert_eq!(
+        validate_copper_dependencies(board, grid, routes),
+        Ok(()),
+        "copper attach dependency invariant violated"
+    );
 }
 
 /// Routes one connection with the multi-source attach extension. The trial
@@ -9755,7 +10260,7 @@ fn route_connection_for_attempt(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "the hard search keeps source/target setup, guidance and copper checks together"
+    reason = "source/target sets, hard search and attach metadata are resolved in one routing attempt"
 )]
 fn route_connection(
     env: &RouteEnv<'_>,
@@ -9848,11 +10353,34 @@ fn route_connection(
     if optimizer && path.len() < 2 {
         return None;
     }
-    // Remember which pin pad actually starts the path when it attached to a
-    // different pad in the source component. Later component lookups must use
-    // this real source, not the declared `from`, or they would overstate which
-    // pins this copper connects.
-    let actual_source = source_pin_for_state(env, connection, attach, *path.first()?);
+    // Remember which pad or copper anchor actually starts the path. A path that
+    // starts on routed copper of an owner route records a copper dependency so
+    // later rip-up, repair and optimizer passes carry its children with it.
+    // Later component lookups must use this real anchor, not the declared
+    // `from`, or they would overstate which pins this copper connects.
+    let first_state = *path.first()?;
+    let (actual_source, copper_dep) =
+        match source_pin_for_state(env, connection, attach, first_state) {
+            Some(pin) => (pin, None),
+            None => match attach.copper_owner(first_state) {
+                Some(owner) => {
+                    let anchor = attach
+                        .owner_anchor(owner)
+                        .cloned()
+                        .unwrap_or_else(|| connection.from.clone());
+                    (
+                        anchor,
+                        Some(CopperDependency {
+                            owner,
+                            cell: first_state,
+                        }),
+                    )
+                }
+                // Sources are either component pads or owner copper; this
+                // fallback keeps the declared pin when neither matches.
+                None => (connection.from.clone(), None),
+            },
+        };
     // Guided dense-bus links keep their grid path: the geometric shortcut pass
     // knows nothing about the planned lanes, so simplifying would cut across
     // lanes that are routed later. Collinear reduction is still applied inside
@@ -9876,6 +10404,7 @@ fn route_connection(
     } else {
         Some(actual_source)
     };
+    copper.copper_dep = copper_dep;
     for (index, first) in copper.vias.iter().enumerate() {
         for second in copper.vias.iter().skip(index + 1) {
             if env
@@ -10167,6 +10696,7 @@ fn path_to_copper(
         traces,
         vias,
         attach_source: None,
+        copper_dep: None,
     })
 }
 
@@ -12702,6 +13232,7 @@ mod tests {
             }],
             vias: Vec::new(),
             attach_source: None,
+            copper_dep: None,
         };
         let mut routes = vec![Some(route(0)), None];
         let best = vec![Some(route(0)), Some(route(1000))];
@@ -12739,6 +13270,7 @@ mod tests {
             }],
             vias: Vec::new(),
             attach_source: None,
+            copper_dep: None,
         };
         let routed = vec![Some(route.clone()), None];
         assert_eq!(
@@ -12756,6 +13288,7 @@ mod tests {
             }],
             vias: Vec::new(),
             attach_source: None,
+            copper_dep: None,
         });
         assert_ne!(
             route_state_hash(&routed, &[1]),
@@ -15069,6 +15602,7 @@ mod tests {
                 traces: vec![blocking],
                 vias: Vec::new(),
                 attach_source: None,
+                copper_dep: None,
             }),
         ];
         let net_connections = connection_indices_by_net(&connections, board.nets.len());
@@ -15195,6 +15729,7 @@ mod tests {
                 traces: vec![blocking],
                 vias: Vec::new(),
                 attach_source: None,
+                copper_dep: None,
             }),
         ];
         let net_connections = connection_indices_by_net(&connections, board.nets.len());
@@ -15306,6 +15841,7 @@ mod tests {
                 traces: vec![blocking],
                 vias: Vec::new(),
                 attach_source: None,
+                copper_dep: None,
             }),
         ];
         let net_connections = connection_indices_by_net(&connections, board.nets.len());
@@ -15582,6 +16118,7 @@ mod tests {
         let attach = super::AttachSources {
             states: target_states.clone(),
             pins: vec![harness.connections[index].from.clone(), target],
+            ..super::AttachSources::default()
         };
         let env = harness.env_with_maps(&harness.maps);
         let candidate = super::route_connection(
@@ -15628,6 +16165,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "component-pad source assertions stay in one scenario"
+    )]
     fn attach_sources_use_only_from_component_pads_and_skip_guided_links() {
         let board = steiner_board(
             &[
@@ -15668,6 +16209,7 @@ mod tests {
                 ])],
                 vias: Vec::new(),
                 attach_source: None,
+                copper_dep: None,
             }),
             None,
             Some(RouteCopper {
@@ -15677,6 +16219,7 @@ mod tests {
                 ])],
                 vias: Vec::new(),
                 attach_source: None,
+                copper_dep: None,
             }),
         ];
         let env = RouteEnv {
@@ -15695,6 +16238,7 @@ mod tests {
             reachability_budget: options.reachability_budget_cells,
             angle_restriction: options.angle_restriction,
             coarse_guidance: false,
+            copper_attach: options.copper_attach_active(),
         };
         let attached = attach_source_states(&env, 1, &connections[1], &routes, &[]);
         let mut expected = pin_states[&connections[0].from].clone();
@@ -15769,6 +16313,7 @@ mod tests {
             }],
             vias: Vec::new(),
             attach_source: None,
+            copper_dep: None,
         };
         let routes = vec![Some(route.clone()), Some(route)];
         let env = RouteEnv {
@@ -15787,6 +16332,7 @@ mod tests {
             reachability_budget: options.reachability_budget_cells,
             angle_restriction: options.angle_restriction,
             coarse_guidance: false,
+            copper_attach: options.copper_attach_active(),
         };
         assert!(
             attach_source_states(&env, 1, &connections[1], &routes, &[])
@@ -15825,6 +16371,7 @@ mod tests {
                 ])],
                 vias: Vec::new(),
                 attach_source: None,
+                copper_dep: None,
             }),
             None,
             Some(RouteCopper {
@@ -15834,6 +16381,7 @@ mod tests {
                 ])],
                 vias: Vec::new(),
                 attach_source: None,
+                copper_dep: None,
             }),
         ];
         let mut wide = harness.connections.clone();
@@ -15864,6 +16412,912 @@ mod tests {
                 .is_empty(),
             "a wide crossing dense bus must disable attach sources"
         );
+    }
+
+    fn copper_attach_options() -> RouterOptions {
+        let mut options = steiner_test_options();
+        options.copper_attach = true;
+        options
+    }
+
+    fn copper_grid_cell(grid: &crate::grid::Grid, x: i64, y: i64) -> usize {
+        grid.cell_of(Point::new(x, y))
+            .unwrap_or_else(|| panic!("point ({x}, {y}) is outside the grid"))
+    }
+
+    fn copper_grid_point(grid: &crate::grid::Grid, x: i64, y: i64) -> Point {
+        grid.center(copper_grid_cell(grid, x, y))
+    }
+
+    fn copper_attach_route(points: Vec<Point>, layer: usize, width: i64) -> Trace {
+        Trace {
+            net: 0,
+            layer,
+            width,
+            points,
+            protected: false,
+        }
+    }
+
+    fn t_junction_board() -> Board {
+        steiner_board(
+            &[
+                ("A", 2_000, 5_000),
+                ("B", 6_000, 5_000),
+                ("C", 4_000, 1_000),
+            ],
+            Vec::new(),
+        )
+    }
+
+    fn connection_index(connections: &[Connection], from: &str, to: &str) -> usize {
+        connections
+            .iter()
+            .position(|connection| {
+                connection.from.component == from
+                    && matches!(&connection.to, ConnectionTarget::Pin(pin) if pin.component == to)
+            })
+            .unwrap_or_else(|| panic!("missing connection {from}->{to}"))
+    }
+
+    #[test]
+    fn copper_attach_is_opt_in_and_gated_by_dense_bus_and_octilinear() {
+        let mut board = steiner_board(
+            &[
+                ("A", 2_000, 2_000),
+                ("B", 3_000, 2_000),
+                ("C", 9_000, 2_000),
+                ("D", 10_000, 2_000),
+            ],
+            Vec::new(),
+        );
+        board.name = "copper-gate".to_string();
+        let grid = crate::grid::build_grid(&board, &steiner_test_options().map);
+        let p = |x, y| copper_grid_point(&grid, x, y);
+        let route = RouteCopper {
+            traces: vec![copper_attach_route(
+                vec![p(2_000, 2_000), p(3_000, 2_000)],
+                0,
+                250,
+            )],
+            vias: Vec::new(),
+            attach_source: None,
+            copper_dep: None,
+        };
+        let routes = vec![Some(route), None, None];
+        let off_harness = steiner_harness(board.clone(), steiner_test_options());
+        let off_env = off_harness.env_with_maps(&off_harness.maps);
+        let off = attach_source_states(&off_env, 1, &off_harness.connections[1], &routes, &[]);
+        let mut expected = off_harness.pin_states[&off_harness.connections[1].from].clone();
+        expected.extend(
+            off_harness.pin_states[&off_harness.connections[0].from]
+                .iter()
+                .copied(),
+        );
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(off.states, expected, "copper attach must be opt-in");
+        assert_eq!(off.copper_owners.len(), 0);
+
+        let mut on_harness = steiner_harness(board.clone(), copper_attach_options());
+        let on_env = on_harness.env_with_maps(&on_harness.maps);
+        let on = attach_source_states(&on_env, 1, &on_harness.connections[1], &routes, &[]);
+        assert!(
+            !on.copper_owners.is_empty(),
+            "trace copper must be offered when copper attach is enabled"
+        );
+        assert!(
+            on.states.len() > expected.len(),
+            "trace copper must add source states beyond the component pads"
+        );
+        let owner_pin = on
+            .owner_anchor(0)
+            .cloned()
+            .unwrap_or_else(|| panic!("owner anchor"));
+        assert_eq!(
+            owner_pin, on_harness.connections[1].from,
+            "the B-C branch starts at B, an endpoint of the A-B owner"
+        );
+        assert!(on.pins.contains(&owner_pin));
+
+        // Any dense-bus link in the router model disables copper attach.
+        on_harness.connections[0].bus_crossing = true;
+        let gated_env = on_harness.env_with_maps(&on_harness.maps);
+        let gated = attach_source_states(&gated_env, 1, &on_harness.connections[1], &routes, &[]);
+        assert_eq!(gated.copper_owners.len(), 0);
+        assert_eq!(gated.states, expected);
+
+        let mut grouped_harness = steiner_harness(board.clone(), copper_attach_options());
+        grouped_harness.connections[0].bus_group = Some(0);
+        let grouped_env = grouped_harness.env_with_maps(&grouped_harness.maps);
+        let grouped = attach_source_states(
+            &grouped_env,
+            1,
+            &grouped_harness.connections[1],
+            &routes,
+            &[],
+        );
+        assert_eq!(grouped.copper_owners.len(), 0);
+        assert_eq!(grouped.states, expected);
+
+        // octilinear_style rewrites parent traces, so the two are mutually exclusive.
+        let mut style_options = copper_attach_options();
+        style_options.octilinear_style = true;
+        assert!(!style_options.copper_attach_active());
+        let style_harness = steiner_harness(board, style_options);
+        let style_env = style_harness.env_with_maps(&style_harness.maps);
+        let styled =
+            attach_source_states(&style_env, 1, &style_harness.connections[1], &routes, &[]);
+        assert_eq!(styled.copper_owners.len(), 0);
+    }
+
+    #[test]
+    fn copper_rasterization_covers_trace_and_via_interior_only() {
+        let board = optimizer_two_layer_board(&[(0, "A", 3_000, 3_000)]);
+        let options = steiner_test_options();
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let cells = grid.cells();
+        let middle = copper_grid_cell(&grid, 5_000, 5_000);
+        let y = middle / grid.width;
+        let x0 = copper_grid_cell(&grid, 3_000, 5_000) % grid.width;
+        let x1 = copper_grid_cell(&grid, 7_000, 5_000) % grid.width;
+        let mid_x = x0.midpoint(x1);
+        let trace = copper_attach_route(
+            vec![
+                grid.center(y * grid.width + x0),
+                grid.center(y * grid.width + x1),
+            ],
+            0,
+            600,
+        );
+        let via_center = grid.center(y * grid.width + mid_x);
+        let route = RouteCopper {
+            traces: vec![trace],
+            vias: vec![Via {
+                net: 0,
+                def: 0,
+                center: via_center,
+                protected: false,
+            }],
+            attach_source: None,
+            copper_dep: None,
+        };
+        let states = super::route_copper_states(&board, &grid, &route, 0);
+        let cell = |x: usize, row: usize| row * grid.width + x;
+        let probe_x = x0 + 1;
+        assert!(states.contains(&cell(mid_x, y)));
+        assert!(
+            states.contains(&cell(probe_x, y + 2)),
+            "200 board units from the centerline is inside a 600-wide trace"
+        );
+        assert!(
+            !states.contains(&cell(probe_x, y + 3)),
+            "the 300-unit trace boundary is excluded away from the via"
+        );
+        assert!(
+            !states.contains(&(cells + cell(x0, y))),
+            "trace copper must not leak onto other layers"
+        );
+        assert!(
+            states.contains(&(cells + cell(mid_x, y + 3))),
+            "via copper must be offered on its layer"
+        );
+        assert!(
+            !states.contains(&(cells + cell(mid_x, y + 4))),
+            "the via copper boundary is excluded"
+        );
+    }
+
+    #[test]
+    fn copper_owner_is_lowest_index_and_anchor_is_component_pin() {
+        let board = steiner_board(
+            &[
+                ("A", 2_000, 2_000),
+                ("B", 3_000, 2_000),
+                ("C", 9_000, 2_000),
+                ("D", 10_000, 2_000),
+            ],
+            Vec::new(),
+        );
+        let options = copper_attach_options();
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let p = |x, y| copper_grid_point(&grid, x, y);
+        let harness = steiner_harness(board, options);
+        let ab = connection_index(&harness.connections, "A", "B");
+        let bc = connection_index(&harness.connections, "B", "C");
+        let cd = connection_index(&harness.connections, "C", "D");
+        let route = |a: Point, b: Point| RouteCopper {
+            traces: vec![copper_attach_route(vec![a, b], 0, 250)],
+            vias: Vec::new(),
+            attach_source: None,
+            copper_dep: None,
+        };
+        let mut routes = vec![None; harness.connections.len()];
+        routes[ab] = Some(route(p(2_000, 2_000), p(3_000, 2_000)));
+        routes[bc] = Some(route(p(3_000, 2_000), p(9_000, 2_000)));
+        let env = harness.env_with_maps(&harness.maps);
+        let attached = attach_source_states(&env, cd, &harness.connections[cd], &routes, &[]);
+        let shared = copper_grid_cell(&grid, 3_000, 2_000);
+        assert_eq!(
+            attached.copper_owner(shared),
+            Some(ab),
+            "the lowest route index must own a shared copper cell"
+        );
+        assert_eq!(
+            attached.owner_anchor(ab).map(|pin| pin.component.as_str()),
+            Some("A"),
+            "C is not an endpoint of A-B, so A-B anchors at A"
+        );
+        assert_eq!(
+            attached.owner_anchor(bc).map(|pin| pin.component.as_str()),
+            Some("C"),
+            "C is the target of B-C, so B-C anchors at C"
+        );
+        for owner in [ab, bc] {
+            let anchor = attached
+                .owner_anchor(owner)
+                .unwrap_or_else(|| panic!("owner anchor"));
+            assert!(
+                attached.pins.contains(anchor),
+                "owner anchor must be a component pin"
+            );
+        }
+    }
+
+    #[test]
+    fn copper_dependency_closure_validator_and_drop_gate() {
+        let board = steiner_board(
+            &[
+                ("A", 2_000, 2_000),
+                ("B", 3_000, 2_000),
+                ("C", 9_000, 2_000),
+                ("D", 10_000, 2_000),
+            ],
+            Vec::new(),
+        );
+        let options = steiner_test_options();
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let cells = grid.cells();
+        let p = |x, y| copper_grid_point(&grid, x, y);
+        let attach_state = copper_grid_cell(&grid, 2_500, 2_000);
+        let attach_point = grid.center(attach_state % cells);
+        let parent = RouteCopper {
+            traces: vec![copper_attach_route(
+                vec![p(2_000, 2_000), p(3_000, 2_000)],
+                0,
+                250,
+            )],
+            vias: Vec::new(),
+            attach_source: None,
+            copper_dep: None,
+        };
+        let child = RouteCopper {
+            traces: vec![copper_attach_route(
+                vec![attach_point, p(9_000, 2_000)],
+                0,
+                250,
+            )],
+            vias: Vec::new(),
+            attach_source: None,
+            copper_dep: Some(super::CopperDependency {
+                owner: 0,
+                cell: attach_state,
+            }),
+        };
+        let grandchild = RouteCopper {
+            traces: vec![copper_attach_route(
+                vec![attach_point, p(10_000, 2_000)],
+                0,
+                250,
+            )],
+            vias: Vec::new(),
+            attach_source: None,
+            copper_dep: Some(super::CopperDependency {
+                owner: 1,
+                cell: attach_state,
+            }),
+        };
+        let routes = vec![Some(parent), Some(child), Some(grandchild), None];
+        assert_eq!(
+            super::copper_dependent_closure(&routes, &[0]),
+            vec![0, 1, 2]
+        );
+        assert_eq!(super::copper_dependent_closure(&routes, &[1]), vec![1, 2]);
+        assert!(super::route_has_copper_dependents(&routes, 0));
+        assert!(!super::route_has_copper_dependents(&routes, 2));
+        assert_eq!(
+            super::validate_copper_dependencies(&board, &grid, &routes),
+            Ok(())
+        );
+
+        let mut broken = routes.clone();
+        broken[0] = None;
+        assert!(
+            super::validate_copper_dependencies(&board, &grid, &broken).is_err(),
+            "a missing owner must be detected"
+        );
+
+        let far_state = copper_grid_cell(&grid, 7_000, 8_000);
+        let mut moved = routes.clone();
+        if let Some(route) = moved[1].as_mut() {
+            route.traces = vec![copper_attach_route(
+                vec![grid.center(far_state % cells), p(9_000, 2_000)],
+                0,
+                250,
+            )];
+            route.copper_dep = Some(super::CopperDependency {
+                owner: 0,
+                cell: far_state,
+            });
+        }
+        assert!(
+            super::validate_copper_dependencies(&board, &grid, &moved).is_err(),
+            "a child whose attach cell is off the owner copper must be detected"
+        );
+        let dropped = super::drop_invalid_copper_attachments(&board, &grid, &mut moved);
+        assert_eq!(
+            dropped, 2,
+            "the invalid child and its grandchild are dropped"
+        );
+        assert!(moved[0].is_some());
+        assert!(moved[1].is_none());
+        assert!(moved[2].is_none());
+        assert_eq!(
+            super::validate_copper_dependencies(&board, &grid, &moved),
+            Ok(())
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dependency tracking and the pin-only comparison share one T-junction setup"
+    )]
+    fn copper_attach_records_mid_trace_dependency_and_shortens_branch() {
+        let board = t_junction_board();
+        let grid = crate::grid::build_grid(&board, &steiner_test_options().map);
+        let options = copper_attach_options();
+        let mut harness = steiner_harness(board, options.clone());
+        let mut searcher = steiner_searcher(grid, harness.board.layers.len(), &options);
+        let ab = connection_index(&harness.connections, "A", "B");
+        let branch = harness
+            .connections
+            .iter()
+            .position(|connection| {
+                matches!(&connection.to, ConnectionTarget::Pin(pin) if pin.component == "C")
+            })
+            .unwrap_or_else(|| panic!("missing branch to C"));
+        let mut routes = vec![None; harness.connections.len()];
+        let first = harness
+            .route(&mut searcher, ab, &routes, &[])
+            .unwrap_or_else(|| panic!("A-B should route"));
+        assert_eq!(first.copper_dep, None);
+        harness
+            .maps
+            .add_copper(&harness.board, &first.traces, &first.vias);
+        routes[ab] = Some(first);
+        let second = harness
+            .route(&mut searcher, branch, &routes, &[])
+            .unwrap_or_else(|| panic!("the C branch should route"));
+        let dependency = second
+            .copper_dep
+            .unwrap_or_else(|| panic!("the C branch must start on the A-B trunk copper"));
+        assert_eq!(dependency.owner, ab);
+        assert!(
+            super::route_covers_state(
+                &harness.board,
+                &grid,
+                routes[ab]
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("A-B route must be committed")),
+                dependency.cell
+            ),
+            "the attach cell must lie on the owner copper"
+        );
+        assert!(super::route_covers_state(
+            &harness.board,
+            &grid,
+            &second,
+            dependency.cell
+        ));
+        assert_eq!(
+            second.attach_source, None,
+            "the branch starts at an owner endpoint and anchors to it"
+        );
+        routes[branch] = Some(second.clone());
+        assert_eq!(
+            super::validate_copper_dependencies(&harness.board, &grid, &routes),
+            Ok(())
+        );
+        let mut complete = harness.board.clone();
+        for route in routes.iter().flatten() {
+            complete.traces.extend(route.traces.iter().cloned());
+            complete.placed_vias.extend(route.vias.iter().cloned());
+        }
+        let analysis = crate::connectivity::analyze_net(&complete, 0);
+        let pins = &harness.board.nets[0].pins;
+        let root = analysis
+            .root(&pins[0])
+            .unwrap_or_else(|| panic!("A must have copper"));
+        for pin in pins {
+            assert_eq!(
+                analysis.root(pin),
+                Some(root),
+                "pin {} must stay connected",
+                pin.component
+            );
+        }
+
+        // The same tree routed pin-only needs a longer C branch.
+        let pin_options = steiner_test_options();
+        let mut pin_harness = steiner_harness(harness.board.clone(), pin_options.clone());
+        let mut pin_searcher = steiner_searcher(grid, pin_harness.board.layers.len(), &pin_options);
+        let mut pin_routes = vec![None; pin_harness.connections.len()];
+        let pin_first = pin_harness
+            .route(&mut pin_searcher, ab, &pin_routes, &[])
+            .unwrap_or_else(|| panic!("pin-only A-B should route"));
+        pin_harness
+            .maps
+            .add_copper(&pin_harness.board, &pin_first.traces, &pin_first.vias);
+        pin_routes[ab] = Some(pin_first);
+        let pin_second = pin_harness
+            .route(&mut pin_searcher, branch, &pin_routes, &[])
+            .unwrap_or_else(|| panic!("pin-only C branch should route"));
+        // `route_copper_length` is the Chebyshev search metric; compare the
+        // physical Manhattan copper length here.
+        let copper_length = |route: &RouteCopper| {
+            route
+                .traces
+                .iter()
+                .map(|trace| {
+                    trace
+                        .points
+                        .windows(2)
+                        .map(|pair| (pair[1].x - pair[0].x).abs() + (pair[1].y - pair[0].y).abs())
+                        .sum::<i64>()
+                })
+                .sum::<i64>()
+        };
+        assert!(
+            copper_length(&second) < copper_length(&pin_second),
+            "mid-trace attach {} should be shorter than pin-only {}",
+            copper_length(&second),
+            copper_length(&pin_second)
+        );
+    }
+
+    #[test]
+    fn copper_attach_uses_via_copper_and_records_dependency() {
+        let board = optimizer_two_layer_board(&[
+            (0, "A", 2_000, 5_000),
+            (0, "B", 6_000, 5_000),
+            (0, "C", 4_000, 1_000),
+        ]);
+        let options = copper_attach_options();
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let cells = grid.cells();
+        let p = |x, y| copper_grid_point(&grid, x, y);
+        let mut harness = steiner_harness(board, options.clone());
+        let ab = connection_index(&harness.connections, "A", "B");
+        let branch = harness
+            .connections
+            .iter()
+            .position(|connection| {
+                matches!(&connection.to, ConnectionTarget::Pin(pin) if pin.component == "C")
+            })
+            .unwrap_or_else(|| panic!("missing branch to C"));
+        let a = p(2_000, 5_000);
+        let b = p(6_000, 5_000);
+        let v1 = p(4_000, 5_000);
+        let v2 = p(5_000, 5_000);
+        let owner_route = RouteCopper {
+            traces: vec![
+                copper_attach_route(vec![a, v1], 0, 250),
+                copper_attach_route(vec![v1, v2], 1, 250),
+                copper_attach_route(vec![v2, b], 0, 250),
+            ],
+            vias: vec![
+                Via {
+                    net: 0,
+                    def: 0,
+                    center: v1,
+                    protected: false,
+                },
+                Via {
+                    net: 0,
+                    def: 0,
+                    center: v2,
+                    protected: false,
+                },
+            ],
+            attach_source: None,
+            copper_dep: None,
+        };
+        harness
+            .maps
+            .add_copper(&harness.board, &owner_route.traces, &owner_route.vias);
+        let mut routes = vec![None; harness.connections.len()];
+        routes[ab] = Some(owner_route);
+        let mut searcher = steiner_searcher(grid, harness.board.layers.len(), &options);
+        let second = harness
+            .route(&mut searcher, branch, &routes, &[])
+            .unwrap_or_else(|| panic!("the C branch should route"));
+        let dependency = second
+            .copper_dep
+            .unwrap_or_else(|| panic!("the C branch must attach to via copper"));
+        assert_eq!(dependency.owner, ab);
+        let attach_point = grid.center(dependency.cell % cells);
+        assert!(
+            attach_point.y < v1.y,
+            "the attach cell should be via copper below the trace centerline, got {attach_point:?}"
+        );
+        assert!(
+            attach_point.distance_sq(v1) <= i128::from(399 * 399),
+            "the attach cell must be inside the nearer via copper, got {attach_point:?}"
+        );
+        assert_eq!(
+            dependency.cell / cells,
+            0,
+            "the attach must use the pad-layer copper of the via"
+        );
+        assert!(super::route_covers_state(
+            &harness.board,
+            &grid,
+            routes[ab]
+                .as_ref()
+                .unwrap_or_else(|| panic!("A-B route must be committed")),
+            dependency.cell
+        ));
+        assert!(super::route_covers_state(
+            &harness.board,
+            &grid,
+            &second,
+            dependency.cell
+        ));
+        routes[branch] = Some(second);
+        assert_eq!(
+            super::validate_copper_dependencies(&harness.board, &grid, &routes),
+            Ok(())
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "protect refusal and cascade restore are validated against one route tree"
+    )]
+    fn ripup_cascades_to_copper_attached_dependents() {
+        let board = steiner_board(
+            &[
+                ("A", 2_000, 2_000),
+                ("B", 3_000, 2_000),
+                ("C", 9_000, 2_000),
+                ("D", 10_000, 2_000),
+            ],
+            Vec::new(),
+        );
+        let options = copper_attach_options();
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let cells = grid.cells();
+        let p = |x, y| copper_grid_point(&grid, x, y);
+        let mut harness = steiner_harness(board, options.clone());
+        let ab = connection_index(&harness.connections, "A", "B");
+        let bc = connection_index(&harness.connections, "B", "C");
+        let cd = connection_index(&harness.connections, "C", "D");
+        let attach_state = copper_grid_cell(&grid, 2_500, 2_000);
+        let attach_point = grid.center(attach_state % cells);
+        let parent = RouteCopper {
+            traces: vec![copper_attach_route(
+                vec![p(2_000, 2_000), p(3_000, 2_000)],
+                0,
+                250,
+            )],
+            vias: Vec::new(),
+            attach_source: None,
+            copper_dep: None,
+        };
+        let child = RouteCopper {
+            traces: vec![copper_attach_route(
+                vec![attach_point, p(9_000, 2_000)],
+                0,
+                250,
+            )],
+            vias: Vec::new(),
+            attach_source: None,
+            copper_dep: Some(super::CopperDependency {
+                owner: ab,
+                cell: attach_state,
+            }),
+        };
+        let mut routes = vec![None; harness.connections.len()];
+        routes[ab] = Some(parent.clone());
+        routes[bc] = Some(child.clone());
+        harness
+            .maps
+            .add_copper(&harness.board, &parent.traces, &parent.vias);
+        harness
+            .maps
+            .add_copper(&harness.board, &child.traces, &child.vias);
+        assert_eq!(
+            super::validate_copper_dependencies(&harness.board, &grid, &routes),
+            Ok(())
+        );
+        let extra_traces: [Trace; 0] = [];
+        let extra_vias: [Via; 0] = [];
+        let args = RipupArgs {
+            board: &harness.board,
+            options: &harness.options,
+            connections: &harness.connections,
+            net_connections: &harness.net_connections,
+            via_links: &harness.via_links,
+            pin_states: &harness.pin_states,
+            planes_by_net: &harness.planes_by_net,
+            extra_traces: &extra_traces,
+            extra_vias: &extra_vias,
+            history: &harness.history,
+            workers: None,
+        };
+        let mut searcher = steiner_searcher(grid, harness.board.layers.len(), &options);
+        let mut ripups = 0_u32;
+        let mut guard_routes = routes.clone();
+        let refused = super::apply_ripup_and_route(
+            &args,
+            cd,
+            &std::collections::HashSet::from([ab]),
+            &mut guard_routes,
+            &mut harness.maps,
+            &mut searcher,
+            &mut ripups,
+            true,
+            &[bc],
+        );
+        assert!(
+            !refused,
+            "a protected copper-attached dependent must block the rip-up"
+        );
+        assert_eq!(ripups, 0);
+        assert_eq!(guard_routes, routes);
+
+        assert_eq!(
+            super::copper_dependent_closure(&routes, &[ab]),
+            vec![ab, bc]
+        );
+        let mut cascade_routes = routes.clone();
+        let changed = super::apply_ripup_and_route(
+            &args,
+            cd,
+            &std::collections::HashSet::from([ab]),
+            &mut cascade_routes,
+            &mut harness.maps,
+            &mut searcher,
+            &mut ripups,
+            true,
+            &[],
+        );
+        assert!(
+            changed,
+            "the cascade rip-up should route C-D and restore both ripped routes"
+        );
+        assert_eq!(ripups, 1);
+        assert!(cascade_routes.iter().all(Option::is_some));
+        assert_eq!(
+            super::validate_copper_dependencies(&harness.board, &grid, &cascade_routes),
+            Ok(())
+        );
+        assert!(
+            cascade_routes[bc]
+                .as_ref()
+                .unwrap_or_else(|| panic!("B-C route must be restored"))
+                .copper_dep
+                .is_none(),
+            "the old child dependency must not survive the rip-up"
+        );
+        let mut complete = harness.board.clone();
+        for route in cascade_routes.iter().flatten() {
+            complete.traces.extend(route.traces.iter().cloned());
+            complete.placed_vias.extend(route.vias.iter().cloned());
+        }
+        let analysis = crate::connectivity::analyze_net(&complete, 0);
+        let pins = &harness.board.nets[0].pins;
+        let root = analysis
+            .root(&pins[0])
+            .unwrap_or_else(|| panic!("A must have copper"));
+        for pin in pins {
+            assert_eq!(
+                analysis.root(pin),
+                Some(root),
+                "pin {} must stay connected",
+                pin.component
+            );
+        }
+    }
+
+    #[test]
+    fn optimizer_does_not_move_a_copper_parent() {
+        let board = optimizer_two_layer_board(&[
+            (0, "A", 3_000, 9_000),
+            (0, "B", 9_000, 9_000),
+            (0, "C", 15_000, 9_000),
+        ]);
+        let options = optimizer_test_options(1);
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let pin_pads = board.pin_pads();
+        let connections = build_connections(&board, &pin_pads, &options);
+        let ab = connection_index(&connections, "A", "B");
+        let bc = connection_index(&connections, "B", "C");
+        let p = |x, y| copper_grid_point(&grid, x, y);
+        let attach_cell = copper_grid_cell(&grid, 6_000, 9_000);
+        let attach_point = grid.center(attach_cell);
+        let parent = RouteCopper {
+            traces: vec![copper_attach_route(
+                vec![p(3_000, 9_000), p(9_000, 9_000)],
+                0,
+                250,
+            )],
+            vias: vec![optimizer_via(0, attach_point.x, attach_point.y)],
+            attach_source: None,
+            copper_dep: None,
+        };
+        let child = RouteCopper {
+            traces: vec![copper_attach_route(
+                vec![attach_point, p(15_000, 9_000)],
+                0,
+                250,
+            )],
+            vias: Vec::new(),
+            attach_source: None,
+            copper_dep: Some(super::CopperDependency {
+                owner: ab,
+                cell: attach_cell,
+            }),
+        };
+        let mut routes = vec![None; connections.len()];
+        routes[ab] = Some(parent.clone());
+        routes[bc] = Some(child.clone());
+        assert_eq!(
+            super::validate_copper_dependencies(&board, &grid, &routes),
+            Ok(())
+        );
+        let control = RouteControl::unlimited();
+        let (summary, stop, _nodes) = optimizer_run(&board, &options, &mut routes, &control);
+        assert_eq!(stop, None);
+        assert_eq!(
+            summary.candidates, 0,
+            "a route with a copper-attached dependent must be skipped before routing"
+        );
+        assert_eq!(summary.improved, 0);
+        assert_eq!(routes[ab].as_ref(), Some(&parent));
+        assert_eq!(routes[bc].as_ref(), Some(&child));
+        assert_eq!(
+            super::validate_copper_dependencies(&board, &grid, &routes),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn copper_attach_shortens_a_mid_trace_t_junction_tree() {
+        let board = t_junction_board();
+        let on_options = copper_attach_options();
+        let off_options = steiner_test_options();
+        let on = route_board(&board, &on_options);
+        let off = route_board(&board, &off_options);
+        assert_eq!(on.stats.connections, 2);
+        assert_eq!(on.stats.routed, 2, "unrouted: {:?}", on.unrouted);
+        assert_eq!(off.stats.routed, 2, "unrouted: {:?}", off.unrouted);
+        assert_net_pins_connected(&board, &on, 0);
+        assert_net_pins_connected(&board, &off, 0);
+        let on_length = net_wirelength(&on.traces, 0);
+        let off_length = net_wirelength(&off.traces, 0);
+        assert!(
+            on_length < off_length,
+            "copper attach {on_length} should beat pin-only {off_length}"
+        );
+    }
+
+    #[test]
+    fn copper_attach_respects_45_and_90_degree_angles() {
+        for restriction in [
+            AngleRestriction::FortyFiveDegree,
+            AngleRestriction::NinetyDegree,
+        ] {
+            let board = t_junction_board();
+            let mut options = copper_attach_options();
+            options.angle_restriction = restriction;
+            let result = route_board(&board, &options);
+            assert_eq!(
+                result.stats.routed,
+                2,
+                "{}: unrouted {:?}",
+                restriction.as_str(),
+                result.unrouted
+            );
+            assert_net_pins_connected(&board, &result, 0);
+            for trace in &result.traces {
+                for pair in trace.points.windows(2) {
+                    assert!(
+                        restriction.allows(pair[0], pair[1]),
+                        "{}: illegal segment {:?} -> {:?}",
+                        restriction.as_str(),
+                        pair[0],
+                        pair[1]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copper_attach_is_deterministic_across_thread_counts() {
+        let board = t_junction_board();
+        let mut single = copper_attach_options();
+        single.max_threads = 1;
+        let mut parallel = copper_attach_options();
+        parallel.max_threads = 2;
+        let first = route_board(&board, &single);
+        let second = route_board(&board, &single);
+        let threaded = route_board(&board, &parallel);
+        assert_eq!(first.traces, second.traces);
+        assert_eq!(first.vias, second.vias);
+        assert_eq!(
+            first.traces, threaded.traces,
+            "same-net parent and child never share a parallel batch"
+        );
+        assert_eq!(first.vias, threaded.vias);
+    }
+
+    #[test]
+    fn copper_attach_does_not_apply_to_plane_connections() {
+        let mut board = steiner_board(&[("A", 2_000, 2_000), ("B", 2_000, 4_200)], Vec::new());
+        board.planes.push(Plane {
+            net: 0,
+            layer: 0,
+            shape: Shape::Polygon {
+                points: vec![
+                    Point::new(8_000, 0),
+                    Point::new(12_000, 0),
+                    Point::new(12_000, 6_000),
+                    Point::new(8_000, 6_000),
+                ],
+            },
+        });
+        let on_options = copper_attach_options();
+        let off_options = steiner_test_options();
+        let pin_pads = board.pin_pads();
+        let connections = build_connections(&board, &pin_pads, &on_options);
+        assert!(!connections.is_empty());
+        assert!(
+            connections
+                .iter()
+                .all(|connection| matches!(connection.to, ConnectionTarget::Plane))
+        );
+        let harness = steiner_harness(board.clone(), on_options.clone());
+        let grid = crate::grid::build_grid(&board, &on_options.map);
+        let p = |x, y| copper_grid_point(&grid, x, y);
+        let trunk = RouteCopper {
+            traces: vec![copper_attach_route(
+                vec![p(2_000, 2_000), p(8_000, 2_000)],
+                0,
+                250,
+            )],
+            vias: Vec::new(),
+            attach_source: None,
+            copper_dep: None,
+        };
+        let mut routes = vec![None; harness.connections.len()];
+        routes[0] = Some(trunk);
+        let env = harness.env_with_maps(&harness.maps);
+        for (index, connection) in harness.connections.iter().enumerate() {
+            let attached = attach_source_states(&env, index, connection, &routes, &[]);
+            assert!(
+                attached.states.is_empty(),
+                "plane-target connections must not gain attach sources"
+            );
+        }
+        let on = route_board(&board, &on_options);
+        let off = route_board(&board, &off_options);
+        assert_eq!(on.stats.routed, on.stats.connections);
+        assert_eq!(off.traces, on.traces);
+        assert_eq!(off.vias, on.vias);
     }
 
     struct SteinerHarness {
@@ -15905,6 +17359,7 @@ mod tests {
                 reachability_budget: self.options.reachability_budget_cells,
                 angle_restriction: self.options.angle_restriction,
                 coarse_guidance: false,
+                copper_attach: self.options.copper_attach_active(),
             }
         }
 
@@ -16265,6 +17720,7 @@ mod tests {
             traces,
             vias,
             attach_source: None,
+            copper_dep: None,
         }
     }
 
@@ -18561,6 +20017,7 @@ mod tests {
             reachability_budget: options.reachability_budget_cells,
             angle_restriction: options.angle_restriction,
             coarse_guidance: true,
+            copper_attach: options.copper_attach_active(),
         };
         let mut connection = connections[0].clone();
         connection.coarse_guide = Some(guide);
