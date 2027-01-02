@@ -174,7 +174,7 @@ report the partial result; do not silently treat it as completed.
 | `rurouting-profile/1` | board profile | `layout_profile.profile`, `inspect.layout`, `review.profile` |
 | `rurouting-layout-score/1` | layout score | `layout_score` nested in every BoardProfile |
 | `rurouting-manifest/1` | run manifest | `manifest` in every routing/review tool result and `manifest_output` file |
-| `rurouting-ses-verification/1` | SES verification report | `route.ses_verification` when `verify_ses=true`, `drc.ses_verification` when `ses`/`ses_text` is supplied, and `ses_verification_output` / CLI `--ses_report` files |
+| `rurouting-ses-verification/1` | SES verification report | `route.ses_verification` when verification runs (default `verify_ses=auto`), `drc.ses_verification` when `ses`/`ses_text` is supplied, and `ses_verification_output` / CLI `--ses_report` files |
 
 The agent layer does not change default routing policy or route output
 geometry.
@@ -198,12 +198,16 @@ Tool results then keep their existing fields plus tool-specific additions:
 `decision`, `summary`, `profile`, `route_plan`, `issues`, `next_actions`,
 `drc_summary` and `route_summary`. Every BoardProfile includes `layout_score`.
 Existing route and DRC semantics (`status`, `success`, `unrouted`, DRC
-findings, `wrote`) are unchanged; only metadata fields are added. Opt-in
-`verify_ses: true` on `route` adds `ses_verification` (and
-`wrote.ses_verification` when `ses_verification_output` is supplied) and makes
-`success` require verification to pass; `drc` adds `ses_verification` when
-`ses` or `ses_text` is supplied. When those options are absent the default
-result shape is unchanged.
+findings, `wrote`) are unchanged; only metadata fields are added. `route`
+verifies by default (`verify_ses=auto`): it adds `ses_verification` (and
+`wrote.ses_verification` when `ses_verification_output` is supplied, otherwise
+null), echoes `requested_options.verify_ses`/`effective_options.verify_ses`
+(`auto`, `always` or `never`) and `effective_options.verify_ses_ran`, and makes
+`success` require verification to pass. `verify_ses: false`/`never` disables
+verification and restores the pre-verification result shape; `verify_ses:
+true`/`always` forces it even without outputs. `drc` adds `ses_verification`
+when `ses` or `ses_text` is supplied and reports
+`effective_options.verify_ses: "always"` with `verify_ses_ran: true`.
 
 `POST /layout-feedback` returns the same `layout_profile` result shape
 (`rurouting-agent/1` envelope, `tool: "layout_profile"`, `profile` with
@@ -216,8 +220,9 @@ enumeration. Current examples:
   `route_failed`, `route_clean`, `route_unrouted_connections`,
   `route_unreachable_connections`, `route_drc_violations`,
   `route_fixed_input_drc`, `route_new_copper_drc`,
-  `route_fixed_input_violations`, and, when `verify_ses=true`,
-  `ses_verified` or `ses_verification_failed` plus
+  `route_fixed_input_violations`, and, when verification ran (default
+  `verify_ses=auto`, or explicitly enabled), `ses_verified` or
+  `ses_verification_failed` plus
   `ses_verification_mismatch`/`ses_verification_drc_mismatch`;
 - drc: `drc_clean`, `drc_violations`, `drc_fixed_input_violations`,
   `drc_new_copper_violations`, `drc_fixed_input_clearance_violations`,
@@ -352,9 +357,10 @@ writes no outputs, so a cancelled route has no manifest file even if
 
 ### SES verification
 
-`rurouting-ses-verification/1` is returned as `ses_verification` for opt-in
-route-time verification and for `drc` with `ses`/`ses_text`, and is written by
-`ses_verification_output` or CLI `--ses_report`. Top-level fields are `schema`,
+`rurouting-ses-verification/1` is returned as `ses_verification` for
+route-time verification (on by default via `verify_ses=auto`) and for `drc`
+with `ses`/`ses_text`, and is written by `ses_verification_output` or CLI
+`--ses_report`. Top-level fields are `schema`,
 `status` (`passed` or `failed`), `verified`, `drc_clean`, `session`,
 `base_design`, `resolution`, `placement`, `copper`, `library`, `drc`,
 `counts`, `mismatches` and `diagnostics`. A `mismatches` entry carries
@@ -577,10 +583,12 @@ and manage route-only jobs. `POST /layout-feedback` returns the
   [Review decisions and guidance](#review-decisions-and-guidance).
 - `route`: the existing route tool. Its fields, success rule, partial/stop/
   cancel semantics and placement R&D options are unchanged; the result adds
-  the common envelope, manifest and optional `manifest_output`. Opt-in
-  `verify_ses=true` (with optional `ses_verification_output`) re-reads the
-  serialized SES, runs the independent exact DRC and in-memory comparison and
-  adds `ses_verification`; `success` then also requires verification to pass.
+  the common envelope, manifest and optional `manifest_output`. Verification
+  is on by default (`verify_ses=auto`, with optional `ses_verification_output`):
+  it re-reads the serialized SES, runs the independent exact DRC and in-memory
+  comparison and adds `ses_verification`; `success` then also requires
+  verification to pass. `verify_ses=false`/`never` disables it;
+  `verify_ses=true`/`always` keeps it explicit.
   Route also accepts the opt-in portfolio fields `portfolio_enabled`,
   `portfolio_variants` and `portfolio_max_variants`; see
   [Usage](usage.md#execution-lifecycle) and
@@ -1075,7 +1083,8 @@ Paths in one call must be distinct: `review` rejects equal `output`,
 `profile_output` and `manifest_output`; `layout_profile` and `drc` reject
 `output == manifest_output`; `route` rejects `manifest_output` equal to any
 of its written `wrote` outputs (SES, DRC, placement report, adjusted DSN/PCB,
-SES verification report). `ses_verification_output` requires `verify_ses=true`.
+SES verification report). `ses_verification_output` requires verification to be enabled
+(`verify_ses` is not `false`/`never`).
 A violation is an argument error before files are written.
 `include_session: true` on `route` returns the SES text in the result instead
 of relying on a file.
@@ -1109,7 +1118,7 @@ Route defaults are unchanged by the agent layer:
 | `teardrops_enabled` | `false` |
 | `octilinear_style_enabled` | `false` |
 | `placement_enabled` | `false` |
-| `verify_ses` | `false` |
+| `verify_ses` | `auto` |
 | adaptive grid refinement | up to 2 finer levels |
 | GPU hybrid search (`gpu_search_enabled`, `gpu_search_min_nodes`, `gpu_search_mode`) | off, 400000 nodes, `prune` |
 
@@ -1161,8 +1170,9 @@ Limitations:
   engine and checks the serialized SES round-trip against the reloaded design;
   it is not a second DRC implementation and does not replace external KiCad
   sign-off. Standalone `drc` with `ses`/`ses_text` has no in-memory route to
-  compare; route-time `verify_ses` does. With the option off, route, SES bytes,
-  DRC JSON and the default MCP result shape are unchanged.
+  compare; route-time verification does. Verification is silent for bare CLI
+  routes (`-do` only) and does not change SES bytes or pure-route output/exit
+  status; `verify_ses=false`/`never` restores the pre-verification shape.
 - **Default rules constrain output.** The 45-degree rule, via DFM defaults and
   fixed-copper preservation can raise wirelength or leave connections unrouted
   compared with relaxed overrides. Overrides are caller choices, not review

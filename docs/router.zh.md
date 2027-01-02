@@ -587,9 +587,12 @@ resolution 物理换算为板级单位;相同 resolution 缩放因子为 1。
 ## 独立的 SES 校验
 
 `src/verify.rs` 实现 CLI `--verify_ses`/`--ses` 与 MCP
-`route.verify_ses`/`drc.ses`/`drc.ses_text` 背后的可选独立校验。它从源重新
-加载原始设计,重新解析序列化后的 SES,并用与布局搜索相同的姿态/焊盘变换应用
-SES 布局,重建布局调整后的板。SES 布局会与内存中的最终布局比较,因此布局搜索
+`route.verify_ses`/`drc.ses`/`drc.ses_text` 背后的独立校验。它默认对布线路由
+运行(`verify_ses=auto`):MCP `route` 报告结果并要求其通过;`-drc`/`--ses_report`
+报告并以干净 DRC 为门禁;仅 CLI `-do` 时静默校验,只在校验本身失败时失败。
+`--verify_ses false`/`never` 关闭校验;`true`/`always` 强制布线并报告,且以干净
+DRC 为门禁。它从源重新加载原始设计,重新解析序列化后的 SES,并用与布局搜索
+相同的姿态/焊盘变换应用 SES 布局,重建布局调整后的板。SES 布局会与内存中的最终布局比较,因此布局搜索
 移动在往返一致时合法,不一致时报为不匹配;翻面只报告不重建。
 
 固定铜与布出铜通过把 SES wire/via 与重新加载板的已有铜一对一匹配来区分:
@@ -606,8 +609,13 @@ wire 按网络、层、宽度与端点,via 按网络、焊盘栈与中心。先�
 `ignored_class_violations` 的完整违规多重集、分类计数、`items_checked` 与
 `fixed_input_dfm_findings` 与内存 DRC 报告比较。几何引擎是共享的精确
 `src/drc.rs` 实现,不是第二套 DRC;独立性来自重新加载设计与重新解析 SES,而不是
-复用路由状态。独立的 `--ses` 校验没有可比的内存路由,只报告结构与精确 DRC 检查。
-报告 schema 为 `rurouting-ses-verification/1`;CLI 与 MCP 接口见
+复用路由状态。代价在于设计重载、SES 重新解析、比较与第二次精确 DRC 遍历,而不是
+布线:在 release 构建上,对 D2、D3-A、D3-B、D3-C `0473` 与 `0496` 样本运行独立
+校验的 CPU 时间为 0-13 ms(`0473` 约 13 ms,`0496` fan SES 约 10 ms);route 时
+auto 与 never 的 CPU 差在调度噪声内(-0.14 s 至 +12 ms),默认校验
+从不改变写出的 SES 字节或纯路由的 stdout/退出状态。独立的 `--ses` 校验没有可比的
+内存路由,只报告结构与精确 DRC 检查。报告 schema 为
+`rurouting-ses-verification/1`;CLI 与 MCP 接口见
 [使用指南](usage.zh.md#独立的-ses-校验)。
 
 ## 布局微调搜索
