@@ -278,6 +278,16 @@ rurouting profile -de <design.dsn> [options]
   connection's corridor (default 10).
 - `--router.autorouter.history_band_pitches <n>`: history corridor half-width
   in grid pitches (default 8).
+- `--router.autorouter.present_congestion <true|false>`: enable the opt-in
+  present-congestion cost for soft/rip-up searches with overuse history
+  feedback in negotiation rounds; hard search stays legal-only (default
+  false). See [router](router.md) for the model and limitations.
+- `--router.autorouter.present_congestion_weight <n>`: step cost per unit of
+  present-congestion load on a foreign-occupied cell in a soft search; load is
+  capped at 16 per cell (default 8).
+- `--router.autorouter.present_congestion_history_step <n>`: extra history
+  deposited once per present-congested foreign corridor cell per round; 0
+  disables the feedback (default 10).
 - `--router.autorouter.reachability_budget_cells <n>`: reverse-reachability
   pruning budget in cells; 0 disables pruning (default 100000).
 - `--router.autorouter.priority_net_classes <a,b>`: comma-separated net class
@@ -1122,7 +1132,8 @@ tool results.
   `grid_refinements`, `grid_refinement_attempts`,
   `grid_refinement_skipped`, `sequential_retry_attempts`, `grid_pitch_reason`,
   optimizer cost/candidate and fanout/teardrop counts, `negotiation_stopped`
-  and `style_traces`), `stop_reason`, unrouted
+  `present_congestion`, `present_congestion_history_cells` and
+  `style_traces`), `stop_reason`, unrouted
   connections, the DRC report,
   written paths, `requested_options`, `effective_options` (final adaptive
   grid pitch, worker count, applied flags, checkpoint paths and fallback
