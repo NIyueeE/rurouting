@@ -9,6 +9,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Geometry-based BGA escape/fanout. New `src/bga.rs` detects BGA-like
+  single-layer SMD pad arrays purely from pad geometry (regular row/column
+  lattice with interior pads, uniform pitch, >=16 pads; component, image and
+  net names are never inspected), and the router escapes detected arrays with
+  outer-ring-first, radially outward stub+vias accepted only through the
+  existing exact via/clearance/DFM maps. New options
+  `--router.bga_escape <auto|on|off>` (opt-in, default `off`) and
+  `--router.bga_escape_min_pads <n>` (default 16), MCP equivalents
+  `bga_escape`/`bga_escape_min_pads`, and additive `routing.bga_escape`
+  statistics (`mode`, `arrays`, `components`, `candidates`, `vias`,
+  `skipped`; null when the stage did not run). Generic `fanout` skips pads
+  already handled by BGA escape. The stage is a local per-pad escape/fanout
+  planner, not a joint layer/lane BGA router; boards without detected arrays
+  keep identical routing, SES and DRC output. Bounded fixture evidence
+  (max_passes 6, negotiation_rounds 2, no refinement, CPU): false-positive
+  garland 38/38 clean with `off` (32.7M nodes, 8.5 s, 502.24 mm, 27 vias)
+  versus 37/38 with `auto` (133.3M nodes, 36.6 s, 539.93 mm, 59 vias; generic
+  fanout on 32/38); partial-escape garland 5/24 with `off` (325.6M nodes,
+  79.12 mm, 2 vias) versus 3/24 with `auto` (388.9M nodes, 52.34 mm, 4 vias;
+  generic fanout on identical to off); PocketBone-BGA400 unchanged at 193/195
+  (228.8M nodes, 1463.83 mm, 205 vias; `auto` detected one array and placed 0
+  vias). On HARD with a 120 s time budget, baseline off routes 287/356
+  (300.7M nodes, 130.9 s, 7234.38 mm, 416 vias, 0 DRC), generic fanout on
+  278/356, and `bga_escape auto` 293/356 (342.6M nodes, 126.6 s, 7829.66 mm,
+  747 vias, 0 DRC). Since the stage regresses the garland fixtures it remains
+  opt-in (default `off`).
+- Explicit differential-pair metadata, soft partner coupling and length
+  equalization. New `src/diff_pair.rs` parses `rurouting-diff-pairs/1`
+  documents (`{schema, pairs:[{name?, a, b, gap?, width?, target_skew?}]}` in
+  micrometres) supplied through `--diff_pairs <json|file>`/`--diff_pairs_file`,
+  MCP `diff_pairs`/`diff_pairs_file` or job-file fields; pair membership is
+  never inferred from net names. Validation keeps pair width within the board
+  default and class widths and rejects a declared gap above the pairwise class
+  clearance. With metadata, `--router.diff_pair_routing <auto|on|off>` applies
+  the pair width, routes the leader before the follower and adds a soft
+  distance-band coupling guide derived from the leader's routed copper;
+  `--router.diff_pair_meander <auto|on|off>` equalizes the shorter net with
+  45-degree meanders validated by the exact clearance engine and board-edge
+  rule. Additive `routing.diff_pairs` reports per-pair lengths, skew
+  before/after, target, exact minimum gap and `gap_ok`, coupling ratio and
+  meander status (null without metadata); new fixtures/tests cover the
+  synthetic pair and explicit TXN/TXP metadata. On
+  `tests/fixtures/diff_pair.dsn` (gap 200, width 150, target skew 50) the
+  metadata run routes 3/3 clean with min gap 300 um (ok), coupling 76.4%,
+  skew 1002.4 -> 8.3 um and an 8-bump meander (+994.1 um), while routing off
+  gives 0% coupling and 2400 um min gap, meander off keeps skew 1002.4 um, and
+  both off matches the no-metadata copper (30.164 mm). On
+  `Priority-net-classes-adc-pair-4layer.dsn` with explicit TXN/TXP metadata
+  (gap 200, width 200, target skew 200) the board routes 47/47 clean in 4.08 s
+  with pair lengths 48.56/48.76 mm, skew 2185.8 -> 197.6 um (target ok), min
+  gap 295.0 um (ok), coupling 22.8% and an 8-bump meander; without metadata it
+  also routes 47/47 clean (408.73 mm, 52 vias). Coupled dual-net negotiation is
+  not implemented and residual skew or low coupling is reported honestly.
+- Plane `window` cutout scopes in Specctra DSN `plane` definitions are now
+  skipped with a `plane_window_skipped` warning instead of failing the whole
+  design; planes remain solid polygons (no cutout modeling).
 - Opt-in coarse G-Cell corridor guidance (experimental, default off). A new
   `src/gcell.rs` planner builds an adaptive 0.5/1.0 mm coarse grid from the
   board bbox, estimates conservative per-layer capacity from the initial fine

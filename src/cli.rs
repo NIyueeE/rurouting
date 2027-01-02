@@ -1,7 +1,8 @@
 //! Headless command-line interface modelled on the Freerouting CLI.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::Value;
@@ -44,6 +45,12 @@ struct Cli {
     plane_as_obstacle: Option<bool>,
     fanout: Option<bool>,
     fanout_min_pins: Option<usize>,
+    bga_escape: Option<String>,
+    bga_escape_min_pads: Option<usize>,
+    diff_pairs: Option<String>,
+    diff_pairs_file: Option<PathBuf>,
+    diff_pair_routing: Option<String>,
+    diff_pair_meander: Option<String>,
     teardrops: Option<bool>,
     negotiation_rounds: Option<u32>,
     stagnation_round_limit: Option<u32>,
@@ -256,6 +263,14 @@ pub fn run(args: &[String]) -> ExitCode {
         },
         None => PlacementEvaluation::default(),
     };
+    let diff_pairs =
+        match load_diff_pairs(cli.diff_pairs.as_deref(), cli.diff_pairs_file.as_deref()) {
+            Ok(diff_pairs) => diff_pairs,
+            Err(error) => {
+                eprintln!("rurouting: {error}");
+                return ExitCode::from(2);
+            }
+        };
     let config = RouteConfig {
         max_passes: cli.max_passes.unwrap_or(10),
         max_ripups: cli.max_ripups.unwrap_or(200),
@@ -282,6 +297,13 @@ pub fn run(args: &[String]) -> ExitCode {
         max_threads: cli.max_threads.unwrap_or(0),
         fanout: cli.fanout.unwrap_or(false),
         fanout_min_pins: cli.fanout_min_pins.unwrap_or(12),
+        bga_escape: cli.bga_escape.unwrap_or_else(|| "off".to_string()),
+        bga_escape_min_pads: cli
+            .bga_escape_min_pads
+            .unwrap_or(crate::bga::DEFAULT_BGA_MIN_PADS),
+        diff_pairs,
+        diff_pair_routing: cli.diff_pair_routing.unwrap_or_else(|| "auto".to_string()),
+        diff_pair_meander: cli.diff_pair_meander.unwrap_or_else(|| "auto".to_string()),
         teardrops: cli.teardrops.unwrap_or(false),
         negotiation_rounds: cli.negotiation_rounds.unwrap_or(4),
         stagnation_round_limit: cli.stagnation_round_limit.unwrap_or(2),
@@ -432,6 +454,10 @@ pub fn run(args: &[String]) -> ExitCode {
         },
     };
     if let Err(error) = config.validate() {
+        eprintln!("rurouting: {error}");
+        return ExitCode::from(2);
+    }
+    if let Err(error) = config.validate_diff_pairs_for_board(&board) {
         eprintln!("rurouting: {error}");
         return ExitCode::from(2);
     }
@@ -682,6 +708,42 @@ pub fn run(args: &[String]) -> ExitCode {
                 "fanout: {} via(s) placed from {} candidate(s), {} skipped",
                 stats.fanout_vias, stats.fanout_candidates, stats.fanout_skipped
             );
+        }
+        if let Some(bga) = &stats.bga_escape {
+            println!(
+                "bga_escape: mode {}, {} array(s), {} via(s) from {} candidate(s), {} skipped",
+                bga.mode, bga.arrays, bga.vias, bga.candidates, bga.skipped
+            );
+        }
+        if let Some(diff_pairs) = &stats.diff_pairs {
+            if let Some(error) = &diff_pairs.error {
+                println!(
+                    "diff_pairs: metadata error ({error}); routing modes {}/{}",
+                    diff_pairs.routing_mode, diff_pairs.meander_mode
+                );
+            }
+            for pair in &diff_pairs.pairs {
+                println!(
+                    "diff_pair {}: {} -> {}, length {:.3}/{:.3} um, skew {:.3} -> {:.3} um (target {:.3} um, ok {}), gap {:.3} um (min {:.3} um, ok {}), coupling {:.1}%, meander {} ({} bump(s), +{:.3} um, {} rejected)",
+                    pair.name,
+                    pair.a,
+                    pair.b,
+                    pair.length_a_um,
+                    pair.length_b_um,
+                    pair.skew_before_um,
+                    pair.skew_after_um,
+                    pair.target_skew_um,
+                    pair.skew_ok,
+                    pair.gap_um,
+                    pair.min_gap_um.unwrap_or(f64::NAN),
+                    pair.gap_ok,
+                    pair.coupling_ratio * 100.0,
+                    pair.meander_status.as_str(),
+                    pair.meander_bumps,
+                    pair.meander_added_um,
+                    pair.meander_rejected,
+                );
+            }
         }
         if stats.teardrops > 0 || stats.teardrops_skipped > 0 {
             println!(
@@ -1587,6 +1649,38 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.refinement_threads =
                         Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "router.bga_escape" => {
+                    let value = take_value(args, &mut index, inline, name)?;
+                    if crate::bga::BgaEscapeMode::parse(&value).is_none() {
+                        return Err("router.bga_escape must be auto, on or off".to_string());
+                    }
+                    cli.bga_escape = Some(value);
+                }
+                "router.bga_escape_min_pads" => {
+                    cli.bga_escape_min_pads =
+                        Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "diff_pairs" => {
+                    cli.diff_pairs = Some(take_value(args, &mut index, inline, name)?);
+                }
+                "diff_pairs_file" => {
+                    cli.diff_pairs_file =
+                        Some(PathBuf::from(take_value(args, &mut index, inline, name)?));
+                }
+                "router.diff_pair_routing" => {
+                    let value = take_value(args, &mut index, inline, name)?;
+                    if crate::diff_pair::DiffPairMode::parse(&value).is_none() {
+                        return Err("router.diff_pair_routing must be auto, on or off".to_string());
+                    }
+                    cli.diff_pair_routing = Some(value);
+                }
+                "router.diff_pair_meander" => {
+                    let value = take_value(args, &mut index, inline, name)?;
+                    if crate::diff_pair::DiffPairMode::parse(&value).is_none() {
+                        return Err("router.diff_pair_meander must be auto, on or off".to_string());
+                    }
+                    cli.diff_pair_meander = Some(value);
+                }
                 "router.fanout.min_distance_cells" => {
                     cli.fanout_min_distance_cells =
                         Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
@@ -2057,6 +2151,41 @@ fn parse_fixed_copper_map(value: &str) -> Result<BTreeMap<String, String>, Strin
     engine::parse_fixed_copper_map_text(value, "fixed_copper_nets")
 }
 
+/// Loads explicit diff-pair metadata from an inline JSON argument or a file.
+///
+/// `--diff_pairs` accepts either inline JSON (starting with `{`) or a file
+/// path; `--diff_pairs_file` always reads a file. Supplying both is an error.
+fn load_diff_pairs(
+    inline: Option<&str>,
+    file: Option<&Path>,
+) -> Result<crate::diff_pair::DiffPairs, String> {
+    if inline.is_some() && file.is_some() {
+        return Err("--diff_pairs and --diff_pairs_file are mutually exclusive".to_string());
+    }
+    if let Some(path) = file {
+        let text = fs::read_to_string(path)
+            .map_err(|error| format!("cannot read diff_pairs_file {}: {error}", path.display()))?;
+        return crate::diff_pair::DiffPairs::parse_str(
+            &text,
+            &format!("diff_pairs_file {}", path.display()),
+        );
+    }
+    let Some(value) = inline else {
+        return Ok(crate::diff_pair::DiffPairs::default());
+    };
+    let trimmed = value.trim();
+    if trimmed.starts_with('{') {
+        return crate::diff_pair::DiffPairs::parse_str(trimmed, "--diff_pairs");
+    }
+    let path = Path::new(trimmed);
+    let text = fs::read_to_string(path).map_err(|error| {
+        format!(
+            "--diff_pairs must be inline JSON (starting with '{{') or a readable file path: {error}"
+        )
+    })?;
+    crate::diff_pair::DiffPairs::parse_str(&text, &format!("--diff_pairs {}", path.display()))
+}
+
 const USAGE: &str = "\
 rurouting — headless Specctra DSN autorouter
 
@@ -2117,6 +2246,12 @@ OPTIONS:
   --router.plane_as_obstacle <true|false>   treat planes as obstacles (default false)
   --router.fanout.enabled <true|false>      fanout vias for high-pin-count parts (default false)
   --router.fanout.min_pins <n>              minimum pins for fanout (default 12)
+  --router.bga_escape <auto|on|off>         geometry-based BGA escape/fanout (default off)
+  --router.bga_escape_min_pads <n>          minimum single-layer SMD pads for BGA detection (default 16)
+  --diff_pairs <json|file>                  explicit rurouting-diff-pairs/1 metadata (inline JSON or file)
+  --diff_pairs_file <file>                  explicit rurouting-diff-pairs/1 metadata file
+  --router.diff_pair_routing <auto|on|off>  pair width/ordering/coupling guide (default auto)
+  --router.diff_pair_meander <auto|on|off>  shorter-net length equalization (default auto)
   --router.teardrops.enabled <true|false>   add teardrop stubs at pad junctions (default false)
   --router.autorouter.negotiation_rounds <n> negotiated congestion rounds (default 4; 1 = off)
   --router.autorouter.stagnation_round_limit <n>

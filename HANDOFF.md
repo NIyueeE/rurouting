@@ -30,7 +30,67 @@ what is still open.
 ## Current state (2027-01-02)
 
 The bullets below are chronological. The first bullet records the current
-unreleased state after v0.4.0; the dense-bus/fan entries are authoritative for
+unreleased state after v0.4.0;
+
+- BGA escape/fanout and explicit diff-pair support (2027-01-02, feature
+  `feat/bga-diffpair`, opt-in BGA, auto diff pairs only with explicit
+  metadata). `src/bga.rs` detects BGA-like single-layer SMD pad arrays purely
+  from geometry (regular lattice, interior pads, >=16 pads, uniform pitch;
+  never names); `create_bga_escape` escapes detected arrays outer-ring-first
+  with radial-outward stub+vias checked through `via_passable`/`line_clear`
+  and the exact maps. `--router.bga_escape <auto|on|off>` defaults to `off`
+  (opt-in) because fixture evidence is mixed: on bounded runs
+  (`max_passes 6`, `negotiation_rounds 2`, no refinement, CPU) the
+  false-positive garland keeps 38/38 with `off` (32.7M nodes, 8.5 s, 502.24 mm,
+  27 vias) but regresses to 37/38 with `auto` (133.3M nodes, 36.6 s, 539.93 mm,
+  59 vias; generic `fanout` on is 32/38), the partial-escape garland keeps
+  5/24 with `off` (325.6M nodes, 79.12 mm, 2 vias) and drops to 3/24 with
+  `auto` (388.9M nodes, 52.34 mm, 4 vias; generic `fanout` on is identical to
+  off), and PocketBone-BGA400 is unchanged at 193/195 (228.8M nodes,
+  1463.83 mm, 205 vias; `auto` detects one 91-pad array and places 0 legal
+  vias). Feature `off` reproduces the baseline byte-for-byte on all three.
+  On HARD with a 120 s MCP time budget (partial snapshots, load-dependent)
+  baseline fanout off routes 287/356 (300.7M nodes, 130.9 s, 7234.38 mm, 416
+  vias, 0 DRC) and generic fanout on regresses to 278/356 (336.8M nodes,
+  121.8 s, 7042.50 mm, 675 vias); `bga_escape auto` routes 293/356 (342.6M
+  nodes, 126.6 s, 7829.66 mm, 747 vias; 1 array U1, 381 candidates, 214 vias
+  placed, 167 skipped) and auto+fanout is the same 293/356 (339.8M nodes, 121.0
+  s). So the stage helps HARD (+6 vs off, +15 vs generic fanout) but regresses
+  the garland fixtures; it stays opt-in. Five real D3-A boards (exacad_sorted
+  0001-0005) with the feature binary (bga off, no metadata) matched the
+  baseline byte-for-byte in SES and DRC JSON (sha256), with
+  `routing.bga_escape`/`routing.diff_pairs` null; a geometry scan of the 122
+  base DSNs found no BGA-like pad image.
+  `routing.bga_escape` (and CLI `bga_escape:`) reports mode, arrays,
+  components, candidates, vias and skipped.
+  Diff-pair metadata uses explicit `rurouting-diff-pairs/1` documents
+  (`--diff_pairs <json|file>`, `--diff_pairs_file`, MCP `diff_pairs`/
+  `diff_pairs_file`, job fields; never inferred from net names) with
+  `pairs: [{name?, a, b, gap?, width?, target_skew?}]` in micrometres;
+  `--router.diff_pair_routing` and `--router.diff_pair_meander`
+  (`auto|on|off`, both default `auto` when metadata is present) apply pair
+  trace width (<= class width, >= board default), leader-first ordering, a soft
+  follower distance-band guide derived from the leader's copper, exact
+  post-route gap/coupling reporting and a shorter-net 45-degree meander pass
+  validated by `drc::shape_is_clear` and the board-edge rule. Validation
+  rejects a gap above the pairwise class clearance and widths outside the
+  class/default bounds. Synthetic fixture (`tests/fixtures/diff_pair.dsn` +
+  `diff_pair.json`, gap 200, width 150, target skew 50): 3/3 clean, min gap
+  300 um (ok), coupling 76.4%, skew 1002.4 -> 8.3 um, meander equalized (8
+  bumps, +994.1 um); with meander off skew stays 1002.4 um (ok false); with
+  routing off coupling is 0% and min gap 2400 um; routing-off+meander-off and
+  no-metadata runs are identical (WL 30.164 mm). Priority-net-classes-adc-pair
+  with explicit TXN/TXP metadata (gap 200, width 200, target skew 200): plane
+  `window` cutouts are now skipped with a `plane_window_skipped` warning
+  (38 scopes) and the board routes 47/47 clean in 4.08 s (408.73 mm / 52 vias
+  without metadata) with pair lengths 48.56/48.76 mm, skew 2185.8 -> 197.6 um
+  (target ok), min gap 295.0 um (ok), coupling 22.8%, meander equalized (8
+  bumps, +1988.2 um, 152 rejected), total WL 459.89 mm / 56 vias; meander off
+  leaves 47/47 clean. Coupled dual-net negotiation is not implemented; skew,
+  exact gap and coupling are reported honestly. Evidence:
+  `reference/scratch/bga_diffpair/REPORT.md` and `runs_*`; tests: 13 targeted
+  unit/MCP tests plus CLI tests for BGA escape, diff-pair metadata/validation
+  and error paths. the dense-bus/fan entries are authoritative for
 0.4.0, and earlier D3-C 9/10, 82/83, 77/83 and v0.2.5/v0.3.0 validation numbers
 record the state at the time of those changes.
 
@@ -756,9 +816,13 @@ that still need a home there:
   current-state bullet) are implemented. Still open or
   partial: full per-resource PathFinder present occupancy with temporary
   sharing/legalization, copper-cell mid-trace attach, push-and-shove (currently
-  a documented non-goal), CP-SAT or local exact repair, BGA escape/fanout,
-  diff-pair input/geometry and meander, oscillation detection, and broader
-  validation on harder/292-board D3-C and BGA/diff-pair fixtures. G-Cell and
+  a documented non-goal), CP-SAT or local exact repair, joint BGA layer/lane
+  escape planning (opt-in geometry-based per-pad BGA escape/fanout now exists
+  but regressed the current BGA fixtures and defaults to off), coupled
+  dual-net differential-pair negotiation (explicit metadata, soft follower
+  coupling and meander equalization now exist; default auto with metadata),
+  oscillation detection, and broader validation on harder/292-board D3-C and
+  BGA/diff-pair fixtures. G-Cell and
   present congestion stay opt-in/default-off because hard-board results are
   mixed (`0496` regresses under present congestion; G-Cell regresses `0099`
   and needs more passes on `0599`). Portfolio races baseline/G-Cell; a

@@ -56,6 +56,7 @@ rurouting profile -de tests/fixtures/two_pin.dsn
 | `.kicad_pro` | 最小走线/连接宽度、铜到板边间距(包括显式零值)与网类 `via_drill` |
 | `.kicad_pcb` | setup 走线下限、铜皮间距下限、铜层 `gr_text` keepout 与逐封装/焊盘局部间距 |
 | `routing-intent.json` | 补充:`easyeda-routing-intent/1` 侧车文件,声明 pour-deferred 网络与固定物理障碍 |
+| 差分对元数据 | 显式 `rurouting-diff-pairs/1` JSON,通过 `--diff_pairs`/`--diff_pairs_file`、MCP `diff_pairs`/`diff_pairs_file` 或作业文件字段提供;配对关系绝不从网络名推断 |
 | `.ses` | 仅用于校验的 Specctra 会话,供 `--ses` / MCP `drc` 的 `ses`/`ses_text` 使用;不是布线输入 |
 
 补充文件用 `+` 接在主输入之后:
@@ -72,11 +73,47 @@ rurouting profile -de tests/fixtures/two_pin.dsn
 `ses`/`ses_text`)用于独立校验。`.json` 读取器期望 Freerouting 的 `KiCad` JSON
 模式,不是把 `.kicad_pcb` 改名为 `.json`。
 
+### 差分对元数据
+
+差分对绝不从网络名推断。配对组来自显式的 `rurouting-diff-pairs/1` JSON 文档,
+通过 `--diff_pairs <json|file>`(以 `{` 开头的内联 JSON 或文件路径)、
+`--diff_pairs_file <file>`、MCP `diff_pairs`(对象或 JSON 文本)/`diff_pairs_file`
+(路径),或 `rurouting-job/1` 文件中的同名字段提供。所有距离单位均为微米:
+
+```json
+{
+  "schema": "rurouting-diff-pairs/1",
+  "pairs": [
+    {"name": "TX", "a": "TXP", "b": "TXN", "gap": 200, "width": 150, "target_skew": 50}
+  ]
+}
+```
+
+`a` 是先布线的先导网络,`b` 是跟随网络;`name`、`gap`、`width` 与
+`target_skew` 均可选(`name` 默认为 `a/b`,`gap` 默认为两网之间的网类间距,
+`width` 默认为各网类线宽,`target_skew` 默认为 0,即尽可能贴近)。每个网络最多
+属于一个配对组,`a` 必须不同于 `b`,且每个组只能引用设计中存在的网络。
+
+布线前会对照板子校验声明值:`width` 可以把差分对走线变窄到网类线宽以下,但不得
+超过任一网类线宽,也不得低于板级默认线宽(障碍图按网类线宽构造,只有更窄的走线
+才保持保守);`gap` 不得超过两网之间的网类间距,因为普通精确间距图才是硬合法性
+门槛,更大的声明间距会被静默违反。需要更宽的差分对间距时应提高网类间距。
+
+存在元数据时,`--router.diff_pair_routing <auto|on|off>`(默认 `auto`)启用
+差分对线宽、先导优先排序、由先导已布铜导出的跟随网络软距离带耦合引导,以及布线后
+精确间距/耦合报告;`--router.diff_pair_meander <auto|on|off>`(默认 `auto`)启用
+较短网络的等长后处理。`on` 要求提供元数据;`off` 即使有元数据也禁用该阶段。
+没有元数据时行为不变,`routing.diff_pairs` 为 null。未实现双网耦合协商:
+每个差分对网络仍由普通单网 A* 布线,因此声明的间距与线宽会被强制执行并测量,
+跟随网络受软引导贴着先导网络走,较短网络由最终蛇形后处理等长,但两个网络不是作为
+一个同步的几何整体布线。较长、不对称或多引脚差分对因此可能耦合比例偏低;逐对报告
+会如实给出实际长度、等长前后 skew、目标、精确最小间距、耦合比例与蛇形状态。
+
 ### Specctra DSN
 
 | 作用域 | 支持内容 |
 |--------|----------|
-| `structure` | 层、板框形状(重复表示会归一化)、过孔名、width/clearance 规则、具名禁布区(含 `wire_keepout`)、平面;无实际作用的 `grid` 作用域会被静默跳过 |
+| `structure` | 层、板框形状(重复表示会归一化)、过孔名、width/clearance 规则、具名禁布区(含 `wire_keepout`)、平面;无实际作用的 `grid` 作用域会被静默跳过;平面 `window` 挖空作用域会跳过并给出 `plane_window_skipped` 警告,因为平面被建模为实心多边形 |
 | `placement` | 元件、放置、旋转、正反面、`lock_type position`、`place_control` 翻转风格 |
 | `library` | 封装、引脚(含 pin 局部旋转)与 image keepout;焊盘栈(circle、rect、polygon、path 形状) |
 | `network` | 带 pins/fromto 的网络、带 width/clearance 规则与 `(circuit (use_via ...))` 选择的网类 |
@@ -319,6 +356,22 @@ rurouting profile -de <design.dsn> [options]
 - `--router.fanout.min_distance_cells <n>` 与
   `--router.fanout.max_distance_cells <n>`:fanout 环搜索距离上下界,以网格
   单元为单位(默认 2 与 16)。
+- `--router.bga_escape <auto|on|off>`:基于几何的 BGA 逃逸/fanout(默认
+  `off`,需显式开启)。`auto` 仅根据焊盘几何识别类 BGA 阵列(某元件单层 SMD 焊盘构成
+  规则行列晶格且包含内部焊盘,数量不少于 `--router.bga_escape_min_pads`),
+  只对这些元件执行逃逸;`on` 还会对任意拥有足够单层 SMD 焊盘的元件强制径向
+  逃逸;`off` 禁用该阶段。逃逸为每个焊盘放置短引线与合法过孔,外环焊盘优先,
+  并在精确过孔/间距/DFM 图允许范围内选择最向外的方向,使外环过孔落在阵列外、
+  内环过孔填入相邻间隙位置,同时保持逃逸通道畅通。通用 `fanout` 会跳过已由
+  BGA 逃逸处理的焊盘。
+- `--router.bga_escape_min_pads <n>`:类 BGA 阵列所需的最小单层 SMD 焊盘数
+  (默认 16)。
+- `--diff_pairs <json|file>`、`--diff_pairs_file <file>`:显式
+  `rurouting-diff-pairs/1` 元数据,见[差分对元数据](#差分对元数据)。
+- `--router.diff_pair_routing <auto|on|off>` 与
+  `--router.diff_pair_meander <auto|on|off>`:差分对感知布线(线宽、先导优先
+  排序、跟随引导、间距/耦合报告)与较短网络蛇形等长;两者默认 `auto`,仅在存在
+  显式配对元数据时生效。
 - `--router.teardrops.enabled <true|false>`:在焊盘与走线交界添加加宽的
   teardrop 短线段(默认 false)。
 - `--router.teardrops.width_ratio <n>` 与
@@ -730,6 +783,8 @@ route 参数名,未知字段和不支持的 schema 版本会被拒绝,凭据不�
   "optimizer_detour_threshold_percent": 50,
   "adaptive_grid_pitch_divisor": 4,
   "fanout_max_distance_cells": 16,
+  "bga_escape": "auto",
+  "bga_escape_min_pads": 16,
   "teardrop_width_ratio": 2,
   "octilinear_max_iterations": 3,
   "angle_restriction": "45_degree",
@@ -748,6 +803,8 @@ route 参数名,未知字段和不支持的 schema 版本会被拒绝,凭据不�
   "gpu_search_mode": "prune",
   "optimizer_enabled": true,
   "fanout_enabled": false,
+  "diff_pair_routing": "auto",
+  "diff_pair_meander": "auto",
   "teardrops_enabled": false,
   "plane_as_obstacle": false,
   "gpu_enabled": true,
@@ -785,7 +842,10 @@ CLI 一节列出的所有路由选项(包括成本模型、优化器、自适应
 `adjusted_dsn_output` 与 `adjusted_pcb_output` 分别要求基于文件的 `design`
 含 `.dsn` 与补充 `.kicad_pcb`。`routing-intent.json` 可以出现在 `design`
 字符串中或设计同目录;作业文件也接受 `routing_intent` 对象,但不能与文件/相邻
-意图同时使用。
+意图同时使用。`diff_pairs`(内联 `rurouting-diff-pairs/1` 对象)或
+`diff_pairs_file`(路径从作业文件目录解析)提供显式差分对元数据;
+`bga_escape`、`bga_escape_min_pads`、`diff_pair_routing` 与
+`diff_pair_meander` 与 CLI 同名。
 
 组合竞赛在 `route` 上暴露为 `portfolio_enabled`、`portfolio_variants` 与
 `portfolio_max_variants`(作业文件使用同名)。`requested_options` 回显这三个字段;
@@ -955,7 +1015,7 @@ pass 状态,优化器会在这个保留状态上运行。
 `via_in_pad`、`via_touching_pad`、`via_dfm_fixed_copper`、固定铜网表、
 钻孔间距与钻孔映射,并增加 `fixed_non_octilinear_copper`、
 `via_drills_resolved`、`via_drills_total` 与 `via_dfm_checked`。诊断包含
-有界的 `optimizer_summary`、`fanout_summary`
+有界的 `optimizer_summary`、`fanout_summary`、`bga_escape_summary`、`diff_pair_summary`
 与 `teardrop_summary`,分别报告候选、改进和跳过数量;自动离开默认路径时还会
 报告 `grid_refinement_summary`、`grid_pitch_selected` 与 `sequential_retry`。
 partial 快照还会报告 `optimizer_skipped_partial`、`octilinear_cleanup`(或
@@ -1223,8 +1283,20 @@ MCP 层遵循 MCP 2025-06-18 的
 GPU 混合搜索可接管长 A* 搜索;CPU 是
 回退路径。
 
+已提供基于几何的 BGA 逃逸/fanout(`--router.bga_escape auto`,因夹具证据
+表现混合而默认 `off`,需显式开启):
+仅从焊盘几何识别类 BGA 阵列,按外环优先、径向向外放置短引线与过孔,所有候选
+都经过精确过孔、间距与 DFM 图检查,并在 `routing.bga_escape` 中报告。它是
+逐焊盘的局部逃逸/fanout 阶段,不是覆盖整个阵列的联合平面/层逃逸布线器,
+也不会根据元件或封装名推断类 BGA 器件。显式差分对元数据
+(`rurouting-diff-pairs/1`)可启用差分对线宽、先导优先排序、跟随网络软耦合
+引导、布线后精确间距/耦合报告与较短网络蛇形等长后处理;不支持双网耦合协商,
+也不支持把差分对线宽或间距放宽到网类线宽/间距之外。没有 BGA 几何或配对元数据
+时这两个阶段都是空操作。
+
 尚未实现:native GUI、通用 REST API、原理图生成、文本转 PCB 或网表综合、几何
 推挤式 shove、全局自动布局、翻面或器件交换、以初始 `.ses` 会话作为布线输入、
-完整的 `KiCad` 热焊盘/反焊盘/铜皮拓扑,以及完整的 BGA 逃逸布线。`.ses` 文件只作为
+完整的 `KiCad` 热焊盘/反焊盘/铜皮拓扑、平面 `window` 挖空(平面按实心处理)、
+完整的联合 BGA 逃逸/层规划,以及双网耦合差分对协商。`.ses` 文件只作为
 校验输入接受。代理产品只覆盖 DSN 布线。
 算法层面的详细限制见[布线器限制](router.zh.md#限制)。

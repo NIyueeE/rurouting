@@ -569,7 +569,9 @@ fn path_within(path: &[Point], point: Point, threshold: i64, strict: bool) -> bo
     })
 }
 
-fn segments_intersect(
+/// Returns true when two closed line segments intersect or touch.
+#[must_use]
+pub fn segments_intersect(
     first_start: Point,
     first_end: Point,
     second_start: Point,
