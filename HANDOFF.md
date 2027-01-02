@@ -62,9 +62,12 @@ record the state at the time of those changes.
   tests (`gpu_search_falls_back_when_present_congestion_is_active`,
   `gpu_search_keeps_present_congestion_routing`,
   `gpu_search_falls_back_when_coarse_guidance_is_active`). The merged tree keeps
-  prune default, path experimental, and the task-14 evidence above; post-merge
-  flag-off identity and prune-sample verification on the merged binary are the
-  remaining check. Default stays off.
+  prune default, path experimental, and the task-14 evidence above. Post-merge
+  verification on `rurouting-gpu-search-merged-final` (sha `0cac2d07...`):
+  flag-off SES matched `main` on `two_pin` and D2 `board_00000`; prune flag-on/off
+  SES and DRC JSON stayed byte-identical on `0626`/`0473`/`0599`/`0083` (nodes
+  22.57M/12.52M/25.83M/36.08M; 2 `budget` fallbacks on `0599`); present and
+  coarse fallback tests pass. Default stays off.
   Evidence directories: `reference/scratch/gpu_search/review/` (gpu-profiler)
   and `reference/scratch/gpu_search/measure/` (gpu-astar).
 

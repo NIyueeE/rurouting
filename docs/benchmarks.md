@@ -861,7 +861,14 @@ D2/D3 samples (`board_00000`, `board_00003`, `0024_memsarray`, `0001_maytal`,
 boards can still be slower from one-time engine initialization (for example
 `board_00000` solo 1.18 -> 1.63 s, and an anomalous 14.4 s run under concurrent
 GPU load that did not reproduce); `gpu_search.ms` is diagnostic and includes
-initialization and contention.
+initialization and contention. After syncing main (PathFinder present
+congestion + SES verifier + G-Cell + the PathFinder follow-up), the merged
+binary reproduced the same prune flag-on/off SES and DRC JSON identity on
+`0626`/`0473`/`0599`/`0083` (A* nodes 22.57M/12.52M/25.83M/36.08M; 2 `budget`
+fallbacks on `0599`), and flag-off SES matched `main` on `two_pin` and D2
+`board_00000`. Present-congestion and G-Cell coarse-guided searches fall back
+to CPU with reasons `present_congestion`/`coarse_guidance`, and router tests
+assert the CPU routing identity for each.
 
 `gpu_search` reports `uploads` and fallback `reasons`; the
 [performance notes](performance-notes.md#gpu-hybrid-search) explain the

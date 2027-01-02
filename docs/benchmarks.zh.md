@@ -725,7 +725,13 @@ flag-off 逐字节一致(491 次尝试/450 个场/386 次 prune/469 次上传/41
 `board_00003`、`0024_memsarray`、`0001_maytal`、`0004_MOD`)在 `on@400k` 与
 `on@0` 下也 SES 一致且 DRC 为 0。小板仍可能因一次性引擎初始化而更慢(例如
 `board_00000` 单独运行 1.18 -> 1.63 s;并发 GPU 负载下的 14.4 s 异常未复现);
-`gpu_search.ms` 只作诊断,包含初始化与争用等待。
+`gpu_search.ms` 只作诊断,包含初始化与争用等待。同步 main(PathFinder 当前
+拥塞 + SES 校验器 + G-Cell + PathFinder 后续修正)后,合并二进制在
+`0626`/`0473`/`0599`/`0083` 上复现相同的 prune flag-on/off SES 与 DRC JSON 一致
+(A* 节点 22.57M/12.52M/25.83M/36.08M;`0599` 有 2 次 `budget` 回退),且 flag-off
+SES 在 `two_pin` 与 D2 `board_00000` 上与 `main` 一致。当前拥塞与 G-Cell 粗引导
+搜索以 `present_congestion`/`coarse_guidance` 原因回退 CPU,路由器测试断言各自的
+CPU 路由一致性。
 
 `gpu_search` 报告 `uploads` 与回退 `reasons`;[性能说明](performance-notes.zh.md#gpu-混合搜索)
 解释机制(单引擎串行化、路径平局顺序、GPU 工作预算、上传复用)以及该功能为何保持
