@@ -620,9 +620,11 @@ pub struct ObstacleMap {
     /// Via-center obstacle map, indexed the same way.
     pub via_blocked: Vec<u32>,
     /// Present-congestion load of routed copper, indexed by
-    /// `layer * cells + cell`. Counts routed traces and vias whose clearance
-    /// footprint (the same inflated footprint used for the blocked map) covers
-    /// the cell. Static board copper is not counted, and the vector is empty unless
+    /// `layer * cells + cell`. Counts routed traces and vias whose trace-side
+    /// clearance footprint (clearance + half the class width + the same
+    /// one-pitch conservative margin used for the blocked trace map) covers the
+    /// cell; routed vias use the same trace-side footprint. Static board copper
+    /// is not counted, and the vector is empty unless
     /// `MapOptions::present_congestion` is enabled.
     pub present: Vec<u16>,
 }
