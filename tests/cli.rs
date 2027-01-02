@@ -1341,3 +1341,511 @@ fn gcell_flags_are_parsed_and_default_off_is_byte_identical() -> Result<(), Box<
     }
     Ok(())
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end test covers baseline identity, route-time verification with and without -do, and option validation"
+)]
+fn route_verify_ses_reports_agreement_and_keeps_default_outputs() -> Result<(), Box<dyn Error>> {
+    let baseline_ses = temp_path("verify-baseline", "ses");
+    let baseline_drc = temp_path("verify-baseline", "json");
+    let baseline = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("-do")
+        .arg(&baseline_ses)
+        .arg("-drc")
+        .arg(&baseline_drc)
+        .arg("--router.gpu.enabled=false")
+        .output()?;
+    assert!(
+        baseline.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&baseline.stderr)
+    );
+    let baseline_ses_bytes = std::fs::read(&baseline_ses)?;
+    let baseline_drc_value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&baseline_drc)?)?;
+    assert!(baseline_drc_value.get("ses_verification").is_none());
+    assert!(
+        baseline_drc_value
+            .pointer("/effective_options/verify_ses")
+            .is_none()
+    );
+
+    let ses_path = temp_path("verify-on", "ses");
+    let drc_path = temp_path("verify-on", "json");
+    let report_path = temp_path("verify-on", "verify.json");
+    let verified = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("-do")
+        .arg(&ses_path)
+        .arg("-drc")
+        .arg(&drc_path)
+        .arg("--verify_ses")
+        .arg("true")
+        .arg("--ses_report")
+        .arg(&report_path)
+        .arg("--router.gpu.enabled=false")
+        .output()?;
+    assert!(
+        verified.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&ses_path)?,
+        baseline_ses_bytes,
+        "verify_ses must not change emitted SES bytes"
+    );
+    let verified_stdout = String::from_utf8_lossy(&verified.stdout);
+    assert!(
+        verified_stdout.contains("ses verification:"),
+        "{verified_stdout}"
+    );
+    let drc_value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&drc_path)?)?;
+    let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report_path)?)?;
+    assert_eq!(drc_value["effective_options"]["verify_ses"], json!(true));
+    assert_eq!(drc_value["ses_verification"], report);
+    assert_eq!(report["schema"], "rurouting-ses-verification/1");
+    assert_eq!(report["status"], "passed");
+    assert_eq!(report["verified"], json!(true));
+    assert_eq!(report["drc_clean"], json!(true));
+    assert_eq!(report["drc"]["agreement"], json!(true));
+    assert_eq!(report["counts"]["mismatches"], json!(0));
+    assert_eq!(
+        report["drc"]["counts"]["ses"],
+        report["drc"]["counts"]["in_memory"]
+    );
+    assert_eq!(report["drc"]["counts"]["ses"]["items_checked"], json!(3));
+    assert_eq!(report["copper"]["routed_wires"], json!(1));
+    assert_eq!(report["placement"]["moved_places"], json!(0));
+
+    let report_only_ses = temp_path("verify-no-do", "ses");
+    let report_only = temp_path("verify-no-do", "json");
+    let without_output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("--verify_ses")
+        .arg("true")
+        .arg("--ses_report")
+        .arg(&report_only)
+        .arg("--router.gpu.enabled=false")
+        .output()?;
+    assert!(
+        without_output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&without_output.stderr)
+    );
+    let without_output_stdout = String::from_utf8_lossy(&without_output.stdout);
+    assert!(without_output_stdout.contains("ses verification:"));
+    assert!(!without_output_stdout.contains("no output requested"));
+    assert!(!report_only_ses.exists());
+    let report_without_output: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report_only)?)?;
+    assert_eq!(report_without_output["verified"], json!(true));
+    assert_eq!(report_without_output["drc"]["agreement"], json!(true));
+
+    let invalid = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("--ses_report")
+        .arg(temp_path("verify-invalid", "json"))
+        .output()?;
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr)
+            .contains("--ses_report requires --ses <file> or --verify_ses true")
+    );
+
+    for path in [
+        &baseline_ses,
+        &baseline_drc,
+        &ses_path,
+        &drc_path,
+        &report_path,
+        &report_only,
+    ] {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end test covers fixed copper, via protect, fixed width drift, malformed input and flag validation"
+)]
+fn standalone_ses_verification_checks_fixed_copper_vias_and_mutations() -> Result<(), Box<dyn Error>>
+{
+    let map = r#"{"kodb_pwr":"PWR","kodb_gnd":"GND","w_fixed":"GND","v_fixed":"PWR"}"#;
+    let ses_path = temp_path("standalone-fixed", "ses");
+    let route_drc = temp_path("standalone-fixed-route", "json");
+    let route = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("fixed_copper_map.dsn"))
+        .arg("-do")
+        .arg(&ses_path)
+        .arg("-drc")
+        .arg(&route_drc)
+        .arg("--fixed_copper_nets")
+        .arg(map)
+        .arg("--router.gpu.enabled=false")
+        .output()?;
+    assert!(
+        route.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&route.stderr)
+    );
+    let ses = std::fs::read_to_string(&ses_path)?;
+    let report_path = temp_path("standalone-fixed", "verify.json");
+    let drc_path = temp_path("standalone-fixed", "drc.json");
+    let verify = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("fixed_copper_map.dsn"))
+        .arg("--ses")
+        .arg(&ses_path)
+        .arg("-drc")
+        .arg(&drc_path)
+        .arg("--ses_report")
+        .arg(&report_path)
+        .arg("--fixed_copper_nets")
+        .arg(map)
+        .output()?;
+    assert!(
+        verify.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report_path)?)?;
+    assert_eq!(report["schema"], "rurouting-ses-verification/1");
+    assert_eq!(report["verified"], json!(true));
+    assert_eq!(report["copper"]["fixed_wires_expected"], json!(3));
+    assert_eq!(report["copper"]["fixed_wires_matched"], json!(3));
+    assert_eq!(report["copper"]["fixed_vias_expected"], json!(1));
+    assert_eq!(report["copper"]["fixed_vias_matched"], json!(1));
+    assert_eq!(report["copper"]["routed_wires"], json!(1));
+    assert_eq!(report["copper"]["routed_vias"], json!(0));
+    assert_eq!(report["drc"]["agreement"], json!(null));
+    assert_eq!(report["drc"]["in_memory"], json!(null));
+    assert_eq!(report["drc"]["counts"]["ses"]["items_checked"], json!(12));
+    let drc_value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&drc_path)?)?;
+    assert_eq!(drc_value["effective_options"]["verify_ses"], json!(true));
+    assert_eq!(drc_value["ses_verification"], report);
+    assert_eq!(drc_value["violations"], json!([]));
+
+    let via_tampered_path = temp_path("standalone-via-tampered", "ses");
+    let via_tampered = ses.replace(
+        "(via pvia 240000 130000 (type protect))",
+        "(via pvia 240000 130000)",
+    );
+    assert_ne!(via_tampered, ses);
+    std::fs::write(&via_tampered_path, &via_tampered)?;
+    let via_report_path = temp_path("standalone-via-tampered", "verify.json");
+    let via_run = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("fixed_copper_map.dsn"))
+        .arg("--ses")
+        .arg(&via_tampered_path)
+        .arg("--ses_report")
+        .arg(&via_report_path)
+        .arg("--fixed_copper_nets")
+        .arg(map)
+        .output()?;
+    assert_eq!(via_run.status.code(), Some(1));
+    let via_report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&via_report_path)?)?;
+    assert_eq!(via_report["verified"], json!(false));
+    let via_codes: Vec<&str> = via_report["mismatches"].as_array().map_or_default(|items| {
+        items
+            .iter()
+            .filter_map(|item| item["code"].as_str())
+            .collect()
+    });
+    assert!(via_codes.contains(&"via_protect_mismatch"), "{via_codes:?}");
+    assert_eq!(via_report["copper"]["fixed_vias_matched"], json!(1));
+    assert_eq!(via_report["copper"]["fixed_vias_match"], json!(false));
+    assert_eq!(via_report["copper"]["routed_vias"], json!(0));
+
+    let wire_tampered_path = temp_path("standalone-wire-tampered", "ses");
+    let wire_tampered = ses.replace(
+        "(path TopLayer 4000 40000 40000 160000 40000)",
+        "(path TopLayer 3000 40000 40000 160000 40000)",
+    );
+    assert_ne!(wire_tampered, ses);
+    std::fs::write(&wire_tampered_path, &wire_tampered)?;
+    let wire_report_path = temp_path("standalone-wire-tampered", "verify.json");
+    let wire_run = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("fixed_copper_map.dsn"))
+        .arg("--ses")
+        .arg(&wire_tampered_path)
+        .arg("--ses_report")
+        .arg(&wire_report_path)
+        .arg("--fixed_copper_nets")
+        .arg(map)
+        .output()?;
+    assert_eq!(wire_run.status.code(), Some(1));
+    let wire_report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&wire_report_path)?)?;
+    let wire_codes: Vec<&str> = wire_report["mismatches"]
+        .as_array()
+        .map_or_default(|items| {
+            items
+                .iter()
+                .filter_map(|item| item["code"].as_str())
+                .collect()
+        });
+    assert!(wire_codes.contains(&"fixed_wire_missing"), "{wire_codes:?}");
+    assert_eq!(wire_report["copper"]["fixed_wires_matched"], json!(2));
+    assert_eq!(wire_report["copper"]["fixed_wires_match"], json!(false));
+    assert_eq!(wire_report["copper"]["routed_wires"], json!(2));
+
+    let malformed_path = temp_path("standalone-malformed", "ses");
+    std::fs::write(&malformed_path, "(session broken")?;
+    let malformed = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("fixed_copper_map.dsn"))
+        .arg("--ses")
+        .arg(&malformed_path)
+        .output()?;
+    assert_eq!(malformed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&malformed.stderr).contains("cannot parse SES"));
+
+    let missing = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("fixed_copper_map.dsn"))
+        .arg("--ses")
+        .arg(temp_path("standalone-missing", "ses"))
+        .output()?;
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot read"));
+
+    let rejected = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("fixed_copper_map.dsn"))
+        .arg("--ses")
+        .arg(&ses_path)
+        .arg("-do")
+        .arg(temp_path("standalone-rejected", "ses"))
+        .output()?;
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr)
+            .contains("--ses verifies an existing SES and cannot be combined with -do")
+    );
+
+    for path in [
+        &ses_path,
+        &route_drc,
+        &report_path,
+        &drc_path,
+        &via_tampered_path,
+        &via_report_path,
+        &wire_tampered_path,
+        &wire_report_path,
+        &malformed_path,
+    ] {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
+}
+
+#[test]
+fn route_verify_ses_reconstructs_placement_and_adjusted_designs() -> Result<(), Box<dyn Error>> {
+    let ses_path = temp_path("verify-placement", "ses");
+    let drc_path = temp_path("verify-placement", "json");
+    let report_path = temp_path("verify-placement", "verify.json");
+    let adjusted_path = temp_path("verify-placement", "adjusted.dsn");
+    let placement = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("-do")
+        .arg(&ses_path)
+        .arg("-drc")
+        .arg(&drc_path)
+        .arg("--router.placement.enabled")
+        .arg("true")
+        .arg("--router.placement.fixed_components")
+        .arg("U2")
+        .arg("--router.placement.max_rounds")
+        .arg("1")
+        .arg("--router.placement.max_candidates")
+        .arg("4")
+        .arg("--adjusted_dsn")
+        .arg(&adjusted_path)
+        .arg("--verify_ses")
+        .arg("true")
+        .arg("--ses_report")
+        .arg(&report_path)
+        .arg("--router.gpu.enabled=false")
+        .output()?;
+    assert!(
+        placement.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&placement.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report_path)?)?;
+    assert_eq!(report["verified"], json!(true));
+    assert_eq!(report["drc"]["agreement"], json!(true));
+    assert_eq!(report["placement"]["mismatches"], json!(0));
+    assert_eq!(report["placement"]["moved_places"], json!(1));
+    assert_eq!(report["placement"]["moved"][0]["reference"], json!("U1"));
+    assert_eq!(report["placement"]["design_places"], json!(2));
+    assert_eq!(report["placement"]["in_memory_places"], json!(2));
+
+    let adjusted_ses = temp_path("verify-adjusted", "ses");
+    let adjusted_report_path = temp_path("verify-adjusted", "verify.json");
+    let adjusted = Command::new(binary())
+        .arg("-de")
+        .arg(&adjusted_path)
+        .arg("-do")
+        .arg(&adjusted_ses)
+        .arg("--verify_ses")
+        .arg("true")
+        .arg("--ses_report")
+        .arg(&adjusted_report_path)
+        .arg("--router.gpu.enabled=false")
+        .output()?;
+    assert!(
+        adjusted.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&adjusted.stderr)
+    );
+    let adjusted_report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&adjusted_report_path)?)?;
+    assert_eq!(adjusted_report["verified"], json!(true));
+    assert_eq!(adjusted_report["drc"]["agreement"], json!(true));
+    assert_eq!(adjusted_report["placement"]["moved_places"], json!(0));
+    assert_eq!(adjusted_report["placement"]["mismatches"], json!(0));
+
+    for path in [
+        &ses_path,
+        &drc_path,
+        &report_path,
+        &adjusted_path,
+        &adjusted_ses,
+        &adjusted_report_path,
+    ] {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test compares ignored-class scoping with and without routing intent while verifying fixed copper categories"
+)]
+fn route_verify_ses_matches_ignored_class_and_intent_categories() -> Result<(), Box<dyn Error>> {
+    let ses_path = temp_path("verify-intent", "ses");
+    let report_path = temp_path("verify-intent", "verify.json");
+    let drc_path = temp_path("verify-intent", "json");
+    let intent = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("routing_intent/board.dsn"))
+        .arg("-do")
+        .arg(&ses_path)
+        .arg("-drc")
+        .arg(&drc_path)
+        .arg("-inc")
+        .arg("SKIP")
+        .arg("--verify_ses")
+        .arg("true")
+        .arg("--ses_report")
+        .arg(&report_path)
+        .arg("--router.gpu.enabled=false")
+        .output()?;
+    assert_eq!(
+        intent.status.code(),
+        Some(1),
+        "real fixed-input DRC must fail the verification gate: {}",
+        String::from_utf8_lossy(&intent.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report_path)?)?;
+    assert_eq!(report["verified"], json!(true));
+    assert_eq!(report["drc"]["agreement"], json!(true));
+    assert_eq!(report["drc"]["counts"]["ses"]["violations"], json!(3));
+    assert_eq!(
+        report["drc"]["counts"]["ses"]["fixed_input_clearance_violations"],
+        json!(3)
+    );
+    assert_eq!(
+        report["drc"]["counts"]["ses"]["ignored_class_violations"],
+        json!(0)
+    );
+    assert_eq!(
+        report["drc"]["counts"]["ses"]["new_copper_violations"],
+        json!(0)
+    );
+    assert_eq!(
+        report["drc"]["counts"]["ses"],
+        report["drc"]["counts"]["in_memory"]
+    );
+    let drc_value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&drc_path)?)?;
+    assert_eq!(drc_value["ses_verification"], report);
+    let ses = std::fs::read_to_string(&ses_path)?;
+    assert!(ses.contains("(net SIG"));
+    assert!(!ses.contains("(net GND"));
+    assert!(!ses.contains("(net __ROUTING_NO_NET_OBSTACLES__"));
+
+    let directory = temp_path("verify-no-intent-dir", "");
+    let directory = directory.with_extension("");
+    std::fs::create_dir_all(&directory)?;
+    let board_path = directory.join("board.dsn");
+    std::fs::copy(fixture("routing_intent/board.dsn"), &board_path)?;
+    let no_intent_report_path = temp_path("verify-no-intent", "verify.json");
+    let no_intent = Command::new(binary())
+        .arg("-de")
+        .arg(&board_path)
+        .arg("-inc")
+        .arg("SKIP")
+        .arg("--verify_ses")
+        .arg("true")
+        .arg("--ses_report")
+        .arg(&no_intent_report_path)
+        .arg("--router.gpu.enabled=false")
+        .output()?;
+    assert_eq!(
+        no_intent.status.code(),
+        Some(1),
+        "fixed-input DRC without intent must still fail the verification gate: {}",
+        String::from_utf8_lossy(&no_intent.stderr)
+    );
+    let no_intent_report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&no_intent_report_path)?)?;
+    assert_eq!(no_intent_report["verified"], json!(true));
+    assert_eq!(no_intent_report["drc"]["agreement"], json!(true));
+    assert_eq!(
+        no_intent_report["drc"]["counts"]["ses"],
+        no_intent_report["drc"]["counts"]["in_memory"]
+    );
+    let ignored = no_intent_report["drc"]["counts"]["ses"]["ignored_class_violations"]
+        .as_u64()
+        .ok_or("missing ignored_class_violations")?;
+    let violations = no_intent_report["drc"]["counts"]["ses"]["violations"]
+        .as_u64()
+        .ok_or("missing violations")?;
+    assert!(
+        ignored > 0,
+        "GND fixed-input findings should be scoped as ignored: {no_intent_report}"
+    );
+    assert!(
+        violations > 0,
+        "the sentinel obstacle stays in real DRC: {no_intent_report}"
+    );
+
+    for path in [
+        &ses_path,
+        &report_path,
+        &drc_path,
+        &no_intent_report_path,
+        &board_path,
+    ] {
+        let _ = std::fs::remove_file(path);
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+    Ok(())
+}

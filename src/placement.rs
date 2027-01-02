@@ -1817,6 +1817,32 @@ fn apply_component_pose(board: &mut Board, reference: &str, target: Pose) -> Res
     Ok(())
 }
 
+/// Applies one SES placement pose to a loaded board, transforming the
+/// component's pads exactly like a placement-search move.
+///
+/// The caller is responsible for checking that the side (front/back) matches;
+/// this transform only supports the translations and rotations that placement
+/// search produces. The lock state is updated from the session placement.
+pub(crate) fn apply_component_placement(
+    board: &mut Board,
+    reference: &str,
+    x: i64,
+    y: i64,
+    rotation: f64,
+    fixed: bool,
+) -> Result<(), String> {
+    apply_component_pose(board, reference, Pose { x, y, rotation })?;
+    if let Some(place) = board
+        .components
+        .iter_mut()
+        .flat_map(|component| component.places.iter_mut())
+        .find(|place| place.reference == reference)
+    {
+        place.fixed = fixed;
+    }
+    Ok(())
+}
+
 fn places_by_ref(board: &Board) -> BTreeMap<String, Place> {
     let mut result = BTreeMap::new();
     for component in &board.components {

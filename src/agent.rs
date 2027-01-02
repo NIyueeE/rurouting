@@ -42,6 +42,7 @@ const WRITE_ONLY_PATH_KEYS: &[&str] = &[
     "adjusted_pcb_output",
     "checkpoint_output",
     "checkpoint_drc_output",
+    "ses_verification_output",
     "manifest_output",
     "profile_output",
 ];
@@ -56,6 +57,7 @@ const RESULT_NON_FUNCTIONAL_KEYS: &[&str] = &[
     "manifest",
     "wrote",
     "session",
+    "ses_verification",
 ];
 
 /// Risk tiers used by the review planner.
@@ -593,6 +595,7 @@ pub fn route_reason_codes(result: &Value) -> Vec<String> {
     if fixed_input > 0 {
         push_unique(&mut codes, "route_fixed_input_violations");
     }
+    append_ses_verification_reason_codes(&mut codes, result);
     codes
 }
 
@@ -626,7 +629,43 @@ pub fn drc_reason_codes(result: &Value) -> Vec<String> {
         Some(false) => push_unique(&mut codes, "drc_via_dfm_unchecked"),
         None => {}
     }
+    append_ses_verification_reason_codes(&mut codes, result);
     codes
+}
+
+fn append_ses_verification_reason_codes(codes: &mut Vec<String>, result: &Value) {
+    let Some(verification) = result
+        .get("ses_verification")
+        .filter(|value| value.is_object())
+    else {
+        return;
+    };
+    let verified = verification
+        .get("verified")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    push_unique(
+        codes,
+        if verified {
+            "ses_verified"
+        } else {
+            "ses_verification_failed"
+        },
+    );
+    let mismatches = verification
+        .pointer("/counts/mismatches")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if mismatches > 0 {
+        push_unique(codes, "ses_verification_mismatch");
+    }
+    if verification
+        .pointer("/drc/agreement")
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        push_unique(codes, "ses_verification_drc_mismatch");
+    }
 }
 
 fn fixed_copper_converted(fixed_copper: Option<&Value>) -> u64 {

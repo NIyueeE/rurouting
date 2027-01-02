@@ -49,6 +49,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by default as a portfolio/opt-in variant; details in `docs/router.md`,
   `docs/usage.md`, `docs/benchmarks.md` and `docs/performance-notes.md`.
 
+
+- Opt-in independent DSN-to-SES exact verification. `src/ses.rs` now reads the
+  SES grammar it writes (session/base_design, placement with locks and
+  rotation, placement/routes resolutions, `library_out` padstacks,
+  `network_out` wires/vias, quoted names and `(type protect)` markers) and
+  converts SES units to board units through the declared resolution.
+  `src/verify.rs` reloads the original design from its source, reconstructs
+  the placement-adjusted board from the SES placement, matches SES wires/vias
+  one-to-one against the reloaded board's existing copper (exact including
+  protect first, then geometry-only for protect drift) so fixed copper is not
+  double-counted even when unprotected, runs
+  `drc::check_board_with_options` with the route's resolved DFM, edge,
+  fixed-copper, ignored-class and routing-intent options, and compares
+  placement, routed copper, padstacks, violation multisets, category counts,
+  `items_checked` and `fixed_input_dfm_findings` with the in-memory route.
+  CLI: `--verify_ses true` on `route` re-reads the emitted SES (or the
+  in-memory serialization without `-do`); `--ses <file>` verifies an existing
+  SES against `-de` without routing; `--ses_report <file>` writes the
+  `rurouting-ses-verification/1` JSON report, and `-drc` embeds
+  `ses_verification`. MCP: `route` accepts `verify_ses` and
+  `ses_verification_output`; `drc` accepts `ses` or `ses_text`. Verification
+  failures (structural mismatch, protect/resolution/placement/library drift,
+  or DRC disagreement) fail the command and MCP `success`; route-time
+  verification exits nonzero on blocking SES DRC, and standalone `--ses`
+  reports structural and exact DRC checks only (`drc.agreement` and
+  `drc.in_memory` are null). Default routing, SES bytes, DRC JSON and MCP
+  result shape are unchanged when the option is off. The exact geometry engine
+  is the shared `src/drc.rs` implementation; independence is from routing
+  state and the SES round-trip. Tests cover reader round-trips (quoted names,
+  protect markers, padstacks, foreign resolutions), fixed/new classification on
+  `fixed_copper_map.dsn`, width/coordinate/net/layer/protect/drop/placement
+  mutations, rotation and lock reconstruction, ignored-class/routing-intent
+  categories with fixed copper, and MCP/CLI schema and default-off checks.
 - Opt-in present-congestion negotiation. `--router.autorouter.present_congestion`
   (default false) maintains an optional per-layer, per-cell routed-copper load
   on the obstacle maps and charges a non-negative present-congestion price
