@@ -860,6 +860,16 @@ and checkpointing with placement remains rejected. Top-level route statistics
 `gcell`) describe the champion; per-variant outcomes and summed work live in
 `routing.portfolio`.
 
+Selection assumes each variant's router-reported result is physically
+connected and DRC-clean: it compares the router's own `routed`,
+`repair_recovered` and weighted `route_cost`, and does not rerun connectivity
+or DRC on the emitted SES. A router defect that reports a connection routed
+while emitting empty or disconnected copper is therefore invisible to the
+comparison; fix such defects at their source and validate enabled runs with
+post-route DRC/connectivity checks. The G-Cell optimizer single-cell guard is
+an example: without it, the D3-B `0003_sensorboard_DiffIR` G-Cell candidate
+reported 32/32 routed at a lower weighted cost but left one net disconnected.
+
 ## Prior art
 
 The batch pipeline follows Freerouting. The negotiated-congestion loop with
@@ -999,4 +1009,6 @@ legalization in VLSI, adapted to PCB clearances and a KiCad-native flow.
   repair recoveries and weighted route cost only (no DRC term), `route_cost`
   assumes a shared base grid pitch, and progress/checkpoint callbacks are
   emitted only for the champion (one final snapshot, not live bests during the
-  race). The registry currently ships `baseline` and `gcell`.
+  race). Selection assumes each variant's router-reported result is physically
+  connected and DRC-clean; it does not rerun connectivity or DRC on the
+  emitted SES. The registry currently ships `baseline` and `gcell`.
