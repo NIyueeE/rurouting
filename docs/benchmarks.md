@@ -500,6 +500,29 @@ cap 16. That tuning was done on the D3-C subset and does not generalize to
 `0496`: even at weight 8 the dense-bus board regressed, so the option remains
 experimental and default-off.
 
+### Coarse G-Cell corridor guidance A/B
+
+Coarse G-Cell guidance (`--router.gcell.enabled`, see [Router algorithm](router.md#coarse-g-cell-corridor-guidance)) is opt-in and disabled by default; this A/B is validation evidence, not a new default. The baseline is the merged main tree (`ecc8cc7`, binary `rurouting-main-merged`) and the candidate enables `gcell_enabled=true` with default options (corridor factor 0.5, layer-specific corridors) on otherwise identical trees. Per-board figures come from direct CLI runs scored with KiCad 9.0.8; wall times are indicative under a loaded host, while routed counts, A* nodes, passes and weighted route cost are deterministic.
+
+| Board | Split | Mode | Routed | Passes | A* nodes | WL (mm) | Vias | Clean Pass |
+|---|---|---|---:|---:|---:|---:|---:|:---:|
+| 0473 | D3-C | baseline | 92/92 | 1 | 15.40M | 1271.12 | 100 | yes |
+| 0473 | D3-C | G-Cell | 92/92 | 1 | 14.48M | 1151.79 | 90 | yes |
+| 0599 | D3-C | baseline | 141/141 | 2 | 44.85M | 1517.29 | 109 | yes |
+| 0599 | D3-C | G-Cell | 141/141 | 6 | 92.30M | 1514.71 | 127 | yes |
+| 0626 | D3-C | baseline | 210/210 | 3 | 32.48M | 1868.99 | 116 | yes |
+| 0626 | D3-C | G-Cell | 210/210 | 3 | 33.42M | 1926.78 | 130 | yes |
+| 0083 | D3-A | baseline | 17/17 | 11 | 84.54M | 542.09 | 15 | yes |
+| 0083 | D3-A | G-Cell | 17/17 | 11 | 74.33M | 436.79 | 16 | yes |
+| 0099 | D3-A | baseline | 14/14 | 1 | 0.26M | 149.24 | 0 | yes |
+| 0099 | D3-A | G-Cell | 14/14 | 1 | 0.67M | 195.05 | 0 | yes |
+
+Weighted route cost after the optimizer follows the same direction: 0473 15.02M -> 13.44M (-10.5%), 0083 6.164M -> 5.258M (-14.7%), 0599 17.97M -> 17.73M (-1.3%), 0626 22.31M -> 22.70M (+1.7%) and 0099 1.68M -> 2.17M (+29.3%). Those five per-board rows are direct CLI runs with only the unrouted DSN (`-de <dsn>`), not the benchmark-harness triplet, so their absolute wirelength and node counts are not directly comparable with the harness rows above. Repeating `0473` with the harness triplet (`dsn+project+pcb`) keeps 92/92 in 1 pass for both: the baseline reports 16,807,361 A* nodes and weighted cost 15.056M (harness wirelength 1276.70 mm), and the candidate 16,123,560 nodes and 14.222M (-4.1% nodes, -5.5% cost). The direction therefore holds under the standard invocation.
+
+The D3-B harness A/B (10 boards, full harness triplet; baseline `rurouting-main-merged` 10/10 Clean Pass, mean 425.83 mm / 15.5 vias) reaches 10/10 Clean Pass with the candidate and zero regressions: mean wirelength 428.66 mm (+0.7%), mean vias 16.9, mean harness time 6.55 s vs 6.32 s. The run exposed an optimizer defect on `0003_sensorboard_DiffIR`: a trial candidate that reduced to a single fine cell (multi-pin attach sources had included the target pad) was accepted at zero cost and replaced a routed connection's copper with an empty path. Optimizer passes now reject single-cell candidates; `0003` is 32/32 Clean Pass at 191.67 mm. `0496` was not rerun on the merged tree for this A/B.
+
+Tuning at the same baseline: an off-corridor factor of 1.0 (one full coarse-cell traversal per entry) kept 0473 at 92/92 but in 5 passes with 40.87M nodes, 0599 at 3 passes/90.7M nodes and 0626 at 4 passes/56.9M nodes; 0.35/0.25 did not remove 0599's extra passes, and layer-agnostic corridors (`layer_agnostic=true`) at factor 1.0 put 0473 at 12 passes/182.1M nodes. Skipping short corridors (`min_corridor_cells=4`) put 0473 at 15 passes/190.9M nodes. Limiting corridors to round 1 (`max_guided_rounds=1`) gave 0599 7 passes/108.1M nodes and left the other boards essentially unchanged; bus gating was a no-op on boards without dense-bus links. The defaults therefore keep factor 0.5 and layer-specific corridors. Because an enabled variant is not guaranteed non-regressing, G-Cell remains off by default and is intended as a portfolio variant or a per-board opt-in.
+
 ## Published PCBWorld-Bench results
 
 The table below is the PCBWorld paper's main **Table 3** (`@5` protocol:

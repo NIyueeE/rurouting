@@ -492,6 +492,67 @@ search](#placement-micro-adjustment-search)); other lock types are ignored.
 Placement search is disabled by default and never moves locked or fixed
 components.
 
+## Coarse G-Cell corridor guidance
+
+Coarse G-Cell guidance is an opt-in experimental global planner that steers the
+detailed A* search with soft corridors. It is disabled by default; options live
+under `--router.gcell.*` and MCP `gcell_*` arguments (see [Usage](usage.md)).
+When enabled, each `route_board_once` attempt plans once, after the initial
+obstacle maps, pin states and initial connection order exist and before the
+first negotiation round:
+
+- **Coarse grid and capacity.** The grid covers the board bounding box with an
+  adaptive 0.5 mm / 1.0 mm pitch (`gcell_target_cells`, default 20000). The
+  pitch grows by 1.5x while the coarse cell count exceeds `gcell_max_cells`
+  (default 65536) or a single coarse cell is narrower than the widest active
+  net-class track pitch. Per-layer coarse capacity is estimated from the
+  initial fine obstacle map of the widest active class as
+  `floor(free_cells * p^2 / (G * L))`, scaled by
+  `gcell_capacity_scale_permille`, with at least one reference lane in every
+  passable cell. Every passable pin state becomes a terminal state and raises
+  its cell capacity, so large pads and dense pin rows do not starve endpoints.
+  Each mapped connection demands one unit; mixed-width demand weighting is not
+  implemented. Plane targets map from the plane shape on their layer.
+- **Coarse negotiation.** Deterministic single-threaded A* runs with
+  8-direction moves on signal layers, the class via topology (`use_via`),
+  10/14 move costs, a bend cost (default 2), a via cost (default 20) and an
+  octile heuristic to the target bounding box. Present congestion
+  (`gcell_present_weight`, default 60) and history (`gcell_history_weight`,
+  default 40) drive up to `gcell_max_iterations` (default 4) PathFinder-style
+  sweeps in fixed connection order; the best assignment by
+  `(overflow, unrouted, base_cost, iteration)` wins. Deterministic expansion
+  budgets (`gcell_max_expansions`, per-connection cap) bound planning;
+  exhaustion keeps the best completed snapshot and reports `budget_exhausted`.
+- **Corridor handoff.** A coarse path becomes a corridor cell set with layer
+  bits plus a `gcell_corridor_dilation` (default 1) near ring. Connections
+  whose coarse path spans fewer than `gcell_min_corridor_cells` cells are
+  skipped, as are dense-bus/layer-biased links unless `gcell_guide_bus_links`
+  is true. The detailed `Searcher` charges a finite per-coarse-cell-entry
+  penalty when it enters a cell outside the corridor: off-corridor
+  `clamp(round(10 * alpha * G / p_fine), 20, 2000)` (`gcell_off_penalty_factor`,
+  default 0.5) and half for the near ring. `gcell_layer_agnostic` (default
+  false) matches corridor cells by layer mask; set it to true to match plan-view
+  corridor cells on every layer and avoid biasing detailed layer choice. The charge applies to horizontal and
+  via relaxations, is non-negative and never changes passability, angle rules,
+  via slots or DRC.
+- **Precedence and suppression.** Existing lane/via guides win over coarse
+  corridors. Guidance is suppressed in soft/rip-up re-routes, window and
+  dense-bus repairs (unless `gcell_repair_guidance` is set), the optimizer,
+  pad-escape neckdown and placement quick probes; parallel batches reuse the
+  per-connection guides. `gcell_max_guided_rounds` (default 0 = every round)
+  limits corridor use to the first N negotiation rounds.
+- **Diagnostics and gating.** `routing.gcell` (MCP), the `gcell:` CLI line and
+  `RouteStats.gcell` report the grid, mapped/corridor/skipped counts,
+  iterations, overflow, convergence, budget state and emitted penalties. With
+  `gcell_enabled=false` the planner is not called and routing output - SES
+  traces, vias, DRC, nodes, passes and all existing statistics and option
+  fields - is identical to a build without G-Cell; only the additive
+  `routing.gcell: null` and `gcell_*` option echo fields are new. Gating is
+  validation-only: the feature stays off by default and is intended for
+  explicit A/B runs or as a portfolio variant, because a corridor can change
+  detailed rip-up trajectories and is not guaranteed non-regressing on every
+  board.
+
 ## GPU obstacle rasterization
 
 The `gpu` Cargo feature is enabled by default and adds a `wgpu` 31 + WGSL
@@ -858,6 +919,13 @@ legalization in VLSI, adapted to PCB clearances and a KiCad-native flow.
   DRC and SES are CPU code, planes are applied on the CPU after GPU
   rasterization, and CPU/rayon is the fallback when the feature, adapter or GPU
   limits are unavailable. There is no CUDA/OpenCL backend or multi-GPU split.
+- Coarse G-Cell guidance is opt-in and experimental. It adds only a finite
+  corridor penalty: there is no coarse layer preference, via-capacity resource,
+  mixed-width demand weighting, plan cache across retries or mid-run
+  re-planning, and the coarse grid can be coarsened to 1.0-1.5 mm on boards
+  with wide classes. Because it changes detailed round trajectories, an enabled
+  variant can raise A* nodes or lose a connection on some boards; keep it off
+  unless a per-board comparison or a portfolio race supports it.
 - MCP HTTP is stateless and JSON-only: no SSE streams, sessions/resumability,
   server-initiated requests, OAuth/OIDC or built-in TLS. Use a TLS reverse
   proxy for remote exposure and set `RURUTING_MCP_TOKEN`; only protocol
