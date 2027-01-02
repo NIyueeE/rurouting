@@ -486,9 +486,11 @@ baseline/G-Cell 代价排序,且冠军 SES 与对应变体单独运行逐字节�
 
 ### 可选特性合并后的组合验证
 
-以下未发布的特性——G-Cell 走廊引导、当前拥塞协商、GPU 混合搜索、组合竞赛与
-SES 往返校验器——默认全部关闭。在运行时、优化器、可达性、G-Cell、SES-DRC、
-PathFinder、GPU 混合搜索与 portfolio 合并后的 `main` 上,用默认选项通过同一
+以下未发布的特性——G-Cell 走廊引导、当前拥塞协商、GPU 混合搜索与组合竞赛——
+默认全部关闭。此处记录的 SES 往返校验器后来对布线路由默认开启
+(`verify_ses=auto`;见[使用指南](usage.zh.md#独立的-ses-校验))。在运行时、
+优化器、可达性、G-Cell、SES-DRC、PathFinder、GPU 混合搜索与 portfolio 合并
+后的 `main` 上,用默认选项通过同一
 harness 与 KiCad 9.0.8 评分器重新运行。五个基础运行与多引脚 attach、GPU 策略、并行优化器
 及可达性之后的组合基线相比,字段、SES 字节与 A* 节点完全一致;默认布线未改变。
 
