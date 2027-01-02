@@ -71,7 +71,7 @@ Route behavior:
 - max_grid_refinements bounds automatic finer-grid levels (0 disables them); max_grid_cells_per_layer caps the grid and selects the finest feasible pitch under that cap.
 - stagnation_round_limit defaults to 2 consecutive non-improving negotiation rounds; 0 disables that early stop so negotiation_rounds and time_budget_ms bound the run.
 - max_passes=0 removes the pass ceiling; max_ripups and the pass_no_*_limit guards bound each round, and routing.rounds reports end_routed, best_routed and stopped_by. keep_best_pass retains the best pass state for the optimizer.
-- Cost-model, optimizer, adaptive-grid, refinement, fanout/teardrop and octilinear policies are options (for example via_cost, foreign_net_penalty, history_step, history_band_pitches, reachability_budget_cells, optimizer_via_penalty_pitches, optimizer_detour_threshold_percent, adaptive_grid_pitch_divisor, grid_refinement_factor, fanout_max_distance_cells, teardrop_width_ratio and octilinear_max_iterations); requested_options and effective_options echo them.
+- Cost-model, optimizer, adaptive-grid, refinement, fanout/teardrop and octilinear policies are options (for example via_cost, foreign_net_penalty, history_step, history_band_pitches, present_congestion, present_congestion_weight, present_congestion_history_step, reachability_budget_cells, optimizer_via_penalty_pitches, optimizer_detour_threshold_percent, adaptive_grid_pitch_divisor, grid_refinement_factor, fanout_max_distance_cells, teardrop_width_ratio and octilinear_max_iterations); requested_options and effective_options echo them.
 - GPU policy is explicit through gpu_enabled, gpu_policy (auto/always/off), gpu_min_builds, gpu_auto_min_elements, gpu_auto_max_elements, gpu_adapter, gpu_backend, gpu_max_elements and gpu_max_tiles. The default auto policy keeps early map builds on the CPU and attempts the GPU only for later rebuilds inside the size window; gpu_policy=always attempts every eligible build and gpu_policy=off or gpu_enabled=false never uses the GPU. effective_options.gpu_fallback_reason, gpu_policy_reason, gpu_policy_skips and diagnostics explain CPU use, and /health reports the last actual GPU adapter/backend plus retained_jobs, max_retained_jobs and config-size limits.
 - Coarse G-Cell corridor guidance is opt-in and disabled by default. RouterOptions.gcell / MCP gcell_* arguments control the adaptive coarse grid (gcell_pitch_um, gcell_target_cells, gcell_max_cells), coarse PathFinder negotiation (gcell_max_iterations, gcell_present_weight, gcell_history_weight, gcell_via_cost, gcell_bend_cost, gcell_capacity_scale_permille, gcell_max_expansions, gcell_max_expansions_per_connection), corridor handoff (gcell_corridor_dilation, gcell_off_penalty_factor, gcell_min_corridor_cells, gcell_layer_agnostic, gcell_guide_bus_links) and repair/stage gating (gcell_repair_guidance, gcell_max_guided_rounds). The planner emits one soft corridor per mapped connection; the detailed A* charges a finite per-coarse-cell-entry penalty and never changes passability, angle rules, via slots or DRC. With gcell_enabled=false the planner is not called and SES/DRC/statistics are identical to a build without G-Cell apart from additive routing.gcell:null and gcell_* option fields. routing.gcell reports grid, capacity, mapped/corridor/skipped counts, iterations, overflow, convergence, budget state and emitted penalties.
 - The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. The optimizer runs only on completed routes; a partial or stopped snapshot reports optimizer_skipped_partial instead of implying optimization. GPU obstacle-map rasterization is auto-policed when built with the gpu feature: the first gpu_min_builds (default 8) map builds of a route stay on the CPU, and later rebuilds use the GPU only when the map is inside the gpu_auto_min_elements..gpu_auto_max_elements window and within gpu_max_elements/gpu_max_tiles. CPU is the fallback; GPU accelerates obstacle maps only.
@@ -3706,6 +3706,20 @@ fn routing_options_schema() -> Value {
             "minimum": 0,
             "description": "History corridor half-width in grid pitches (default 8)."
         },
+        "present_congestion": {
+            "type": "boolean",
+            "description": "Opt-in PathFinder-style present-congestion cost for soft/rip-up searches with overuse history feedback; hard search stays legal-only (default false)."
+        },
+        "present_congestion_weight": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Step cost per unit of present-congestion load in a soft search (default 8)."
+        },
+        "present_congestion_history_step": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Extra history deposited once per present-congested failed-corridor cell per round; 0 disables the feedback (default 10)."
+        },
         "reachability_budget_cells": {
             "type": "integer",
             "minimum": 0,
@@ -4329,6 +4343,7 @@ fn route_output_schema() -> Value {
                     "optimizer_cost_before", "optimizer_cost_after", "fanout_vias",
                     "fanout_candidates", "fanout_skipped", "teardrops",
                     "teardrops_skipped", "negotiation_rounds", "negotiation_stopped",
+                    "present_congestion", "present_congestion_history_cells",
                     "grid_pitch", "grid_pitch_reason", "grid_width", "grid_height", "gpu_maps",
                     "grid_refinements", "grid_refinement_attempts",
                     "grid_refinement_skipped", "sequential_retry_attempts",
@@ -4354,6 +4369,8 @@ fn route_output_schema() -> Value {
                     "teardrops_skipped": {"type": "integer"},
                     "negotiation_rounds": {"type": "integer"},
                     "negotiation_stopped": {"type": ["string", "null"]},
+                    "present_congestion": {"type": "boolean"},
+                    "present_congestion_history_cells": {"type": "integer"},
                     "grid_pitch": {"type": "integer"},
                     "grid_pitch_reason": {
                         "type": "string",
@@ -5750,6 +5767,15 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_u32(args, "history_band_pitches")? {
         config.history_band_pitches = value;
     }
+    if let Some(value) = arg_bool(args, "present_congestion")? {
+        config.present_congestion = value;
+    }
+    if let Some(value) = arg_u32(args, "present_congestion_weight")? {
+        config.present_congestion_weight = value;
+    }
+    if let Some(value) = arg_u32(args, "present_congestion_history_step")? {
+        config.present_congestion_history_step = value;
+    }
     if let Some(value) = arg_u32(args, "reachability_budget_cells")? {
         config.reachability_budget_cells =
             usize::try_from(value).map_err(|_| "reachability_budget_cells too large")?;
@@ -6165,6 +6191,9 @@ fn requested_options_json(
         "foreign_net_penalty": config.foreign_net_penalty,
         "history_step": config.history_step,
         "history_band_pitches": config.history_band_pitches,
+        "present_congestion": config.present_congestion,
+        "present_congestion_weight": config.present_congestion_weight,
+        "present_congestion_history_step": config.present_congestion_history_step,
         "reachability_budget_cells": config.reachability_budget_cells,
         "copper_to_edge_um": config.copper_to_edge_um,
         "plane_as_obstacle": config.plane_as_obstacle,
@@ -6317,6 +6346,9 @@ fn effective_options_json(
         "foreign_net_penalty": config.foreign_net_penalty,
         "history_step": config.history_step,
         "history_band_pitches": config.history_band_pitches,
+        "present_congestion": config.present_congestion,
+        "present_congestion_weight": config.present_congestion_weight,
+        "present_congestion_history_step": config.present_congestion_history_step,
         "reachability_budget_cells": config.reachability_budget_cells,
         "copper_to_edge_um": config.copper_to_edge_um,
         "plane_as_obstacle": config.plane_as_obstacle,
@@ -7355,6 +7387,8 @@ fn run_route_with_prepared_inner(
             "teardrops_skipped": routing_stats.teardrops_skipped,
             "negotiation_rounds": routing_stats.negotiation_rounds,
             "negotiation_stopped": routing_stats.negotiation_stopped,
+            "present_congestion": routing_stats.present_congestion,
+            "present_congestion_history_cells": routing_stats.present_congestion_history_cells,
             "grid_pitch": routing_stats.grid_pitch,
             "grid_width": routing_stats.grid_width,
             "grid_height": routing_stats.grid_height,
@@ -7493,6 +7527,8 @@ fn interrupted_summary(
             "teardrops_skipped": 0,
             "negotiation_rounds": 0,
             "negotiation_stopped": null,
+            "present_congestion": false,
+            "present_congestion_history_cells": 0,
             "grid_pitch": 0,
             "grid_width": 0,
             "grid_height": 0,
@@ -8558,6 +8594,9 @@ mod tests {
                 "foreign_net_penalty": 300,
                 "history_step": 20,
                 "history_band_pitches": 4,
+                "present_congestion": true,
+                "present_congestion_weight": 24,
+                "present_congestion_history_step": 6,
                 "reachability_budget_cells": 0,
                 "optimizer_via_penalty_pitches": 20,
                 "optimizer_detour_threshold_percent": 25.0,
@@ -8599,6 +8638,8 @@ mod tests {
             ("foreign_net_penalty", 300),
             ("history_step", 20),
             ("history_band_pitches", 4),
+            ("present_congestion_weight", 24),
+            ("present_congestion_history_step", 6),
             ("reachability_budget_cells", 0),
             ("optimizer_via_penalty_pitches", 20),
             ("grid_refinement_factor", 3),
@@ -8664,6 +8705,16 @@ mod tests {
                 .and_then(Value::as_bool),
             Some(false)
         );
+        for pointer in [
+            "/requested_options/present_congestion",
+            "/effective_options/present_congestion",
+        ] {
+            assert_eq!(
+                structured.pointer(pointer).and_then(Value::as_bool),
+                Some(true),
+                "{pointer}"
+            );
+        }
         assert_eq!(
             structured
                 .pointer("/effective_options/sequential_retry_enabled")
@@ -9068,6 +9119,16 @@ mod tests {
             "route output schema missing negotiation_stopped"
         );
         assert!(
+            required.iter().any(|value| value == "present_congestion"),
+            "route output schema missing present_congestion"
+        );
+        assert!(
+            required
+                .iter()
+                .any(|value| value == "present_congestion_history_cells"),
+            "route output schema missing present_congestion_history_cells"
+        );
+        assert!(
             required.iter().any(|value| value == "rounds"),
             "route output schema missing rounds"
         );
@@ -9162,6 +9223,9 @@ mod tests {
             "stagnation_round_limit",
             "via_cost",
             "foreign_net_penalty",
+            "present_congestion",
+            "present_congestion_weight",
+            "present_congestion_history_step",
             "optimizer_detour_threshold_percent",
             "adaptive_grid_pitch_divisor",
             "grid_refinement_factor",

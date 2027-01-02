@@ -218,6 +218,39 @@ reports `"stagnation"` with the rounds used and best routed count.
 `--router.autorouter.priority_net_classes` lists net class names, matched
 case-insensitively, that are routed before other classes in every round.
 
+`--router.autorouter.present_congestion=true` enables an opt-in, approximate
+PathFinder-style present-congestion price for the detailed A*. Each obstacle
+map then carries a per-layer, per-cell routed-copper load (`u16`): a routed
+trace or via increments the cells of its inflated clearance footprint (the
+same footprint used for the blocked map), while static board copper is not
+counted. The load surface is allocated only while the option is on (two bytes
+per layer-cell per net class; the routing memory estimate includes it).
+Present cost is charged only in soft/rip-up searches and only on
+foreign-occupied cells (`blocked` value neither `0` nor the searching net), so
+own-net copper and open cells stay free; hard search keeps legal-only routing
+and never charges present cost. Each foreign cell adds
+`present_congestion_weight * min(load, 16)` to the step cost, and a via
+transition charges the same for its departing cell. The load is fixed for the
+duration of one search, so the octile heuristic stays consistent and the
+monotone `(f, g)` heap invariant holds, with saturating non-negative
+arithmetic. This is an approximate present-cost negotiation in soft/rip-up
+paths, not full per-resource PathFinder: foreign cells are never shared
+temporarily and the router never relies on final legalization.
+
+After a round leaves connections unrouted, the corridor history deposit is
+joined by overuse feedback: failed-connection corridor cells that carry
+foreign routed copper on the connection's class map receive
+`present_congestion_history_step` once per cell per round in sorted
+deterministic order; own-net copper, hard blocks and board-edge cells are
+skipped. Failed-first ordering and best-round/legal-result retention are
+unchanged. `present_congestion_weight=0` keeps the feedback while disabling
+the present price; `present_congestion_history_step=0` keeps the price with
+the original corridor history only. Defaults are off, weight 8 and history
+step 10. The GPU hybrid search (separate branch) must fall
+back to the CPU search while present cost is active
+(`soft && present_weight > 0 && !map.present.is_empty()`); coarse G-Cell
+guidance stacks with present cost or falls back by the same predicate.
+
 Before the first round, the router also plans layers for dense-component
 buses. Two components with at least eight pins that face each other form a
 bus: the connections between their facing rows are ordered along the row, and
@@ -806,7 +839,12 @@ legalization in VLSI, adapted to PCB clearances and a KiCad-native flow.
   width.
 - Negotiated congestion is a coarse grid-cell history heuristic, not a full
   PathFinder per-resource occupancy negotiation, so dense boards can still
-  leave connections unrouted. A per-search `max_steps` limit can also make a
+  leave connections unrouted. The opt-in `present_congestion` option adds a
+  non-negative present-cost approximation for foreign cells in soft/rip-up
+  searches and corridor-based overuse history, but it does not allow temporary
+  foreign-cell sharing, does not model per-resource capacity and keeps hard
+  search legal-only; higher weights or history steps can trade wall time for
+  congestion avoidance. A per-search `max_steps` limit can also make a
   large search give up early. Reverse reachability pruning has a 100,000-cell
   budget and no cross-connection cache; larger disconnected components still
   fall back to A*. Adaptive grid refinement uses up to `max_grid_refinements`
