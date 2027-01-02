@@ -174,6 +174,7 @@ report the partial result; do not silently treat it as completed.
 | `rurouting-profile/1` | board profile | `layout_profile.profile`, `inspect.layout`, `review.profile` |
 | `rurouting-layout-score/1` | layout score | `layout_score` nested in every BoardProfile |
 | `rurouting-manifest/1` | run manifest | `manifest` in every routing/review tool result and `manifest_output` file |
+| `rurouting-ses-verification/1` | SES verification report | `route.ses_verification` when `verify_ses=true`, `drc.ses_verification` when `ses`/`ses_text` is supplied, and `ses_verification_output` / CLI `--ses_report` files |
 
 The agent layer does not change default routing policy or route output
 geometry.
@@ -197,7 +198,12 @@ Tool results then keep their existing fields plus tool-specific additions:
 `decision`, `summary`, `profile`, `route_plan`, `issues`, `next_actions`,
 `drc_summary` and `route_summary`. Every BoardProfile includes `layout_score`.
 Existing route and DRC semantics (`status`, `success`, `unrouted`, DRC
-findings, `wrote`) are unchanged; only metadata fields are added.
+findings, `wrote`) are unchanged; only metadata fields are added. Opt-in
+`verify_ses: true` on `route` adds `ses_verification` (and
+`wrote.ses_verification` when `ses_verification_output` is supplied) and makes
+`success` require verification to pass; `drc` adds `ses_verification` when
+`ses` or `ses_text` is supplied. When those options are absent the default
+result shape is unchanged.
 
 `POST /layout-feedback` returns the same `layout_profile` result shape
 (`rurouting-agent/1` envelope, `tool: "layout_profile"`, `profile` with
@@ -210,10 +216,13 @@ enumeration. Current examples:
   `route_failed`, `route_clean`, `route_unrouted_connections`,
   `route_unreachable_connections`, `route_drc_violations`,
   `route_fixed_input_drc`, `route_new_copper_drc`,
-  `route_fixed_input_violations`;
+  `route_fixed_input_violations`, and, when `verify_ses=true`,
+  `ses_verified` or `ses_verification_failed` plus
+  `ses_verification_mismatch`/`ses_verification_drc_mismatch`;
 - drc: `drc_clean`, `drc_violations`, `drc_fixed_input_violations`,
   `drc_new_copper_violations`, `drc_fixed_input_clearance_violations`,
-  `drc_via_dfm_checked`, `drc_via_dfm_unchecked`;
+  `drc_via_dfm_checked`, `drc_via_dfm_unchecked`, plus the same `ses_*` codes
+  when `ses`/`ses_text` is supplied;
 - inspect: `inspect_ok` or `inspect_input_errors`, `inspect_input_warnings`,
   `inspect_locked_components`, `inspect_fixed_copper_converted`,
   `inspect_fixed_copper_issues`, followed by the nested profile codes;
@@ -340,6 +349,26 @@ writes no outputs, so a cancelled route has no manifest file even if
 `manifest_output` was requested; its manifest remains in the tool result.
 `POST /layout-feedback` accepts no output paths and writes no files; its
 `wrote` paths are null.
+
+### SES verification
+
+`rurouting-ses-verification/1` is returned as `ses_verification` for opt-in
+route-time verification and for `drc` with `ses`/`ses_text`, and is written by
+`ses_verification_output` or CLI `--ses_report`. Top-level fields are `schema`,
+`status` (`passed` or `failed`), `verified`, `drc_clean`, `session`,
+`base_design`, `resolution`, `placement`, `copper`, `library`, `drc`,
+`counts`, `mismatches` and `diagnostics`. A `mismatches` entry carries
+`section` (`header`, `resolution`, `placement`, `copper`, `library` or `drc`),
+`code`, `message` and `detail`. `copper` reports fixed and routed wire/via
+counts and match flags; `drc` contains the reloaded `ses` report and, for
+route-time verification, the `in_memory` report and `agreement`; standalone
+`drc` SES verification leaves `in_memory` and `agreement` null. `counts`
+summarizes mismatches by section plus copper, placement and DRC counts.
+Route-time verification reloads the original design, applies the SES
+placement, classifies fixed versus routed copper one-to-one and compares
+placement, routed copper and the exact DRC report with the in-memory route.
+The full semantics, fixed-copper caveats and the shared exact DRC engine are
+described in [Usage](usage.md#independent-ses-verification).
 
 ### Board profile
 
@@ -548,17 +577,24 @@ and manage route-only jobs. `POST /layout-feedback` returns the
   [Review decisions and guidance](#review-decisions-and-guidance).
 - `route`: the existing route tool. Its fields, success rule, partial/stop/
   cancel semantics and placement R&D options are unchanged; the result adds
-  the common envelope, manifest and optional `manifest_output`. For long runs,
-  `job_submit` accepts the same arguments asynchronously.
+  the common envelope, manifest and optional `manifest_output`. Opt-in
+  `verify_ses=true` (with optional `ses_verification_output`) re-reads the
+  serialized SES, runs the independent exact DRC and in-memory comparison and
+  adds `ses_verification`; `success` then also requires verification to pass.
   Route also accepts the opt-in portfolio fields `portfolio_enabled`,
   `portfolio_variants` and `portfolio_max_variants`; see
   [Usage](usage.md#execution-lifecycle) and
   [Router architecture](router.md#portfolio-racing-opt-in).
+  For long runs, `job_submit` accepts the same arguments asynchronously.
 - `drc`: the existing DRC tool. It checks an input board (or a design with
   fixed-copper mapping) without routing, accepts `ignore_net_classes` to move
   fixed-input findings that involve an ignored class into
   `ignored_class_violations`, adds the common envelope, manifest and optional
   `manifest_output`, and writes its full result to `output` when given.
+  Supplying `ses` (path) or `ses_text` (inline, mutually exclusive) verifies
+  that emitted SES independently: the DRC fields then describe the design plus
+  SES copper and `ses_verification` carries the structural, placement,
+  fixed/routed-copper and DRC checks (there is no in-memory route comparison).
 - `job_submit`: submit a route-only asynchronous job with the same route
   arguments plus optional `artifacts` (default false). Returns the queued job
   snapshot. With `artifacts=true`, requires server `artifact_dir`, inline
@@ -1028,7 +1064,7 @@ named in `wrote`, not in `manifest.artifacts`.
 
 | Tool | Output arguments | `wrote` keys |
 |------|------------------|--------------|
-| `route` | `output` (SES), `drc_output`, `manifest_output`; optional `placement_report_output`, `adjusted_dsn_output`, `adjusted_pcb_output` | `session`, `drc`, `placement_report`, `adjusted_dsn`, `adjusted_pcb`, `manifest` |
+| `route` | `output` (SES), `drc_output`, `manifest_output`; optional `placement_report_output`, `adjusted_dsn_output`, `adjusted_pcb_output`, `ses_verification_output` | `session`, `drc`, `placement_report`, `adjusted_dsn`, `adjusted_pcb`, `ses_verification`, `manifest` |
 | `drc` | `output`, `manifest_output` | `output`, `manifest` |
 | `layout_profile` | `output`, `manifest_output` | `output`, `profile` (same path), `manifest` |
 | `review` | `output`, `profile_output`, `manifest_output` | `output`, `profile`, `manifest` |
@@ -1038,7 +1074,8 @@ named in `wrote`, not in `manifest.artifacts`.
 Paths in one call must be distinct: `review` rejects equal `output`,
 `profile_output` and `manifest_output`; `layout_profile` and `drc` reject
 `output == manifest_output`; `route` rejects `manifest_output` equal to any
-of its written `wrote` outputs (SES, DRC, placement report, adjusted DSN/PCB).
+of its written `wrote` outputs (SES, DRC, placement report, adjusted DSN/PCB,
+SES verification report). `ses_verification_output` requires `verify_ses=true`.
 A violation is an argument error before files are written.
 `include_session: true` on `route` returns the SES text in the result instead
 of relying on a file.
@@ -1072,6 +1109,7 @@ Route defaults are unchanged by the agent layer:
 | `teardrops_enabled` | `false` |
 | `octilinear_style_enabled` | `false` |
 | `placement_enabled` | `false` |
+| `verify_ses` | `false` |
 | adaptive grid refinement | up to 2 finer levels |
 
 `layout_score.time_budget_ms` defaults to `900000` for `layout_profile`,
@@ -1118,7 +1156,12 @@ Limitations:
 - **Router DRC is not manufacturing sign-off.** Confirm output with the
   downstream KiCad or fabrication workflow. Missing drill data, absent
   footprint body checks and fixed-input findings limit what the router DRC
-  can claim.
+  can claim. The independent SES verifier shares the same exact `src/drc.rs`
+  engine and checks the serialized SES round-trip against the reloaded design;
+  it is not a second DRC implementation and does not replace external KiCad
+  sign-off. Standalone `drc` with `ses`/`ses_text` has no in-memory route to
+  compare; route-time `verify_ses` does. With the option off, route, SES bytes,
+  DRC JSON and the default MCP result shape are unchanged.
 - **Default rules constrain output.** The 45-degree rule, via DFM defaults and
   fixed-copper preservation can raise wirelength or leave connections unrouted
   compared with relaxed overrides. Overrides are caller choices, not review

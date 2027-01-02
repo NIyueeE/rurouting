@@ -133,6 +133,7 @@ drc/status -> review/artifacts`。每一步都使用相同的设计输入;若调
 | `rurouting-profile/1` | 板级画像 | `layout_profile.profile`、`inspect.layout`、`review.profile` |
 | `rurouting-layout-score/1` | 布局评分 | 每个 BoardProfile 内嵌的 `layout_score` |
 | `rurouting-manifest/1` | 运行 manifest | 每个路由/评审工具结果中的 `manifest` 与 `manifest_output` 文件 |
+| `rurouting-ses-verification/1` | SES 校验报告 | `verify_ses=true` 时的 `route.ses_verification`、提供 `ses`/`ses_text` 时的 `drc.ses_verification`,以及 `ses_verification_output` / CLI `--ses_report` 文件 |
 
 代理层不改变默认路由策略或布线输出几何。
 
@@ -153,7 +154,11 @@ drc/status -> review/artifacts`。每一步都使用相同的设计输入;若调
 `layout_profile` 增加 `profile`;`review` 增加 `decision`、`summary`、`profile`、
 `route_plan`、`issues`、`next_actions`、`drc_summary` 与 `route_summary`。每个
 BoardProfile 都包含 `layout_score`。既有的 route 与 DRC 语义(`status`、
-`success`、`unrouted`、DRC 发现、`wrote`)不变,只增加元数据字段。
+`success`、`unrouted`、DRC 发现、`wrote`)不变,只增加元数据字段。`route` 上
+可选的 `verify_ses: true` 会增加 `ses_verification`(提供 `ses_verification_output`
+时还有 `wrote.ses_verification`),并要求 `success` 同时满足校验通过;`drc`
+在提供 `ses` 或 `ses_text` 时增加 `ses_verification`。未使用这些选项时,默认
+结果形状不变。
 
 `POST /layout-feedback` 返回相同的 `layout_profile` 结果形状(`rurouting-agent/1`
 信封、`tool: "layout_profile"`、含 `layout_score` 的 `profile`、`manifest` 以及
@@ -165,10 +170,13 @@ BoardProfile 都包含 `layout_score`。既有的 route 与 DRC 语义(`status`�
   `route_failed`、`route_clean`、`route_unrouted_connections`、
   `route_unreachable_connections`、`route_drc_violations`、
   `route_fixed_input_drc`、`route_new_copper_drc`、
-  `route_fixed_input_violations`;
+  `route_fixed_input_violations`,以及 `verify_ses=true` 时的 `ses_verified` 或
+  `ses_verification_failed` 和 `ses_verification_mismatch`/
+  `ses_verification_drc_mismatch`;
 - drc:`drc_clean`、`drc_violations`、`drc_fixed_input_violations`、
   `drc_new_copper_violations`、`drc_fixed_input_clearance_violations`、
-  `drc_via_dfm_checked`、`drc_via_dfm_unchecked`;
+  `drc_via_dfm_checked`、`drc_via_dfm_unchecked`,以及提供 `ses`/`ses_text`
+  时的同一组 `ses_*` 代码;
 - inspect:`inspect_ok` 或 `inspect_input_errors`、`inspect_input_warnings`、
   `inspect_locked_components`、`inspect_fixed_copper_converted`、
   `inspect_fixed_copper_issues`,随后是嵌套画像代码;
@@ -285,6 +293,22 @@ manifest 具有确定性:数组有序、不含时间戳与随机值。字段含�
 `wrote.manifest`。硬取消不写任何输出,因此即使请求了 `manifest_output`,被取消
 的 route 也没有 manifest 文件;其 manifest 仍在工具结果中。
 `POST /layout-feedback` 不接受输出路径也不写文件;其 `wrote` 路径全为 null。
+
+### SES 校验
+
+可选的 route 校验以及带 `ses`/`ses_text` 的 `drc` 以 `ses_verification` 返回
+`rurouting-ses-verification/1`,并由 `ses_verification_output` 或 CLI
+`--ses_report` 写出。顶层字段为 `schema`、`status`(`passed` 或 `failed`)、
+`verified`、`drc_clean`、`session`、`base_design`、`resolution`、`placement`、
+`copper`、`library`、`drc`、`counts`、`mismatches` 与 `diagnostics`。
+`mismatches` 条目包含 `section`(`header`、`resolution`、`placement`、
+`copper`、`library` 或 `drc`)、`code`、`message` 与 `detail`。`copper` 报告固定
+与布出 wire/via 计数及匹配标志;`drc` 包含重新加载的 `ses` 报告,route 校验时
+还包含 `in_memory` 报告与 `agreement`;独立的 `drc` SES 校验使 `in_memory` 与
+`agreement` 为 null。`counts` 按 section 汇总不匹配数以及铜、布局与 DRC 计数。
+route 校验会重新加载原始设计、应用 SES 布局、一对一区分固定铜与布出铜,并把
+布局、布出铜与精确 DRC 报告同内存路由比较。完整语义、固定铜注意事项与共享的
+精确 DRC 引擎见[使用指南](usage.zh.md#独立的-ses-校验)。
 
 ### 板级画像
 
@@ -450,15 +474,20 @@ job snapshot(见[作业工具响应](#作业工具响应))并管理仅路由作�
   同一预算也是请求的路由预算。详见
   [Review 决策与指导](#review-决策与指导)。
 - `route`:现有 route 工具。字段、成功规则、partial/停止/取消语义与布局研发选项
-  均不变;结果增加公共信封、manifest 与可选 `manifest_output`。长任务可用
-  `job_submit` 以相同参数异步提交。
-  route 也接受可选的组合竞赛字段 `portfolio_enabled`、`portfolio_variants` 与
-  `portfolio_max_variants`;详见[使用指南](usage.zh.md#执行生命周期)与
-  [布线器架构](router.zh.md#组合竞赛可选)。
+  均不变;结果增加公共信封、manifest 与可选 `manifest_output`。可选的
+  `verify_ses=true`(以及可选的 `ses_verification_output`)会重新读取序列化后的
+  SES,运行独立的精确 DRC 与内存比较并增加 `ses_verification`;此时 `success`
+  还要求校验通过。route 也接受可选的组合竞赛字段 `portfolio_enabled`、
+  `portfolio_variants` 与 `portfolio_max_variants`;详见
+  [使用指南](usage.zh.md#执行生命周期)与
+  [布线器架构](router.zh.md#组合竞赛可选)。长任务可用 `job_submit` 以相同参数
+  异步提交。
 - `drc`:现有 DRC 工具。它检查输入板(或带固定铜映射的设计)而不布线,增加公共
   信封、manifest 与可选 `manifest_output`;接受 `ignore_net_classes`,把涉及
   被忽略网类的固定输入发现移入 `ignored_class_violations`;提供 `output` 时
-  写出完整结果。
+  写出完整结果。提供 `ses`(路径)或 `ses_text`(内联,二者互斥)时独立校验该
+  SES:此时 DRC 字段描述设计加 SES 铜,`ses_verification` 携带结构、布局、
+  固定/布出铜与 DRC 检查(没有内存路由比较)。
 - `job_submit`:提交仅路由异步作业,参数与 route 相同并增加可选 `artifacts`
   (默认 false)。返回排队中的 job snapshot。`artifacts=true` 时要求服务端
   `artifact_dir`、内联 `design_text`,且不允许服务端路径/输出字段(与 `/jobs`
@@ -857,7 +886,7 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
 
 | 工具 | 输出参数 | `wrote` 键 |
 |------|----------|------------|
-| `route` | `output`(SES)、`drc_output`、`manifest_output`;可选 `placement_report_output`、`adjusted_dsn_output`、`adjusted_pcb_output` | `session`、`drc`、`placement_report`、`adjusted_dsn`、`adjusted_pcb`、`manifest` |
+| `route` | `output`(SES)、`drc_output`、`manifest_output`;可选 `placement_report_output`、`adjusted_dsn_output`、`adjusted_pcb_output`、`ses_verification_output` | `session`、`drc`、`placement_report`、`adjusted_dsn`、`adjusted_pcb`、`ses_verification`、`manifest` |
 | `drc` | `output`、`manifest_output` | `output`、`manifest` |
 | `layout_profile` | `output`、`manifest_output` | `output`、`profile`(同一路径)、`manifest` |
 | `review` | `output`、`profile_output`、`manifest_output` | `output`、`profile`、`manifest` |
@@ -867,7 +896,8 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
 同一次调用中的路径必须互不相同:`review` 拒绝相等的 `output`、`profile_output` 与
 `manifest_output`;`layout_profile` 与 `drc` 拒绝 `output == manifest_output`;
 `route` 拒绝 `manifest_output` 等于其 `wrote` 中任何已写输出(SES、DRC、布局报告、
-调整后的 DSN/PCB)。冲突会在写文件前作为参数错误返回。`route` 的
+调整后的 DSN/PCB、SES 校验报告)。`ses_verification_output` 需要
+`verify_ses=true`。冲突会在写文件前作为参数错误返回。`route` 的
 `include_session: true` 会在结果中返回 SES 文本,不依赖文件。
 
 六个 job 工具是控制面包装,不接受输出或 manifest 参数。`job_submit` 仅在
@@ -895,6 +925,7 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
 | `teardrops_enabled` | `false` |
 | `octilinear_style_enabled` | `false` |
 | `placement_enabled` | `false` |
+| `verify_ses` | `false` |
 | 自适应网格细化 | 最多 2 层更细网格 |
 
 `layout_profile`、`/layout-feedback`、`review` 与 `inspect` 的
@@ -926,7 +957,11 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
   fanout 与所有密集焊盘区域并不因该指导而解决;详见
   [布线器限制](router.zh.md#限制)。
 - **路由器 DRC 不是制造签核。** 需在下游 KiCad 或制造流程中确认输出。缺少钻孔
-  数据、未检查封装体以及固定输入发现都会限制路由器 DRC 的结论范围。
+  数据、未检查封装体以及固定输入发现都会限制路由器 DRC 的结论范围。独立 SES
+  校验器共享同一套精确 `src/drc.rs` 引擎,检查序列化 SES 与重新加载设计之间的
+  往返一致性;它不是第二套 DRC 实现,也不替代外部 KiCad 签核。独立的
+  `drc` + `ses`/`ses_text` 没有可比较的内存路由;route 时的 `verify_ses` 有。
+  关闭该选项时,route、SES 字节、DRC JSON 与默认 MCP 结果形状不变。
 - **默认规则约束输出。** 与放宽覆盖相比,45 度规则、过孔 DFM 默认值与固定铜保留
   可能增加线长或留下未布通连接。覆盖是调用方的选择,不是 review 默认值。
 - **传输与作业限制。** `POST /jobs` 只接受 `route`;`drc`、`inspect`、
