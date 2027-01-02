@@ -2214,6 +2214,8 @@ impl RoundContext<'_> {
         let via_links = self.via_links;
         let pin_states = self.pin_states;
         let planes_by_net = self.planes_by_net;
+        let guided_round =
+            options.gcell.max_guided_rounds == 0 || round < options.gcell.max_guided_rounds;
         let mut maps = if let Some(maps) = initial_maps {
             maps
         } else {
@@ -2294,7 +2296,7 @@ impl RoundContext<'_> {
                             foreign_penalty: options.foreign_net_penalty,
                             reachability_budget: options.reachability_budget_cells,
                             angle_restriction: options.angle_restriction,
-                            coarse_guidance: true,
+                            coarse_guidance: guided_round,
                         };
                         let candidate = route_connection_with_attach(
                             &env,
@@ -2339,7 +2341,7 @@ impl RoundContext<'_> {
                         foreign_penalty: options.foreign_net_penalty,
                         reachability_budget: options.reachability_budget_cells,
                         angle_restriction: options.angle_restriction,
-                        coarse_guidance: true,
+                        coarse_guidance: guided_round,
                     };
                     let results = parallel_candidates(
                         &env,
@@ -2412,7 +2414,7 @@ impl RoundContext<'_> {
                         foreign_penalty: options.foreign_net_penalty,
                         reachability_budget: options.reachability_budget_cells,
                         angle_restriction: options.angle_restriction,
-                        coarse_guidance: true,
+                        coarse_guidance: guided_round,
                     };
                     let candidate = route_connection_with_attach(
                         &env,
@@ -2482,7 +2484,7 @@ impl RoundContext<'_> {
                         foreign_penalty: options.foreign_net_penalty,
                         reachability_budget: options.reachability_budget_cells,
                         angle_restriction: options.angle_restriction,
-                        coarse_guidance: true,
+                        coarse_guidance: guided_round,
                     };
                     if let Some(copper) = route_connection_with_attach(
                         &env,
@@ -6608,6 +6610,7 @@ fn coarse_connection_views(connections: &[Connection]) -> Vec<crate::gcell::Gcel
                 ConnectionTarget::Pin(pin) => crate::gcell::GcellTarget::Pin(pin.clone()),
                 ConnectionTarget::Plane => crate::gcell::GcellTarget::Plane,
             },
+            bus: connection.bus_group.is_some() || connection.layer_bias != LayerBias::None,
         })
         .collect()
 }
@@ -7997,14 +8000,26 @@ fn coarse_cell_penalty(
     layer: usize,
     off_penalty: u32,
     near_penalty: u32,
+    layer_agnostic: bool,
 ) -> u32 {
+    let corridor_mask = corridor.get(gcell).copied().unwrap_or(0);
+    let near_mask = near.get(gcell).copied().unwrap_or(0);
+    if layer_agnostic {
+        if corridor_mask != 0 {
+            return 0;
+        }
+        if near_mask != 0 {
+            return near_penalty;
+        }
+        return off_penalty;
+    }
     let Some(bit) = 1_u64.checked_shl(u32::try_from(layer).unwrap_or(u32::MAX)) else {
         return 0;
     };
-    if corridor.get(gcell).copied().unwrap_or(0) & bit != 0 {
+    if corridor_mask & bit != 0 {
         return 0;
     }
-    if near.get(gcell).copied().unwrap_or(0) & bit != 0 {
+    if near_mask & bit != 0 {
         return near_penalty;
     }
     off_penalty
@@ -8361,6 +8376,13 @@ fn route_connection(
         false,
         via_links,
     )?;
+    // An optimizer candidate that spans a single fine cell would replace a
+    // routed connection with empty copper: multi-pin attach sources can include
+    // the other endpoint's pad cells, so treat a trivial path as no candidate
+    // instead of accepting zero cost.
+    if optimizer && path.len() < 2 {
+        return None;
+    }
     // Remember which pin pad actually starts the path when it attached to a
     // different pad in the source component. Later component lookups must use
     // this real source, not the declared `from`, or they would overstate which
@@ -9317,6 +9339,7 @@ impl Searcher {
                                 layer,
                                 guide.off_penalty(),
                                 guide.near_penalty(),
+                                guide.layer_agnostic(),
                             )
                         }
                     } else {
@@ -9397,6 +9420,7 @@ impl Searcher {
                                 other_layer,
                                 guide.off_penalty(),
                                 guide.near_penalty(),
+                                guide.layer_agnostic(),
                             )
                         } else {
                             0
@@ -14546,24 +14570,37 @@ mod tests {
         corridor[1] = 1;
         near[2] = 1;
         assert_eq!(
-            super::coarse_cell_penalty(&corridor, &near, 1, 0, 50, 25),
+            super::coarse_cell_penalty(&corridor, &near, 1, 0, 50, 25, false),
             0
         );
         assert_eq!(
-            super::coarse_cell_penalty(&corridor, &near, 2, 0, 50, 25),
+            super::coarse_cell_penalty(&corridor, &near, 2, 0, 50, 25, false),
             25
         );
         assert_eq!(
-            super::coarse_cell_penalty(&corridor, &near, 3, 0, 50, 25),
+            super::coarse_cell_penalty(&corridor, &near, 3, 0, 50, 25, false),
             50
         );
         assert_eq!(
-            super::coarse_cell_penalty(&corridor, &near, 1, 1, 50, 25),
+            super::coarse_cell_penalty(&corridor, &near, 1, 1, 50, 25, false),
             50
         );
         assert_eq!(
-            super::coarse_cell_penalty(&corridor, &near, 1, 64, 50, 25),
+            super::coarse_cell_penalty(&corridor, &near, 1, 64, 50, 25, false),
             0
+        );
+        // A layer-agnostic corridor treats the cell as covered on every layer.
+        assert_eq!(
+            super::coarse_cell_penalty(&corridor, &near, 1, 1, 50, 25, true),
+            0
+        );
+        assert_eq!(
+            super::coarse_cell_penalty(&corridor, &near, 2, 1, 50, 25, true),
+            25
+        );
+        assert_eq!(
+            super::coarse_cell_penalty(&corridor, &near, 3, 0, 50, 25, true),
+            50
         );
 
         // A lane or via guide always wins over the coarse corridor, and a
@@ -14607,5 +14644,102 @@ mod tests {
             searcher.coarse.is_none(),
             "suppressed stages must not install coarse guidance"
         );
+    }
+
+    fn gcell_multi_net_board() -> Board {
+        let mut board = two_pin_board();
+        for net_index in 1..3 {
+            let from = PinKey {
+                component: format!("U{}", net_index * 2 + 1),
+                pin: "1".to_string(),
+            };
+            let to = PinKey {
+                component: format!("U{}", net_index * 2 + 2),
+                pin: "1".to_string(),
+            };
+            let y = 5_000 + i64::try_from(net_index).unwrap_or(0) * 4_000;
+            board.pads.push(Pad {
+                net: Some(net_index),
+                pin: from.clone(),
+                layer: 0,
+                is_smd: true,
+                shape: Shape::Circle {
+                    center: Point::new(3_000, y),
+                    radius: 500,
+                },
+            });
+            board.pads.push(Pad {
+                net: Some(net_index),
+                pin: to.clone(),
+                layer: 0,
+                is_smd: true,
+                shape: Shape::Circle {
+                    center: Point::new(17_000, y),
+                    radius: 500,
+                },
+            });
+            board.nets.push(Net {
+                name: format!("SIG{net_index}"),
+                class: 0,
+                pins: vec![from, to],
+                fromto: Vec::new(),
+            });
+        }
+        board.classes[0].nets = vec![0, 1, 2];
+        board
+    }
+
+    #[test]
+    fn gcell_enabled_routing_is_deterministic_for_fixed_threads() {
+        let board = gcell_multi_net_board();
+        for threads in [1_usize, 4] {
+            let options = RouterOptions {
+                max_threads: threads,
+                ..gcell_test_options(true)
+            };
+            let first = route_board(&board, &options);
+            let second = route_board(&board, &options);
+            assert_eq!(first.stats.routed, 3, "unrouted: {:?}", first.unrouted);
+            let Some(stats) = &first.stats.gcell else {
+                panic!("gcell stats");
+            };
+            assert!(stats.corridor_connections >= 1);
+            assert_eq!(first.traces, second.traces, "threads={threads}");
+            assert_eq!(first.vias, second.vias, "threads={threads}");
+            assert_eq!(first.stats.nodes, second.stats.nodes, "threads={threads}");
+        }
+    }
+
+    #[test]
+    fn gcell_respects_ninety_degree_angle_restriction() {
+        let board = two_pin_board();
+        let options = RouterOptions {
+            angle_restriction: AngleRestriction::NinetyDegree,
+            ..gcell_test_options(true)
+        };
+        let result = route_board(&board, &options);
+        assert_eq!(result.stats.routed, 1, "unrouted: {:?}", result.unrouted);
+        assert!(result.stats.gcell.is_some());
+        for trace in &result.traces {
+            for pair in trace.points.windows(2) {
+                let [start, end] = pair else {
+                    continue;
+                };
+                assert!(
+                    start.x == end.x || start.y == end.y,
+                    "ninety-degree rule emitted a diagonal segment: {start:?} -> {end:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gcell_enabled_zero_budget_stops_before_planning() {
+        let board = two_pin_board();
+        let control = RouteControl::new(Some(Duration::ZERO), None, None);
+        let result = route_board_with_control(&board, &gcell_test_options(true), &control);
+        assert_eq!(result.status, RouteStatus::TimeBudgetExceeded);
+        assert_eq!(result.stats.routed, 0);
+        assert!(result.stats.gcell.is_none());
     }
 }

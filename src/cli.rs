@@ -101,6 +101,15 @@ struct Cli {
     gcell_corridor_dilation: Option<u32>,
     gcell_off_penalty_factor: Option<f64>,
     gcell_capacity_scale_permille: Option<u32>,
+    gcell_target_cells: Option<usize>,
+    gcell_max_cells: Option<usize>,
+    gcell_max_expansions: Option<u64>,
+    gcell_max_expansions_per_connection: Option<u64>,
+    gcell_repair_guidance: Option<bool>,
+    gcell_min_corridor_cells: Option<u32>,
+    gcell_layer_agnostic: Option<bool>,
+    gcell_guide_bus_links: Option<bool>,
+    gcell_max_guided_rounds: Option<u32>,
     checkpoint_on_best: Option<bool>,
     checkpoint_interval_ms: Option<u64>,
     checkpoint_drc: Option<bool>,
@@ -328,8 +337,19 @@ pub fn run(args: &[String]) -> ExitCode {
         gcell_via_cost: cli.gcell_via_cost.unwrap_or(20),
         gcell_bend_cost: cli.gcell_bend_cost.unwrap_or(2),
         gcell_corridor_dilation: cli.gcell_corridor_dilation.unwrap_or(1),
-        gcell_off_penalty_factor: cli.gcell_off_penalty_factor.unwrap_or(1.0),
+        gcell_off_penalty_factor: cli.gcell_off_penalty_factor.unwrap_or(0.5),
         gcell_capacity_scale_permille: cli.gcell_capacity_scale_permille.unwrap_or(1000),
+        gcell_target_cells: cli.gcell_target_cells.unwrap_or(20_000),
+        gcell_max_cells: cli.gcell_max_cells.unwrap_or(65_536),
+        gcell_max_expansions: cli.gcell_max_expansions.unwrap_or(20_000_000),
+        gcell_max_expansions_per_connection: cli
+            .gcell_max_expansions_per_connection
+            .unwrap_or(200_000),
+        gcell_repair_guidance: cli.gcell_repair_guidance.unwrap_or(false),
+        gcell_min_corridor_cells: cli.gcell_min_corridor_cells.unwrap_or(0),
+        gcell_layer_agnostic: cli.gcell_layer_agnostic.unwrap_or(false),
+        gcell_guide_bus_links: cli.gcell_guide_bus_links.unwrap_or(true),
+        gcell_max_guided_rounds: cli.gcell_max_guided_rounds.unwrap_or(0),
         checkpoint_on_best: cli.checkpoint_on_best.unwrap_or(false),
         checkpoint_interval_ms: cli.checkpoint_interval_ms.unwrap_or(0),
         checkpoint_drc: cli.checkpoint_drc.unwrap_or(false),
@@ -567,7 +587,7 @@ pub fn run(args: &[String]) -> ExitCode {
                 println!("gcell: skipped ({reason})");
             } else {
                 println!(
-                    "gcell: {:.3} mm grid {}x{}, {}/{} mapped, {} corridor(s), {} iteration(s), overflow {} over {} cell(s), {} unrouted, base cost {}",
+                    "gcell: {:.3} mm grid {}x{}, {}/{} mapped, {} corridor(s), {} iteration(s), overflow {} over {} cell(s), {} unrouted, {} short/bus skipped, base cost {}",
                     gcell.pitch_um / 1000.0,
                     gcell.width,
                     gcell.height,
@@ -578,6 +598,7 @@ pub fn run(args: &[String]) -> ExitCode {
                     gcell.total_overflow,
                     gcell.overflow_resources,
                     gcell.unrouted_connections,
+                    gcell.skipped_short_connections + gcell.skipped_bus_connections,
                     gcell.base_cost,
                 );
             }
@@ -1208,6 +1229,42 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.gcell_capacity_scale_permille =
                         Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "router.gcell.target_cells" => {
+                    cli.gcell_target_cells =
+                        Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.gcell.max_cells" => {
+                    cli.gcell_max_cells =
+                        Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.gcell.max_expansions" => {
+                    cli.gcell_max_expansions =
+                        Some(parse_u64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.gcell.max_expansions_per_connection" => {
+                    cli.gcell_max_expansions_per_connection =
+                        Some(parse_u64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.gcell.repair_guidance" => {
+                    cli.gcell_repair_guidance =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.gcell.min_corridor_cells" => {
+                    cli.gcell_min_corridor_cells =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.gcell.layer_agnostic" => {
+                    cli.gcell_layer_agnostic =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.gcell.guide_bus_links" => {
+                    cli.gcell_guide_bus_links =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.gcell.max_guided_rounds" => {
+                    cli.gcell_max_guided_rounds =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
                 "router.autorouter.priority_net_classes" => {
                     cli.priority_net_classes =
                         split_list(&take_value(args, &mut index, inline, name)?);
@@ -1619,8 +1676,21 @@ OPTIONS:
   --router.gcell.via_cost <n>               coarse via transition cost (default 20)
   --router.gcell.bend_cost <n>              coarse bend cost per turn (default 2)
   --router.gcell.corridor_dilation <n>      corridor near-ring radius in cells (default 1)
-  --router.gcell.off_penalty_factor <n>     off-corridor entry penalty multiplier (default 1.0)
+  --router.gcell.off_penalty_factor <n>     off-corridor entry penalty multiplier (default 0.5)
   --router.gcell.capacity_scale_permille <n> coarse capacity scale in permille (default 1000)
+  --router.gcell.target_cells <n>           adaptive 0.5 mm cell budget (default 20000)
+  --router.gcell.max_cells <n>              hard per-layer coarse-cell cap (default 65536)
+  --router.gcell.max_expansions <n>         deterministic coarse A* expansion budget (default 20000000)
+  --router.gcell.max_expansions_per_connection <n>
+                                            per-connection expansion cap; 0 = unlimited (default 200000)
+  --router.gcell.repair_guidance <true|false>
+                                            allow coarse guidance in last-mile repairs (default false)
+  --router.gcell.min_corridor_cells <n>     minimum coarse path cells to emit a guide (default 0)
+  --router.gcell.layer_agnostic <true|false>
+                                            ignore corridor layer masks when matching (default false)
+  --router.gcell.guide_bus_links <true|false>
+                                            guide dense-bus/layer-biased links (default true)
+  --router.gcell.max_guided_rounds <n>      negotiation rounds that apply corridors; 0 = all (default 0)
   --angle_restriction <45_degree|90_degree|any_angle>
                                             board-level trace angle policy (default 45_degree)
   --via_in_pad <true|false>                 allow via centers inside same-net SMD pads (default false)

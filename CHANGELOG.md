@@ -9,6 +9,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Opt-in coarse G-Cell corridor guidance (experimental, default off). A new
+  `src/gcell.rs` planner builds an adaptive 0.5/1.0 mm coarse grid from the
+  board bbox, estimates conservative per-layer capacity from the initial fine
+  obstacle maps (area floor with at least one reference lane per passable cell
+  and terminal exemption for passable pin states and plane targets), maps
+  connections to coarse terminal states and runs deterministic PathFinder-style
+  present/history negotiation (up to 4 sweeps, fixed order, expansion caps) to
+  emit one soft corridor plus dilation ring per connection. The detailed A*
+  charges a finite per-coarse-cell-entry penalty outside the corridor (half in
+  the near ring) on horizontal and via relaxations; passability, angle rules,
+  via slots, DFM and DRC are unchanged, lane/via guides win, and soft/rip-up,
+  window/dense-bus repairs, the optimizer, neckdown and placement quick probes
+  are unguided (repair guidance is opt-in). New options:
+  `--router.gcell.enabled|pitch_um|target_cells|max_cells|max_iterations|
+  present_weight|history_weight|via_cost|bend_cost|corridor_dilation|
+  off_penalty_factor|capacity_scale_permille|max_expansions|
+  max_expansions_per_connection|repair_guidance|min_corridor_cells|
+  layer_agnostic|guide_bus_links|max_guided_rounds` (MCP `gcell_*`), echoed in
+  requested/effective options; `routing.gcell` reports grid, capacity,
+  mapped/corridor/skipped counts, iterations, overflow, convergence, budget
+  state and emitted penalties. Default off: with `gcell_enabled=false` the
+  planner is not called and SES/DRC/nodes/passes/existing stats are identical
+  to a build without G-Cell (only additive `routing.gcell: null` and `gcell_*`
+  echo fields are new). On the merged main tree with the default corridor
+  factor 0.5, `0473` keeps 92/92 in 1 pass with 14.48M vs 15.40M A* nodes and
+  weighted cost 13.44M vs 15.02M (-10.5%; wirelength 1151.79 vs 1271.12 mm,
+  vias 90 vs 100) and `0083` keeps 17/17 and 11 passes with 74.33M vs 84.54M
+  nodes and 5.258M vs 6.164M weighted cost (-14.7%); `0599` is cost-neutral
+  (17.73M vs 17.97M) but needs 6 passes/92.3M nodes vs 2/44.8M, `0626` is
+  +1.7% cost and 33.4M vs 32.5M nodes, and `0099` regresses (+29% cost, 0.67M
+  vs 0.26M nodes). D3-B harness A/B: 9/10 Clean Pass vs 10/10 baseline
+  (`0003_sensorboard_DiffIR` loses one unconnected/DRC when the optimizer's
+  second pass drops a multi-pin connection's copper; `optimizer.max_passes=1`
+  keeps it connected), mean wirelength +0.4%. Because an enabled variant is not
+  guaranteed non-regressing, gating is validation-only and the feature stays off
+  by default as a portfolio/opt-in variant; details in `docs/router.md`,
+  `docs/usage.md`, `docs/benchmarks.md` and `docs/performance-notes.md`.
+
 - Multi-pin A* attach. Main-round searches for spanning-tree connections of
   multi-pin nets now add the pad cells of every pin in the connection's current
   connected component to the A* source set, so a branch can start from the

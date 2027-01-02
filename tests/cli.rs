@@ -1218,3 +1218,123 @@ fn routing_intent_excludes_pour_and_fixed_nets_but_keeps_real_drc() -> Result<()
     let _ = std::fs::remove_file(&drc_path);
     Ok(())
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the flag-off identity test compares every G-Cell option against a default run"
+)]
+fn gcell_flags_are_parsed_and_default_off_is_byte_identical() -> Result<(), Box<dyn Error>> {
+    let default_ses = temp_path("gcell-default", "ses");
+    let default = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("-do")
+        .arg(&default_ses)
+        .arg("--router.max_threads=1")
+        .output()?;
+    assert!(
+        default.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&default.stderr)
+    );
+    assert!(String::from_utf8_lossy(&default.stdout).contains("routing: 1/1"));
+
+    let disabled_ses = temp_path("gcell-disabled", "ses");
+    let disabled = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("-do")
+        .arg(&disabled_ses)
+        .arg("--router.max_threads=1")
+        .arg("--router.gcell.enabled=false")
+        .arg("--router.gcell.pitch_um=500")
+        .arg("--router.gcell.max_iterations=2")
+        .arg("--router.gcell.present_weight=10")
+        .arg("--router.gcell.history_weight=5")
+        .arg("--router.gcell.via_cost=10")
+        .arg("--router.gcell.bend_cost=1")
+        .arg("--router.gcell.corridor_dilation=2")
+        .arg("--router.gcell.off_penalty_factor=0.5")
+        .arg("--router.gcell.capacity_scale_permille=500")
+        .arg("--router.gcell.target_cells=1000")
+        .arg("--router.gcell.max_cells=10000")
+        .arg("--router.gcell.max_expansions=100000")
+        .arg("--router.gcell.max_expansions_per_connection=1000")
+        .arg("--router.gcell.repair_guidance=true")
+        .arg("--router.gcell.min_corridor_cells=3")
+        .arg("--router.gcell.layer_agnostic=true")
+        .arg("--router.gcell.guide_bus_links=false")
+        .arg("--router.gcell.max_guided_rounds=1")
+        .output()?;
+    assert!(
+        disabled.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&disabled.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&default_ses)?,
+        std::fs::read_to_string(&disabled_ses)?,
+        "flag-off G-Cell options must not change SES output"
+    );
+    let _ = std::fs::remove_file(&default_ses);
+    let _ = std::fs::remove_file(&disabled_ses);
+
+    let enabled_ses = temp_path("gcell-enabled", "ses");
+    let enabled = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("two_pin.dsn"))
+        .arg("-do")
+        .arg(&enabled_ses)
+        .arg("--router.max_threads=1")
+        .arg("--router.gcell.enabled=true")
+        .arg("--router.gcell.layer_agnostic=true")
+        .arg("--router.gcell.min_corridor_cells=1")
+        .arg("--router.gcell.guide_bus_links=true")
+        .output()?;
+    assert!(
+        enabled.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&enabled.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&enabled.stdout);
+    assert!(stdout.contains("routing: 1/1"));
+    assert!(stdout.contains("gcell:"), "stdout: {stdout}");
+    let _ = std::fs::remove_file(&enabled_ses);
+
+    for (flag, message) in [
+        (
+            "--router.gcell.max_iterations=0",
+            "gcell_max_iterations must be at least 1",
+        ),
+        (
+            "--router.gcell.max_expansions=0",
+            "gcell_max_expansions must be at least 1",
+        ),
+        (
+            "--router.gcell.target_cells=0",
+            "gcell_target_cells must be at least 1",
+        ),
+        (
+            "--router.gcell.off_penalty_factor=NaN",
+            "gcell_off_penalty_factor must be a finite non-negative number",
+        ),
+    ] {
+        let invalid_ses = temp_path("gcell-invalid", "ses");
+        let invalid = Command::new(binary())
+            .arg("-de")
+            .arg(fixture("two_pin.dsn"))
+            .arg("-do")
+            .arg(&invalid_ses)
+            .arg(flag)
+            .output()?;
+        assert!(!invalid.status.success(), "flag {flag} should fail");
+        assert!(
+            String::from_utf8_lossy(&invalid.stderr).contains(message),
+            "flag {flag}: {}",
+            String::from_utf8_lossy(&invalid.stderr)
+        );
+        let _ = std::fs::remove_file(&invalid_ses);
+    }
+    Ok(())
+}

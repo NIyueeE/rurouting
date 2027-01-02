@@ -73,6 +73,7 @@ Route behavior:
 - max_passes=0 removes the pass ceiling; max_ripups and the pass_no_*_limit guards bound each round, and routing.rounds reports end_routed, best_routed and stopped_by. keep_best_pass retains the best pass state for the optimizer.
 - Cost-model, optimizer, adaptive-grid, refinement, fanout/teardrop and octilinear policies are options (for example via_cost, foreign_net_penalty, history_step, history_band_pitches, reachability_budget_cells, optimizer_via_penalty_pitches, optimizer_detour_threshold_percent, adaptive_grid_pitch_divisor, grid_refinement_factor, fanout_max_distance_cells, teardrop_width_ratio and octilinear_max_iterations); requested_options and effective_options echo them.
 - GPU policy is explicit through gpu_enabled, gpu_policy (auto/always/off), gpu_min_builds, gpu_auto_min_elements, gpu_auto_max_elements, gpu_adapter, gpu_backend, gpu_max_elements and gpu_max_tiles. The default auto policy keeps early map builds on the CPU and attempts the GPU only for later rebuilds inside the size window; gpu_policy=always attempts every eligible build and gpu_policy=off or gpu_enabled=false never uses the GPU. effective_options.gpu_fallback_reason, gpu_policy_reason, gpu_policy_skips and diagnostics explain CPU use, and /health reports the last actual GPU adapter/backend plus retained_jobs, max_retained_jobs and config-size limits.
+- Coarse G-Cell corridor guidance is opt-in and disabled by default. RouterOptions.gcell / MCP gcell_* arguments control the adaptive coarse grid (gcell_pitch_um, gcell_target_cells, gcell_max_cells), coarse PathFinder negotiation (gcell_max_iterations, gcell_present_weight, gcell_history_weight, gcell_via_cost, gcell_bend_cost, gcell_capacity_scale_permille, gcell_max_expansions, gcell_max_expansions_per_connection), corridor handoff (gcell_corridor_dilation, gcell_off_penalty_factor, gcell_min_corridor_cells, gcell_layer_agnostic, gcell_guide_bus_links) and repair/stage gating (gcell_repair_guidance, gcell_max_guided_rounds). The planner emits one soft corridor per mapped connection; the detailed A* charges a finite per-coarse-cell-entry penalty and never changes passability, angle rules, via slots or DRC. With gcell_enabled=false the planner is not called and SES/DRC/statistics are identical to a build without G-Cell apart from additive routing.gcell:null and gcell_* option fields. routing.gcell reports grid, capacity, mapped/corridor/skipped counts, iterations, overflow, convergence, budget state and emitted penalties.
 - The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. The optimizer runs only on completed routes; a partial or stopped snapshot reports optimizer_skipped_partial instead of implying optimization. GPU obstacle-map rasterization is auto-policed when built with the gpu feature: the first gpu_min_builds (default 8) map builds of a route stay on the CPU, and later rebuilds use the GPU only when the map is inside the gpu_auto_min_elements..gpu_auto_max_elements window and within gpu_max_elements/gpu_max_tiles. CPU is the fallback; GPU accelerates obstacle maps only.
 - angle_restriction defaults to 45_degree for newly routed copper; 90_degree and any_angle are explicit overrides. The rule is enforced while constructing and optimizing routes, not only in a post-pass. Fixed input traces outside the selected angle appear in fixed_non_octilinear_copper and are never rewritten; connections left unrouted under a non-any-angle rule report angle_restriction_unrouted.
 - Via DFM defaults are via_in_pad=false, via_touching_pad=false, hole_to_hole_clearance_um=250 and hole_clearance_um=250. DSN inputs can map drills with via_drills_um or default_via_drill_um; KiCad project net classes supply via_drill without extra mapping. Missing drill data reports via_drill_unknown and effective_options.via_dfm_checked=false instead of silently treating uncheckable holes as clean. via_dfm_fixed_copper defaults to warn: via DFM findings that exist entirely in fixed input copper are reported in drc.fixed_input_violations and do not block success, while new-copper findings stay in drc.violations; error and ignore are explicit alternatives. The drc tool returns input diagnostics, fixed_copper conversion counts and DRC effective_options (including via_dfm_checked).
@@ -3143,7 +3144,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "route",
             "title": "Route PCB",
-            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Optional router-guided placement micro-adjustment (placement_enabled=true) nudges movable components within placement_radius_um while keeping DSN/KiCad-locked and placement_fixed_components immovable; candidates are judged by real routing, the result includes a placement report and moved components, and placement_report_output/adjusted_dsn_output/adjusted_pcb_output write the report and adjusted design copies. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. A supplied routing-intent.json (easyeda-routing-intent/1) or inline routing_intent declares pourNets and fixedObstacleNets: those nets are excluded from routing targets, routing.unrouted and failed connections, but their copper remains a physical obstacle in the map and real DRC (even when their class is also in ignore_net_classes); __ROUTING_NO_NET_OBSTACLES__ is always a fixed no-connect obstacle. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Results include pin_escape (connections with no passable pin cell on the returned grid, plus unreachable_pin_refs and an optional pad_escape preview), routing.reachable_connections/routing.unreachable_connections and reason_codes that separate route_unreachable_connections, route_fixed_input_drc and route_new_copper_drc; DRC entries carry pad component/pin references, class/class2 net-class names and new_copper/fixed-input plus same-footprint/placement-fixable counts. pad_escape_width_um sets an absolute local pad-escape neckdown width; unset keeps the 90% class-width neckdown. Routing, placement, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint and GPU policy options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names.",
+            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Optional router-guided placement micro-adjustment (placement_enabled=true) nudges movable components within placement_radius_um while keeping DSN/KiCad-locked and placement_fixed_components immovable; candidates are judged by real routing, the result includes a placement report and moved components, and placement_report_output/adjusted_dsn_output/adjusted_pcb_output write the report and adjusted design copies. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. A supplied routing-intent.json (easyeda-routing-intent/1) or inline routing_intent declares pourNets and fixedObstacleNets: those nets are excluded from routing targets, routing.unrouted and failed connections, but their copper remains a physical obstacle in the map and real DRC (even when their class is also in ignore_net_classes); __ROUTING_NO_NET_OBSTACLES__ is always a fixed no-connect obstacle. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Results include pin_escape (connections with no passable pin cell on the returned grid, plus unreachable_pin_refs and an optional pad_escape preview), routing.reachable_connections/routing.unreachable_connections and reason_codes that separate route_unreachable_connections, route_fixed_input_drc and route_new_copper_drc; DRC entries carry pad component/pin references, class/class2 net-class names and new_copper/fixed-input plus same-footprint/placement-fixable counts. pad_escape_width_um sets an absolute local pad-escape neckdown width; unset keeps the 90% class-width neckdown. Routing, placement, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint, GPU policy and G-Cell options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names. Coarse G-Cell guidance is opt-in (gcell_enabled=false by default) and reports its optional statistics in routing.gcell (null when disabled).",
             "inputSchema": route_input_schema(),
             "outputSchema": route_output_schema(),
             "annotations": {
@@ -3505,6 +3506,103 @@ fn pad_escape_options_schema() -> Value {
     })
 }
 
+fn gcell_options_schema() -> Value {
+    json!({
+        "gcell_enabled": {
+            "type": "boolean",
+            "description": "Enable the opt-in coarse G-Cell corridor guidance planner (default false). With false the planner is not called and routing output is identical to a build without G-Cell; only additive routing.gcell:null and gcell_* option fields appear."
+        },
+        "gcell_pitch_um": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Explicit coarse G-Cell pitch in micrometres; unset keeps the adaptive 0.5/1.0 mm rule."
+        },
+        "gcell_target_cells": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Adaptive 0.5 mm coarse-cell budget (default 20000); a larger grid switches to 1.0 mm."
+        },
+        "gcell_max_cells": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Hard per-layer coarse-cell cap (default 65536); the pitch coarsens by 1.5x until it fits."
+        },
+        "gcell_max_iterations": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Maximum coarse PathFinder negotiation sweeps (default 4)."
+        },
+        "gcell_present_weight": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Present-congestion weight per overflowing coarse demand unit (default 60)."
+        },
+        "gcell_history_weight": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "History weight per overflowing coarse unit added after a sweep (default 40)."
+        },
+        "gcell_via_cost": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Coarse via transition cost (default 20)."
+        },
+        "gcell_bend_cost": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Coarse bend cost per direction change (default 2)."
+        },
+        "gcell_corridor_dilation": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 8,
+            "description": "Corridor near-ring dilation radius in coarse cells (default 1; 0 disables the ring)."
+        },
+        "gcell_off_penalty_factor": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Multiplier for the off-corridor per-coarse-cell-entry penalty clamp(round(10 * factor * G / p_fine), 20, 2000); the near ring pays half (default 0.5)."
+        },
+        "gcell_capacity_scale_permille": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Scale factor applied to the estimated coarse capacity in permille (default 1000)."
+        },
+        "gcell_max_expansions": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Deterministic total coarse A* expansion budget (default 20000000); exhaustion keeps the best completed snapshot and reports budget_exhausted."
+        },
+        "gcell_max_expansions_per_connection": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Per-connection coarse A* expansion cap; 0 means unlimited (default 200000)."
+        },
+        "gcell_repair_guidance": {
+            "type": "boolean",
+            "description": "Allow coarse corridors in last-mile window and dense-bus repairs (default false)."
+        },
+        "gcell_min_corridor_cells": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Skip corridor guides whose coarse path spans fewer than this many cells (default 0 = guide every mapped connection)."
+        },
+        "gcell_layer_agnostic": {
+            "type": "boolean",
+            "description": "Match corridor cells without requiring the coarse layer mask (default false; layer-specific corridors)."
+        },
+        "gcell_guide_bus_links": {
+            "type": "boolean",
+            "description": "Emit coarse guides for dense-bus and layer-biased links (default true; their lane/via guides still take precedence)."
+        },
+        "gcell_max_guided_rounds": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of negotiation rounds that apply coarse corridors; 0 applies them in every round (default 0)."
+        },
+    })
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the flat JSON schema table is the public route option contract"
@@ -3819,6 +3917,7 @@ fn routing_options_schema() -> Value {
         properties,
         dfm_options_schema(),
         pad_escape_options_schema(),
+        gcell_options_schema(),
     ])
 }
 
@@ -4110,6 +4209,85 @@ fn round_stats_schema() -> Value {
     })
 }
 
+fn gcell_stats_json(stats: Option<&crate::gcell::GcellStats>) -> Value {
+    let Some(stats) = stats else {
+        return Value::Null;
+    };
+    json!({
+        "skipped_reason": stats.skipped_reason,
+        "pitch_um": stats.pitch_um,
+        "width": stats.width,
+        "height": stats.height,
+        "cells": stats.cells,
+        "layers": stats.layers,
+        "signal_layers": stats.signal_layers,
+        "connections": stats.connections,
+        "mapped_connections": stats.mapped_connections,
+        "terminal_states": stats.terminal_states,
+        "iterations": stats.iterations,
+        "converged": stats.converged,
+        "total_overflow": stats.total_overflow,
+        "overflow_resources": stats.overflow_resources,
+        "unrouted_connections": stats.unrouted_connections,
+        "corridor_connections": stats.corridor_connections,
+        "skipped_short_connections": stats.skipped_short_connections,
+        "skipped_bus_connections": stats.skipped_bus_connections,
+        "near_cells": stats.near_cells,
+        "budget_exhausted": stats.budget_exhausted,
+        "base_cost": stats.base_cost,
+        "off_penalty": stats.off_penalty,
+        "near_penalty": stats.near_penalty,
+        "min_capacity": stats.min_capacity,
+        "max_capacity": stats.max_capacity,
+        "active_resources": stats.active_resources,
+    })
+}
+
+fn gcell_stats_schema() -> Value {
+    let object = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "skipped_reason", "pitch_um", "width", "height", "cells", "layers",
+            "signal_layers", "connections", "mapped_connections", "terminal_states",
+            "iterations", "converged", "total_overflow", "overflow_resources",
+            "unrouted_connections", "corridor_connections", "skipped_short_connections",
+            "skipped_bus_connections", "near_cells", "budget_exhausted", "base_cost",
+            "off_penalty", "near_penalty", "min_capacity", "max_capacity",
+            "active_resources"
+        ],
+        "properties": {
+            "skipped_reason": {"type": ["string", "null"]},
+            "pitch_um": {"type": "number"},
+            "width": {"type": "integer"},
+            "height": {"type": "integer"},
+            "cells": {"type": "integer"},
+            "layers": {"type": "integer"},
+            "signal_layers": {"type": "integer"},
+            "connections": {"type": "integer"},
+            "mapped_connections": {"type": "integer"},
+            "terminal_states": {"type": "integer"},
+            "iterations": {"type": "integer"},
+            "converged": {"type": "boolean"},
+            "total_overflow": {"type": "integer"},
+            "overflow_resources": {"type": "integer"},
+            "unrouted_connections": {"type": "integer"},
+            "corridor_connections": {"type": "integer"},
+            "skipped_short_connections": {"type": "integer"},
+            "skipped_bus_connections": {"type": "integer"},
+            "near_cells": {"type": "integer"},
+            "budget_exhausted": {"type": "boolean"},
+            "base_cost": {"type": "integer"},
+            "off_penalty": {"type": "integer"},
+            "near_penalty": {"type": "integer"},
+            "min_capacity": {"type": "integer"},
+            "max_capacity": {"type": "integer"},
+            "active_resources": {"type": "integer"},
+        },
+    });
+    json!({"oneOf": [object, {"type": "null"}]})
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the route output schema is the public result contract"
@@ -4154,7 +4332,7 @@ fn route_output_schema() -> Value {
                     "grid_pitch", "grid_pitch_reason", "grid_width", "grid_height", "gpu_maps",
                     "grid_refinements", "grid_refinement_attempts",
                     "grid_refinement_skipped", "sequential_retry_attempts",
-                    "style_traces", "rounds"
+                    "style_traces", "rounds", "gcell"
                 ],
                 "properties": {
                     "connections": {"type": "integer"},
@@ -4190,6 +4368,7 @@ fn route_output_schema() -> Value {
                     "sequential_retry_attempts": {"type": "integer"},
                     "style_traces": {"type": "integer"},
                     "rounds": round_stats_schema(),
+                    "gcell": gcell_stats_schema(),
                 },
             },
             "unrouted": {
@@ -5687,6 +5866,64 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_str(args, "angle_restriction") {
         config.angle_restriction = value.to_string();
     }
+    if let Some(value) = arg_bool(args, "gcell_enabled")? {
+        config.gcell_enabled = value;
+    }
+    if let Some(value) = arg_f64(args, "gcell_pitch_um")? {
+        config.gcell_pitch_um = Some(value);
+    }
+    if let Some(value) = arg_u32(args, "gcell_target_cells")? {
+        config.gcell_target_cells =
+            usize::try_from(value).map_err(|_| "gcell_target_cells too large")?;
+    }
+    if let Some(value) = arg_u32(args, "gcell_max_cells")? {
+        config.gcell_max_cells = usize::try_from(value).map_err(|_| "gcell_max_cells too large")?;
+    }
+    if let Some(value) = arg_u32(args, "gcell_max_iterations")? {
+        config.gcell_max_iterations = value;
+    }
+    if let Some(value) = arg_u32(args, "gcell_present_weight")? {
+        config.gcell_present_weight = value;
+    }
+    if let Some(value) = arg_u32(args, "gcell_history_weight")? {
+        config.gcell_history_weight = value;
+    }
+    if let Some(value) = arg_u32(args, "gcell_via_cost")? {
+        config.gcell_via_cost = value;
+    }
+    if let Some(value) = arg_u32(args, "gcell_bend_cost")? {
+        config.gcell_bend_cost = value;
+    }
+    if let Some(value) = arg_u32(args, "gcell_corridor_dilation")? {
+        config.gcell_corridor_dilation = value;
+    }
+    if let Some(value) = arg_f64(args, "gcell_off_penalty_factor")? {
+        config.gcell_off_penalty_factor = value;
+    }
+    if let Some(value) = arg_u32(args, "gcell_capacity_scale_permille")? {
+        config.gcell_capacity_scale_permille = value;
+    }
+    if let Some(value) = arg_u64(args, "gcell_max_expansions")? {
+        config.gcell_max_expansions = value;
+    }
+    if let Some(value) = arg_u64(args, "gcell_max_expansions_per_connection")? {
+        config.gcell_max_expansions_per_connection = value;
+    }
+    if let Some(value) = arg_bool(args, "gcell_repair_guidance")? {
+        config.gcell_repair_guidance = value;
+    }
+    if let Some(value) = arg_u32(args, "gcell_min_corridor_cells")? {
+        config.gcell_min_corridor_cells = value;
+    }
+    if let Some(value) = arg_bool(args, "gcell_layer_agnostic")? {
+        config.gcell_layer_agnostic = value;
+    }
+    if let Some(value) = arg_bool(args, "gcell_guide_bus_links")? {
+        config.gcell_guide_bus_links = value;
+    }
+    if let Some(value) = arg_u32(args, "gcell_max_guided_rounds")? {
+        config.gcell_max_guided_rounds = value;
+    }
     apply_dfm_args(args, &mut config)?;
     config.fixed_copper_nets = fixed_copper_map_from_args(args)?;
     if let Some(value) = arg_bool(args, "checkpoint_on_best")? {
@@ -5897,6 +6134,10 @@ fn job_file_schema() -> Value {
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "requested options echo the complete public route policy surface"
+)]
 fn requested_options_json(
     config: &RouteConfig,
     time_budget_ms: Option<u64>,
@@ -5987,6 +6228,25 @@ fn requested_options_json(
         "checkpoint_drc": config.checkpoint_drc,
         "checkpoint_output": config.checkpoint_output,
         "checkpoint_drc_output": config.checkpoint_drc_output,
+        "gcell_enabled": config.gcell_enabled,
+        "gcell_pitch_um": config.gcell_pitch_um,
+        "gcell_target_cells": config.gcell_target_cells,
+        "gcell_max_cells": config.gcell_max_cells,
+        "gcell_max_iterations": config.gcell_max_iterations,
+        "gcell_present_weight": config.gcell_present_weight,
+        "gcell_history_weight": config.gcell_history_weight,
+        "gcell_via_cost": config.gcell_via_cost,
+        "gcell_bend_cost": config.gcell_bend_cost,
+        "gcell_corridor_dilation": config.gcell_corridor_dilation,
+        "gcell_off_penalty_factor": config.gcell_off_penalty_factor,
+        "gcell_capacity_scale_permille": config.gcell_capacity_scale_permille,
+        "gcell_max_expansions": config.gcell_max_expansions,
+        "gcell_max_expansions_per_connection": config.gcell_max_expansions_per_connection,
+        "gcell_repair_guidance": config.gcell_repair_guidance,
+        "gcell_min_corridor_cells": config.gcell_min_corridor_cells,
+        "gcell_layer_agnostic": config.gcell_layer_agnostic,
+        "gcell_guide_bus_links": config.gcell_guide_bus_links,
+        "gcell_max_guided_rounds": config.gcell_max_guided_rounds,
         "time_budget_ms": time_budget_ms,
         "memory_budget_mb": memory_budget_mb,
     })
@@ -6126,6 +6386,25 @@ fn effective_options_json(
         "via_dfm_fixed_copper": config.via_dfm_fixed_copper,
         "fixed_copper_nets": config.fixed_copper_nets,
         "fixed_non_octilinear_copper": crate::router::non_compliant_fixed_trace_count(board, angle),
+        "gcell_enabled": config.gcell_enabled,
+        "gcell_pitch_um": config.gcell_pitch_um,
+        "gcell_target_cells": config.gcell_target_cells,
+        "gcell_max_cells": config.gcell_max_cells,
+        "gcell_max_iterations": config.gcell_max_iterations,
+        "gcell_present_weight": config.gcell_present_weight,
+        "gcell_history_weight": config.gcell_history_weight,
+        "gcell_via_cost": config.gcell_via_cost,
+        "gcell_bend_cost": config.gcell_bend_cost,
+        "gcell_corridor_dilation": config.gcell_corridor_dilation,
+        "gcell_off_penalty_factor": config.gcell_off_penalty_factor,
+        "gcell_capacity_scale_permille": config.gcell_capacity_scale_permille,
+        "gcell_max_expansions": config.gcell_max_expansions,
+        "gcell_max_expansions_per_connection": config.gcell_max_expansions_per_connection,
+        "gcell_repair_guidance": config.gcell_repair_guidance,
+        "gcell_min_corridor_cells": config.gcell_min_corridor_cells,
+        "gcell_layer_agnostic": config.gcell_layer_agnostic,
+        "gcell_guide_bus_links": config.gcell_guide_bus_links,
+        "gcell_max_guided_rounds": config.gcell_max_guided_rounds,
         "via_drills_resolved": dfm_coverage.0,
         "via_drills_total": dfm_coverage.1,
         "via_dfm_checked": dfm_coverage.0 == dfm_coverage.1,
@@ -7086,6 +7365,7 @@ fn run_route_with_prepared_inner(
             "grid_refinement_skipped": routing_stats.grid_refinement_skipped,
             "sequential_retry_attempts": routing_stats.sequential_retry_attempts,
             "style_traces": routing_stats.style_traces,
+            "gcell": gcell_stats_json(routing_stats.gcell.as_ref()),
             "rounds": routing_stats
                 .rounds
                 .iter()
@@ -7223,6 +7503,7 @@ fn interrupted_summary(
             "grid_refinement_skipped": 0,
             "sequential_retry_attempts": 0,
             "style_traces": 0,
+            "gcell": null,
             "rounds": [],
         },
         "unrouted": [],
@@ -8793,6 +9074,16 @@ mod tests {
         assert!(
             required.iter().any(|value| value == "style_traces"),
             "route output schema missing style_traces"
+        );
+        assert!(
+            required.iter().any(|value| value == "gcell"),
+            "route output schema missing gcell"
+        );
+        assert!(
+            route
+                .pointer("/outputSchema/properties/routing/properties/gcell")
+                .is_some(),
+            "route output schema missing gcell property"
         );
         assert_eq!(
             route
@@ -12998,6 +13289,160 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&artifact_root);
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture round-trips every G-Cell option and its route statistics"
+    )]
+    fn route_exposes_gcell_options_and_stats() -> Result<(), String> {
+        let result = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "gcell_enabled": true,
+                "gcell_pitch_um": 500.0,
+                "gcell_target_cells": 1_000,
+                "gcell_max_cells": 10_000,
+                "gcell_max_iterations": 2,
+                "gcell_present_weight": 30,
+                "gcell_history_weight": 20,
+                "gcell_via_cost": 15,
+                "gcell_bend_cost": 1,
+                "gcell_corridor_dilation": 2,
+                "gcell_off_penalty_factor": 0.5,
+                "gcell_capacity_scale_permille": 500,
+                "gcell_max_expansions": 500_000,
+                "gcell_max_expansions_per_connection": 50_000,
+                "gcell_repair_guidance": true,
+                "gcell_min_corridor_cells": 1_000,
+                "gcell_layer_agnostic": true,
+                "gcell_guide_bus_links": false,
+                "gcell_max_guided_rounds": 1,
+            }),
+        )?;
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        let gcell = structured
+            .pointer("/routing/gcell")
+            .ok_or_else(|| "missing routing.gcell".to_string())?;
+        assert!(
+            gcell.is_object(),
+            "routing.gcell should be an object when enabled: {gcell}"
+        );
+        for (key, expected) in [
+            ("gcell_target_cells", 1_000_u64),
+            ("gcell_max_cells", 10_000),
+            ("gcell_max_iterations", 2),
+            ("gcell_present_weight", 30),
+            ("gcell_history_weight", 20),
+            ("gcell_via_cost", 15),
+            ("gcell_bend_cost", 1),
+            ("gcell_corridor_dilation", 2),
+            ("gcell_capacity_scale_permille", 500),
+            ("gcell_max_expansions", 500_000),
+            ("gcell_max_expansions_per_connection", 50_000),
+            ("gcell_min_corridor_cells", 1_000),
+            ("gcell_max_guided_rounds", 1),
+        ] {
+            assert_eq!(
+                structured
+                    .pointer(&format!("/requested_options/{key}"))
+                    .and_then(Value::as_u64),
+                Some(expected),
+                "requested {key}"
+            );
+            assert_eq!(
+                structured
+                    .pointer(&format!("/effective_options/{key}"))
+                    .and_then(Value::as_u64),
+                Some(expected),
+                "effective {key}"
+            );
+        }
+        for (key, expected) in [("gcell_pitch_um", 500.0), ("gcell_off_penalty_factor", 0.5)] {
+            for prefix in ["requested_options", "effective_options"] {
+                assert_eq!(
+                    structured
+                        .pointer(&format!("/{prefix}/{key}"))
+                        .and_then(Value::as_f64),
+                    Some(expected),
+                    "{prefix} {key}"
+                );
+            }
+        }
+        for (key, expected) in [
+            ("gcell_enabled", true),
+            ("gcell_repair_guidance", true),
+            ("gcell_layer_agnostic", true),
+            ("gcell_guide_bus_links", false),
+        ] {
+            assert_eq!(
+                structured
+                    .pointer(&format!("/requested_options/{key}"))
+                    .and_then(Value::as_bool),
+                Some(expected),
+                "requested {key}"
+            );
+            assert_eq!(
+                structured
+                    .pointer(&format!("/effective_options/{key}"))
+                    .and_then(Value::as_bool),
+                Some(expected),
+                "effective {key}"
+            );
+        }
+        assert_eq!(
+            structured
+                .pointer("/routing/routed")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            structured
+                .pointer("/routing/gcell/mapped_connections")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            structured
+                .pointer("/routing/gcell/skipped_short_connections")
+                .and_then(Value::as_u64),
+            Some(1),
+            "min_corridor_cells must skip the short two-pin corridor"
+        );
+        assert_eq!(
+            structured
+                .pointer("/routing/gcell/converged")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        let disabled = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+            }),
+        )?;
+        let structured = disabled
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        assert_eq!(structured.pointer("/routing/gcell"), Some(&Value::Null));
+        assert_eq!(
+            structured
+                .pointer("/requested_options/gcell_enabled")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
         Ok(())
     }
 }
