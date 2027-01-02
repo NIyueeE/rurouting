@@ -30,6 +30,7 @@ mod router;
 mod ses;
 mod sexpr;
 mod specctra_rules;
+mod verify;
 
 use std::process::ExitCode;
 

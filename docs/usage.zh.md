@@ -56,6 +56,7 @@ rurouting profile -de tests/fixtures/two_pin.dsn
 | `.kicad_pro` | 最小走线/连接宽度、铜到板边间距(包括显式零值)与网类 `via_drill` |
 | `.kicad_pcb` | setup 走线下限、铜皮间距下限、铜层 `gr_text` keepout 与逐封装/焊盘局部间距 |
 | `routing-intent.json` | 补充:`easyeda-routing-intent/1` 侧车文件,声明 pour-deferred 网络与固定物理障碍 |
+| `.ses` | 仅用于校验的 Specctra 会话,供 `--ses` / MCP `drc` 的 `ses`/`ses_text` 使用;不是布线输入 |
 
 补充文件用 `+` 接在主输入之后:
 
@@ -67,8 +68,9 @@ rurouting profile -de tests/fixtures/two_pin.dsn
 不是主输入板;可用 `+` 附加,或放在主设计同目录,相邻的
 `routing-intent.json` 会被自动发现。
 
-当前不接受初始 `.ses` 会话作为输入。`.json` 读取器期望 Freerouting 的
-`KiCad` JSON 模式,不是把 `.kicad_pcb` 改名为 `.json`。
+`.ses` 会话不能作为主设计或布线输入;它只能传给 `--ses`(或 MCP `drc` 的
+`ses`/`ses_text`)用于独立校验。`.json` 读取器期望 Freerouting 的 `KiCad` JSON
+模式,不是把 `.kicad_pcb` 改名为 `.json`。
 
 ### Specctra DSN
 
@@ -202,6 +204,7 @@ Specctra `.rules` 更新宽度、带类型的间距、网类和过孔焊盘栈�
 
 ```text
 rurouting -de <design.dsn> -do <output.ses> [-drc <report.json>] [options]
+rurouting -de <design.dsn> --ses <route.ses> [--ses_report <report.json>] [options]
 rurouting profile -de <design.dsn> [options]
 ```
 
@@ -214,7 +217,14 @@ rurouting profile -de <design.dsn> [options]
   也不写路由、DRC 或布局输出;评分使用默认 900000 ms 预算。
 - `-do <file>`:写出 Specctra SES。
 - `-drc <file>`:写出 JSON 间距报告。同时给出 `-do` 时报告包含新布的铜;
-  否则检查输入板。
+  否则检查输入板。使用 `--verify_ses true` 时报告还嵌入 `ses_verification`;
+  `--ses` 模式下写出重新加载的 SES DRC 报告并带 `ses_verification`。
+- `--verify_ses <true|false>`:布线后重新读取写出的 SES 并运行独立的精确 DRC
+  与内存结果比较(默认 false;见[独立的 SES 校验](#独立的-ses-校验))。
+- `--ses <file>`:不布线,直接用 `-de` 校验已有 SES(仅校验;拒绝 `-do`、
+  布局与检查点输出)。
+- `--ses_report <file>`:写出 `rurouting-ses-verification/1` JSON 报告
+  (需要 `--verify_ses true` 或 `--ses`)。
 - `-mp`、`--router.autorouter.max_passes <n>`:每个协商轮内的布线轮数
   (默认 10;0 表示不限)。
 - `--router.autorouter.max_ripups <n>`:每轮允许的拆线事件数(默认 200;
@@ -405,6 +415,38 @@ sidecar 记录状态、轮次、pass、已布通/连接数、已用时间、`upd
 信号:`SIGINT` 仍按原方式终止进程,但最后一份有效检查点保持可用。优雅停止
 属于异步 HTTP 作业操作。
 
+### 独立的 SES 校验
+
+路由时的 DRC 检查内存中的板与布线对象;可选校验器重新读取序列化后的 SES,
+并对照原始设计独立检查:
+
+- `--verify_ses true`:布线后重新读取 `-do` 写出的 SES(未给 `-do` 时校验内存
+  序列化文本)。它从 `-de` 重新加载原始设计,用 `src/ses.rs` 读取器解析 SES,
+  应用 SES 布局以重建布局搜索移动,将原有板铜与新布铜一对一分类,并用与路由
+  相同的已解析 DFM、铜到板边、固定铜映射、`ignore_net_classes` 与布线意图选项
+  运行精确 DRC 引擎。随后比较重新加载的布局、布出的 wire/via、`library_out`
+  焊盘栈与 DRC 报告(违规多重集、分类计数、`items_checked`、
+  `fixed_input_dfm_findings`)。出现结构不匹配、DRC 不一致或 SES DRC 阻塞违规时,
+  命令以非零退出;校验不改变布线结果或写出的 SES 字节。
+- `--ses <file>`:不布线,直接对照 `-de` 校验已有 SES。由于没有可比较的内存路由,
+  该模式只报告独立的结构、布局、固定/布出铜与精确 DRC 检查(`drc.agreement` 与
+  `drc.in_memory` 为 null)。校验失败或重新加载的 SES DRC 有阻塞违规时非零退出。
+- `--ses_report <file>`:写出结构化 JSON 报告。配合 `--verify_ses true` 时,
+  `-drc` 也嵌入同一对象为 `ses_verification`,并在 `effective_options` 中回显
+  `verify_ses: true`。关闭该选项时,路由、SES 与 DRC 输出不变。
+
+`--ses` 模式下 `-drc <file>` 写出重新加载的 SES DRC 报告(带
+`ses_verification`),并拒绝 `-do`、布局与检查点输出。报告的 `counts` 与
+`mismatches` 覆盖头部(`base_design`、分辨率、会话名)、布局、固定/布出铜
+(`wire_*`/`via_*` 与 protect 标记)、`library_out` 焊盘栈与 DRC 一致性。
+`moved_places` 列出相对输入设计的布局变化:与内存中的最终布局一致时视为合法的
+布局搜索移动,否则记为不匹配。固定铜按网络、层、宽度与端点(wire)或网络、焊盘栈
+与中心(via)一对一匹配;只有未匹配的 SES 铜作为新铜进入 DRC,因此即使原有铜未标
+protect 也不会被重复计数。固定铜被改动或缺失会报告;`--ses` 模式下被改动的条目
+同时按会话在原板上新增的铜处理。翻面只报告不重建。精确几何检查复用与布线相同的
+`src/drc.rs` 引擎:独立性体现在脱离路由状态与 SES 往返序列化,而不是第二套 DRC
+实现。
+
 ### 布局微调搜索
 
 `--router.placement.enabled true` 会在最终布线前,以真实布线结果评估小范围
@@ -472,7 +514,9 @@ rurouting -de board.dsn+board.kicad_pro+board.kicad_pcb \
 工具(`route`、`drc`、`inspect`、`layout_profile`、`review`)与六个 job 工具
 (`job_submit`、`job_status`、`job_stop`、`job_cancel`、`job_artifacts`、
 `job_artifact`)。路由/评审结果使用共享 `rurouting-agent/1` 信封;job 工具返回
-共享 job snapshot(完成 job 的 `result` 携带 route 信封与 manifest);完整代理
+共享 job snapshot(完成 job 的 `result` 携带 route 信封与 manifest)。`route`
+接受可选的 `verify_ses`/`ses_verification_output`,`drc` 接受 `ses`(路径)或
+`ses_text`(内联)来校验 SES;见[独立的 SES 校验](#独立的-ses-校验)。完整代理
 契约见[代理布线指南](agent.zh.md)。
 
 ### 配置
@@ -1010,8 +1054,9 @@ MCP 层遵循 MCP 2025-06-18 的
 约束与可选 octilinear 清理进行布线。它只布自动目标:`routing-intent.json`
 可声明 pour-deferred 网络与固定物理障碍,它们留在障碍图与真实 DRC 中,但不被
 布线,也不报告为未布通。它还可选地对现有布局做有界、由布线
-结果引导的微调(默认关闭,不是全局布局器)。它写出 SES 与 DRC JSON,并通过
-CLI 与 MCP 服务暴露同一引擎。MCP 服务还提供只读 DSN 布线代理工作流
+结果引导的微调(默认关闭,不是全局布局器)。它写出 SES 与 DRC JSON,可通过可选的 CLI `--verify_ses`/`--ses` 模式与
+MCP `route`/`drc` 校验选项对照设计独立复核写出的 SES,并通过 CLI 与 MCP 服务
+暴露同一引擎。MCP 服务还提供只读 DSN 布线代理工作流
 (`inspect.layout`、`layout_profile`、`review`)、共享的 `rurouting-agent/1`
 信封、路由器对齐的 `layout_score`、独立的同步托管 `POST /layout-feedback`
 端点、仅接受路由作业的托管作业/产物,以及 MCP job 工具(`job_submit`、
@@ -1022,6 +1067,7 @@ CLI 与 MCP 服务暴露同一引擎。MCP 服务还提供只读 DSN 布线代�
 回退路径。
 
 尚未实现:native GUI、通用 REST API、原理图生成、文本转 PCB 或网表综合、几何
-推挤式 shove、全局自动布局、翻面或器件交换、初始 `.ses` 输入、完整的 `KiCad`
-热焊盘/反焊盘/铜皮拓扑,以及完整的 BGA 逃逸布线。代理产品只覆盖 DSN 布线。
+推挤式 shove、全局自动布局、翻面或器件交换、以初始 `.ses` 会话作为布线输入、
+完整的 `KiCad` 热焊盘/反焊盘/铜皮拓扑,以及完整的 BGA 逃逸布线。`.ses` 文件只作为
+校验输入接受。代理产品只覆盖 DSN 布线。
 算法层面的详细限制见[布线器限制](router.zh.md#限制)。

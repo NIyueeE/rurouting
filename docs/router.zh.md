@@ -425,7 +425,36 @@ CLI `gpu:` 统计报告结果中保留的映射数。诊断会记录
 `src/ses.rs` 写出 placement、用到的过孔焊盘栈,以及每个网络的
 `network_out` 条目,其中包含 `wire` 路径和 `via`。已有保护铜带
 `(type protect)`;新布出的铜不带。坐标和宽度使用板级单位,并沿用输入文件的
-resolution。
+resolution。同一模块也解析该语法:`session`、`base_design`、布局元件与放置
+(含 `lock_type position`)、两个 resolution 作用域、`parser`、`library_out`
+焊盘栈以及带引号名称与 protect 标记的 `network_out` wire/via。SES 单位按声明的
+resolution 物理换算为板级单位;相同 resolution 缩放因子为 1。
+
+## 独立的 SES 校验
+
+`src/verify.rs` 实现 CLI `--verify_ses`/`--ses` 与 MCP
+`route.verify_ses`/`drc.ses`/`drc.ses_text` 背后的可选独立校验。它从源重新
+加载原始设计,重新解析序列化后的 SES,并用与布局搜索相同的姿态/焊盘变换应用
+SES 布局,重建布局调整后的板。SES 布局会与内存中的最终布局比较,因此布局搜索
+移动在往返一致时合法,不一致时报为不匹配;翻面只报告不重建。
+
+固定铜与布出铜通过把 SES wire/via 与重新加载板的已有铜一对一匹配来区分:
+wire 按网络、层、宽度与端点,via 按网络、焊盘栈与中心。先尝试包含 protect
+标记的精确匹配;随后仅按几何匹配以检测 protect 漂移且不重复计数。已匹配条目
+保留在板的固定铜中,不进入布出铜数组,因此即使原有铜未标 protect,精确 DRC
+引擎也只会看到它一次。未匹配的固定铜报告为缺失或改动,未匹配的 SES 铜作为新布
+铜进入 DRC;protect 标记、焊盘栈形状、resolution、`base_design` 与布局都以结构化
+不匹配报告。
+
+校验器使用与路由相同的已解析 `RouteConfig`(铜到板边、DFM、过孔钻孔映射、固定
+铜映射、忽略网类与布线意图)运行 `drc::check_board_with_options`,并以相同方式
+作用域处理被忽略网类。随后把 `violations`、`fixed_input_violations` 与
+`ignored_class_violations` 的完整违规多重集、分类计数、`items_checked` 与
+`fixed_input_dfm_findings` 与内存 DRC 报告比较。几何引擎是共享的精确
+`src/drc.rs` 实现,不是第二套 DRC;独立性来自重新加载设计与重新解析 SES,而不是
+复用路由状态。独立的 `--ses` 校验没有可比的内存路由,只报告结构与精确 DRC 检查。
+报告 schema 为 `rurouting-ses-verification/1`;CLI 与 MCP 接口见
+[使用指南](usage.zh.md#独立的-ses-校验)。
 
 ## 布局微调搜索
 
@@ -516,11 +545,14 @@ KiCad 原生流程。
 - 没有几何推挤式 shove:冲突通过拆线重布与优化器重布/拉直解决。fanout 使用
   启发式环形搜索,不是完整的 BGA 逃逸逻辑;teardrop 是加宽直线段,不是渐缩
   多边形。
-- 不支持初始 `.ses` 会话输入。`.kicad_dru` 会解析 `NetName`/`NetClass` 条件,
-  其他条件项保守地应用规则;`.kicad_pcb` 读取 setup 下限、铜皮间距下限与顶层
-  铜层 `gr_text` keepout,但不建模热焊盘、反焊盘拓扑、铜皮区域或封装内文字。
-  `.json` 读取器期望 Freerouting 的 `KiCad` JSON 模式,不是把 `.kicad_pcb`
-  改名为 `.json`。
+- 不支持以初始 `.ses` 会话作为布线输入;`.ses` 只作为校验输入接受。校验器共享
+  精确的 `src/drc.rs` 几何引擎,不实现第二套 DRC。它要求 `library_out` 与设计的
+  过孔焊盘栈一致,翻面只报告不重建;在 `--ses` 模式下,被改动的固定铜条目同时按
+  会话在原板上新增的铜处理(并报告为不匹配)。`.kicad_dru` 会解析
+  `NetName`/`NetClass` 条件,其他条件项保守地应用规则;`.kicad_pcb` 读取 setup
+  下限、铜皮间距下限与顶层铜层 `gr_text` keepout,但不建模热焊盘、反焊盘拓扑、
+  铜皮区域或封装内文字。`.json` 读取器期望 Freerouting 的 `KiCad` JSON 模式,
+  不是把 `.kicad_pcb` 改名为 `.json`。
 - 已有走线被视为固定铜;布线器不会优化已有走线。
 - 除非启用 `--router.placement.enabled`,否则器件布局固定。可选搜索只对现有
   布局做有界小范围细化,不移动锁定/固定器件,不翻面,仅在显式请求时旋转;

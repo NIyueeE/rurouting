@@ -27,12 +27,31 @@ what is still open.
 - Remote: `https://github.com/NIyueeE/rurouting`; pushes to `main` run CI;
   releases are tag-driven.
 
-## Current state (2027-01-01)
+## Current state (2027-01-02)
 
 The bullets below are chronological. The first bullet records the current
 unreleased state after v0.4.0; the dense-bus/fan entries are authoritative for
 0.4.0, and earlier D3-C 9/10, 82/83, 77/83 and v0.2.5/v0.3.0 validation numbers
 record the state at the time of those changes.
+
+- Independent SES DRC verifier (unreleased, module 8): `src/ses.rs` now reads
+  the SES it writes (quoted names, resolution scopes, `library_out` padstacks,
+  protected/unprotected fixed wires and vias, locks and placement) and
+  `src/verify.rs` reloads the original design, reconstructs placement-search
+  moves from the SES placement, matches SES copper one-to-one against existing
+  board copper (fixed/new split, protect drift), reruns
+  `drc::check_board_with_options` with the route's resolved options and compares
+  placement, routed copper, padstacks, violation multisets/counts,
+  `items_checked` and `fixed_input_dfm_findings` with the in-memory route.
+  User surface: CLI `--verify_ses true`, `--ses <file>`, `--ses_report
+  <file>`; MCP `route.verify_ses`/`ses_verification_output` and
+  `drc.ses`/`drc.ses_text`; report schema `rurouting-ses-verification/1`.
+  Default routing, SES bytes, DRC JSON and MCP result shape are unchanged when
+  off. The exact DRC engine is shared (independence is from routing state and
+  the SES round-trip); standalone `--ses` has no in-memory comparison.
+  Validation: see the verification bullet under Open and deferred threads and
+  the PR description; fixtures cover two_pin, fixed_copper_map,
+  routing_intent, two_layer, placement-adjusted and adjusted-input runs.
 
 - Multi-pin A* attach (unreleased, after v0.4.0): main-round connections of
   MST-decomposed multi-pin nets add the pad cells of every pin in the
@@ -558,11 +577,14 @@ that still need a home there:
   recommended first increments are diagnostics-only, then opt-in corridor
   guidance), full PathFinder present-congestion occupancy, copper-cell
   mid-trace attach, push-and-shove (currently a documented non-goal), CP-SAT or
-  local exact repair, portfolio racing, diff-pair packing/meander, and an SES
-  reader for an independent DSN-to-SES DRC check. Recommended next order after
-  multi-pin attach: G-Cell diagnostics/corridor first, then PathFinder present
-  congestion, then portfolio; keep every stage gated and rerun 247 base + D*
-  before defaulting. The audit has exact hook points and risk notes.
+  local exact repair, portfolio racing, and diff-pair packing/meander. The SES
+  reader and independent DSN-to-SES exact DRC verifier (module 8) are now
+  implemented opt-in (`--verify_ses`/`--ses`, MCP `route.verify_ses` and
+  `drc.ses`/`ses_text`); default routing/SES output is unchanged. Recommended
+  next order after multi-pin attach: G-Cell diagnostics/corridor first, then
+  PathFinder present congestion, then portfolio; keep every stage gated and
+  rerun 247 base + D* before defaulting. The audit has exact hook points and
+  risk notes.
 - GPU acceleration roadmap (2027-01-01): GPU map rasterization is exact but not
   a speedup at current sizes; optimizer A* is the hottest stage (D2 78%,
   `0520` 93%, `0599` 73%, `0083` 48%). Exact reverse reachability (stage 1) is

@@ -33,6 +33,7 @@ use crate::router::{
     RouteStatus,
 };
 use crate::ses;
+use crate::verify;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const MCP_INSTRUCTIONS: &str = "\
@@ -3143,7 +3144,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "route",
             "title": "Route PCB",
-            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Optional router-guided placement micro-adjustment (placement_enabled=true) nudges movable components within placement_radius_um while keeping DSN/KiCad-locked and placement_fixed_components immovable; candidates are judged by real routing, the result includes a placement report and moved components, and placement_report_output/adjusted_dsn_output/adjusted_pcb_output write the report and adjusted design copies. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. A supplied routing-intent.json (easyeda-routing-intent/1) or inline routing_intent declares pourNets and fixedObstacleNets: those nets are excluded from routing targets, routing.unrouted and failed connections, but their copper remains a physical obstacle in the map and real DRC (even when their class is also in ignore_net_classes); __ROUTING_NO_NET_OBSTACLES__ is always a fixed no-connect obstacle. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Results include pin_escape (connections with no passable pin cell on the returned grid, plus unreachable_pin_refs and an optional pad_escape preview), routing.reachable_connections/routing.unreachable_connections and reason_codes that separate route_unreachable_connections, route_fixed_input_drc and route_new_copper_drc; DRC entries carry pad component/pin references, class/class2 net-class names and new_copper/fixed-input plus same-footprint/placement-fixable counts. pad_escape_width_um sets an absolute local pad-escape neckdown width; unset keeps the 90% class-width neckdown. Routing, placement, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint and GPU policy options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names.",
+            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Optional router-guided placement micro-adjustment (placement_enabled=true) nudges movable components within placement_radius_um while keeping DSN/KiCad-locked and placement_fixed_components immovable; candidates are judged by real routing, the result includes a placement report and moved components, and placement_report_output/adjusted_dsn_output/adjusted_pcb_output write the report and adjusted design copies. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. A supplied routing-intent.json (easyeda-routing-intent/1) or inline routing_intent declares pourNets and fixedObstacleNets: those nets are excluded from routing targets, routing.unrouted and failed connections, but their copper remains a physical obstacle in the map and real DRC (even when their class is also in ignore_net_classes); __ROUTING_NO_NET_OBSTACLES__ is always a fixed no-connect obstacle. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Results include pin_escape (connections with no passable pin cell on the returned grid, plus unreachable_pin_refs and an optional pad_escape preview), routing.reachable_connections/routing.unreachable_connections and reason_codes that separate route_unreachable_connections, route_fixed_input_drc and route_new_copper_drc; DRC entries carry pad component/pin references, class/class2 net-class names and new_copper/fixed-input plus same-footprint/placement-fixable counts. pad_escape_width_um sets an absolute local pad-escape neckdown width; unset keeps the 90% class-width neckdown. Routing, placement, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint and GPU policy options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names. Opt-in verify_ses=true re-reads the serialized SES after routing and runs the independent verifier (fresh design reload, SES reparse, exact DRC) against the in-memory route, returning ses_verification and failing success on mismatch; ses_verification_output writes the report. Default false leaves routing and SES output unchanged.",
             "inputSchema": route_input_schema(),
             "outputSchema": route_output_schema(),
             "annotations": {
@@ -3156,7 +3157,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "drc",
             "title": "Run DRC",
-            "description": "Run design-rule checking on an existing Specctra DSN or KiCad JSON design without routing; writes files only when output is supplied. Checks clearances, board edges and configured via DFM rules (via-in-pad, pad touching, hole-to-hole and hole-to-copper). Returns violations (blocking findings, including fixed-input geometry of routing-intent physical nets), fixed_input_violations (fixed-input via DFM findings under via_dfm_fixed_copper), ignored_class_violations (other ignored classes), input diagnostics, fixed_copper counts and effective_options including routing_intent and via_dfm_checked. Findings carry fixed_input, pad component/pin references, class/class2 net-class names and same_footprint/placement_fixable flags; the report also counts new_copper_violations, fixed_input_clearance_violations, same_footprint_violations and placement_fixable_violations. Hard-gate messages account for other non-placement findings such as board-edge clearance. Nets declared pour-deferred or fixed-obstacle by routing-intent.json/routing_intent stay in real violations even when their class is listed in ignore_net_classes; __ROUTING_NO_NET_OBSTACLES__ is always such a fixed obstacle. DSN drill data can be mapped with via_drills_um or default_via_drill_um, and KiCad project net classes supply via_drill. fixed_copper_nets or fixed_copper_map is accepted for named fixed copper.",
+            "description": "Run design-rule checking on an existing Specctra DSN or KiCad JSON design without routing; writes files only when output is supplied. Checks clearances, board edges and configured via DFM rules (via-in-pad, pad touching, hole-to-hole and hole-to-copper). Returns violations (blocking findings, including fixed-input geometry of routing-intent physical nets), fixed_input_violations (fixed-input via DFM findings under via_dfm_fixed_copper), ignored_class_violations (other ignored classes), input diagnostics, fixed_copper counts and effective_options including routing_intent and via_dfm_checked. Findings carry fixed_input, pad component/pin references, class/class2 net-class names and same_footprint/placement_fixable flags; the report also counts new_copper_violations, fixed_input_clearance_violations, same_footprint_violations and placement_fixable_violations. Hard-gate messages account for other non-placement findings such as board-edge clearance. Nets declared pour-deferred or fixed-obstacle by routing-intent.json/routing_intent stay in real violations even when their class is listed in ignore_net_classes; __ROUTING_NO_NET_OBSTACLES__ is always such a fixed obstacle. DSN drill data can be mapped with via_drills_um or default_via_drill_um, and KiCad project net classes supply via_drill. fixed_copper_nets or fixed_copper_map is accepted for named fixed copper. Pass ses (path) or ses_text (inline) to verify an emitted SES independently against the design: the DRC fields then describe the design plus SES copper and ses_verification reports resolution, placement, fixed/routed copper, padstack and exact DRC checks, without an in-memory route comparison.",
             "inputSchema": drc_input_schema(),
             "outputSchema": drc_tool_output_schema(),
             "annotations": {
@@ -3837,12 +3838,306 @@ fn class_options_schema() -> Value {
     })
 }
 
+fn ses_verification_options_schema() -> Value {
+    json!({
+        "verify_ses": {
+            "type": "boolean",
+            "description": "After routing, re-read the serialized SES and run the independent exact DRC and in-memory comparison. Adds ses_verification to the result and fails success when verification fails (default false, so default routing output is unchanged)."
+        },
+        "ses_verification_output": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional output path for the JSON ses-verification/1 report; requires verify_ses=true."
+        },
+    })
+}
+
+fn ses_verification_input_schema() -> Value {
+    json!({
+        "ses": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional path to an SES session to verify independently against the design with exact DRC; mutually exclusive with ses_text. When supplied, the DRC report describes the design plus SES copper and ses_verification carries structural, placement and fixed/routed-copper checks (no in-memory route comparison)."
+        },
+        "ses_text": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Inline SES session text to verify independently against the design; mutually exclusive with ses."
+        },
+    })
+}
+
+fn resolution_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["unit", "value"],
+        "properties": {
+            "unit": {"type": "string", "enum": ["mil", "inch", "mm", "um"]},
+            "value": {"type": "integer"},
+        },
+    })
+}
+
+fn optional_resolution_schema() -> Value {
+    json!({
+        "oneOf": [
+            {"type": "null"},
+            resolution_schema(),
+        ],
+    })
+}
+
+fn ses_place_pose_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["x", "y", "front", "rotation", "fixed"],
+        "properties": {
+            "x": {"type": "integer"},
+            "y": {"type": "integer"},
+            "front": {"type": "boolean"},
+            "rotation": {"type": "number"},
+            "fixed": {"type": "boolean"},
+        },
+    })
+}
+
+fn drc_counts_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "violations", "fixed_input_violations", "ignored_class_violations",
+            "new_copper_violations", "fixed_input_clearance_violations",
+            "same_footprint_violations", "placement_fixable_violations",
+            "items_checked", "fixed_input_dfm_findings"
+        ],
+        "properties": {
+            "violations": {"type": "integer"},
+            "fixed_input_violations": {"type": "integer"},
+            "ignored_class_violations": {"type": "integer"},
+            "new_copper_violations": {"type": "integer"},
+            "fixed_input_clearance_violations": {"type": "integer"},
+            "same_footprint_violations": {"type": "integer"},
+            "placement_fixable_violations": {"type": "integer"},
+            "items_checked": {"type": "integer"},
+            "fixed_input_dfm_findings": {"type": "integer"},
+        },
+    })
+}
+
+fn optional_drc_report_schema() -> Value {
+    json!({
+        "oneOf": [
+            {"type": "null"},
+            drc_report_schema(),
+        ],
+    })
+}
+
+fn optional_drc_counts_schema() -> Value {
+    json!({
+        "oneOf": [
+            {"type": "null"},
+            drc_counts_schema(),
+        ],
+    })
+}
+
+fn mismatch_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["section", "code", "message", "detail"],
+        "properties": {
+            "section": {"type": "string", "enum": ["header", "resolution", "placement", "copper", "library", "drc"]},
+            "code": {"type": "string"},
+            "message": {"type": "string"},
+            "detail": {"type": "object"},
+        },
+    })
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the SES verification report schema mirrors the complete structured report"
+)]
+fn ses_verification_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "schema", "status", "verified", "drc_clean", "session", "base_design",
+            "resolution", "placement", "copper", "library", "drc", "counts",
+            "mismatches", "diagnostics"
+        ],
+        "properties": {
+            "schema": {"type": "string", "enum": ["rurouting-ses-verification/1"]},
+            "status": {"type": "string", "enum": ["passed", "failed"]},
+            "verified": {"type": "boolean"},
+            "drc_clean": {"type": "boolean"},
+            "session": {"type": "string"},
+            "base_design": {"type": ["string", "null"]},
+            "resolution": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["design", "placement", "routes", "placement_scale", "routes_scale", "matches_design"],
+                "properties": {
+                    "design": resolution_schema(),
+                    "placement": optional_resolution_schema(),
+                    "routes": optional_resolution_schema(),
+                    "placement_scale": {"type": "number"},
+                    "routes_scale": {"type": "number"},
+                    "matches_design": {"type": "boolean"},
+                },
+            },
+            "placement": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["design_places", "ses_places", "in_memory_places", "matched_places", "moved_places", "moved", "mismatches"],
+                "properties": {
+                    "design_places": {"type": "integer"},
+                    "ses_places": {"type": "integer"},
+                    "in_memory_places": {"type": ["integer", "null"]},
+                    "matched_places": {"type": "integer"},
+                    "moved_places": {"type": "integer"},
+                    "moved": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["reference", "from", "to"],
+                            "properties": {
+                                "reference": {"type": "string"},
+                                "from": ses_place_pose_schema(),
+                                "to": ses_place_pose_schema(),
+                            },
+                        },
+                    },
+                    "mismatches": {"type": "integer"},
+                },
+            },
+            "copper": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "ses_wires", "ses_vias", "fixed_wires_expected", "fixed_wires_matched",
+                    "fixed_wires_match", "fixed_vias_expected", "fixed_vias_matched",
+                    "fixed_vias_match", "routed_wires", "routed_vias",
+                    "expected_routed_wires", "expected_routed_vias", "routed_wires_match",
+                    "routed_vias_match", "protected_routed_wires", "protected_routed_vias",
+                    "mismatches"
+                ],
+                "properties": {
+                    "ses_wires": {"type": "integer"},
+                    "ses_vias": {"type": "integer"},
+                    "fixed_wires_expected": {"type": "integer"},
+                    "fixed_wires_matched": {"type": "integer"},
+                    "fixed_wires_match": {"type": "boolean"},
+                    "fixed_vias_expected": {"type": "integer"},
+                    "fixed_vias_matched": {"type": "integer"},
+                    "fixed_vias_match": {"type": "boolean"},
+                    "routed_wires": {"type": "integer"},
+                    "routed_vias": {"type": "integer"},
+                    "expected_routed_wires": {"type": ["integer", "null"]},
+                    "expected_routed_vias": {"type": ["integer", "null"]},
+                    "routed_wires_match": {"type": ["boolean", "null"]},
+                    "routed_vias_match": {"type": ["boolean", "null"]},
+                    "protected_routed_wires": {"type": "integer"},
+                    "protected_routed_vias": {"type": "integer"},
+                    "mismatches": {"type": "integer"},
+                },
+            },
+            "library": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["design_padstacks", "ses_padstacks", "matched_padstacks", "mismatches"],
+                "properties": {
+                    "design_padstacks": {"type": "integer"},
+                    "ses_padstacks": {"type": "integer"},
+                    "matched_padstacks": {"type": "integer"},
+                    "mismatches": {"type": "integer"},
+                },
+            },
+            "drc": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ses", "in_memory", "agreement", "counts", "mismatches"],
+                "properties": {
+                    "ses": drc_report_schema(),
+                    "in_memory": optional_drc_report_schema(),
+                    "agreement": {"type": ["boolean", "null"]},
+                    "counts": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["ses", "in_memory"],
+                        "properties": {
+                            "ses": drc_counts_schema(),
+                            "in_memory": optional_drc_counts_schema(),
+                        },
+                    },
+                    "mismatches": {"type": "integer"},
+                },
+            },
+            "counts": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "mismatches", "by_section", "ses_wires", "ses_vias",
+                    "fixed_wires_expected", "fixed_wires_matched",
+                    "fixed_vias_expected", "fixed_vias_matched",
+                    "routed_wires", "routed_vias", "expected_routed_wires",
+                    "expected_routed_vias", "moved_places", "ses_violations",
+                    "in_memory_violations", "drc_agreement"
+                ],
+                "properties": {
+                    "mismatches": {"type": "integer"},
+                    "by_section": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["header", "resolution", "placement", "copper", "library", "drc"],
+                        "properties": {
+                            "header": {"type": "integer"},
+                            "resolution": {"type": "integer"},
+                            "placement": {"type": "integer"},
+                            "copper": {"type": "integer"},
+                            "library": {"type": "integer"},
+                            "drc": {"type": "integer"},
+                        },
+                    },
+                    "ses_wires": {"type": "integer"},
+                    "ses_vias": {"type": "integer"},
+                    "fixed_wires_expected": {"type": "integer"},
+                    "fixed_wires_matched": {"type": "integer"},
+                    "fixed_vias_expected": {"type": "integer"},
+                    "fixed_vias_matched": {"type": "integer"},
+                    "routed_wires": {"type": "integer"},
+                    "routed_vias": {"type": "integer"},
+                    "expected_routed_wires": {"type": ["integer", "null"]},
+                    "expected_routed_vias": {"type": ["integer", "null"]},
+                    "moved_places": {"type": "integer"},
+                    "ses_violations": {"type": "integer"},
+                    "in_memory_violations": {"type": ["integer", "null"]},
+                    "drc_agreement": {"type": ["boolean", "null"]},
+                },
+            },
+            "mismatches": {
+                "type": "array",
+                "items": mismatch_schema(),
+            },
+            "diagnostics": diagnostics_schema(),
+        },
+    })
+}
+
 fn route_input_schema() -> Value {
     let mut properties = merge_properties(&[
         design_input_schema(),
         fixed_copper_input_schema(),
         output_options_schema(),
         placement_output_options_schema(),
+        ses_verification_options_schema(),
         routing_options_schema(),
         placement_options_schema(),
         class_options_schema(),
@@ -3874,6 +4169,7 @@ fn drc_input_schema() -> Value {
         design_input_schema(),
         fixed_copper_input_schema(),
         dfm_options_schema(),
+        ses_verification_input_schema(),
         json!({
             "output": {
                 "type": "string",
@@ -4046,6 +4342,7 @@ fn drc_tool_output_schema() -> Value {
             "placement_fixable_violations": {"type": "integer"},
             "diagnostics": diagnostics_schema(),
             "fixed_copper": fixed_copper_summary_schema(),
+            "ses_verification": ses_verification_schema(),
             "effective_options": {"type": "object"},
             "wrote": {
                 "type": "object",
@@ -4207,6 +4504,7 @@ fn route_output_schema() -> Value {
             },
             "pin_escape": pin_escape_schema(),
             "drc": drc_report_schema(),
+            "ses_verification": ses_verification_schema(),
             "fixed_copper": fixed_copper_summary_schema(),
             "wrote": {
                 "type": "object",
@@ -4219,6 +4517,7 @@ fn route_output_schema() -> Value {
                     "placement_report": {"type": ["string", "null"]},
                     "adjusted_dsn": {"type": ["string", "null"]},
                     "adjusted_pcb": {"type": ["string", "null"]},
+                    "ses_verification": {"type": ["string", "null"]},
                 },
             },
             "placement": {
@@ -5807,6 +6106,7 @@ fn load_job_config(path: &str) -> Result<Value, String> {
                 | "adjusted_dsn_output"
                 | "adjusted_pcb_output"
                 | "fixed_copper_map"
+                | "ses_verification_output"
                 | "manifest_output"
         ) {
             let path_value = value
@@ -5885,6 +6185,7 @@ fn job_file_schema() -> Value {
         job_fields,
         fixed_copper_input_schema(),
         placement_output_options_schema(),
+        ses_verification_options_schema(),
         routing_options_schema(),
         placement_options_schema(),
         class_options_schema(),
@@ -6197,6 +6498,7 @@ fn finalize_route_result(args: &Value, value: &mut Value) -> Result<(), String> 
             "placement_report_output",
             "adjusted_dsn_output",
             "adjusted_pcb_output",
+            "ses_verification_output",
         ] {
             if arg_str(args, key) == Some(manifest) {
                 return Err(format!(
@@ -6212,6 +6514,7 @@ fn finalize_route_result(args: &Value, value: &mut Value) -> Result<(), String> 
             ("placement_report", "placement_report"),
             ("adjusted_dsn", "adjusted_dsn"),
             ("adjusted_pcb", "adjusted_pcb"),
+            ("ses_verification", "ses_verification"),
         ] {
             if let Some(path) = wrote.get(key).and_then(Value::as_str) {
                 if manifest_path.as_deref() == Some(path) {
@@ -6277,6 +6580,11 @@ fn run_route_with_prepared_inner(
     let placement_report_output = arg_str(args, "placement_report_output");
     let adjusted_dsn_output = arg_str(args, "adjusted_dsn_output");
     let adjusted_pcb_output = arg_str(args, "adjusted_pcb_output");
+    let verify_ses = arg_bool(args, "verify_ses")?.unwrap_or(false);
+    let ses_verification_output = arg_str(args, "ses_verification_output");
+    if ses_verification_output.is_some() && !verify_ses {
+        return Err("'ses_verification_output' requires verify_ses=true".to_string());
+    }
     if let Some(manifest) = agent::manifest_output_path(args) {
         for (name, path) in [
             ("output", output),
@@ -6284,6 +6592,7 @@ fn run_route_with_prepared_inner(
             ("placement_report_output", placement_report_output),
             ("adjusted_dsn_output", adjusted_dsn_output),
             ("adjusted_pcb_output", adjusted_pcb_output),
+            ("ses_verification_output", ses_verification_output),
             ("checkpoint_output", config.checkpoint_output.as_deref()),
             (
                 "checkpoint_drc_output",
@@ -6919,7 +7228,10 @@ fn run_route_with_prepared_inner(
         diagnostics.push(diagnostic);
     }
     let write_outputs = routing.status != RouteStatus::Cancelled;
-    let ses_text = if include_session || (final_output.is_some() && write_outputs) {
+    let ses_text = if include_session
+        || (final_output.is_some() && write_outputs)
+        || (verify_ses && write_outputs)
+    {
         Some(ses::write_ses(
             &board,
             &routing.traces,
@@ -6968,6 +7280,47 @@ fn run_route_with_prepared_inner(
             placement::write_adjusted_pcb(&original_board, &board, source, Path::new(path))
                 .map_err(|error| format!("cannot write {path}: {error}"))?;
             wrote_adjusted_pcb = Some(path);
+        }
+    }
+    let mut wrote_ses_verification: Option<&str> = None;
+    let mut ses_verification_value: Option<Value> = None;
+    if verify_ses {
+        if write_outputs {
+            let ses_source = if let Some(path) = final_output {
+                fs::read_to_string(path)
+                    .map_err(|error| format!("cannot read back {path}: {error}"))?
+            } else {
+                ses_text.clone().unwrap_or_default()
+            };
+            let loaded_original = load_design(args, &effective_config.fixed_copper_nets)?;
+            let expected = verify::ExpectedRoute {
+                board: &board,
+                traces: &routing.traces,
+                vias: &routing.vias,
+                report: &report,
+            };
+            let verification = verify::verify_ses(
+                &loaded_original.board,
+                &session_name,
+                &effective_config,
+                &ses_source,
+                Some(&expected),
+            )?;
+            let value = verification.to_json();
+            diagnostics.extend(verification.diagnostics().iter().cloned());
+            if let Some(path) = ses_verification_output {
+                let text = serde_json::to_string_pretty(&value)
+                    .map_err(|error| format!("serialize SES verification: {error}"))?;
+                checkpoint::write_bytes_atomic(Path::new(path), format!("{text}\n").as_bytes())
+                    .map_err(|error| format!("cannot write {path}: {error}"))?;
+                wrote_ses_verification = Some(path);
+            }
+            ses_verification_value = Some(value);
+        } else {
+            diagnostics.push(Diagnostic::warning(
+                "ses_verification_skipped_cancelled",
+                "SES verification was skipped because routing was cancelled and no SES output was written",
+            ));
         }
     }
     let mut checkpoint_status = None;
@@ -7045,7 +7398,13 @@ fn run_route_with_prepared_inner(
         .get("violations")
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
-    let success = status == "completed" && routing.unrouted.is_empty() && violations == 0;
+    let verification_passed = ses_verification_value
+        .as_ref()
+        .is_none_or(|value| value["verified"].as_bool() == Some(true));
+    let success = status == "completed"
+        && routing.unrouted.is_empty()
+        && violations == 0
+        && verification_passed;
     let mut summary = json!({
         "status": status,
         "stop_reason": stop_reason,
@@ -7131,6 +7490,14 @@ fn run_route_with_prepared_inner(
     });
     if include_session && let Some(text) = ses_text {
         summary["session"] = json!(text);
+    }
+    if verify_ses {
+        summary["wrote"]["ses_verification"] = json!(wrote_ses_verification);
+        summary["requested_options"]["verify_ses"] = json!(true);
+        summary["effective_options"]["verify_ses"] = json!(true);
+    }
+    if let Some(value) = &ses_verification_value {
+        summary["ses_verification"] = value.clone();
     }
     if let Some(placement_report) = &placement_report {
         summary["placement"] = placement_report.value().clone();
@@ -7250,8 +7617,14 @@ fn interrupted_summary(
 
 fn run_drc_tool(args: &Value) -> Result<Value, String> {
     let mut config = config_from_args(args)?;
+    let ses_path = arg_str(args, "ses");
+    let ses_text_inline = arg_str(args, "ses_text");
+    if ses_path.is_some() && ses_text_inline.is_some() {
+        return Err("'ses' and 'ses_text' are mutually exclusive; provide one".to_string());
+    }
     let LoadedToolDesign {
         board,
+        session_name,
         copper_to_edge_um: copper_override,
         mut diagnostics,
         fixed_copper,
@@ -7266,19 +7639,62 @@ fn run_drc_tool(args: &Value) -> Result<Value, String> {
     }
     config.validate()?;
     let options = config.to_router_options(&board);
-    let mut report =
-        drc::check_board_with_options(&board, &[], &[], options.map.copper_to_edge, &options.dfm);
-    report.scope_ignored_classes_with_intent(
-        &board,
-        &config.ignore_net_classes,
-        &config.routing_intent,
-    );
+    let verification = if let Some(path) = ses_path {
+        let text =
+            fs::read_to_string(path).map_err(|error| format!("cannot read {path}: {error}"))?;
+        Some(verify::verify_ses(
+            &board,
+            &session_name,
+            &config,
+            &text,
+            None,
+        )?)
+    } else if let Some(text) = ses_text_inline {
+        Some(verify::verify_ses(
+            &board,
+            &session_name,
+            &config,
+            text,
+            None,
+        )?)
+    } else {
+        None
+    };
+    let report = if let Some(verification) = &verification {
+        verification.report().clone()
+    } else {
+        let mut report = drc::check_board_with_options(
+            &board,
+            &[],
+            &[],
+            options.map.copper_to_edge,
+            &options.dfm,
+        );
+        report.scope_ignored_classes_with_intent(
+            &board,
+            &config.ignore_net_classes,
+            &config.routing_intent,
+        );
+        report
+    };
     engine::append_drc_diagnostics(&board, &config, &report, &mut diagnostics);
+    if let Some(verification) = &verification {
+        diagnostics.extend(verification.diagnostics().iter().cloned());
+    }
     let mut result = serde_json::from_str::<Value>(&report.to_json())
         .map_err(|error| format!("serialize DRC report: {error}"))?;
     result["diagnostics"] = json!(diagnostics_json(&diagnostics));
     result["fixed_copper"] = engine::fixed_copper_json(&fixed_copper);
-    result["effective_options"] = engine::drc_effective_options_json(&board, &config);
+    let mut effective_options = engine::drc_effective_options_json(&board, &config);
+    if verification.is_some()
+        && let Some(object) = effective_options.as_object_mut()
+    {
+        object.insert("verify_ses".to_string(), json!(true));
+    }
+    result["effective_options"] = effective_options;
+    if let Some(verification) = &verification {
+        result["ses_verification"] = verification.to_json();
+    }
     let output_path = arg_str(args, "output").map(str::to_string);
     let manifest_path = agent::manifest_output_path(args);
     if output_path.is_some() && output_path == manifest_path {
@@ -7914,11 +8330,11 @@ mod tests {
     use super::{
         AsyncJob, JobAcquireError, JobLimiter, JobResources, JobTicket, LAYOUT_FEEDBACK_PATH,
         NotificationSink, PROTOCOL_VERSION, RequestContext, RouteLogger, ServerConfig, ServerState,
-        ToolContext, cancellation_request_id, handle_http, handle_http_with_state, handle_payload,
-        handle_payload_with_context, has_extension, job_artifact_output_schema,
-        job_artifacts_output_schema, job_snapshot_schema, prune_finished_jobs, route_output_schema,
-        route_request_id, run_async_job, run_route_with_prepared, stop_job_id_from_path,
-        validate_schema,
+        ToolContext, cancellation_request_id, drc_tool_output_schema, handle_http,
+        handle_http_with_state, handle_payload, handle_payload_with_context, has_extension,
+        job_artifact_output_schema, job_artifacts_output_schema, job_snapshot_schema,
+        prune_finished_jobs, route_output_schema, route_request_id, run_async_job,
+        run_route_with_prepared, stop_job_id_from_path, validate_schema,
     };
 
     fn fixture(name: &str) -> String {
@@ -8052,6 +8468,18 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         Err(format!("MCP job {job_id} did not finish"))
+    }
+
+    fn ses_mismatch_codes(structured: &Value) -> Vec<&str> {
+        structured
+            .pointer("/ses_verification/mismatches")
+            .and_then(Value::as_array)
+            .map_or_default(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("code").and_then(Value::as_str))
+                    .collect()
+            })
     }
 
     fn tool_definition(name: &str) -> Result<Value, String> {
@@ -12998,6 +13426,354 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&artifact_root);
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one test covers default-off shape, route-time verification, artifacts and option validation"
+    )]
+    fn route_verify_ses_is_opt_in_and_returns_schema_valid_report() -> Result<(), String> {
+        let base = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "include_session": true,
+            }),
+        )?;
+        assert_eq!(base.get("isError"), Some(&json!(false)));
+        let base_structured = base
+            .get("structuredContent")
+            .ok_or("base route missing structuredContent")?;
+        validate_schema(&route_output_schema(), base_structured, "route")?;
+        assert!(base_structured.get("ses_verification").is_none());
+        assert!(base_structured.pointer("/wrote/ses_verification").is_none());
+        let base_session = base_structured
+            .get("session")
+            .and_then(Value::as_str)
+            .ok_or("base route missing session")?;
+
+        let directory = temp_dir("ses-verify")?;
+        let report_path = directory.join("verify.json");
+        let verified = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "include_session": true,
+                "verify_ses": true,
+                "ses_verification_output": report_path.display().to_string(),
+            }),
+        )?;
+        assert_eq!(verified.get("isError"), Some(&json!(false)), "{verified}");
+        let structured = verified
+            .get("structuredContent")
+            .ok_or("verified route missing structuredContent")?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        assert_eq!(structured.get("success"), Some(&json!(true)));
+        assert_eq!(
+            structured.get("session").and_then(Value::as_str),
+            Some(base_session),
+            "verify_ses must not change the emitted SES"
+        );
+        assert_eq!(
+            structured.pointer("/ses_verification/schema"),
+            Some(&json!("rurouting-ses-verification/1"))
+        );
+        assert_eq!(
+            structured.pointer("/ses_verification/verified"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            structured.pointer("/ses_verification/status"),
+            Some(&json!("passed"))
+        );
+        assert_eq!(
+            structured.pointer("/ses_verification/drc/agreement"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            structured.pointer("/ses_verification/counts/mismatches"),
+            Some(&json!(0))
+        );
+        assert_eq!(
+            structured.pointer("/requested_options/verify_ses"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            structured.pointer("/effective_options/verify_ses"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            structured.pointer("/wrote/ses_verification"),
+            Some(&json!(report_path.display().to_string()))
+        );
+        let reason_codes = structured
+            .get("reason_codes")
+            .and_then(Value::as_array)
+            .ok_or("verified route missing reason_codes")?;
+        assert!(
+            reason_codes.iter().any(|code| code == "ses_verified"),
+            "{reason_codes:?}"
+        );
+        let diagnostics = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or("verified route missing diagnostics")?;
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.get("code") == Some(&json!("ses_verification_passed"))
+        }));
+        let on_disk: Value = serde_json::from_str(
+            &fs::read_to_string(&report_path).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(
+            &on_disk,
+            structured
+                .get("ses_verification")
+                .ok_or("missing ses_verification")?
+        );
+        let artifacts = structured
+            .pointer("/manifest/artifacts")
+            .and_then(Value::as_array)
+            .ok_or("missing manifest artifacts")?;
+        assert!(
+            artifacts
+                .iter()
+                .any(|artifact| { artifact.get("kind") == Some(&json!("ses_verification")) }),
+            "{artifacts:?}"
+        );
+
+        let invalid = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "ses_verification_output": report_path.display().to_string(),
+            }),
+        )?;
+        assert_eq!(invalid.get("isError"), Some(&json!(true)));
+        let _ = fs::remove_dir_all(&directory);
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one test covers path/inline verification, net/layer/header mutations, malformed input and exclusivity"
+    )]
+    fn drc_tool_verifies_ses_and_reports_mutations() -> Result<(), String> {
+        let routed = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "include_session": true,
+            }),
+        )?;
+        let session = routed
+            .pointer("/structuredContent/session")
+            .and_then(Value::as_str)
+            .ok_or("route missing session")?
+            .to_string();
+        let directory = temp_dir("drc-ses-verify")?;
+        let ses_path = directory.join("route.ses");
+        fs::write(&ses_path, &session).map_err(|error| error.to_string())?;
+
+        let by_path = call_tool_result(
+            "drc",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "ses": ses_path.display().to_string(),
+            }),
+        )?;
+        assert_eq!(by_path.get("isError"), Some(&json!(false)), "{by_path}");
+        let by_path_structured = by_path
+            .get("structuredContent")
+            .ok_or("drc by path missing structuredContent")?;
+        validate_schema(&drc_tool_output_schema(), by_path_structured, "drc")?;
+        assert_eq!(
+            by_path_structured.pointer("/ses_verification/verified"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            by_path_structured.pointer("/ses_verification/drc/agreement"),
+            Some(&json!(Value::Null))
+        );
+        assert_eq!(
+            by_path_structured.pointer("/ses_verification/drc/in_memory"),
+            Some(&json!(Value::Null))
+        );
+        assert_eq!(
+            by_path_structured.pointer("/effective_options/verify_ses"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            by_path_structured
+                .pointer("/ses_verification/copper/routed_wires")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        let codes = by_path_structured
+            .get("reason_codes")
+            .and_then(Value::as_array)
+            .ok_or("drc missing reason_codes")?;
+        assert!(codes.iter().any(|code| code == "ses_verified"), "{codes:?}");
+
+        let inline = call_tool_result(
+            "drc",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "ses_text": session.clone(),
+            }),
+        )?;
+        assert_eq!(inline.get("isError"), Some(&json!(false)), "{inline}");
+        validate_schema(
+            &drc_tool_output_schema(),
+            inline
+                .get("structuredContent")
+                .ok_or("inline drc missing structuredContent")?,
+            "drc",
+        )?;
+
+        let tampered = session.replace("(net SIG", "(net UNKNOWN");
+        assert_ne!(tampered, session);
+        let bad = call_tool_result(
+            "drc",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "ses_text": tampered,
+            }),
+        )?;
+        assert_eq!(bad.get("isError"), Some(&json!(false)), "{bad}");
+        let bad_structured = bad
+            .get("structuredContent")
+            .ok_or("tampered drc missing structuredContent")?;
+        validate_schema(&drc_tool_output_schema(), bad_structured, "drc")?;
+        assert_eq!(
+            bad_structured.pointer("/ses_verification/verified"),
+            Some(&json!(false))
+        );
+        let mismatch_codes = ses_mismatch_codes(bad_structured);
+        assert!(
+            mismatch_codes.contains(&"unknown_net"),
+            "{mismatch_codes:?}"
+        );
+        let bad_codes = bad_structured
+            .get("reason_codes")
+            .and_then(Value::as_array)
+            .ok_or("tampered drc missing reason_codes")?;
+        assert!(
+            bad_codes
+                .iter()
+                .any(|code| code == "ses_verification_failed"),
+            "{bad_codes:?}"
+        );
+        assert!(
+            bad_codes
+                .iter()
+                .any(|code| code == "ses_verification_mismatch"),
+            "{bad_codes:?}"
+        );
+
+        let bad_layer = session.replace("(path F.Cu", "(path X.Cu");
+        assert_ne!(bad_layer, session);
+        let layer = call_tool_result(
+            "drc",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "ses_text": bad_layer,
+            }),
+        )?;
+        let layer_structured = layer
+            .get("structuredContent")
+            .ok_or("layer-tampered drc missing structuredContent")?;
+        validate_schema(&drc_tool_output_schema(), layer_structured, "drc")?;
+        let layer_codes = ses_mismatch_codes(layer_structured);
+        assert!(layer_codes.contains(&"unknown_layer"), "{layer_codes:?}");
+
+        let bad_header = session.replace("(base_design two_pin", "(base_design other");
+        assert_ne!(bad_header, session);
+        let header = call_tool_result(
+            "drc",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "ses_text": bad_header,
+            }),
+        )?;
+        let header_structured = header
+            .get("structuredContent")
+            .ok_or("header-tampered drc missing structuredContent")?;
+        validate_schema(&drc_tool_output_schema(), header_structured, "drc")?;
+        let header_codes = ses_mismatch_codes(header_structured);
+        assert!(
+            header_codes.contains(&"base_design_mismatch"),
+            "{header_codes:?}"
+        );
+
+        let malformed = call_tool_result(
+            "drc",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "ses_text": "(session broken",
+            }),
+        )?;
+        assert_eq!(malformed.get("isError"), Some(&json!(true)));
+
+        let both = call_tool_result(
+            "drc",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "ses": ses_path.display().to_string(),
+                "ses_text": session,
+            }),
+        )?;
+        assert_eq!(both.get("isError"), Some(&json!(true)));
+
+        let _ = fs::remove_dir_all(&directory);
+        Ok(())
+    }
+
+    #[test]
+    fn ses_verification_options_are_published_in_schemas() -> Result<(), String> {
+        let route = tool_definition("route")?;
+        assert_eq!(
+            route
+                .pointer("/inputSchema/properties/verify_ses/type")
+                .and_then(Value::as_str),
+            Some("boolean")
+        );
+        assert!(
+            route
+                .pointer("/inputSchema/properties/ses_verification_output")
+                .is_some()
+        );
+        assert!(
+            route
+                .pointer("/outputSchema/properties/ses_verification")
+                .is_some()
+        );
+        assert!(
+            route
+                .pointer("/outputSchema/properties/wrote/properties/ses_verification")
+                .is_some()
+        );
+        let drc = tool_definition("drc")?;
+        assert!(drc.pointer("/inputSchema/properties/ses").is_some());
+        assert!(drc.pointer("/inputSchema/properties/ses_text").is_some());
+        assert!(
+            drc.pointer("/outputSchema/properties/ses_verification")
+                .is_some()
+        );
+        let job_schema = super::job_file_schema();
+        assert!(job_schema.pointer("/properties/verify_ses").is_some());
+        assert!(
+            job_schema
+                .pointer("/properties/ses_verification_output")
+                .is_some()
+        );
         Ok(())
     }
 }

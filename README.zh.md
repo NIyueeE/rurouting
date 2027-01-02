@@ -48,6 +48,11 @@ back 连接打包为嵌套扇出后布通 83/83 条连接,没有非连通性 DRC
   停止、原子实时最佳检查点以及协作式进度/取消(HTTP 使用异步路由作业 `/jobs`);
   `drc` 返回输入诊断、固定铜计数与 DRC 有效范围,并把固定输入的过孔 DFM
   发现与阻塞的新布铜违规分开报告。
+- 可选的独立 SES 校验:`--verify_ses true` 在布线后重新读取序列化后的 SES,
+  重新加载原始设计,重建布局与固定/布出铜,再次运行精确 DRC 并与内存路由比较;
+  `--ses` 可在不布线时校验已有会话。MCP `route` 接受
+  `verify_ses`/`ses_verification_output`,`drc` 接受 `ses`/`ses_text`;报告使用
+  `rurouting-ses-verification/1`,关闭该选项时默认路由/SES/DRC 输出不变。
 - DSN 布线代理工作流:只读 `rurouting-profile/1` BoardProfile
   (`inspect.layout`、`layout_profile`)与 `rurouting-layout-score/1` 完成概率
   分诊(`layout_score`)、带推荐路由选项/预算/下一步操作的 review 决策、共享
