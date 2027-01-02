@@ -15,9 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the G-Cell variant runs only when structural baseline evidence (connections,
   pads, fine-grid area, passes, dense-bus crossing links) says the board is
   hard and safe, so A* node counts reduced by GPU search pruning do not change
-  the decision. Auto skips wide crossing dense-bus boards, easy/small boards
-  (unless baseline needed at least 15 passes, which lifts only the G-Cell
-  small-board gate), over-worked medium boards, high-pin-count boards (at
+  the decision. The structural part calls the shared `gcell_auto_gate`
+  predicate; auto skips wide crossing dense-bus boards, easy/small boards
+  (unless baseline needed at least 15 passes, which lifts only the candidate's
+  `min_connections`/`min_grid_cells` small-board thresholds while keeping the
+  wide-bus and coarse-plan cost gates), over-worked medium boards,
+  high-pin-count boards (at
   least 250 pads), boards with more than 100 connections and excessive-pass
   large boards. `routing.portfolio` adds `variants_skipped`, `auto_mode` and
   `auto_skip_reason`; options echo `portfolio_auto` and `portfolio_policy`

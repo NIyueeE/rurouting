@@ -975,8 +975,9 @@ baseline evidence says the board is easy, unsafe or too costly:
 - **small board with few connections**: `connections < 24` and fine-grid cells
   `< 3,000,000`, the shared G-Cell small-board gate, unless baseline needed at
   least 15 passes. Deep baseline negotiation proves a small board is hard
-  rather than easy; for that candidate auto lifts the G-Cell small-board gate
-  while keeping the wide-bus and coarse-plan cost gates. Single-pass small
+  rather than easy; for that candidate auto lifts the shared small-board
+  thresholds (`min_connections = 0`, `min_grid_cells = 0`) while keeping the
+  wide-bus and coarse-plan cost gates. Single-pass small
   boards stay on baseline because their weighted-cost deltas are tie-break
   noise and the second route barely pays for itself.
 - **connections above 100**, **pad count at least 250** and **over-worked

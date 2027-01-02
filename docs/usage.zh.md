@@ -371,7 +371,8 @@ rurouting profile -de <design.dsn> [options]
    (默认 `true`)。自动策略先运行 baseline,只有结构化的基线证据(连接数、
    焊盘数、细网格面积、轮次、密集总线跨越链路数)表明板子困难且安全时才启动
    G-Cell;它会跳过宽跨越密集总线、简单/小板、过度工作、高引脚数以及轮次
-   过多的板。需要至少 15 轮基线的板只解除 G-Cell 小板门。`false` 为 always
+   过多的板。需要至少 15 轮基线的板只解除候选的 `min_connections`/`min_grid_cells`
+   小板阈值(共享 `gcell_auto_gate` 仍保留宽总线与粗规划代价门)。`false` 为 always
    模式,运行每个选中变体;`auto=true` 与 `enabled=false` 同时给出会被拒绝。
  - `--router.portfolio.variants <a,b>`:有序变体名;必须以 `baseline` 开头
    (默认 `baseline,gcell`)。`baseline` 关闭可选的 G-Cell 走廊规划后运行

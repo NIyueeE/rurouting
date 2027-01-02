@@ -479,47 +479,80 @@ impl AutoBaseline {
     }
 }
 
-/// Deterministic auto policy: returns why the G-Cell variant is skipped from
-/// baseline evidence, or `None` to run it.
+/// Auto policy decision for the G-Cell variant after the baseline ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoDecision {
+    /// Skip the G-Cell variant and record the reason.
+    Skip(&'static str),
+    /// Run the G-Cell variant; `lift_small_gate` clears the G-Cell
+    /// small-board thresholds for this candidate while keeping the wide-bus
+    /// and coarse-plan cost gates.
+    Run { lift_small_gate: bool },
+}
+
+/// Deterministic auto policy: decides whether the G-Cell variant runs from
+/// baseline evidence.
 ///
 /// The gate is structural on purpose: reported A* node counts change when GPU
 /// hybrid search prunes searches, while connections, pads, grid area, passes
 /// and dense-bus crossings identify the same boards on CPU and GPU.
 ///
-/// The structural checks mirror the G-Cell gate (wide crossing dense bus,
-/// small board with few connections) so auto never launches a variant that
+/// The structural part calls the shared [`crate::router::gcell_auto_gate`]
+/// with the candidate's G-Cell options, so auto never launches a variant that
 /// G-Cell itself would skip. A small board that needed at least
-/// [`AUTO_SMALL_BOARD_HARD_PASSES`] baseline passes is not easy, so auto
-/// keeps it eligible (and lifts the G-Cell small-board gate for that variant
-/// once the shared gate is present). The remaining checks keep the costly
-/// full-base regressions on the baseline path.
-fn auto_gcell_skip_reason(baseline: &AutoBaseline) -> Option<&'static str> {
-    if baseline.dense_bus_crossing_links >= crate::router::WIDE_CROSSING_BUS_LINKS {
-        return Some("wide crossing dense bus");
+/// [`AUTO_SMALL_BOARD_HARD_PASSES`] baseline passes is not easy: auto lifts
+/// only the shared small-board thresholds (`min_connections = 0`,
+/// `min_grid_cells = 0`) for that candidate while keeping the wide-bus and
+/// coarse-plan cost gates. The remaining checks keep the costly full-base
+/// regressions on the baseline path.
+fn auto_gcell_decision(baseline: &AutoBaseline, options: &RouterOptions) -> AutoDecision {
+    let connections = u64::try_from(baseline.connections).unwrap_or(u64::MAX);
+    let grid_cells = u64::try_from(baseline.grid_cells).unwrap_or(u64::MAX);
+    let small_board =
+        connections < options.gcell.min_connections && grid_cells < options.gcell.min_grid_cells;
+    let hard_small_board = small_board && baseline.passes >= AUTO_SMALL_BOARD_HARD_PASSES;
+    let mut gate_options = options.clone();
+    if hard_small_board {
+        gate_options.gcell.min_connections = 0;
+        gate_options.gcell.min_grid_cells = 0;
     }
-    let small_board = baseline.connections < AUTO_SMALL_BOARD_CONNECTIONS
-        && baseline.grid_cells < AUTO_MIN_HARD_GRID_CELLS;
-    if small_board && baseline.passes < AUTO_SMALL_BOARD_HARD_PASSES {
-        return Some("small board with few connections");
+    if let Some(reason) = crate::router::gcell_auto_gate(
+        baseline.grid_cells,
+        baseline.connections,
+        baseline.dense_bus_crossing_links,
+        &gate_options,
+    ) {
+        return AutoDecision::Skip(reason);
     }
     if baseline.connections > AUTO_MAX_BASELINE_CONNECTIONS {
-        return Some("connections above auto gcell limit");
+        return AutoDecision::Skip("connections above auto gcell limit");
     }
     if baseline.pads >= AUTO_MAX_BASELINE_PADS {
-        return Some("pad count above auto gcell limit");
+        return AutoDecision::Skip("pad count above auto gcell limit");
     }
     if baseline.connections >= AUTO_SMALL_BOARD_CONNECTIONS
         && baseline.passes >= AUTO_MAX_MODERATE_PASSES
         && baseline.grid_cells < AUTO_MIN_HARD_GRID_CELLS
     {
-        return Some("over-worked medium board below the large-board grid range");
+        return AutoDecision::Skip("over-worked medium board below the large-board grid range");
     }
     if baseline.passes >= AUTO_MAX_LARGE_BOARD_PASSES
         && baseline.grid_cells >= AUTO_MIN_HARD_GRID_CELLS
     {
-        return Some("large board with excessive baseline passes");
+        return AutoDecision::Skip("large board with excessive baseline passes");
     }
-    None
+    AutoDecision::Run {
+        lift_small_gate: hard_small_board,
+    }
+}
+
+/// Test wrapper: skip reason for default options, or `None` to run.
+#[cfg(test)]
+fn auto_gcell_skip_reason(baseline: &AutoBaseline) -> Option<&'static str> {
+    match auto_gcell_decision(baseline, &RouterOptions::default()) {
+        AutoDecision::Skip(reason) => Some(reason),
+        AutoDecision::Run { .. } => None,
+    }
 }
 
 /// Runs one deterministic portfolio race and returns the champion result.
@@ -570,20 +603,31 @@ pub(crate) fn route_board_portfolio(
             stop_status = Some(status);
             break;
         }
+        let mut lift_small_gate = false;
         if index > 0
             && options.portfolio.auto
             && matches!(variant, PortfolioVariant::Gcell)
             && !options.gcell.enabled
             && let Some(baseline) = baseline_auto
-            && let Some(reason) = auto_gcell_skip_reason(&baseline)
         {
-            variants_skipped = variants_skipped.saturating_add(1);
-            if auto_skip_reason.is_none() {
-                auto_skip_reason = Some(reason.to_string());
+            match auto_gcell_decision(&baseline, options) {
+                AutoDecision::Skip(reason) => {
+                    variants_skipped = variants_skipped.saturating_add(1);
+                    if auto_skip_reason.is_none() {
+                        auto_skip_reason = Some(reason.to_string());
+                    }
+                    continue;
+                }
+                AutoDecision::Run {
+                    lift_small_gate: lift,
+                } => lift_small_gate = lift,
             }
-            continue;
         }
-        let variant_options = variant.options(options);
+        let mut variant_options = variant.options(options);
+        if lift_small_gate && matches!(variant, PortfolioVariant::Gcell) {
+            variant_options.gcell.min_connections = 0;
+            variant_options.gcell.min_grid_cells = 0;
+        }
         crate::grid::reset_gpu_route_state(variant_options.map.effective_gpu_policy());
         let started = Instant::now();
         let mut result = crate::router::route_board_with_control_single(
@@ -782,9 +826,9 @@ mod tests {
     use super::{
         AUTO_MAX_BASELINE_CONNECTIONS, AUTO_MAX_BASELINE_PADS, AUTO_MAX_LARGE_BOARD_PASSES,
         AUTO_MAX_MODERATE_PASSES, AUTO_MIN_HARD_GRID_CELLS, AUTO_SMALL_BOARD_CONNECTIONS,
-        AUTO_SMALL_BOARD_HARD_PASSES, AutoBaseline, DEFAULT_PORTFOLIO_MAX_VARIANTS,
-        PortfolioOptions, PortfolioVariant, VariantScore, auto_gcell_skip_reason, policy_name,
-        resolved_status, score_is_better,
+        AUTO_SMALL_BOARD_HARD_PASSES, AutoBaseline, AutoDecision, DEFAULT_PORTFOLIO_MAX_VARIANTS,
+        PortfolioOptions, PortfolioVariant, VariantScore, auto_gcell_decision,
+        auto_gcell_skip_reason, policy_name, resolved_status, score_is_better,
     };
     use crate::router::{RouteStatus, RouterOptions};
 
@@ -1005,9 +1049,26 @@ mod tests {
         // A small board with deep baseline negotiation is hard enough to race
         // (0048/0049/0050/0051/0086-like); easy or shallower small boards
         // stay on baseline (0052, 0054, 0024, 0098-like).
+        let hard_small = baseline(13, 45, 0, 610_000, 16);
+        assert_eq!(auto_gcell_skip_reason(&hard_small), None);
         assert_eq!(
-            auto_gcell_skip_reason(&baseline(13, 45, 0, 610_000, 16)),
-            None
+            auto_gcell_decision(&hard_small, &RouterOptions::default()),
+            AutoDecision::Run {
+                lift_small_gate: true
+            }
+        );
+        assert_eq!(
+            auto_gcell_decision(&baseline(32, 60, 0, 320_000, 1), &RouterOptions::default()),
+            AutoDecision::Run {
+                lift_small_gate: false
+            }
+        );
+        assert_eq!(
+            auto_gcell_decision(
+                &baseline(16, 29, 0, 2_000_000, 1),
+                &RouterOptions::default()
+            ),
+            AutoDecision::Skip("small board with few connections")
         );
         assert_eq!(
             auto_gcell_skip_reason(&baseline(10, 25, 0, 440_000, 7)),

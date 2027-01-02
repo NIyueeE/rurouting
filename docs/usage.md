@@ -436,7 +436,9 @@ rurouting profile -de <design.dsn> [options]
    passes, dense-bus crossing links) says the board is hard and safe; it skips
    wide crossing dense-bus, easy/small, over-worked, high-pin-count and
    excessive-pass large boards. Small boards that needed at least 15 baseline
-   passes lift only the G-Cell small-board gate. `false` is always mode and
+   passes lift only the candidate's `min_connections`/`min_grid_cells`
+   small-board thresholds (the shared `gcell_auto_gate` keeps wide-bus and
+   coarse-plan cost gates). `false` is always mode and
    races every selected variant; `auto=true` with `enabled=false` is rejected.
  - `--router.portfolio.variants <a,b>`: ordered variant names; must start with
    `baseline` (default `baseline,gcell`). `baseline` runs the configured options
