@@ -13371,6 +13371,55 @@ mod tests {
     }
 
     #[test]
+    fn optimizer_rejects_trivial_attach_candidate() {
+        // Multi-pin attach can offer the target pad among the sources, which
+        // makes the A* path a single cell. Accepting that as an optimizer
+        // candidate would replace a routed connection with empty copper at
+        // zero cost; optimizer passes must reject it.
+        let board = steiner_board(
+            &[
+                ("A", 2_000, 2_000),
+                ("B", 3_000, 2_000),
+                ("C", 9_000, 2_000),
+            ],
+            Vec::new(),
+        );
+        let options = steiner_test_options();
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let mut searcher = steiner_searcher(grid, board.layers.len(), &options);
+        let harness = steiner_harness(board, options);
+        let (index, target) = harness
+            .connections
+            .iter()
+            .enumerate()
+            .find_map(|(index, connection)| match &connection.to {
+                ConnectionTarget::Pin(pin) if pin.component == "C" => Some((index, pin.clone())),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing connection to C"));
+        let target_states = harness
+            .pin_states
+            .get(&target)
+            .unwrap_or_else(|| panic!("missing target pin states"));
+        let attach = super::AttachSources {
+            states: target_states.clone(),
+            pins: vec![harness.connections[index].from.clone(), target],
+        };
+        let env = harness.env_with_maps(&harness.maps);
+        let candidate = super::route_connection(
+            &env,
+            &mut searcher,
+            &harness.connections[index],
+            true,
+            &attach,
+        );
+        assert!(
+            candidate.is_none(),
+            "optimizer must reject a single-cell attach candidate"
+        );
+    }
+
+    #[test]
     fn multi_pin_branch_never_uses_an_unconnected_same_net_component() {
         // A-B and C-D are routed before the B-C bridge. A source set that used
         // every same-net routed pad could start/end the bridge on C's own pad

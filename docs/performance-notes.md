@@ -209,10 +209,12 @@ default keeps layer-specific corridors. Skipping short corridors
 to 15 passes; limiting corridors to the first round
 (`max_guided_rounds=1`) gave `0599` 7 passes/108.1M nodes without improving the
 other boards; bus gating was a no-op on boards without dense-bus links. On the
-D3-B harness A/B the candidate keeps 9/10 Clean Pass (mean wirelength +0.4%,
-mean vias 16.7 vs 15.5); `0003_sensorboard_DiffIR` loses one connection when
-the optimizer's second pass drops a multi-pin connection's copper, while
-`optimizer.max_passes=1` keeps it connected. G-Cell is therefore not enabled
+D3-B harness A/B the candidate reaches 10/10 Clean Pass with no regressions
+(mean wirelength 428.66 mm, +0.7%; mean vias 16.9 vs 15.5). That run also
+exposed an optimizer defect: a multi-pin attach candidate that reduced to a
+single fine cell was accepted at zero cost and replaced a routed connection's
+copper with an empty path; rejecting single-cell candidates in optimizer passes
+fixed `0003_sensorboard_DiffIR`. G-Cell is therefore not enabled
 by default and is intended to be raced against baseline by the portfolio
 driver or compared per board; [Benchmarks and performance](benchmarks.md)
 records the per-board table and the D3-B harness result.

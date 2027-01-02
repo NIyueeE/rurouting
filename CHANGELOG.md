@@ -39,10 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nodes and 5.258M vs 6.164M weighted cost (-14.7%); `0599` is cost-neutral
   (17.73M vs 17.97M) but needs 6 passes/92.3M nodes vs 2/44.8M, `0626` is
   +1.7% cost and 33.4M vs 32.5M nodes, and `0099` regresses (+29% cost, 0.67M
-  vs 0.26M nodes). D3-B harness A/B: 9/10 Clean Pass vs 10/10 baseline
-  (`0003_sensorboard_DiffIR` loses one unconnected/DRC when the optimizer's
-  second pass drops a multi-pin connection's copper; `optimizer.max_passes=1`
-  keeps it connected), mean wirelength +0.4%. Because an enabled variant is not
+  vs 0.26M nodes). D3-B harness A/B: 10/10 Clean Pass with zero regressions,
+  mean wirelength 428.66 vs 425.83 mm (+0.7%), vias 16.9 vs 15.5. The run
+  exposed an optimizer defect on `0003_sensorboard_DiffIR`: a multi-pin attach
+  candidate that reduced to a single fine cell was accepted at zero cost,
+  replacing a routed connection's copper with an empty path; optimizer passes
+  now reject single-cell candidates. Because an enabled variant is not
   guaranteed non-regressing, gating is validation-only and the feature stays off
   by default as a portfolio/opt-in variant; details in `docs/router.md`,
   `docs/usage.md`, `docs/benchmarks.md` and `docs/performance-notes.md`.
@@ -106,6 +108,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at most 0.21% wirelength with the same vias and clean DRC. Optimizer stage
   time falls 1.3-1.9x and total split wall time 1.08-1.33x on D2/D3-A/D3-B/D3-C;
   `0496` is unchanged.
+
+### Fixed
+
+- Optimizer passes no longer accept a candidate that reduces to a single fine
+  cell. Multi-pin attach sources can include the target pad, so A* could return
+  a one-cell path that replaced a routed connection's copper with an empty path
+  at zero cost (observed on `0003_sensorboard_DiffIR` with G-Cell enabled, where
+  an optimizer pass dropped `Net-(IC1-Pad7)`'s copper). The candidate is now
+  rejected; routing is unchanged on baseline runs (flag-off SES/DRC/nodes are
+  identical to `rurouting-main-merged` on sampled D2/D3-A/D3-B/D3-C boards).
 
 ## [0.4.0] - 2027-01-01
 
