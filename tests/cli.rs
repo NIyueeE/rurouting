@@ -1225,9 +1225,9 @@ fn routing_intent_excludes_pour_and_fixed_nets_but_keeps_real_drc() -> Result<()
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "one end-to-end test covers baseline identity, opt-in/path mode and option validation"
+    reason = "one end-to-end test covers auto default, legacy opt-in/path flags and option validation"
 )]
-fn gpu_search_flag_is_opt_in_and_keeps_cpu_output() -> Result<(), Box<dyn Error>> {
+fn gpu_search_default_auto_policy_and_legacy_flags_keep_cpu_output() -> Result<(), Box<dyn Error>> {
     let run = |extra: &[&str], ses: &Path| -> Result<std::process::Output, Box<dyn Error>> {
         let mut command = Command::new(binary());
         command
@@ -1251,10 +1251,63 @@ fn gpu_search_flag_is_opt_in_and_keeps_cpu_output() -> Result<(), Box<dyn Error>
     );
     assert!(
         !String::from_utf8_lossy(&baseline.stdout).contains("gpu search:"),
-        "the gpu search line must not appear when the flag is off"
+        "the default auto policy must stay quiet when the GPU is unavailable"
     );
     let baseline_text = std::fs::read_to_string(&baseline_ses)?;
-    let cases: [(&str, &[&str]); 4] = [
+
+    // Default auto policy on a small board skips the GPU field silently and
+    // keeps the CPU routing output byte-identical.
+    let quiet_cases: [(&str, &[&str]); 4] = [
+        ("default", &[]),
+        (
+            "auto-explicit",
+            &[
+                "--router.gpu.enabled=true",
+                "--router.gpu.policy=auto",
+                "--router.gpu.search_policy=auto",
+                "--router.gpu.search_min_nodes=0",
+            ],
+        ),
+        (
+            "auto-with-enabled",
+            &[
+                "--router.gpu.enabled=true",
+                "--router.gpu.policy=auto",
+                "--router.gpu.search_enabled=true",
+                "--router.gpu.search_policy=auto",
+                "--router.gpu.search_min_nodes=0",
+            ],
+        ),
+        (
+            "policy-off",
+            &[
+                "--router.gpu.enabled=true",
+                "--router.gpu.search_policy=off",
+                "--router.gpu.search_min_nodes=0",
+            ],
+        ),
+    ];
+    for (name, arguments) in quiet_cases {
+        let ses = temp_path(&format!("gpu-search-{name}"), "ses");
+        let output = run(arguments, &ses)?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{name}: {stderr}");
+        assert!(
+            !stdout.contains("gpu search:"),
+            "{name}: auto/off must not print the gpu search line: {stdout}"
+        );
+        assert_eq!(
+            baseline_text,
+            std::fs::read_to_string(&ses)?,
+            "{name}: skipped or off GPU search must keep two-pin routing output identical"
+        );
+        let _ = std::fs::remove_file(&ses);
+    }
+
+    // Explicit legacy `search_enabled=true` (without a policy) keeps the old
+    // always behavior and the historical diagnostic line even with the GPU off.
+    let legacy_cases: [(&str, &[&str]); 5] = [
         (
             "disabled-reason",
             &[
@@ -1264,11 +1317,20 @@ fn gpu_search_flag_is_opt_in_and_keeps_cpu_output() -> Result<(), Box<dyn Error>
             ],
         ),
         (
-            "opt-in",
+            "legacy-enabled",
             &[
                 "--router.gpu.enabled=true",
                 "--router.gpu.policy=auto",
                 "--router.gpu.search_enabled=true",
+                "--router.gpu.search_min_nodes=0",
+            ],
+        ),
+        (
+            "policy-always",
+            &[
+                "--router.gpu.enabled=true",
+                "--router.gpu.policy=auto",
+                "--router.gpu.search_policy=always",
                 "--router.gpu.search_min_nodes=0",
             ],
         ),
@@ -1293,7 +1355,7 @@ fn gpu_search_flag_is_opt_in_and_keeps_cpu_output() -> Result<(), Box<dyn Error>
             ],
         ),
     ];
-    for (name, arguments) in cases {
+    for (name, arguments) in legacy_cases {
         let ses = temp_path(&format!("gpu-search-{name}"), "ses");
         let output = run(arguments, &ses)?;
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1303,10 +1365,14 @@ fn gpu_search_flag_is_opt_in_and_keeps_cpu_output() -> Result<(), Box<dyn Error>
             stdout.contains("gpu search:"),
             "{name}: missing gpu search line: {stdout}"
         );
+        assert!(
+            stdout.contains("policy=always"),
+            "{name}: missing policy=always: {stdout}"
+        );
         assert_eq!(
             baseline_text,
             std::fs::read_to_string(&ses)?,
-            "{name}: opt-in search must keep two-pin routing output identical"
+            "{name}: enabled GPU search must keep two-pin routing output identical"
         );
         if name == "disabled-reason" {
             let expected = if cfg!(feature = "gpu") {
@@ -1323,11 +1389,47 @@ fn gpu_search_flag_is_opt_in_and_keeps_cpu_output() -> Result<(), Box<dyn Error>
     }
     let invalid_ses = temp_path("gpu-search-mode-invalid", "ses");
     let invalid = run(&["--router.gpu.search_mode=bogus"], &invalid_ses)?;
-    assert!(!invalid.status.success());
+    assert_eq!(invalid.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&invalid.stderr).contains("gpu_search_mode must be prune or path")
     );
     let _ = std::fs::remove_file(&invalid_ses);
+
+    let invalid_policy_ses = temp_path("gpu-search-policy-invalid", "ses");
+    let invalid_policy = run(&["--router.gpu.search_policy=bogus"], &invalid_policy_ses)?;
+    assert_eq!(invalid_policy.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&invalid_policy.stderr)
+            .contains("gpu_search_policy must be auto, always or off")
+    );
+    let _ = std::fs::remove_file(&invalid_policy_ses);
+
+    for (name, arguments, message) in [
+        (
+            "conflict-enabled-false-policy",
+            &[
+                "--router.gpu.search_enabled=false",
+                "--router.gpu.search_policy=always",
+            ][..],
+            "gpu_search_enabled=false conflicts with gpu_search_policy=always",
+        ),
+        (
+            "conflict-enabled-true-off",
+            &[
+                "--router.gpu.search_enabled=true",
+                "--router.gpu.search_policy=off",
+            ][..],
+            "gpu_search_enabled=true conflicts with gpu_search_policy=off",
+        ),
+    ] {
+        let ses = temp_path(&format!("gpu-search-{name}"), "ses");
+        let output = run(arguments, &ses)?;
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(stderr.contains(message), "{name}: {stderr}");
+        let _ = std::fs::remove_file(&ses);
+    }
+
     let _ = std::fs::remove_file(&baseline_ses);
     Ok(())
 }

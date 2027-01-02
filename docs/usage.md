@@ -475,14 +475,23 @@ rurouting profile -de <design.dsn> [options]
   auto).
 - `--router.gpu.max_elements <n>` and `--router.gpu.max_tiles <n>`: GPU
   layer-cell and work-tile ceilings (defaults 40000000 and 4000000).
-- `--router.gpu.search_enabled <true|false>`: opt-in GPU hybrid search for
-  long A* searches (default false). It runs CPU A* up to
-  `gpu_search_min_nodes`, then computes an exact reverse cost-to-go field on
-  the shared GPU device and extracts the path; every unsupported or invalid
-  case falls back to CPU A*. It requires the `gpu` feature and enabled GPU
-  map rasterization (`gpu_enabled=true`, `gpu_policy` other than `off`).
+- `--router.gpu.search_enabled <true|false>`: master switch for GPU hybrid
+  search (default true). `false` forces the policy off; an explicit `true`
+  without `--router.gpu.search_policy` keeps the legacy meaning `always`.
+  The search requires the `gpu` feature and enabled GPU map rasterization
+  (`gpu_enabled=true`, `gpu_policy` other than `off`).
+- `--router.gpu.search_policy <auto|always|off>`: GPU hybrid search scheduling
+  policy (default `auto`). `auto` runs the exact GPU reverse cost-to-go field
+  only on boards with at least 2500000 grid layer-cells or 40 connections, so
+  small boards are skipped before engine initialization; `always` attempts
+  every search above `gpu_search_min_nodes`; `off` disables it. Contradictory
+  explicit combinations (`search_enabled=false` with `auto`/`always`, or
+  `search_enabled=true` with `off`) exit with code 2. Active
+  present-congestion cost and coarse G-Cell guidance always fall back to CPU
+  A*, including under `auto`.
 - `--router.gpu.search_min_nodes <n>`: CPU A* node threshold before a search
-  may switch to the GPU field (default 400000).
+  may switch to the GPU field (default 400000; the `auto` policy keeps it at
+  400000 because higher thresholds lose most of the node savings).
 - `--router.gpu.search_mode <prune|path>`: GPU search hand-off mode (default
   `prune`): `prune` returns the exact cost-to-go field and optimal bound to the
   continuing CPU A*, which keeps its heuristic, tie order and parent pointers and
@@ -546,10 +555,12 @@ those finer-grid retries but keeps the same-grid sequential retry. With
 the optional octilinear cleanup
 enabled, a changed result prints
 `style: N trace(s) rewritten with octilinear segments`.
-When GPU hybrid search is enabled, has attempts or records a disabled/skip
-reason, the CLI prints one bounded `gpu search: enabled=..., mode=...,
-N attempt(s), F field(s), P prune(s), R path(s), U upload(s), B fallback(s),
-T ms reasons [...]` line; flag-off runs print nothing.
+When GPU hybrid search has attempts, is effectively enabled under an explicit
+`always` policy, or records an unavailable reason, the CLI prints one bounded
+`gpu search: enabled=..., policy=..., mode=..., N attempt(s), F field(s),
+P prune(s), R path(s), U upload(s), B fallback(s), T ms reasons [...]` line;
+the default `auto` policy prints nothing when it skipped a board or made no
+attempt, and `off`/`search_enabled=false` runs print nothing.
 Fixed input traces outside the active angle rule print a `fixed copper:`
 warning; missing DSN drill data prints a `via drill data is missing` warning.
 Fixed-copper map conversions print `fixed copper: ...`; unknown or unconvertible
@@ -849,7 +860,8 @@ do not belong in the file.
   "gpu_min_builds": 8,
   "gpu_auto_min_elements": 1000000,
   "gpu_auto_max_elements": 20000000,
-  "gpu_search_enabled": false,
+  "gpu_search_enabled": true,
+  "gpu_search_policy": "auto",
   "gpu_search_min_nodes": 400000,
   "gpu_search_mode": "prune",
   "optimizer_enabled": true,
@@ -1087,20 +1099,23 @@ counts the maps retained in the reported result), the
 selected GPU `gpu_selected_adapter`, `gpu_selected_backend`,
 `gpu_device_type` and `gpu_driver`, `gpu_fallback_reason` for a failed GPU
 attempt, and `gpu_policy_skips`/`gpu_policy_reason` when the auto policy keeps
-map builds on the CPU. `requested_options` echoes `gpu_search_enabled`, `gpu_search_min_nodes` and
-`gpu_search_mode`; `effective_options.gpu_search_enabled` is true only when GPU
-search was actually enabled for the run, and `routing.gpu_search` reports
-`enabled`, `searches`, `fields`, `pruned`, `routes`, `uploads`, `fallbacks`,
-`ms` and per-reason `reasons` counts (see [GPU hybrid
-search](router.md#gpu-hybrid-search)). `routing.nodes` and `search_steps`
-count CPU pops only.
+map builds on the CPU. `requested_options` echoes `gpu_search_enabled`,
+`gpu_search_policy`, `gpu_search_min_nodes` and `gpu_search_mode`;
+`effective_options` echoes the resolved `gpu_search_policy` and
+`gpu_search_enabled` (true only when GPU search was actually enabled for the
+run), and `routing.gpu_search` reports `enabled`, `policy`, `searches`,
+`fields`, `pruned`, `routes`, `uploads`, `fallbacks`, `ms` and per-reason
+`reasons` counts (see [GPU hybrid search](router.md#gpu-hybrid-search)).
+Boards skipped by `auto` report `auto_skipped` in `reasons` and do not
+increment `fallbacks`. `routing.nodes` and `search_steps` count CPU pops only.
 It also echoes the resolved `angle_restriction`, `via_in_pad`,
 `via_touching_pad`, `via_dfm_fixed_copper`, fixed-copper map, hole clearances
 and drill mapping, and adds `fixed_non_octilinear_copper`,
 `via_drills_resolved`, `via_drills_total` and `via_dfm_checked`.
 `memory_estimate_bytes` gives the preflight estimate breakdown, including a
 `gpu_search` component for device buffers held by GPU hybrid search and the
-per-worker prune field in prune mode (0 when disabled). Its `portfolio` field
+per-worker prune field in prune mode (0 when disabled or when the `auto` gate
+excludes the board). Its `portfolio` field
 reserves 8 MiB per extra selected variant for retained champion copper (the
 sequential race keeps one map set and search buffer pool live, so `maps`,
 `history`, `worker_search` and `gpu_search` are not multiplied), and

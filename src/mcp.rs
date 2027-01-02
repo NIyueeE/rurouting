@@ -73,9 +73,9 @@ Route behavior:
 - stagnation_round_limit defaults to 2 consecutive non-improving negotiation rounds; 0 disables that early stop so negotiation_rounds and time_budget_ms bound the run.
 - max_passes=0 removes the pass ceiling; max_ripups and the pass_no_*_limit guards bound each round, and routing.rounds reports end_routed, best_routed and stopped_by. keep_best_pass retains the best pass state for the optimizer.
 - Cost-model, optimizer, adaptive-grid, refinement, fanout/teardrop and octilinear policies are options (for example via_cost, foreign_net_penalty, history_step, history_band_pitches, present_congestion, present_congestion_weight, present_congestion_history_step, reachability_budget_cells, optimizer_via_penalty_pitches, optimizer_detour_threshold_percent, adaptive_grid_pitch_divisor, grid_refinement_factor, fanout_max_distance_cells, teardrop_width_ratio and octilinear_max_iterations); requested_options and effective_options echo them.
-- GPU policy is explicit through gpu_enabled, gpu_policy (auto/always/off), gpu_min_builds, gpu_auto_min_elements, gpu_auto_max_elements, gpu_adapter, gpu_backend, gpu_max_elements and gpu_max_tiles. Opt-in GPU hybrid search is controlled by gpu_search_enabled (default false), gpu_search_min_nodes (default 400000) and gpu_search_mode (prune default or path experimental): CPU A* runs up to the threshold, then an exact GPU reverse cost-to-go field prunes the continuing CPU A* (prune keeps the exact CPU path) or extracts the path (path; tie order can differ); unsupported modes fall back to CPU. routing.gpu_search reports attempts, routes, uploads, fallbacks, ms and reasons, and routing.nodes counts CPU pops only. The default auto policy keeps early map builds on the CPU and attempts the GPU only for later rebuilds inside the size window; gpu_policy=always attempts every eligible build and gpu_policy=off or gpu_enabled=false never uses the GPU. effective_options.gpu_fallback_reason, gpu_policy_reason, gpu_policy_skips and diagnostics explain CPU use, and /health reports the last actual GPU adapter/backend plus retained_jobs, max_retained_jobs and config-size limits.
+- GPU policy is explicit through gpu_enabled, gpu_policy (auto/always/off), gpu_min_builds, gpu_auto_min_elements, gpu_auto_max_elements, gpu_adapter, gpu_backend, gpu_max_elements and gpu_max_tiles. GPU hybrid search defaults on through gpu_search_policy=auto (boards with at least 2500000 layer-cells or 40 connections; skipped boards report auto_skipped without counting fallbacks), with gpu_search_enabled as the master switch (default true; false forces off; an explicit true without gpu_search_policy keeps the legacy always behavior), gpu_search_min_nodes (default 400000) and gpu_search_mode (prune default or path experimental): CPU A* runs up to the threshold, then an exact GPU reverse cost-to-go field prunes the continuing CPU A* (prune keeps the exact CPU path) or extracts the path (path; tie order can differ); unsupported modes and active present-congestion/coarse-guidance costs fall back to CPU. routing.gpu_search reports enabled, policy, attempts, routes, uploads, fallbacks, ms and reasons (auto skips are not fallbacks), and routing.nodes counts CPU pops only. The default auto policy keeps early map builds on the CPU and attempts the GPU only for later rebuilds inside the size window; gpu_policy=always attempts every eligible build and gpu_policy=off or gpu_enabled=false never uses the GPU. effective_options.gpu_fallback_reason, gpu_policy_reason, gpu_policy_skips and diagnostics explain CPU use, and /health reports the last actual GPU adapter/backend plus retained_jobs, max_retained_jobs and config-size limits.
 - Coarse G-Cell corridor guidance is opt-in and disabled by default. RouterOptions.gcell / MCP gcell_* arguments control the adaptive coarse grid (gcell_pitch_um, gcell_target_cells, gcell_max_cells), coarse PathFinder negotiation (gcell_max_iterations, gcell_present_weight, gcell_history_weight, gcell_via_cost, gcell_bend_cost, gcell_capacity_scale_permille, gcell_max_expansions, gcell_max_expansions_per_connection), corridor handoff (gcell_corridor_dilation, gcell_off_penalty_factor, gcell_min_corridor_cells, gcell_layer_agnostic, gcell_guide_bus_links) and repair/stage gating (gcell_repair_guidance, gcell_max_guided_rounds). The planner emits one soft corridor per mapped connection; the detailed A* charges a finite per-coarse-cell-entry penalty and never changes passability, angle rules, via slots or DRC. With gcell_enabled=false the planner is not called and SES/DRC/statistics are identical to a build without G-Cell apart from additive routing.gcell:null and gcell_* option fields. routing.gcell reports grid, capacity, mapped/corridor/skipped counts, iterations, overflow, convergence, budget state and emitted penalties.
-- The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. The optimizer runs only on completed routes; a partial or stopped snapshot reports optimizer_skipped_partial instead of implying optimization. GPU obstacle-map rasterization is auto-policed when built with the gpu feature: the first gpu_min_builds (default 8) map builds of a route stay on the CPU, and later rebuilds use the GPU only when the map is inside the gpu_auto_min_elements..gpu_auto_max_elements window and within gpu_max_elements/gpu_max_tiles. CPU is the fallback; GPU accelerates obstacle maps, and the opt-in gpu_search_enabled path accelerates long A* searches (default off).
+- The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. The optimizer runs only on completed routes; a partial or stopped snapshot reports optimizer_skipped_partial instead of implying optimization. GPU obstacle-map rasterization is auto-policed when built with the gpu feature: the first gpu_min_builds (default 8) map builds of a route stay on the CPU, and later rebuilds use the GPU only when the map is inside the gpu_auto_min_elements..gpu_auto_max_elements window and within gpu_max_elements/gpu_max_tiles. CPU is the fallback; GPU accelerates obstacle maps, and the gpu_search_policy=auto path accelerates long A* searches on large or dense boards (default auto).
 - angle_restriction defaults to 45_degree for newly routed copper; 90_degree and any_angle are explicit overrides. The rule is enforced while constructing and optimizing routes, not only in a post-pass. Fixed input traces outside the selected angle appear in fixed_non_octilinear_copper and are never rewritten; connections left unrouted under a non-any-angle rule report angle_restriction_unrouted.
 - Via DFM defaults are via_in_pad=false, via_touching_pad=false, hole_to_hole_clearance_um=250 and hole_clearance_um=250. DSN inputs can map drills with via_drills_um or default_via_drill_um; KiCad project net classes supply via_drill without extra mapping. Missing drill data reports via_drill_unknown and effective_options.via_dfm_checked=false instead of silently treating uncheckable holes as clean. via_dfm_fixed_copper defaults to warn: via DFM findings that exist entirely in fixed input copper are reported in drc.fixed_input_violations and do not block success, while new-copper findings stay in drc.violations; error and ignore are explicit alternatives. The drc tool returns input diagnostics, fixed_copper conversion counts and DRC effective_options (including via_dfm_checked).
 - time_budget_ms is a cooperative wall-clock budget; when it expires route returns status partial with the best complete snapshot. graceful stop returns status partial with stop_reason=user_stop and writes the configured outputs; hard cancel remains no-output. memory_budget_mb is a soft admission/preflight budget.
@@ -3883,7 +3883,12 @@ fn routing_options_schema() -> Value {
         },
         "gpu_search_enabled": {
             "type": "boolean",
-            "description": "Opt-in hybrid search: run CPU A* up to gpu_search_min_nodes, then use an exact GPU reverse cost-to-go field on the shared wgpu device (default false; requires the gpu feature and gpu_enabled)."
+            "description": "Master switch for GPU hybrid search (default true; false forces off; an explicit true without gpu_search_policy keeps the legacy always behavior; requires the gpu feature and gpu_enabled)."
+        },
+        "gpu_search_policy": {
+            "type": "string",
+            "enum": ["auto", "always", "off"],
+            "description": "GPU hybrid search scheduling policy: auto (default) attempts the GPU field only on boards with at least 2500000 layer-cells or 40 connections; always attempts every search above gpu_search_min_nodes; off disables it."
         },
         "gpu_search_min_nodes": {
             "type": "integer",
@@ -4781,11 +4786,15 @@ fn route_output_schema() -> Value {
                         "type": "object",
                         "additionalProperties": false,
                         "required": [
-                            "enabled", "searches", "fields", "pruned", "routes", "uploads",
-                            "fallbacks", "ms", "reasons"
+                            "enabled", "policy", "searches", "fields", "pruned", "routes",
+                            "uploads", "fallbacks", "ms", "reasons"
                         ],
                         "properties": {
                             "enabled": {"type": "boolean"},
+                            "policy": {
+                                "type": "string",
+                                "enum": ["auto", "always", "off"]
+                            },
                             "searches": {"type": "integer"},
                             "fields": {"type": "integer"},
                             "pruned": {"type": "integer"},
@@ -6311,9 +6320,12 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_u32(args, "gpu_auto_max_elements")? {
         config.gpu_auto_max_elements = value;
     }
-    if let Some(value) = arg_bool(args, "gpu_search_enabled")? {
-        config.gpu_search_enabled = value;
-    }
+    let (gpu_search_enabled, gpu_search_policy) = crate::gpu_search::resolve_policy(
+        arg_bool(args, "gpu_search_enabled")?,
+        arg_str(args, "gpu_search_policy"),
+    )?;
+    config.gpu_search_enabled = gpu_search_enabled;
+    config.gpu_search_policy = gpu_search_policy.as_str().to_string();
     if let Some(value) = arg_u64(args, "gpu_search_min_nodes")? {
         config.gpu_search_min_nodes = value;
     }
@@ -6691,6 +6703,7 @@ fn requested_options_json(
         "gpu_auto_min_elements": config.gpu_auto_min_elements,
         "gpu_auto_max_elements": config.gpu_auto_max_elements,
         "gpu_search_enabled": config.gpu_search_enabled,
+        "gpu_search_policy": config.gpu_search_policy,
         "gpu_search_min_nodes": config.gpu_search_min_nodes,
         "gpu_search_mode": config.gpu_search_mode,
         "octilinear_style_enabled": config.octilinear_style,
@@ -6853,6 +6866,7 @@ fn effective_options_json(
         "gpu_auto_min_elements": config.gpu_auto_min_elements,
         "gpu_auto_max_elements": config.gpu_auto_max_elements,
         "gpu_search_enabled": routing.stats.gpu_search.enabled,
+        "gpu_search_policy": routing.stats.gpu_search.policy,
         "gpu_search_min_nodes": config.gpu_search_min_nodes,
         "gpu_search_mode": config.gpu_search_mode,
         "gpu_used": routing.stats.gpu_status.used,
@@ -10153,6 +10167,31 @@ mod tests {
         }
         let config = super::config_from_args(&json!({"gpu_enabled": true}))?;
         assert!(config.gpu);
+        let default_search = super::config_from_args(&json!({}))?;
+        assert!(default_search.gpu_search_enabled);
+        assert_eq!(default_search.gpu_search_policy, "auto");
+        let legacy_search = super::config_from_args(&json!({"gpu_search_enabled": true}))?;
+        assert!(legacy_search.gpu_search_enabled);
+        assert_eq!(legacy_search.gpu_search_policy, "always");
+        let off_search = super::config_from_args(&json!({"gpu_search_policy": "off"}))?;
+        assert!(!off_search.gpu_search_enabled);
+        assert_eq!(off_search.gpu_search_policy, "off");
+        let auto_search = super::config_from_args(&json!({
+            "gpu_search_enabled": true,
+            "gpu_search_policy": "auto",
+        }))?;
+        assert!(auto_search.gpu_search_enabled);
+        assert_eq!(auto_search.gpu_search_policy, "auto");
+        for invalid in [
+            json!({"gpu_search_policy": "sometimes"}),
+            json!({"gpu_search_enabled": false, "gpu_search_policy": "always"}),
+            json!({"gpu_search_enabled": true, "gpu_search_policy": "off"}),
+        ] {
+            assert!(
+                super::config_from_args(&invalid).is_err(),
+                "expected error for {invalid}"
+            );
+        }
         assert!(super::config_from_args(&json!({"gpu_policy": "sometimes"})).is_err());
         assert!(
             super::config_from_args(&json!({
@@ -10184,6 +10223,10 @@ mod tests {
             "gpu_min_builds",
             "gpu_auto_min_elements",
             "gpu_auto_max_elements",
+            "gpu_search_enabled",
+            "gpu_search_policy",
+            "gpu_search_min_nodes",
+            "gpu_search_mode",
         ] {
             assert!(
                 route
@@ -14327,6 +14370,15 @@ mod tests {
             Some(&json!(true))
         );
         assert_eq!(
+            structured.pointer("/requested_options/gpu_search_policy"),
+            Some(&json!("always")),
+            "explicit gpu_search_enabled=true without a policy keeps the legacy always meaning"
+        );
+        assert_eq!(
+            structured.pointer("/effective_options/gpu_search_policy"),
+            Some(&json!("always"))
+        );
+        assert_eq!(
             structured
                 .pointer("/requested_options/gpu_search_min_nodes")
                 .and_then(Value::as_u64),
@@ -14354,6 +14406,7 @@ mod tests {
             .pointer("/routing/gpu_search")
             .ok_or_else(|| "missing routing.gpu_search".to_string())?;
         assert_eq!(search.get("enabled").and_then(Value::as_bool), Some(false));
+        assert_eq!(search.get("policy").and_then(Value::as_str), Some("always"));
         assert_eq!(search.get("searches").and_then(Value::as_u64), Some(0));
         let reasons = search
             .get("reasons")
@@ -14414,6 +14467,109 @@ mod tests {
                 "expected device_unavailable in {reasons:?}"
             );
         }
+        // Default auto policy: a small board is skipped with its own reason
+        // (not a fallback) and echoes the auto policy as requested/effective.
+        let auto = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "optimizer_enabled": false,
+            }),
+        )?;
+        let structured = auto
+            .get("structuredContent")
+            .ok_or_else(|| "missing auto structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        assert_eq!(
+            structured.pointer("/requested_options/gpu_search_enabled"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            structured.pointer("/requested_options/gpu_search_policy"),
+            Some(&json!("auto"))
+        );
+        assert_eq!(
+            structured.pointer("/effective_options/gpu_search_enabled"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            structured.pointer("/effective_options/gpu_search_policy"),
+            Some(&json!("auto"))
+        );
+        let search = structured
+            .pointer("/routing/gpu_search")
+            .ok_or_else(|| "missing auto gpu_search".to_string())?;
+        assert_eq!(search.get("enabled").and_then(Value::as_bool), Some(false));
+        assert_eq!(search.get("policy").and_then(Value::as_str), Some("auto"));
+        assert_eq!(search.get("searches").and_then(Value::as_u64), Some(0));
+        assert_eq!(search.get("fallbacks").and_then(Value::as_u64), Some(0));
+        let reasons = search
+            .get("reasons")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "auto skip reasons must be an object".to_string())?;
+        let expected = if cfg!(feature = "gpu") {
+            "auto_skipped"
+        } else {
+            "gpu_feature_missing"
+        };
+        assert!(
+            reasons.contains_key(expected),
+            "expected {expected} in {reasons:?}"
+        );
+        assert_eq!(
+            structured
+                .pointer("/routing/routed")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        // Explicit policy plus master switch resolves without conflicting.
+        let explicit_auto = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "optimizer_enabled": false,
+                "gpu_search_enabled": true,
+                "gpu_search_policy": "auto",
+                "gpu_search_min_nodes": 0,
+            }),
+        )?;
+        let structured = explicit_auto
+            .get("structuredContent")
+            .ok_or_else(|| "missing explicit auto structuredContent".to_string())?;
+        assert_eq!(
+            structured.pointer("/requested_options/gpu_search_policy"),
+            Some(&json!("auto"))
+        );
+        assert_eq!(
+            structured.pointer("/effective_options/gpu_search_policy"),
+            Some(&json!("auto"))
+        );
+        let search = structured
+            .pointer("/routing/gpu_search")
+            .ok_or_else(|| "missing explicit auto gpu_search".to_string())?;
+        assert_eq!(search.get("policy").and_then(Value::as_str), Some("auto"));
+        let conflict = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "gpu_search_enabled": false,
+                "gpu_search_policy": "always",
+            }),
+        )?;
+        assert_eq!(
+            conflict.get("isError"),
+            Some(&json!(true)),
+            "contradictory explicit search policy must be rejected"
+        );
+        assert!(
+            conflict
+                .pointer("/content/0/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("conflicts with gpu_search_policy")),
+            "conflict error must name the conflicting option: {conflict}"
+        );
         Ok(())
     }
 

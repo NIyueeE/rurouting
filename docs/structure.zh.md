@@ -27,7 +27,7 @@
 | `src/grid.rs` | 自适应布线网格、走廊式栅格化与按网类的障碍图 |
 | `src/gpu.rs` | `wgpu` 适配器选择、tile/job 编码、调度与障碍图 CPU 回退 |
 | `src/gpu.wgsl` | 用于 GPU 障碍图栅格化的精确 64 位 WGSL compute kernel |
-| `src/gpu_search.rs` | 可选的 GPU 混合搜索：精确反向 cost-to-go 场、prune 模式 CPU A* 界（默认）与实验性路径提取、回退原因、进程级引擎缓存与结构化计数 |
+| `src/gpu_search.rs` | 默认 auto 闸门的 GPU 混合搜索：精确反向 cost-to-go 场、prune 模式 CPU A* 界（默认）与实验性路径提取、策略/auto 闸门、回退原因、进程级引擎缓存与结构化计数 |
 | `src/gpu_search.wgsl` | GPU 反向搜索场的 WGSL compute kernel |
 | `src/gcell.rs` | 可选的粗粒度 G-Cell 全局规划器:自适应粗网格、由初始障碍图估计的保守容量、终端/平面映射、确定性 PathFinder 式协商,以及供详细 A* 使用的逐连接软走廊引导 |
 | `src/router.rs` | 带角度限制、可达性剪枝、引脚逃逸预检、可配置 pad-escape 降宽、状态循环/停滞早停、优雅停止、pass 级全局最佳快照回调、自适应细网格重试、过孔换层与 DFM、拆线重布、优化器、可选正交/45 度风格清理(覆盖会被序列化的快照)、可选 GPU 混合搜索切换及 rayon 工作线程池的 radix-heap A* 布线 |
