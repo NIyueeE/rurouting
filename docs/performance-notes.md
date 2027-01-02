@@ -329,6 +329,46 @@ This matters because a faster search that loses one connection is a worse
 benchmark result. The code treats speculative parallelism as a speed tool, not
 as a change to the output objective.
 
+## Portfolio racing keeps the baseline fallback
+
+`--router.portfolio.enabled` turns the opt-in G-Cell experiment into a
+deterministic two-candidate race: the baseline runs the configured options
+with G-Cell guidance disabled, the `gcell` candidate enables it, and the
+champion is chosen by `(routed descending, repair_recovered ascending,
+route_cost ascending, variant_index ascending)`, never by wall time. Both
+candidates run the full single-route pipeline (retry, refinement, neckdown,
+optimizer) and the baseline always runs first, so a completed baseline is the
+fallback every other variant must beat; only completed variants are eligible.
+On the 15 validation boards in
+[Benchmarks](benchmarks.md#portfolio-racing-validation-opt-in) the race was
+clean everywhere, kept the baseline on 8 boards and selected G-Cell on 7,
+and the baseline/G-Cell cost ordering matched the rule on every board.
+
+The selection objective is the router's weighted cost, not Euclidean
+wirelength: `route_cost` is Manhattan trace length plus a grid-pitch-scaled
+via penalty, the same quantity the optimizer minimizes. That is why a G-Cell
+win can show fewer vias with slightly higher KiCad wirelength (D2
+`board_00090`: 4 vs 6 vias, 397.553 vs 387.969 mm) or a small wirelength gain
+at the cost of more vias (hard `0599`: 1518.750 vs 1529.214 mm, 131 vs 107
+vias). The race is sequential, so its wall time is roughly the sum of both
+candidates: the four-board hard slice took 153.4 s versus 56.6 s for main,
+with `0599` at 63.6 s versus 13.0 s because the G-Cell candidate needed six
+passes and 95.9M A* nodes. The option is off by default because that extra
+work and the variable G-Cell outcome are not free wins.
+
+The D3-B `0003_sensorboard_DiffIR` case is the reason the documentation keeps
+a caveat: before G-Cell's optimizer single-cell guard, the G-Cell candidate
+reported 32/32 routed at a lower weighted cost while its emitted SES had one
+physically disconnected net, so the race selected it and lost Clean Pass even
+though baseline was clean. The guard rejects single-cell optimizer candidates
+and the re-run returned 0003 clean at 191.670 mm. Selection still uses only
+the router's reported `routed`, `repair_recovered` and `route_cost` and does
+not rerun connectivity or DRC on the SES; enabled runs should keep post-route
+verification, and such defects belong in the variant's routing code. `0496`
+was not re-run as a portfolio race because each variant takes 10+ minutes and
+its G-Cell candidate is not a reliable cost winner; the baseline fallback
+still bounds the rule's downside by construction.
+
 ## The measurement boundary
 
 The local comparison is not an official PCBWorld Engine leaderboard run.

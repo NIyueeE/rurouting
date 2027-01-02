@@ -435,6 +435,44 @@ D3-B harness A/B(10 块板,完整 harness 三文件;基线 `rurouting-main-merge
 
 同一基线下的调参:走廊外系数 1.0(每次进入按一个完整粗单元计费)时 0473 仍 92/92 但变为 5 pass/40.87M 节点,0599 为 3 pass/90.7M 节点,0626 为 4 pass/56.9M 节点;0.35/0.25 没有消除 0599 的多余 pass;层无关走廊(`layer_agnostic=true`)在系数 1.0 下让 0473 变为 12 pass/182.1M 节点。跳过短走廊(`min_corridor_cells=4`)让 0473 变为 15 pass/190.9M 节点。只在前 1 轮使用走廊(`max_guided_rounds=1`)让 0599 变为 7 pass/108.1M 节点,其他板基本不变;在没有密集总线连接的板上总线门控没有效果。因此默认保留系数 0.5 与按层走廊。由于启用变体并不保证不回退,G-Cell 默认关闭,定位为组合竞速变体或逐板主动启用。
 
+### 组合竞赛验证(可选)
+
+`--router.portfolio.enabled` 顺序运行当前选项(`baseline`,关闭可选的 G-Cell
+走廊规划)与 `gcell` 变体,并按 `(routed 降序、repair_recovered 升序、route_cost
+升序、variant_index 升序)` 保留冠军;详见[布线器架构](router.zh.md#组合竞赛可选)。
+验证通过 PCBWorld harness(布线、SES 转换、KiCad 9.0.8 DRC、评分)运行各切片,
+参数为 `--router.portfolio.variants baseline,gcell
+--router.portfolio.max_variants 2`。结果目录为
+`reference/scratch/runs/portfolio_{d2,d3a,d3b,hard}_{main_off,portfolio_off,
+baseline_only,race,gcell_only}`,汇总见
+`reference/scratch/runs/portfolio_validation_report.txt`。
+
+| 板 | main/flag-off WL mm | 过孔 | 仅 G-Cell WL mm | 过孔 | 竞赛冠军 | 竞赛 WL mm | 过孔 | Clean Pass | 竞赛 s | main s |
+|----|---------------------|------|-----------------|------|----------|------------|------|------------|--------|--------|
+| `0083_DustSensorShield_DustSensorShield` | 543.724 | 15 | 437.579 | 19 | gcell | 437.579 | 19 | 是 | 51.962 | 27.006 |
+| `0473_data-manager_data-manager` | 1276.701 | 100 | 1227.799 | 88 | gcell | 1227.799 | 88 | 是 | 11.303 | 5.558 |
+| `0599_RGBMatrixPanelCPLD-PhotonBackpack_RGBMatrixPanel_CPLD` | 1529.214 | 107 | 1518.750 | 131 | gcell | 1518.750 | 131 | 是 | 63.615 | 13.037 |
+| `0626_TOBS_HybridChargeController` | 1866.594 | 118 | 1941.422 | 132 | baseline | 1866.594 | 118 | 是 | 26.527 | 10.981 |
+
+较小切片表现一致:D2(4 板)与 D3-A(3 板)上,关闭选项的构建、关闭组合竞赛的
+构建与仅 baseline 的组合竞赛生成逐字节相同的 SES(4/4 与 3/3),竞赛均干净
+(4/4 与 3/3);D3-A 三块板与 D2 `board_00000` 由 baseline 获胜,D2
+`board_00083`、`board_00090` 与 `board_00106` 由 G-Cell 获胜。D3-B(4 板)
+flag-off 一致性 4/4,竞赛干净 4/4,G-Cell 赢得 `0003_sensorboard_DiffIR`
+(201.152 -> 191.670 mm,15 过孔),baseline 赢得 `0001`、`0002` 与 `0004`。全部
+15 块板的竞赛结果均为 0 未连接、0 error 级 DRC 记录,每块板均符合
+baseline/G-Cell 代价排序,且冠军 SES 与对应变体单独运行逐字节相同。
+
+这些数字有两点限定。加权 `route_cost` 是布线器优化器代价(曼哈顿走线长度加
+基准网格间距乘以 `optimizer_via_penalty_pitches` 的每过孔惩罚),因此 G-Cell
+的代价胜利可能以更高的 KiCad 欧氏线长换取更少过孔或更轴对齐的几何(例如 D2
+`board_00090`:397.553 对 387.969 mm,但过孔 4 对 6)。另外,选择只比较布线器
+报告的 `routed`/`repair_recovered`/`route_cost`,不会对导出的 SES 重跑连通性
+或 DRC:在 G-Cell 优化器单格保护之前,D3-B `0003` 的 G-Cell 候选报告 32/32
+布通且加权代价更低,却留下一个物理未连接网络;该保护会拒绝单格优化器候选,
+之后 `0003` 变干净。`0496` 未作为组合竞赛重跑,因为每个变体要 10 分钟以上;
+其 G-Cell 候选并不可靠地赢得代价,而 baseline 回退在构造上保证规则安全。
+
 ## 已发表的 PCBWorld-Bench 结果
 
 下表是 PCBWorld 论文主表 **Table 3**（`@5` 协议：每板 5 次 rollout，按论文

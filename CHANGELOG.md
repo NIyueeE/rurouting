@@ -161,7 +161,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retained champion result per extra variant without multiplying maps or
   search buffers (sequential racing keeps one map set/search pool live).
   Placement quick probes disable portfolio racing. Default off; flag-off
-  output is byte-identical to the single-route path.
+  output is byte-identical to the single-route path. Validation on 15 boards
+  (D2 4, D3-A 3, D3-B 4, hard `0083`/`0473`/`0599`/`0626`) through the
+  PCBWorld harness: race clean 15/15, baseline won 8 and G-Cell won 7, flag-off
+  and baseline-only SES byte-identical to main on all 15, hard-slice wall
+  153.4 s vs 56.6 s. Selection assumes each variant's router-reported
+  `routed`/`repair_recovered`/`route_cost` is physically connected and
+  DRC-clean and does not rerun connectivity or DRC on the emitted SES; the
+  D3-B `0003_sensorboard_DiffIR` failure seen before G-Cell's optimizer
+  single-cell guard was fixed by that guard (re-run clean at 191.670 mm, 15
+  vias). `0496` was not re-run as a portfolio race; see
+  `docs/benchmarks.md` for the tables.
 
 ### Changed
 

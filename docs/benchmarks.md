@@ -523,6 +523,53 @@ The D3-B harness A/B (10 boards, full harness triplet; baseline `rurouting-main-
 
 Tuning at the same baseline: an off-corridor factor of 1.0 (one full coarse-cell traversal per entry) kept 0473 at 92/92 but in 5 passes with 40.87M nodes, 0599 at 3 passes/90.7M nodes and 0626 at 4 passes/56.9M nodes; 0.35/0.25 did not remove 0599's extra passes, and layer-agnostic corridors (`layer_agnostic=true`) at factor 1.0 put 0473 at 12 passes/182.1M nodes. Skipping short corridors (`min_corridor_cells=4`) put 0473 at 15 passes/190.9M nodes. Limiting corridors to round 1 (`max_guided_rounds=1`) gave 0599 7 passes/108.1M nodes and left the other boards essentially unchanged; bus gating was a no-op on boards without dense-bus links. The defaults therefore keep factor 0.5 and layer-specific corridors. Because an enabled variant is not guaranteed non-regressing, G-Cell remains off by default and is intended as a portfolio variant or a per-board opt-in.
 
+### Portfolio racing validation (opt-in)
+
+`--router.portfolio.enabled` runs the configured options (`baseline`, with
+the opt-in G-Cell corridor planner disabled) and the `gcell` variant
+sequentially and keeps the champion by `(routed descending, repair_recovered
+ascending, route_cost ascending, variant_index ascending)`; see
+[Router architecture](router.md#portfolio-racing-opt-in). Validation ran each
+slice through the PCBWorld harness (router, SES conversion, KiCad 9.0.8 DRC,
+scoring) with `--router.portfolio.variants baseline,gcell
+--router.portfolio.max_variants 2`. Result directories are
+`reference/scratch/runs/portfolio_{d2,d3a,d3b,hard}_{main_off,portfolio_off,
+baseline_only,race,gcell_only}` with the summary in
+`reference/scratch/runs/portfolio_validation_report.txt`.
+
+| Board | main/flag-off WL mm | vias | G-Cell-only WL mm | vias | Race winner | Race WL mm | vias | Clean Pass | race s | main s |
+|-------|---------------------|------|-------------------|------|-------------|------------|------|------------|--------|--------|
+| `0083_DustSensorShield_DustSensorShield` | 543.724 | 15 | 437.579 | 19 | gcell | 437.579 | 19 | yes | 51.962 | 27.006 |
+| `0473_data-manager_data-manager` | 1276.701 | 100 | 1227.799 | 88 | gcell | 1227.799 | 88 | yes | 11.303 | 5.558 |
+| `0599_RGBMatrixPanelCPLD-PhotonBackpack_RGBMatrixPanel_CPLD` | 1529.214 | 107 | 1518.750 | 131 | gcell | 1518.750 | 131 | yes | 63.615 | 13.037 |
+| `0626_TOBS_HybridChargeController` | 1866.594 | 118 | 1941.422 | 132 | baseline | 1866.594 | 118 | yes | 26.527 | 10.981 |
+
+The smaller slices behaved the same way: on D2 (4 boards) and D3-A (3
+boards) the flag-off build, the portfolio build with the option off and the
+baseline-only portfolio produced byte-identical SES files (4/4 and 3/3), the
+race was clean (4/4 and 3/3), baseline won all three D3-A boards and D2
+`board_00000`, and G-Cell won D2 `board_00083`, `board_00090` and
+`board_00106`. On D3-B (4 boards) flag-off identity was 4/4, the race was
+clean 4/4, G-Cell won `0003_sensorboard_DiffIR` (201.152 -> 191.670 mm, 15
+vias) and baseline won `0001`, `0002` and `0004`. Across all 15 boards the
+race reported 0 unconnected and 0 error-level DRC records, matched the
+baseline/G-Cell cost ordering on every board, and produced the same SES bytes
+as the winning variant's standalone run.
+
+Two caveats belong with these numbers. The weighted `route_cost` is the
+router's optimizer cost (Manhattan trace length plus the base grid pitch times
+`optimizer_via_penalty_pitches` per via), so a G-Cell cost win can trade
+higher KiCad Euclidean wirelength for fewer vias or more axis-aligned geometry
+(for example D2 `board_00090`: 397.553 vs 387.969 mm but 4 vs 6 vias). And
+selection compares router-reported `routed`/`repair_recovered`/`route_cost`
+without rerunning connectivity or DRC on the emitted SES: before G-Cell's
+optimizer single-cell guard, the D3-B `0003` G-Cell candidate reported 32/32
+routed at a lower weighted cost while leaving one net physically disconnected;
+the guard rejects single-cell optimizer candidates, after which `0003` was
+clean. `0496` was not re-run as a portfolio race because each variant takes
+10+ minutes; its G-Cell candidate is not a reliable cost winner, and the
+baseline fallback keeps the rule safe by construction.
+
 ## Published PCBWorld-Bench results
 
 The table below is the PCBWorld paper's main **Table 3** (`@5` protocol:
