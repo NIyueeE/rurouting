@@ -15,6 +15,7 @@ mod dfm;
 mod drc;
 mod dsn;
 mod engine;
+mod gcell;
 mod geom;
 #[cfg(feature = "gpu")]
 mod gpu;

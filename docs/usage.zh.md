@@ -405,6 +405,43 @@ rurouting profile -de <design.dsn> [options]
   `prune`):`prune` 把精确 cost-to-go 场与最优界交给继续运行的 CPU A*,后者保留
   启发式、平局顺序与父指针,因此保持 CPU 路径;`path` 从场中提取路径(实验性;
   固定平局顺序可能与 CPU A* 不同)。
+- `--router.gcell.enabled <true|false>`:可选的粗粒度 G-Cell 走廊引导(默认
+  false)。为 `false` 时不调用规划器,布线输出与无 G-Cell 的构建一致;
+  `routing.gcell` 为 `null`,`gcell_*` 选项回显默认值。
+- `--router.gcell.pitch_um <um>`:显式粗网格间距(默认自适应 0.5 mm;单元
+  预算或参考走线节距需要时为 1.0 mm)。
+- `--router.gcell.target_cells <n>` 与 `--router.gcell.max_cells <n>`:
+  自适应 0.5 mm 单元预算(默认 20000)与每层粗单元硬上限(默认 65536);
+  间距按 1.5 倍增大直到两者满足。
+- `--router.gcell.max_iterations <n>`:粗 PathFinder 扫描轮数(默认 4)。
+- `--router.gcell.present_weight <n>`、`--router.gcell.history_weight <n>`:
+  每个溢出粗单元的当前拥塞与历史权重(默认 60 与 40)。
+- `--router.gcell.via_cost <n>` 与 `--router.gcell.bend_cost <n>`:粗过孔
+  换层与每次转向代价(默认 20 与 2)。
+- `--router.gcell.corridor_dilation <n>`:走廊近邻环半径(粗单元,默认 1;
+  0 关闭近邻环)。
+- `--router.gcell.off_penalty_factor <n>`:走廊外按粗单元计入惩罚
+  `clamp(round(10 * factor * G / p_fine), 20, 2000)` 的乘数;近邻环减半
+  (默认 0.5)。
+- `--router.gcell.layer_agnostic <true|false>`:忽略走廊层掩码,只引导平面
+  拓扑(默认 false,按层走廊)。
+- `--router.gcell.min_corridor_cells <n>`:跳过粗路径跨度少于该单元数的引导
+  (默认 0,即引导所有已映射连接)。
+- `--router.gcell.guide_bus_links <true|false>`:是否引导密集总线与层偏置
+  连接(默认 true;其通道/过孔引导仍然优先)。
+- `--router.gcell.capacity_scale_permille <n>`:粗容量估计的乘数(默认 1000)。
+- `--router.gcell.max_expansions <n>` 与
+  `--router.gcell.max_expansions_per_connection <n>`:确定性粗 A* 扩展预算
+  (默认 20000000 与 200000;每连接 0 表示不限);耗尽时保留最优快照并报告
+  `budget_exhausted`。
+- `--router.gcell.max_guided_rounds <n>`:应用粗走廊的协商轮数(默认 0,即
+  每轮)。
+- `--router.gcell.repair_guidance <true|false>`:允许在末段窗口与密集总线
+  修复中使用粗引导(默认 false;软重试/拆线重布、优化器与缩颈恢复永不使用)。
+- `--router.gcell.enabled=true` 时 CLI 会在布线后打印 `gcell:` 摘要行(网格、
+  映射/走廊/跳过数量、迭代数、溢出、收敛与基础代价)。MCP 接受同名 `gcell_*`
+  路由参数,在 `requested_options`/`effective_options` 中回显,并在
+  `routing.gcell` 中报告统计。
 - `--gui.enabled=false`、`--api_server.enabled=false` 与
   `--mcp_server.enabled=false` 为兼容性接受。GUI 与通用 REST API 未实现。
 - `rurouting hello`:镜像 recipe 使用的冒烟测试命令。
@@ -673,6 +710,9 @@ route 参数名,未知字段和不支持的 schema 版本会被拒绝,凭据不�
   "plane_as_obstacle": false,
   "gpu_enabled": true,
   "octilinear_style_enabled": false,
+  "gcell_enabled": false,
+  "gcell_layer_agnostic": false,
+  "gcell_off_penalty_factor": 0.5,
   "checkpoint_on_best": false,
   "checkpoint_interval_ms": 0,
   "checkpoint_drc": false,

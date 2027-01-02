@@ -55,11 +55,14 @@ record the state at the time of those changes.
   (`0496` 83/83, 38 passes, pitch 140; nodes 901.44M -> ~603M; wall 724-725 s
   vs 747.9 s off; 40-41 `budget`/`lane_guide` fallbacks with identical
   routing); independent D2/D3 samples are SES-identical. Merged main `2760474`
-  (PathFinder present congestion + SES-DRC verifier) and wired
-  `present_congestion: self.present_congestion_active(map, soft)` in the hook
-  with fallback/identity tests (`gpu_search_falls_back_when_present_congestion_is_active`,
-  `gpu_search_keeps_present_congestion_routing`); G-Cell `coarse_guided =
-  self.coarse.is_some()` wiring and tests are the remaining sync after PR #74.
+  (PathFinder + SES-DRC verifier) and then `b978e99` (G-Cell), wiring BOTH
+  `present_congestion: self.present_congestion_active(map, soft)` and
+  `coarse_guided: self.coarse.is_some()` in the hook with fallback/identity
+  tests (`gpu_search_falls_back_when_present_congestion_is_active`,
+  `gpu_search_keeps_present_congestion_routing`,
+  `gpu_search_falls_back_when_coarse_guidance_is_active`). The merged tree keeps
+  prune default, path experimental, and the task-14 evidence above; rebuild and
+  post-merge flag-off identity/prune sample are the remaining verification.
   Default stays off.
   Evidence directories: `reference/scratch/gpu_search/review/` (gpu-profiler)
   and `reference/scratch/gpu_search/measure/` (gpu-astar).

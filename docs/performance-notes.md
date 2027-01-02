@@ -223,6 +223,56 @@ path under the wide-crossing-bus rule. Search nodes fall on D2 (-16.5%) and
 rise modestly on the other splits; recorded wall times and the D* placement
 rows are in [Benchmarks and performance](benchmarks.md).
 
+## Coarse G-Cell guidance is an opt-in variant
+
+Global coarse planning was added as an experiment, not as a new default. A new
+`src/gcell.rs` planner builds an adaptive coarse grid, estimates conservative
+per-layer capacity from the initial obstacle maps, runs deterministic
+PathFinder-style negotiation over coarse cells and gives each connection one
+soft corridor; the detailed A* pays a finite cost for entering coarse cells
+outside that corridor (half in the near ring). The option stays off, and a
+validation-only gate is deliberate: the current router already completes every
+recorded base board, while a global plan changes the order in which detailed
+routes claim cells and can therefore change rip-up trajectories.
+
+Measurements on the merged main tree (`ecc8cc7`) show both sides of the
+trade-off. With the default corridor factor 0.5, `0473` keeps 92/92 in one pass
+while falling from 15.40M to 14.48M A* nodes and from weighted cost 15.02M to
+13.44M (wirelength 1271.12 -> 1151.79 mm, vias 100 -> 90), and `0083` keeps
+17/17 and 11 passes while falling from 84.54M to 74.33M nodes and from 6.164M
+to 5.258M weighted cost (542.09 -> 436.79 mm). `0599` trades a small cost gain
+(17.97M -> 17.73M; wirelength 1517.29 -> 1514.71 mm, vias 109 -> 127) for a
+jump from 2 to 6 passes and from 44.85M to 92.30M nodes; `0626` is nearly flat
+in nodes (32.48M -> 33.42M) with a 1.7% cost increase, and `0099` (14
+connections on a power-layer board) is clearly worse (weighted 1.68M -> 2.17M,
+nodes 0.26M -> 0.67M, wirelength 149.24 -> 195.05 mm). The pattern matches the
+mechanism: corridors mostly help large boards where long trunks dominate, but
+when a guided first pass leaves a few connections blocked, the round loop
+spends extra passes re-routing them, and on small boards a coarse 1 mm plan can
+be worse than no plan.
+
+The tuning sweep explains the defaults. An off-corridor factor of 1.0 (the
+design's nominal value: one full coarse-cell traversal per off-corridor entry)
+produced 5 passes on `0473` (40.87M nodes) and 3 on `0599`; lowering it to 0.5
+restored a single pass on `0473` and slightly improved `0599` cost, while
+0.25/0.35 did not remove `0599`'s extra passes. Layer-agnostic corridors, which
+were expected to remove implicit layer bias on two-layer boards, instead raised
+`0473` from 5 to 12 passes and from 40.9M to 182.1M nodes at factor 1.0, so the
+default keeps layer-specific corridors. Skipping short corridors
+(`min_corridor_cells=4`) reduced weighted cost further on `0473` but pushed it
+to 15 passes; limiting corridors to the first round
+(`max_guided_rounds=1`) gave `0599` 7 passes/108.1M nodes without improving the
+other boards; bus gating was a no-op on boards without dense-bus links. On the
+D3-B harness A/B the candidate reaches 10/10 Clean Pass with no regressions
+(mean wirelength 428.66 mm, +0.7%; mean vias 16.9 vs 15.5). That run also
+exposed an optimizer defect: a multi-pin attach candidate that reduced to a
+single fine cell was accepted at zero cost and replaced a routed connection's
+copper with an empty path; rejecting single-cell candidates in optimizer passes
+fixed `0003_sensorboard_DiffIR`. G-Cell is therefore not enabled
+by default and is intended to be raced against baseline by the portfolio
+driver or compared per board; [Benchmarks and performance](benchmarks.md)
+records the per-board table and the D3-B harness result.
+
 ## Dense buses need layer planning
 
 A dense component pair can fan out through a channel that is only a couple of

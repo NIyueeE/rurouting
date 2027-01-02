@@ -473,6 +473,50 @@ rurouting profile -de <design.dsn> [options]
   continuing CPU A*, which keeps its heuristic, tie order and parent pointers and
   therefore the CPU path; `path` extracts the route from the field (experimental;
   its fixed tie order can differ from CPU A*).
+- `--router.gcell.enabled <true|false>`: opt-in coarse G-Cell corridor
+  guidance (default false). With `false` the planner is not called and the
+  routing output is identical to a build without G-Cell; `routing.gcell` is
+  `null` and the `gcell_*` option echo fields report defaults.
+- `--router.gcell.pitch_um <um>`: explicit coarse pitch (default adaptive
+  0.5 mm, or 1.0 mm when the cell budget or reference track pitch requires it).
+- `--router.gcell.target_cells <n>` and `--router.gcell.max_cells <n>`:
+  adaptive 0.5 mm cell budget (default 20000) and hard per-layer coarse-cell
+  cap (default 65536); the pitch grows by 1.5x until both fit.
+- `--router.gcell.max_iterations <n>`: coarse PathFinder sweeps (default 4).
+- `--router.gcell.present_weight <n>`, `--router.gcell.history_weight <n>`:
+  present-congestion and history weights per overflowing coarse unit (defaults
+  60 and 40).
+- `--router.gcell.via_cost <n>` and `--router.gcell.bend_cost <n>`: coarse
+  via transition and per-turn costs (defaults 20 and 2).
+- `--router.gcell.corridor_dilation <n>`: corridor near-ring radius in coarse
+  cells (default 1; 0 disables the ring).
+- `--router.gcell.off_penalty_factor <n>`: multiplier for the off-corridor
+  per-coarse-cell-entry penalty `clamp(round(10 * factor * G / p_fine), 20,
+  2000)`; the near ring pays half (default 0.5).
+- `--router.gcell.layer_agnostic <true|false>`: ignore corridor layer masks so
+  guidance biases plan-view topology only (default false: layer-specific
+  corridors).
+- `--router.gcell.min_corridor_cells <n>`: skip guides whose coarse path spans
+  fewer than this many cells (default 0 = guide every mapped connection).
+- `--router.gcell.guide_bus_links <true|false>`: guide dense-bus and
+  layer-biased links (default true; their lane/via guides still win).
+- `--router.gcell.capacity_scale_permille <n>`: multiplies the estimated coarse
+  capacity (default 1000).
+- `--router.gcell.max_expansions <n>` and
+  `--router.gcell.max_expansions_per_connection <n>`: deterministic coarse A*
+  expansion budgets (defaults 20000000 and 200000; 0 per-connection means
+  unlimited); exhaustion keeps the best snapshot and reports
+  `budget_exhausted`.
+- `--router.gcell.max_guided_rounds <n>`: number of negotiation rounds that
+  apply coarse corridors (default 0 = every round).
+- `--router.gcell.repair_guidance <true|false>`: allow coarse guidance in
+  last-mile window and dense-bus repairs (default false; soft/rip-up, optimizer
+  and neckdown recovery never use it).
+- With `--router.gcell.enabled=true` the CLI prints a `gcell:` summary line
+  after routing (grid, mapped/corridor/skipped counts, iterations, overflow,
+  convergence and base cost). MCP accepts the same options as `gcell_*` route
+  arguments, echoes them in `requested_options`/`effective_options` and reports
+  the statistics in `routing.gcell`.
 - `--gui.enabled=false`, `--api_server.enabled=false` and
   `--mcp_server.enabled=false` are accepted for compatibility. The GUI and a
   general-purpose REST API are not implemented.
@@ -799,6 +843,9 @@ do not belong in the file.
   "plane_as_obstacle": false,
   "gpu_enabled": true,
   "octilinear_style_enabled": false,
+  "gcell_enabled": false,
+  "gcell_layer_agnostic": false,
+  "gcell_off_penalty_factor": 0.5,
   "checkpoint_on_best": false,
   "checkpoint_interval_ms": 0,
   "checkpoint_drc": false,
