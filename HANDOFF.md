@@ -34,8 +34,8 @@ unreleased state after v0.4.0; the dense-bus/fan entries are authoritative for
 0.4.0, and earlier D3-C 9/10, 82/83, 77/83 and v0.2.5/v0.3.0 validation numbers
 record the state at the time of those changes.
 
-- Phase 2 rule-based roadmap increment integrated (2027-01-02, main
-  `580a8fd`, unreleased after v0.4.0; PRs #69-#77). Merged: multi-pin A* attach,
+- Phase 2 rule-based roadmap increment integrated (2027-01-02, feature merges
+  through `580a8fd`, unreleased after v0.4.0; PRs #69-#77). Merged: multi-pin A* attach,
   auto GPU map policy, parallel optimizer and 100k reachability, opt-in
   PathFinder-style present congestion, independent SES round-trip DRC verifier,
   opt-in G-Cell corridor guidance (plus the shared optimizer single-cell
