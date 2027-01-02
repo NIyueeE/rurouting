@@ -44,7 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `window_repair_variants` and `dense_bus_recovered`, and the CLI prints the
   same counters. Fixture and spin evidence is in `docs/benchmarks.md` and
   `docs/performance-notes.md`; a pre-merge D3-B run was 10/10 field-identical,
-  and full 247/D* validation is deferred to the post-merge validation run.
+  and the full 247/D* validation completed clean in the Phase 3 integrated validation recorded in `docs/benchmarks.md`.
 
 - Portfolio auto-gating and default-on racing. `--router.portfolio.enabled`
   accepts `true|false|auto` and defaults to true with the auto policy
@@ -115,10 +115,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gives 0% coupling and 2400 um min gap, meander off keeps skew 1002.4 um, and
   both off matches the no-metadata copper (30.164 mm). On
   `Priority-net-classes-adc-pair-4layer.dsn` with explicit TXN/TXP metadata
-  (gap 200, width 200, target skew 200) the board routes 47/47 clean in 4.08 s
-  with pair lengths 48.56/48.76 mm, skew 2185.8 -> 197.6 um (target ok), min
-  gap 295.0 um (ok), coupling 22.8% and an 8-bump meander; without metadata it
-  also routes 47/47 clean (408.73 mm, 52 vias). Coupled dual-net negotiation is
+  (gap 200, width 200, target skew 200) the pre-merge branch run routed 47/47
+  clean in 4.08 s with pair lengths 48.56/48.76 mm, skew 2185.8 -> 197.6 um
+  (target ok), min gap 295.0 um (ok), coupling 22.8% and an 8-bump meander;
+  without metadata it also routes 47/47 clean (408.73 mm, 52 vias). Under the
+  merged Phase 3 defaults the same metadata run still routes 47/47 clean and
+  meets the skew target via meander (2394.5 -> 74.9 um) but keeps the lanes
+  apart (min gap 2349.5 um, coupling 0.0%), because the follower guide is soft
+  and portfolio auto changes the winner route; coupled dual-net negotiation is
   not implemented and residual skew or low coupling is reported honestly.
 - Plane `window` cutout scopes in Specctra DSN `plane` definitions are now
   skipped with a `plane_window_skipped` warning instead of failing the whole
@@ -431,6 +435,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   independent gpu-profiler validation agreed (base 246/246 SES/nodes, 0496
   auto row matching the scored prune run).
 ### Changed
+
+- Phase 3 defaults integrated and validated (PR #85, integration tree
+  `6cfd8d9`, binary sha256 `b2f8a6ac...`): GPU hybrid search auto default
+  (`prune`, 400k nodes, gate `states>=2.5M || connections>=40`), portfolio
+  racing auto default (`portfolio_enabled=true`, `portfolio_auto=true`, shared
+  `gcell_auto_gate` with the hard-small-board lift), SES verification auto
+  default, repair oscillation detection on / alternate window variants opt-in,
+  G-Cell gates and present-congestion gating (opt-in/off; present overuse
+  history default 0), copper-cell attach opt-in off, BGA escape opt-in off,
+  explicit `rurouting-diff-pairs/1` diff pairs (auto only with metadata), and
+  the quoted-string UTF-8 fix. Full validation: all 247 base boards + `0496`
+  and all four D* splits are Clean Pass with 0 unconnected/0 DRC, and
+  `compare_phase3.py` reports no regressions or unexpected changes. Base
+  geometry changes exactly on the portfolio-auto winners (D3-A
+  `0048`/`0050`/`0051`/`0083`, D3-B `0003`/`0005`/`0010`, D3-C
+  `0400`/`0423`/`0473`); D2 and `0496` are unchanged; four D3-A boards
+  change only the logo image-name SES line. A* nodes fall from 1005.25M to
+  597.66M (-40.5%) on base non-0496, 1906.70M to 1184.63M (-37.9%) with
+  `0496`, and 2332.13M to 1166.53M (-50.0%) across D*. Full numbers, D* notes
+  and residual limits (diff-pair ADC coupling context dependence, BGA/copper
+  opt-in, one non-reproducible `0473` exit-139 teardown flake) are in
+  `docs/benchmarks.md`.
 
 - Portfolio racing is now on by default with the auto policy;
   `--router.portfolio.enabled=false` (or MCP `portfolio_enabled: false`)

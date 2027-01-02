@@ -32,6 +32,53 @@ what is still open.
 The bullets below are chronological. The first bullet records the current
 unreleased state after v0.4.0;
 
+- Phase 3 integration and default validation (2027-01-02, PR #85, integration
+  tree `6cfd8d9` validated with release binary `rurouting-phase3-6cfd8d9`,
+  sha256 `b2f8a6ac...`; later `5900dae` changed only an MCP description
+  sentence, a usage example and a DSN test). The consolidated PR merges the
+  default promotions and roadmap-tail branches on top of #79/#80/#82: GPU
+  hybrid search auto default (`--router.gpu.search_policy=auto`, prune, 400k
+  nodes, gate `states>=2.5M || connections>=40`), portfolio racing auto
+  default (`portfolio_enabled=true`, `portfolio_auto=true`, shared
+  `gcell_auto_gate` with the hard-small-board lift), SES verification auto
+  default (#79), repair oscillation detection on with order-repeat window guard
+  and alternate variants opt-in (`window_repair_alternates=false`), G-Cell
+  gates and present-congestion gating (both opt-in/off; present
+  `history_step=0`), copper-cell attach opt-in `off`, BGA escape opt-in
+  `off`, explicit `rurouting-diff-pairs/1` diff pairs (auto only with
+  metadata), and the quoted-string UTF-8 fix (`fix/ses-quoted-utf8`
+  `e0a65a3`). Superseded PRs #81/#83/#84 are closed; their commits are
+  preserved in #85. **Validation (full base 247 + 0496, full D* 247, all
+  default options):** every split Clean Pass, 0 unconnected, 0 DRC;
+  `compare_phase3.py` verdict COMPLETE — no regressions or unexpected changes.
+  Base geometry changes exactly on the portfolio-auto winners: D3-A
+  `0048`/`0050`/`0051`/`0083`, D3-B `0003`/`0005`/`0010`, D3-C
+  `0400`/`0423`/`0473`; D2 and `0496` rows/SES identical; four D3-A
+  boards (`0003`/`0061`/`0074`/`0094`) change only the quoted logo
+  image-name SES line (UTF-8 fix; default `-do` now exits 0, verified with 0
+  mismatches). Base means: D2 342.158 mm unchanged; D3-A 121.011 -> 119.746;
+  D3-B 425.832 -> 422.108; D3-C non-0496 1205.123 -> 1188.007; `0496`
+  631.113378/90/526 unchanged (83/83). A* nodes: base non-0496 1005.25M ->
+  597.66M (-40.5%), with `0496` 1906.70M -> 1184.63M (-37.9%); D* D2*
+  558.38M -> 287.05M, D3-A* 187.29M -> 113.47M, D3-B* 80.90M -> 56.03M,
+  D3-C* 1505.56M -> 709.97M (total 2332.13M -> 1166.53M, -50.0%). D* changes:
+  D3-A* `0048`/`0050`/`0083` (`0051` expected-but-unchanged raw-identical;
+  base D3-A `0051` changed — placement/routing interaction), D3-B*
+  `0003`/`0005`/`0010` (`0005` placement fallback False->True, moved 2->0,
+  split fallbacks 2->3), D3-C* `0400`/`0423` (all other rows including
+  `0473`/`0496` match the combined baseline; `0496` placement was rerun:
+  0 moved, fallback true, 1910 s). Reports:
+  `reference/scratch/runs/finalp3_report.md`, `finalp3_comparison.txt`,
+  `reference/scratch/finalp3/D_STAR_P3_REPORT.md`,
+  `reference/scratch/finalp3_audit/summary.md`,
+  `reference/scratch/reviewer/phase3_review.md`,
+  `reference/scratch/bga_diffpair/POSTMERGE_VALIDATION.md`. Residual limits:
+  diff-pair ADC coupling 0% under merged defaults (skew target still met via
+  meander; soft follower guide, no coupled dual-net negotiation — the pre-merge
+  22.8% was a different default context); BGA/copper opt-in; G-Cell/present
+  opt-in; one non-reproducible `0473` exit-139-after-output flake; two
+  OOM-killed rows (`0626`, `0599`) reran clean; wall times load-confounded.
+
 - BGA escape/fanout and explicit diff-pair support (2027-01-02, feature
   `feat/bga-diffpair`, opt-in BGA, auto diff pairs only with explicit
   metadata). `src/bga.rs` detects BGA-like single-layer SMD pad arrays purely
@@ -86,8 +133,11 @@ unreleased state after v0.4.0;
   without metadata) with pair lengths 48.56/48.76 mm, skew 2185.8 -> 197.6 um
   (target ok), min gap 295.0 um (ok), coupling 22.8%, meander equalized (8
   bumps, +1988.2 um, 152 rejected), total WL 459.89 mm / 56 vias; meander off
-  leaves 47/47 clean. Coupled dual-net negotiation is not implemented; skew,
-  exact gap and coupling are reported honestly. Evidence:
+  leaves 47/47 clean. Under the merged Phase 3 defaults the same ADC metadata
+  run still routes 47/47 clean and meets the skew target via meander (2394.5
+  -> 74.9 um) but keeps the lanes apart (min gap 2349.5 um, coupling 0.0%;
+  portfolio auto changes the winner route). Coupled dual-net negotiation is
+  not implemented; skew, exact gap and coupling are reported honestly. Evidence:
   `reference/scratch/bga_diffpair/REPORT.md` and `runs_*`; tests: 13 targeted
   unit/MCP tests plus CLI tests for BGA escape, diff-pair metadata/validation
   and error paths. the dense-bus/fan entries are authoritative for
@@ -127,8 +177,9 @@ record the state at the time of those changes.
   alternate recovery after baseline failure, inert alternates when baseline
   recovers, and order enumeration; MCP schema/output, CLI parsing and bilingual
   router/usage/benchmarks/performance docs are updated. A pre-merge D3-B split
-  run was 10/10 Clean Pass and field-identical to `finalmain_d3b`; full 247/D*
-  validation is deferred to the post-merge validation run. Evidence under
+  run was 10/10 Clean Pass and field-identical to `finalmain_d3b`; the full 247/D*
+  validation completed clean in the Phase 3 integration validation at the top
+  of this file. Evidence under
   `reference/scratch/repair_variants/`.
 
 - Fixed quoted-string UTF-8 decoding (task-26, 2027-01-02, unreleased after
@@ -253,7 +304,7 @@ record the state at the time of those changes.
   default-config geometry change. Evidence dirs: `reference/scratch/runs/pfgate_*`,
   `t21_*`, `/tmp/pf_fix`, `reference/scratch/runs/t21_d3c_present_only`.
 
-- Portfolio auto policy promoted to default (2027-01-02, branch `feat/portfolio-auto`, PR #83; unreleased after v0.4.0). `--router.portfolio.enabled` now defaults to true with the auto policy (`--router.portfolio.auto` default true): the baseline always runs first and G-Cell runs only on structurally hard boards selected from connections, pads, fine-grid area, passes and dense-bus crossing links (GPU-invariant; reported A* nodes are not used), skipping D2/easy/small, wide crossing dense-bus, high-pin-count (>=250 pads), over-worked medium and excessive-pass large boards. Small boards with >=15 baseline passes lift only the candidate's shared G-Cell small-board thresholds (`min_connections`/`min_grid_cells=0`; 0048/0050/0051 recovered; 11-pass 0024 skipped); the structural part calls shared `gcell_auto_gate` after PR #80. Evidence: always vs off complete on D2 (mean WL +1.1%, time +56%), D3-B (+90%) and D3-C (+310%) and partial on D3-A (80/99); auto D3-B 10/10 clean and +13% time, D3-C wins 0400/0423/0473 kept and 0448 baseline, D3-A hard subset 0048/0050/0051/0083 G-Cell wins with 0049 baseline, 28-board D2 auto sample all skipped with byte-identical SES. Full auto 246 (`0496` row reused; wide-bus + 38-pass gates keep baseline) and D* refresh run after merge. G-Cell remains opt-in; always mode remains available via `portfolio_auto=false`.
+- Portfolio auto policy promoted to default (2027-01-02, branch `feat/portfolio-auto`, PR #83; unreleased after v0.4.0). `--router.portfolio.enabled` now defaults to true with the auto policy (`--router.portfolio.auto` default true): the baseline always runs first and G-Cell runs only on structurally hard boards selected from connections, pads, fine-grid area, passes and dense-bus crossing links (GPU-invariant; reported A* nodes are not used), skipping D2/easy/small, wide crossing dense-bus, high-pin-count (>=250 pads), over-worked medium and excessive-pass large boards. Small boards with >=15 baseline passes lift only the candidate's shared G-Cell small-board thresholds (`min_connections`/`min_grid_cells=0`; 0048/0050/0051 recovered; 11-pass 0024 skipped); the structural part calls shared `gcell_auto_gate` after PR #80. Evidence: always vs off complete on D2 (mean WL +1.1%, time +56%), D3-B (+90%) and D3-C (+310%) and partial on D3-A (80/99); auto D3-B 10/10 clean and +13% time, D3-C wins 0400/0423/0473 kept and 0448 baseline, D3-A hard subset 0048/0050/0051/0083 G-Cell wins with 0049 baseline, 28-board D2 auto sample all skipped with byte-identical SES. Full auto 246 (`0496` row reused; wide-bus + 38-pass gates keep baseline) and D* refresh completed clean in the Phase 3 integration validation at the top; D3-A 0048/0050/0051/0083 wins confirmed, D3-A* 0051 unchanged under placement. G-Cell remains opt-in; always mode remains available via `portfolio_auto=false`.
 - GPU search auto policy/default (task-17, unreleased): `feat/gpu-search-auto`
   (base main `54dfda8`, merged main `75ab193`) promotes GPU hybrid search to default-on through
   `--router.gpu.search_policy <auto|always|off>` (MCP `gpu_search_policy`,

@@ -45,6 +45,14 @@ comparison; the 0.4.0 runs, including the D3-C per-board split and the D3-C*
 placement rerun, follow in later sections. The unreleased opt-in stages keep
 these defaults; their combined base and D* validation is in [Combined
 validation after the opt-in feature set](#combined-validation-after-the-opt-in-feature-set).
+The unreleased Phase 3 defaults (GPU search auto, portfolio auto, SES
+verification auto, repair oscillation/order-repeat) promote the best-validated
+configurations; their full base and D* validation is in [Phase 3 integrated
+defaults](#phase-3-integrated-defaults-pr-85).
+The unreleased Phase 3 defaults (GPU search auto, portfolio auto, SES
+verification auto, repair oscillation/order-repeat) promote the best-validated
+configurations; their full base and D* validation is in [Phase 3 integrated
+defaults](#phase-3-integrated-defaults-pr-85).
 
 | Split | Boards | Clean Pass | Unconn. | DRV | Routability | Pot. | Mean WL | Mean vias | Mean time |
 |-------|--------|------------|---------|-----|-------------|------|---------|-----------|-----------|
@@ -649,9 +657,9 @@ Auto validation slice (all clean):
   few connections`, and all 28 SES files were byte-identical to the flag-off
   baseline.
 
-The full auto 246-board run plus the reused `0496` row, and the refreshed D*
-rows for geometry-changing boards, run after merge; D2* is unchanged because
-auto leaves D2 on baseline.
+The full auto 246-board run plus the `0496` row, and the refreshed D* rows,
+were completed in the Phase 3 integrated validation below; D2* is unchanged
+because auto leaves D2 on baseline.
 
 ### Portfolio racing validation (earlier opt-in slice)
 
@@ -781,6 +789,119 @@ Failure fixtures (direct CLI, `--router.max_threads=4`, DRC from `-drc`):
 | `Issue558-dev-board` | 94/94 -> 94/94 | 18 -> 18 | 150.53M -> 150.53M | 0 -> 0 | 103.6 -> 98.8 | cost-gate skip |
 
 `Issue508` is the only fixture where G-Cell kept guides; it reached the same 4/6 routed with two fewer passes and 25% fewer A* nodes. The other two skipped and reproduced their baseline routing and DRC. `BGA_Escape_Test_HARD_v2` (300 nets, 2031 pads, six layers) exceeded the 300 s per-run fixture limit on baseline and was stopped; the two small BGA garland fixtures were not reached.
+
+### Phase 3 integrated defaults (PR #85)
+
+The Phase 3 integration PR merges the default-promotion and roadmap-tail work
+on top of the opt-in feature set: GPU hybrid search auto default (`prune`,
+400k node threshold), portfolio racing auto default, SES verification auto
+default, repair oscillation detection on with alternate window variants
+opt-in, G-Cell gates and present-congestion gating (both stay opt-in/off),
+copper-cell mid-trace attach (opt-in), BGA escape (opt-in) and explicit
+diff-pair metadata (auto only when metadata is present). The full validation
+below ran on integration tree `6cfd8d9` with release binary
+`rurouting-phase3-6cfd8d9` (sha256 `b2f8a6ac...`); the later `5900dae`
+commit only corrects an MCP description sentence, the usage job example and
+adds a DSN unit test, so routing behavior is unchanged. Evidence and reports
+are under `reference/scratch/runs/finalp3_*`, `reference/scratch/finalp3/`,
+`reference/scratch/finalp3_audit/`,
+`reference/scratch/reviewer/phase3_review.md`,
+`reference/scratch/bga_diffpair/POSTMERGE_VALIDATION.md` and
+`reference/scratch/gpu_search/review/AUTO_GATE_REPORT.md`.
+
+**Base splits (default options): all 247 boards and `0496` are 100% Clean
+Pass with 0 unconnected and 0 DRC.** Geometry changes exactly on the
+portfolio-auto G-Cell winners (D3-A `0048`/`0050`/`0051`/`0083`, D3-B
+`0003`/`0005`/`0010`, D3-C `0400`/`0423`/`0473`); D2 and `0496`
+rows/SES are identical to the previous main. Four D3-A boards
+(`0003`/`0061`/`0074`/`0094`) change only the quoted logo image-name line
+in SES (UTF-8 quoted-string fix) and keep the previous route geometry. Every
+other board is raw-SES identical, with GPU-auto node reductions only (and the
+new additive verification diagnostics).
+
+| Split | Boards | Clean Pass | DRC/unconn. | Mean WL mm (before -> after) | Mean vias | Mean tracks | A* nodes before -> after |
+|-------|-------:|-----------:|------------:|------------------------------|----------:|------------:|--------------------------:|
+| D2 | 128 | 128/128 | 0/0 | 342.158 -> 342.158 | 3.727 | 20.859 | 563.37M -> 290.22M (-48.5%) |
+| D3-A | 99 | 99/99 | 0/0 | 121.011 -> 119.746 | 2.687 -> 2.707 | 30.505 -> 30.535 | 197.31M -> 133.86M (-32.2%) |
+| D3-B | 10 | 10/10 | 0/0 | 425.832 -> 422.108 | 15.500 -> 15.000 | 112.1 -> 111.6 | 75.98M -> 56.76M (-25.3%) |
+| D3-C non-0496 | 9 | 9/9 | 0/0 | 1205.123 -> 1188.007 | 77.556 -> 74.889 | 375.7 -> 379.1 | 168.59M -> 116.82M (-30.7%) |
+| `0496` | 1 | 1/1 | 0/0 | 631.113 -> 631.113 | 90.0 | 526.0 | 901.44M -> 586.98M (-34.9%) |
+| **Total 247 + 0496** | 248 | 248/248 | 0/0 | - | - | - | 1906.70M -> 1184.63M (-37.9%) |
+
+Changed rows (before -> after): D3-A `0048` 66.278859 -> 62.636325 mm;
+`0050` 95.887065 -> 97.313097 mm, vias 8 -> 6; `0051` 100.882871 ->
+84.042103 mm; `0083` 543.724476 -> 437.579192 mm, vias 15 -> 19. D3-B
+`0003` 201.151724 -> 191.670253 mm; `0005` 227.219136 -> 201.829436 mm,
+vias 10 -> 13; `0010` 811.288552 -> 808.923534 mm, vias 13 -> 5. D3-C
+`0400` 678.515192 -> 594.955183 mm, vias 77 -> 63; `0423` 520.397550 ->
+498.813457 mm, vias 50 -> 52; `0473` 1276.700736 -> 1227.799253 mm, vias
+100 -> 88. `0496` is 83/83 Clean Pass with unchanged 631.113378 mm / 90 vias
+/ 526 tracks and a byte-identical SES; 586,978,017 A* nodes vs 901,444,922
+before. Mean wall times in these runs are load-confounded (host load up to
+~50 with concurrent splits); the clean 25-board GPU sample measured CPU
+-15.4%, and scored `0496` wall-time evidence is in the GPU section.
+
+The D* placement splits were refreshed end to end (including `0496`
+placement): D2* 128/128, D3-A* 99/99, D3-B* 10/10 and D3-C* 10/10 are all
+Clean Pass with 0 unconnected / 0 DRC.
+
+| Split | Boards | Clean Pass | Changed geometry rows | Mean WL mm (before -> after) | Mean vias | A* nodes before -> after |
+|-------|-------:|-----------:|-----------------------|------------------------------|----------:|--------------------------:|
+| D2* | 128 | 128/128 | none | 341.571 -> 341.571 | 3.648 | 558.38M -> 287.05M (-48.6%) |
+| D3-A* | 99 | 99/99 | `0048`, `0050`, `0083` | 120.219 -> 119.119 | 2.556 -> 2.566 | 187.29M -> 113.47M (-39.4%) |
+| D3-B* | 10 | 10/10 | `0003`, `0005`, `0010` | 423.831 -> 421.253 | 15.8 -> 14.9 | 80.90M -> 56.03M (-30.7%) |
+| D3-C* | 10 | 10/10 | `0400`, `0423` | 1127.325 -> 1118.905 | 77.7 -> 76.7 | 1505.56M -> 709.97M (-52.8%) |
+
+D* notes: D3-A* `0048` 65.972646 -> 62.330112 mm, `0050` 95.291588 ->
+95.746550 mm with vias 8 -> 5, `0083` 542.908454 -> 437.192170 mm with vias
+15 -> 19; `0051` stays raw-identical (expected-but-unchanged; base D3-A
+`0051` changed, so this is a placement/routing interaction, not a
+regression). D3-B* `0003` 199.960302 -> 193.255684 mm, `0005` 226.195478 ->
+201.829436 mm with vias 10 -> 13 and placement fallback False -> True (moved
+2 -> 0, total split fallbacks 2 -> 3), `0010` 801.145321 -> 806.429200 mm
+with vias 16 -> 5. D3-C* `0400` 656.881127 -> 594.096604 mm, `0423`
+519.265700 -> 497.851635 mm; all other D3-C* rows including `0473` and
+`0496` match the combined placement baseline (`0496` 0 moved, fallback
+true, 631.113378 mm / 90 vias / 526 tracks). Placement trials/accepted are
+unchanged on D2* (2048/256), D3-A* (1013/148) and D3-B* (132/17); D3-B*
+`0005` falling back to baseline rather than moving two components is the
+expected consequence of the auto G-Cell route now winning on that board.
+
+**Verification and audit.** Independent SES verification passed on every
+expected geometry-changing board and on `0496` (0 mismatches, 0 DRC); the
+four formerly failing D3-A boards (`0003`/`0061`/`0074`/`0094`) now exit
+0 under default `-do` with `verified: true` and 0 mismatches, and their SES
+differs from the previous record only in the logo image-name line. Standalone
+verification of D* placement SES reports only the expected
+`placement_lock_mismatch` (placement search freezes components; lock counts
+match the combined baseline) with clean DRC/copper. `0496` pure-route still
+exits 0 with its unchanged DFM findings under `verify_ses=auto`. Two runs
+(`finalp3_d3c` `0626` and D3-C* `0599`) were killed by the container cgroup
+OOM under concurrent validation load; isolated/canonical reruns completed
+clean and match the baseline, and the canonical D3-C 9/9 and D3-C* 10/10 rows
+are clean. A single non-reproducible `0473` exit-139-after-output (all
+outputs and verification already passed; 5/5 repeats and the canonical run
+exited 0) is recorded as residual flake risk. Evidence:
+`finalp3_comparison.txt`, `finalp3_report.md`,
+`finalp3_audit/summary.md`, `phase3_review.md`.
+
+**Post-merge option checks.** BGA escape stays opt-in `off`: default-mode SES
+on the three bounded BGA fixtures is raw-byte identical to the baseline
+(`garland` 38/38, `partial` 5/24, `PocketBone` 193/195, 0 DRC), while
+`auto` keeps the pre-merge garland regressions (37/38 and 3/24). Diff-pair
+metadata is never inferred: without metadata `routing.diff_pairs` is empty
+and base behavior is unchanged; the synthetic fixture reproduces pre-merge
+numbers (3/3 clean, skew 1002.4 -> 8.3 um, min gap 300 um, coupling 76.4%).
+On `Priority-net-classes-adc-pair-4layer.dsn` with explicit TXN/TXP metadata
+the merged defaults route 47/47 clean and meet the skew target via meander
+(skew 2394.5 -> 74.9 um; gap constraint ok), but the two lanes are not kept
+adjacent (min gap 2349.5 um, coupling 0.0%) because the follower guide is soft
+and the merged winner route differs from the pre-merge branch evidence
+(459.89 mm / 56 vias / coupling 22.8%); coupled dual-net negotiation remains
+unimplemented and pair quality is reported as routing-context dependent.
+Copper-cell attach stays opt-in `off` (default-off identity on fixtures and
+D3-B; opt-in D3-B 10/10 clean, WL 425.832 -> 424.959 mm, vias 15.5 -> 16.1).
+
 
 ## Published PCBWorld-Bench results
 

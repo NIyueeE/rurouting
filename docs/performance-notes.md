@@ -480,6 +480,22 @@ remains legal at nominal width; the board reaches 10/10 with zero DRC records
 while `via_in_pad` and `via_touching_pad` stay false. The retry is reported as
 `escape_width_neckdown` and is not a board-specific exception.
 
+The Phase 3 default stack keeps every Clean Pass and moves the cost where the
+measurements support it. Across the full base validation (D2/D3-A/D3-B/D3-C
+non-0496) A* nodes fall from 1005.25M to 597.66M (-40.5%), `0496` from
+901.44M to 586.98M (-34.9%, 586,978,017 nodes) and the full D* splits from
+2332.13M to 1166.53M (-50.0%). The deterministic geometry changes only on the
+portfolio-auto G-Cell winners, and independent SES verification passes on
+every changed board. Portfolio auto adds baseline analysis and, on eligible
+hard boards, a second candidate; GPU auto skips small boards before engine
+initialization and prunes long searches on eligible boards. Node counts are
+deterministic; wall-time deltas in the integrated runs are load-confounded, so
+the timing evidence remains the clean 25-board GPU sample (CPU -15.4%) and
+scored `0496` (775 s vs 1025 s). Diff-pair quality on the ADC board depends
+on the routing context (coupling 0% under merged defaults vs 22.8% pre-merge,
+although the skew target is still met via meander) because the follower guide
+is soft; coupled dual-net negotiation is not implemented.
+
 ## Parallel search does not decide the result
 
 The default multi-threaded pass evaluates distinct-net batches against one
