@@ -535,6 +535,15 @@ rurouting profile -de <design.dsn> [options]
   `budget_exhausted`.
 - `--router.gcell.max_guided_rounds <n>`: number of negotiation rounds that
   apply coarse corridors (default 0 = every round).
+- `--router.gcell.gate_wide_bus <true|false>`: skip G-Cell planning on boards
+  with at least 8 crossing dense-bus links (default true; `0496`, `0033`).
+- `--router.gcell.min_connections <n>` and `--router.gcell.min_grid_cells <n>`:
+  small-board gate; skip planning when connections are below
+  `min_connections` (default 24) and fine-grid cells are below `min_grid_cells`
+  (default 3000000); `0` disables either condition.
+- `--router.gcell.max_plan_iterations <n>`: cost gate; drop guides when coarse
+  negotiation exceeds this many iterations, does not converge or exhausts its
+  budget (default 2; 0 disables the gate).
 - `--router.gcell.repair_guidance <true|false>`: allow coarse guidance in
   last-mile window and dense-bus repairs (default false; soft/rip-up, optimizer
   and neckdown recovery never use it).

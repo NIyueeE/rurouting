@@ -49,6 +49,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by default as a portfolio/opt-in variant; details in `docs/router.md`,
   `docs/usage.md`, `docs/benchmarks.md` and `docs/performance-notes.md`.
 
+- G-Cell structural/cost gates and default decision. With `gcell_enabled=true`,
+  planning now skips wide crossing dense-bus boards (`gcell_gate_wide_bus`,
+  >= 8 crossing links: `0496`, `0033`), small/easy boards
+  (`gcell_min_connections` 24 and `gcell_min_grid_cells` 3,000,000: all D2,
+  97/99 D3-A including `0099`) and drops guides when coarse negotiation exceeds
+  `gcell_max_plan_iterations` 2, does not converge or exhausts its budget
+  (`0599`, `0626`); skipped boards stay baseline-identical and report
+  `routing.gcell.skipped_reason`. Full base-247 gated A/B: 247/247 Clean Pass,
+  0 DRC/unconnected, mean WL 289.522 -> 288.975 mm (-0.19%), vias 6.826 ->
+  6.943 (+1.72%), nodes 7.72M -> 7.86M (+1.76%), wall +4.1% under host load
+  (`0083` -19.5% WL, `0400` -12.3%, `0473` -3.8%; `0520`, `0448`, `0546`,
+  `0571` and D3-B `0004`/`0006`/`0009` still regress). G-Cell therefore stays
+  off by default as an opt-in portfolio variant for the auto policy.
+  `Issue508-SMD-routing-issue-demo` keeps guides and improves to 9 vs 11 passes
+  and 5.42M vs 7.23M nodes at the same 4/6 routed; `CONGFLOCK` and
+  `Issue558-dev-board` skip and stay identical.
+
 - Opt-in independent DSN-to-SES exact verification. `src/ses.rs` now reads the
   SES grammar it writes (session/base_design, placement with locks and
   rotation, placement/routes resolutions, `library_out` padstacks,

@@ -1379,6 +1379,10 @@ fn gcell_flags_are_parsed_and_default_off_is_byte_identical() -> Result<(), Box<
         .arg("--router.gcell.layer_agnostic=true")
         .arg("--router.gcell.guide_bus_links=false")
         .arg("--router.gcell.max_guided_rounds=1")
+        .arg("--router.gcell.gate_wide_bus=false")
+        .arg("--router.gcell.min_connections=0")
+        .arg("--router.gcell.min_grid_cells=0")
+        .arg("--router.gcell.max_plan_iterations=0")
         .output()?;
     assert!(
         disabled.status.success(),
