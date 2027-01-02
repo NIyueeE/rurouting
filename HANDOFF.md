@@ -35,7 +35,7 @@ unreleased state after v0.4.0; the dense-bus/fan entries are authoritative for
 record the state at the time of those changes.
 
 - SES verification is now on by default for routed runs (task-22, 2027-01-02,
-  unreleased after v0.4.0; branch `feat/verify-ses-default`).
+  unreleased after v0.4.0; branch `feat/verify-ses-default`, PR #79).
   `verify_ses` is tri-state: `auto` (default), `always`/`true` and
   `never`/`false` (the boolean aliases keep their old meanings). Every routed
   run verifies the serialized SES against a fresh design reload. `auto` is
@@ -77,8 +77,12 @@ record the state at the time of those changes.
   invalid mode rejected. Compare output:
   `reference/scratch/verify_default_measure/compare_targeted.txt`; overhead:
   `reference/scratch/verify_default_measure/final/results.json`.
-  Tests: 326 lib + 27 CLI (release), plus the default and
-  `--no-default-features` `just verify` suites.
+  Tests: 327 lib + 27 CLI (default features) and 298 lib + 27 CLI
+  (`--no-default-features`), clippy all-targets/all-features, fmt and the docs
+  gate; pre-push audit/deny/tests and CI `rust gates`, `full check chain` and
+  platform tests are green on PR #79. A local debug `just verify` attempt hit
+  transient `Resource temporarily unavailable` in two unrelated hosted-MCP
+  tests under load ~58; the pre-push rerun (327/327) and both suites above pass.
   Full evidence:
   `reference/scratch/verify_default_measure/` and
   `reference/scratch/runs/verifydef_*`.
