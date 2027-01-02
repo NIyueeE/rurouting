@@ -1475,12 +1475,14 @@ fn portfolio_flags_race_variants_and_baseline_only_matches_flag_off() -> Result<
                 String::from_utf8_lossy(&result.stderr).into_owned(),
             ))
         };
-    let (off_ok, off_stdout, off_stderr) = run(&[], &off_path)?;
+    // Auto racing is on by default, so the flag-off comparison must disable it explicitly.
+    let (off_ok, off_stdout, off_stderr) = run(&["--router.portfolio.enabled=false"], &off_path)?;
     assert!(off_ok, "stderr: {off_stderr}");
     assert!(!off_stdout.contains("portfolio:"), "{off_stdout}");
     let (baseline_ok, baseline_stdout, baseline_stderr) = run(
         &[
             "--router.portfolio.enabled=true",
+            "--router.portfolio.auto=false",
             "--router.portfolio.variants=baseline",
             "--router.portfolio.max_variants=1",
         ],
@@ -1488,8 +1490,7 @@ fn portfolio_flags_race_variants_and_baseline_only_matches_flag_off() -> Result<
     )?;
     assert!(baseline_ok, "stderr: {baseline_stderr}");
     for expected in [
-        "portfolio: 1/1 variant(s) run",
-        "truncated false",
+        "portfolio: 1/1 variant(s) run, skipped 0, truncated false, auto false",
         "winner baseline (index 0, completed true)",
         "stop none",
     ] {
@@ -1503,6 +1504,7 @@ fn portfolio_flags_race_variants_and_baseline_only_matches_flag_off() -> Result<
     let (race_ok, race_stdout, race_stderr) = run(
         &[
             "--router.portfolio.enabled=true",
+            "--router.portfolio.auto=false",
             "--router.portfolio.variants=baseline,gcell",
             "--router.portfolio.max_variants=2",
         ],
@@ -1510,7 +1512,7 @@ fn portfolio_flags_race_variants_and_baseline_only_matches_flag_off() -> Result<
     )?;
     assert!(race_ok, "stderr: {race_stderr}");
     for expected in [
-        "portfolio: 2/2 variant(s) run",
+        "portfolio: 2/2 variant(s) run, skipped 0, truncated false, auto false",
         "winner baseline (index 0, completed true)",
         "portfolio[0] baseline:",
         "portfolio[1] gcell:",
@@ -2075,5 +2077,132 @@ fn route_verify_ses_matches_ignored_class_and_intent_categories() -> Result<(), 
         let _ = std::fs::remove_file(path);
     }
     let _ = std::fs::remove_dir_all(&directory);
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end test covers default auto gating, explicit auto/always policies, conflicts and invalid values"
+)]
+fn portfolio_auto_policy_gates_gcell_and_parses_policy_values() -> Result<(), Box<dyn Error>> {
+    let off_path = temp_path("portfolio-auto-off", "ses");
+    let default_path = temp_path("portfolio-auto-default", "ses");
+    let auto_path = temp_path("portfolio-auto", "ses");
+    let always_path = temp_path("portfolio-auto-always", "ses");
+    let run =
+        |arguments: &[&str], output: &Path| -> Result<(bool, String, String), Box<dyn Error>> {
+            let result = Command::new(binary())
+                .arg("-de")
+                .arg(fixture("two_pin.dsn"))
+                .arg("-do")
+                .arg(output)
+                .arg("--router.max_threads=1")
+                .arg("--router.gpu.enabled=false")
+                .args(arguments)
+                .output()?;
+            Ok((
+                result.status.success(),
+                String::from_utf8(result.stdout)?,
+                String::from_utf8_lossy(&result.stderr).into_owned(),
+            ))
+        };
+    let (off_ok, off_stdout, off_stderr) = run(&["--router.portfolio.enabled=false"], &off_path)?;
+    assert!(off_ok, "stderr: {off_stderr}");
+    assert!(!off_stdout.contains("portfolio:"), "{off_stdout}");
+    // Default run: racing is on with the auto policy, and G-Cell is gated.
+    let (default_ok, default_stdout, default_stderr) = run(&[], &default_path)?;
+    assert!(default_ok, "stderr: {default_stderr}");
+    for expected in [
+        "portfolio: 1/2 variant(s) run, skipped 1, truncated false, auto true",
+        "winner baseline (index 0, completed true)",
+        "stop none, skip small board with few connections",
+    ] {
+        assert!(default_stdout.contains(expected), "{default_stdout}");
+    }
+    assert_eq!(
+        std::fs::read(&off_path)?,
+        std::fs::read(&default_path)?,
+        "default auto-skipped race must keep the baseline SES"
+    );
+    // The explicit auto alias and policy flags select the same auto policy.
+    let (auto_ok, auto_stdout, auto_stderr) = run(
+        &[
+            "--router.portfolio.enabled=auto",
+            "--router.portfolio.variants=baseline,gcell",
+            "--router.portfolio.max_variants=2",
+        ],
+        &auto_path,
+    )?;
+    assert!(auto_ok, "stderr: {auto_stderr}");
+    for expected in [
+        "portfolio: 1/2 variant(s) run, skipped 1, truncated false, auto true",
+        "winner baseline (index 0, completed true)",
+        "stop none, skip small board with few connections",
+    ] {
+        assert!(auto_stdout.contains(expected), "{auto_stdout}");
+    }
+    assert_eq!(
+        std::fs::read(&off_path)?,
+        std::fs::read(&auto_path)?,
+        "auto-skipped race must keep the baseline SES"
+    );
+    // enabled=true keeps the default auto policy; auto=false is the always mode.
+    let (enabled_ok, enabled_stdout, enabled_stderr) = run(
+        &[
+            "--router.portfolio.enabled=true",
+            "--router.portfolio.variants=baseline,gcell",
+            "--router.portfolio.max_variants=2",
+        ],
+        &auto_path,
+    )?;
+    assert!(enabled_ok, "stderr: {enabled_stderr}");
+    assert!(
+        enabled_stdout
+            .contains("portfolio: 1/2 variant(s) run, skipped 1, truncated false, auto true"),
+        "{enabled_stdout}"
+    );
+    let (always_ok, always_stdout, always_stderr) = run(
+        &[
+            "--router.portfolio.enabled=true",
+            "--router.portfolio.auto=false",
+            "--router.portfolio.variants=baseline,gcell",
+            "--router.portfolio.max_variants=2",
+        ],
+        &always_path,
+    )?;
+    assert!(always_ok, "stderr: {always_stderr}");
+    assert!(
+        always_stdout
+            .contains("portfolio: 2/2 variant(s) run, skipped 0, truncated false, auto false"),
+        "{always_stdout}"
+    );
+    assert_eq!(
+        std::fs::read(&off_path)?,
+        std::fs::read(&always_path)?,
+        "a losing G-Cell variant must keep the baseline SES"
+    );
+    let conflict = run(
+        &[
+            "--router.portfolio.enabled=false",
+            "--router.portfolio.auto=true",
+        ],
+        &always_path,
+    )?;
+    assert!(!conflict.0);
+    assert!(
+        conflict
+            .2
+            .contains("conflicts with router.portfolio.enabled=false"),
+        "{}",
+        conflict.2
+    );
+    let invalid = run(&["--router.portfolio.enabled=sometimes"], &always_path)?;
+    assert!(!invalid.0);
+    assert!(invalid.2.contains("invalid boolean"), "{}", invalid.2);
+    let _ = std::fs::remove_file(&off_path);
+    let _ = std::fs::remove_file(&default_path);
+    let _ = std::fs::remove_file(&auto_path);
+    let _ = std::fs::remove_file(&always_path);
     Ok(())
 }

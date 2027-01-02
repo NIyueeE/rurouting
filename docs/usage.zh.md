@@ -352,12 +352,19 @@ rurouting profile -de <design.dsn> [options]
   (默认 false)。
 - `--checkpoint_output <file>`:实时最佳 SES 路径;默认使用 `-do` 输出。
 - `--checkpoint_drc_output <file>`:实时最佳 DRC 路径;默认使用 `-drc` 输出。
- - `--router.portfolio.enabled <true|false>`:启用可选的确定性组合竞赛
-   (默认 false;关闭时保持单次布线代码路径与输出不变)。各变体顺序运行,冠军按
-   `(routed 降序、repair_recovered 升序、route_cost 升序、variant_index 升序)`
-   选择,绝不按墙钟时间选择。baseline 变体始终第一个运行,只有已完成的变体
-   才有资格获胜;中途被打断的竞赛报告停止状态,同时保留最佳已完成冠军
-   (`routing.portfolio.champion_completed`)。
+ - `--router.portfolio.enabled <true|false|auto>`:确定性组合竞赛
+   (默认 `true`,采用 `auto` 策略;`false` 保持单次布线代码路径与输出不变)。
+   各变体顺序运行,冠军按 `(routed 降序、repair_recovered 升序、route_cost
+   升序、variant_index 升序)` 选择,绝不按墙钟时间选择。baseline 变体始终
+   第一个运行,只有已完成的变体才有资格获胜;中途被打断的竞赛报告停止状态,
+   同时保留最佳已完成冠军(`routing.portfolio.champion_completed`)。`true` 与
+   `auto` 都启用竞赛;解析后的策略回显为 `portfolio_policy`。
+ - `--router.portfolio.auto <true|false>`:竞赛时自动门控 G-Cell 变体
+   (默认 `true`)。自动策略先运行 baseline,只有结构化的基线证据(连接数、
+   焊盘数、细网格面积、轮次、密集总线跨越链路数)表明板子困难且安全时才启动
+   G-Cell;它会跳过宽跨越密集总线、简单/小板、过度工作、高引脚数以及轮次
+   过多的板。需要至少 15 轮基线的板只解除 G-Cell 小板门。`false` 为 always
+   模式,运行每个选中变体;`auto=true` 与 `enabled=false` 同时给出会被拒绝。
  - `--router.portfolio.variants <a,b>`:有序变体名;必须以 `baseline` 开头
    (默认 `baseline,gcell`)。`baseline` 关闭可选的 G-Cell 走廊规划后运行
    当前选项;`gcell` 开启它。未知名称与重复名称会被拒绝。
@@ -730,7 +737,8 @@ route 参数名,未知字段和不支持的 schema 版本会被拒绝,凭据不�
   "checkpoint_drc": false,
   "checkpoint_output": "board.live.ses",
   "checkpoint_drc_output": "board.live.drc.json",
-  "portfolio_enabled": false,
+  "portfolio_enabled": true,
+  "portfolio_auto": true,
   "portfolio_variants": ["baseline", "gcell"],
   "portfolio_max_variants": 4,
   "placement_enabled": false,
@@ -757,19 +765,22 @@ CLI 一节列出的所有路由选项(包括成本模型、优化器、自适应
 字符串中或设计同目录;作业文件也接受 `routing_intent` 对象,但不能与文件/相邻
 意图同时使用。
 
-组合竞赛在 `route` 上暴露为 `portfolio_enabled`、`portfolio_variants` 与
-`portfolio_max_variants`(作业文件使用同名)。`requested_options` 回显这三个字段;
-`effective_options` 增加 `portfolio_selected_variants`,即按 `max_variants`
-截断后的有序去重变体列表。启用时,`routing.portfolio` 报告
-`variants_configured`、`variants_truncated`、`variants_run`、`winner`、
-`winner_index`、`champion_completed`、`stop_reason`、`total_elapsed_ms`、
-`total_nodes`、`total_gpu_maps` 以及 `variants` 数组,条目包含 `index`、
-`name`、`routed`、`connections`、`repair_recovered`、`route_cost`、
-`status`、`nodes`、`passes`、`gpu_maps`、`elapsed_ms` 与 `gcell`;关闭时为
-`null`。顶层 `routing` 计数(`routed`、`nodes`、`passes`、`gpu_maps`、
-优化器计数、`rounds`、`gcell`)描述冠军变体;`routing.portfolio.total_*`
-汇总已尝试变体的工作量。`portfolio_summary` 诊断携带冠军、变体数量、总工作量
-与竞赛停止原因。
+组合竞赛在 `route` 上暴露为 `portfolio_enabled`、`portfolio_auto`、
+`portfolio_variants` 与 `portfolio_max_variants`(作业文件使用同名)。
+`portfolio_enabled` 默认为 true 并采用自动策略,接受布尔值或 `"auto"`;
+`portfolio_auto` 默认为 true,`false` 为 always 模式。`requested_options`
+回显这些字段;`effective_options` 增加 `portfolio_policy`(`off`、`auto` 或
+`always`)与 `portfolio_selected_variants`,即按 `max_variants` 截断后的有序
+去重变体列表。启用时,`routing.portfolio` 报告 `variants_configured`、
+`variants_truncated`、`variants_run`、`variants_skipped`、`auto_mode`、
+`auto_skip_reason`、`winner`、`winner_index`、`champion_completed`、
+`stop_reason`、`total_elapsed_ms`、`total_nodes`、`total_gpu_maps` 以及
+`variants` 数组,条目包含 `index`、`name`、`routed`、`connections`、
+`repair_recovered`、`route_cost`、`status`、`nodes`、`passes`、`gpu_maps`、
+`elapsed_ms` 与 `gcell`;关闭时为 `null`。顶层 `routing` 计数(`routed`、
+`nodes`、`passes`、`gpu_maps`、优化器计数、`rounds`、`gcell`)描述冠军变体;
+`routing.portfolio.total_*` 汇总已尝试变体的工作量。`portfolio_summary` 诊断
+携带冠军、变体数量、总工作量、竞赛停止原因与自动跳过原因。
   每个变体与组合总计还带有 GPU 混合搜索计数(`gpu_search_enabled`、
   `gpu_search_searches`、`gpu_search_fields`、`gpu_search_routes`、
   `gpu_search_pruned`、`gpu_search_fallbacks`、`gpu_search_ms`;总计使用
@@ -861,12 +872,15 @@ padstack 通常只有铜形状而没有钻孔数据,因此 DSN 输入可按 pads
 sidecar,其中记录最终结果的 round/pass。`GET /jobs/<id>` 报告
 `stop_requested`、`stop_reason`、`checkpoint` 与 `last_checkpoint_ms`。
 
-启用组合竞赛时,每个选中变体都会运行一次完整布线(含同网格重试、细网格
-细化、降宽与优化器),使用探测控制共享截止时间、取消与停止标志,但抑制进度、
-轮次与快照回调。总墙钟时间约为各变体时间之和,因此默认双变体竞赛会把布线
-工作量翻倍;预算紧张时请降低 `portfolio_max_variants` 或使用单次布线选项。
-`gcell` 变体会启用可选的 G-Cell 走廊规划;选择规则与限制见
-[布线器架构](router.zh.md#组合竞赛可选)。只有冠军会重放其轮次摘要并提交
+组合竞赛默认以自动模式开启。baseline 始终先运行;自动策略接受该板时,每个
+选中变体都会运行一次完整布线(含同网格重试、细网格细化、降宽与优化器),使用
+探测控制共享截止时间、取消与停止标志,但抑制进度、轮次与快照回调。总墙钟
+时间是实际运行变体时间之和,因此 always 模式(`portfolio_auto=false`)会在每块
+板上约使布线工作量翻倍,而自动策略只在结构上困难的板上增加 G-Cell 工作。
+预检内存仍为每个选中变体预留一个保留结果,因为跳过在 baseline 结束后才决定;
+预算紧张时请降低 `portfolio_max_variants` 或关闭竞赛。`gcell` 变体会启用可选
+的 G-Cell 走廊规划;自动门控、选择规则与限制见
+[布线器架构](router.zh.md#组合竞赛默认自动)。只有冠军会重放其轮次摘要并提交
 一次最终快照,因此检查点只会写入冠军,长任务在竞赛结束前不会收到实时最佳
 检查点。带 `partial` 状态但冠军已完成,表示后续变体被打断;冠军铜仍是已完成
 的最佳结果。达到 `max_variants` 且所有选中变体都已完成,属于正常的

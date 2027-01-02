@@ -34,6 +34,7 @@ unreleased state after v0.4.0; the dense-bus/fan entries are authoritative for
 0.4.0, and earlier D3-C 9/10, 82/83, 77/83 and v0.2.5/v0.3.0 validation numbers
 record the state at the time of those changes.
 
+- Portfolio auto policy promoted to default (2027-01-02, branch `feat/portfolio-auto`, PR pending; unreleased after v0.4.0). `--router.portfolio.enabled` now defaults to true with the auto policy (`--router.portfolio.auto` default true): the baseline always runs first and G-Cell runs only on structurally hard boards selected from connections, pads, fine-grid area, passes and dense-bus crossing links (GPU-invariant; reported A* nodes are not used), skipping D2/easy/small, wide crossing dense-bus, high-pin-count (>=250 pads), over-worked medium and excessive-pass large boards. Small boards with >=15 baseline passes lift only the G-Cell small-board gate (0048/0050/0051 recovered; 11-pass 0024 skipped). Evidence: always vs off complete on D2 (mean WL +1.1%, time +56%), D3-B (+90%) and D3-C (+310%) and partial on D3-A (80/99); auto D3-B 10/10 clean and +13% time, D3-C wins 0400/0423/0473 kept and 0448 baseline, D3-A hard subset 0048/0050/0051/0083 G-Cell wins with 0049 baseline, 28-board D2 auto sample all skipped with byte-identical SES. Full auto 246 (`0496` row reused; wide-bus + 38-pass gates keep baseline) and D* refresh run after merge. G-Cell remains opt-in; always mode remains available via `portfolio_auto=false`.
 - Phase 2 rule-based roadmap increment integrated (2027-01-02, feature merges
   through `580a8fd`, unreleased after v0.4.0; PRs #69-#77). Merged: multi-pin A* attach,
   auto GPU map policy, parallel optimizer and 100k reachability, opt-in
@@ -685,8 +686,8 @@ that still need a home there:
   modules 1 (DSN clean, exact integer geometry, flat clearance, raster maps and
   DRC sweep), 2-MST, detailed A*, cycle/stagnation/window repair, the exact DRC
   engine, multi-pin attach, opt-in soft/rip-up present-congestion cost, opt-in
-  G-Cell corridor guidance, opt-in portfolio racing (`baseline`/`gcell`) and
-  the opt-in SES round-trip verifier (module 8) are implemented. Still open or
+  G-Cell corridor guidance, portfolio racing (`baseline`/`gcell`, auto
+  default-on) and the opt-in SES round-trip verifier (module 8) are implemented. Still open or
   partial: full per-resource PathFinder present occupancy with temporary
   sharing/legalization, copper-cell mid-trace attach, push-and-shove (currently
   a documented non-goal), CP-SAT or local exact repair, BGA escape/fanout,
@@ -694,11 +695,11 @@ that still need a home there:
   validation on harder/292-board D3-C and BGA/diff-pair fixtures. G-Cell and
   present congestion stay opt-in/default-off because hard-board results are
   mixed (`0496` regresses under present congestion; G-Cell regresses `0099`
-  and needs more passes on `0599`). Portfolio races baseline/G-Cell; a
-  wide-bus gate for present congestion/G-Cell, tie-safe GPU residency/batching
-  or auto policy, copper mid-trace attach, oscillation/window variants, and
-  diff-pair/BGA fixtures are the next candidates. The audit has exact hook
-  points and risk notes.
+  and needs more passes on `0599`). Portfolio auto policy is default-on (see
+  the newest chronological bullet); G-Cell standalone remains opt-in with its
+  structural and cost gates. Copper mid-trace attach, oscillation/window
+  variants, diff-pair/BGA fixtures and GPU residency/batching are the next
+  candidates. The audit has exact hook points and risk notes.
 - GPU acceleration roadmap (2027-01-01): GPU map rasterization is exact but not
   a speedup at current sizes; optimizer A* remains the hottest stage. Stage 1
   exact reverse reachability is merged. Stage 2 GPU hybrid search merged opt-in

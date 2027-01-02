@@ -409,14 +409,24 @@ rurouting profile -de <design.dsn> [options]
   output.
 - `--checkpoint_drc_output <file>`: live-best DRC path; defaults to the `-drc`
   output.
- - `--router.portfolio.enabled <true|false>`: opt-in deterministic portfolio
-   racing across router-option variants (default false; off keeps the
-   single-route code path and output unchanged). Variants run sequentially and
-   the champion is chosen by `(routed descending, repair_recovered ascending,
-   route_cost ascending, variant_index ascending)`, never by wall time. The
-   baseline variant always runs first and only completed variants are
-   eligible; an interrupted race reports the stop status while keeping the
-   best completed champion (`routing.portfolio.champion_completed`).
+ - `--router.portfolio.enabled <true|false|auto>`: deterministic portfolio
+   racing across router-option variants (default `true` with the `auto`
+   policy; `false` keeps the single-route code path and output unchanged).
+   Variants run sequentially and the champion is chosen by `(routed
+   descending, repair_recovered ascending, route_cost ascending, variant_index
+   ascending)`, never by wall time. The baseline variant always runs first and
+   only completed variants are eligible; an interrupted race reports the stop
+   status while keeping the best completed champion
+   (`routing.portfolio.champion_completed`). `true` and `auto` both enable
+   racing; the resolved policy is echoed as `portfolio_policy`.
+ - `--router.portfolio.auto <true|false>`: auto-gate the G-Cell variant when
+   racing (default `true`). Auto runs the baseline first, then launches G-Cell
+   only when structural baseline evidence (connections, pads, fine-grid area,
+   passes, dense-bus crossing links) says the board is hard and safe; it skips
+   wide crossing dense-bus, easy/small, over-worked, high-pin-count and
+   excessive-pass large boards. Small boards that needed at least 15 baseline
+   passes lift only the G-Cell small-board gate. `false` is always mode and
+   races every selected variant; `auto=true` with `enabled=false` is rejected.
  - `--router.portfolio.variants <a,b>`: ordered variant names; must start with
    `baseline` (default `baseline,gcell`). `baseline` runs the configured options
    with the opt-in G-Cell corridor planner disabled; `gcell` enables it.
@@ -866,7 +876,8 @@ do not belong in the file.
   "checkpoint_drc": false,
   "checkpoint_output": "board.live.ses",
   "checkpoint_drc_output": "board.live.drc.json",
-  "portfolio_enabled": false,
+  "portfolio_enabled": true,
+  "portfolio_auto": true,
   "portfolio_variants": ["baseline", "gcell"],
   "portfolio_max_variants": 4,
   "placement_enabled": false,
@@ -895,12 +906,16 @@ subset. `adjusted_dsn_output` and `adjusted_pcb_output` require a file-based
 design; a `routing_intent` object in the job file is also accepted (but not
 combined with file/sibling intent).
 
-Portfolio racing is exposed on `route` as `portfolio_enabled`,
+Portfolio racing is exposed on `route` as `portfolio_enabled`, `portfolio_auto`,
 `portfolio_variants` and `portfolio_max_variants` (job files use the same
-names). `requested_options` echoes those three fields; `effective_options`
-adds `portfolio_selected_variants`, the ordered deduplicated variant list after
+names). `portfolio_enabled` is true by default with the auto policy and accepts
+a boolean or `"auto"`; `portfolio_auto` defaults to true and `false` runs the
+always race. `requested_options` echoes those fields; `effective_options` adds
+`portfolio_policy` (`off`, `auto` or `always`) and
+`portfolio_selected_variants`, the ordered deduplicated variant list after
 `max_variants` truncation. When enabled, `routing.portfolio` reports
-`variants_configured`, `variants_truncated`, `variants_run`, `winner`,
+`variants_configured`, `variants_truncated`, `variants_run`,
+`variants_skipped`, `auto_mode`, `auto_skip_reason`, `winner`,
 `winner_index`, `champion_completed`, `stop_reason`, `total_elapsed_ms`,
 `total_nodes`, `total_gpu_maps` and a `variants` array whose entries carry
 `index`, `name`, `routed`, `connections`, `repair_recovered`, `route_cost`,
@@ -909,7 +924,7 @@ adds `portfolio_selected_variants`, the ordered deduplicated variant list after
 `passes`, `gpu_maps`, optimizer counters, `rounds`, `gcell`) describe the
 champion variant; `routing.portfolio.total_*` sums the attempted variant
 work. The `portfolio_summary` diagnostic carries the winner, variant count,
-total work and race stop reason.
+total work, race stop reason and auto skip reason.
   Each variant and the portfolio totals also carry GPU hybrid-search counters
   (`gpu_search_enabled`, `gpu_search_searches`, `gpu_search_fields`,
   `gpu_search_routes`, `gpu_search_pruned`, `gpu_search_fallbacks`,
@@ -1026,20 +1041,25 @@ graceful-stop output atomically replaces the last checkpoint and records the
 final result round/pass in the sidecar. `GET /jobs/<id>` reports
 `stop_requested`, `stop_reason`, `checkpoint` and `last_checkpoint_ms`.
 
-With portfolio enabled, each selected variant runs a full route (including
-same-grid retry, refinement, neckdown and optimizer) with a probe control
-that shares the deadline, cancellation and stop flags but suppresses progress,
-round and snapshot callbacks. Total wall time is roughly the sum of the
-selected variants, so the default two-variant race about doubles routing work;
-lower `portfolio_max_variants` or use the single-route flags when the budget is
-tight. The `gcell` variant enables the opt-in G-Cell corridor planner; see
-[Router architecture](router.md#portfolio-racing-opt-in) for the selection
-rule and limitations. Only the champion replays its round summaries and offers
-a single final snapshot, so checkpointing writes only the champion and long
-runs receive no live-best checkpoint until the race ends. A `partial` status
-with a completed champion means a later variant was interrupted; the champion
-copper is still the best completed result. A race that reaches
-`max_variants` with every selected variant completed is a normal completed run.
+Portfolio racing is on by default in auto mode. The baseline always runs first;
+when auto accepts the board, each selected variant runs a full route (including
+same-grid retry, refinement, neckdown and optimizer) with a probe control that
+shares the deadline, cancellation and stop flags but suppresses progress, round
+and snapshot callbacks. Total wall time is the sum of the variants actually
+run, so always mode (`portfolio_auto=false`) about doubles routing work on
+every board, while auto adds G-Cell work only on structurally hard boards.
+Preflight memory still reserves one retained result per selected variant
+because skips are decided after the baseline finishes; lower
+`portfolio_max_variants` or disable racing when the budget is tight. The
+`gcell` variant enables the opt-in G-Cell corridor planner; see
+[Router architecture](router.md#portfolio-racing-auto-by-default) for the
+auto gates, selection rule and limitations. Only the champion replays its round
+summaries and offers a single final snapshot, so checkpointing writes only the
+champion and long runs receive no live-best checkpoint until the race ends. A
+`partial` status with a completed champion means a later variant was
+interrupted; the champion copper is still the best completed result. A race that
+reaches `max_variants` with every selected variant completed is a normal
+completed run.
 Selection does not run DRC; DRC remains a post-route check.
 
 `route` exposes placement micro-adjustment through

@@ -477,11 +477,13 @@ job snapshot(见[作业工具响应](#作业工具响应))并管理仅路由作�
   均不变;结果增加公共信封、manifest 与可选 `manifest_output`。可选的
   `verify_ses=true`(以及可选的 `ses_verification_output`)会重新读取序列化后的
   SES,运行独立的精确 DRC 与内存比较并增加 `ses_verification`;此时 `success`
-  还要求校验通过。route 也接受可选的组合竞赛字段 `portfolio_enabled`、
-  `portfolio_variants` 与 `portfolio_max_variants`;详见
+  还要求校验通过。route 也接受组合竞赛字段 `portfolio_enabled`、
+  `portfolio_auto`、`portfolio_variants` 与 `portfolio_max_variants`。竞赛默认
+  以自动模式开启:baseline 先运行,G-Cell 只在结构上困难的板上运行,因此当
+  G-Cell 未严格胜出时布线输出保持与 baseline 等价;详见
   [使用指南](usage.zh.md#执行生命周期)与
-  [布线器架构](router.zh.md#组合竞赛可选)。长任务可用 `job_submit` 以相同参数
-  异步提交。
+  [布线器架构](router.zh.md#组合竞赛默认自动)。长任务可用 `job_submit` 以相同
+  参数异步提交。
 - `drc`:现有 DRC 工具。它检查输入板(或带固定铜映射的设计)而不布线,增加公共
   信封、manifest 与可选 `manifest_output`;接受 `ignore_net_classes`,把涉及
   被忽略网类的固定输入发现移入 `ignored_class_violations`;提供 `output` 时
@@ -869,8 +871,9 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
   停止信号:`SIGINT` 会终止进程,最后一份有效检查点仍可用。
 - **内存预算。** `memory_budget_mb` 是确定性的准入与网格/搜索预检预算,不是操作
   系统强制内存上限。
-  启用组合竞赛时,估算为每个额外选中变体预留一个保留的冠军结果,而不是额外
-  障碍图或搜索缓冲。
+  启用组合竞赛(默认自动策略)时,估算为每个额外选中变体预留一个保留的冠军
+  结果,而不是额外障碍图或搜索缓冲;跳过在 baseline 之后才决定,因此预留按
+  选中变体数计算。
 - **检查点。** 长时间运行时,`checkpoint_on_best`、`checkpoint_interval_ms`、
   `checkpoint_drc`、`checkpoint_output` 与 `checkpoint_drc_output` 会原子写入实时
   全局最佳快照及 `.status.json` sidecar。检查点绝不会回退到布通数更低的 pass。

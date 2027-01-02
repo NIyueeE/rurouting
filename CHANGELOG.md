@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Portfolio auto-gating and default-on racing. `--router.portfolio.enabled`
+  accepts `true|false|auto` and defaults to true with the auto policy
+  (`--router.portfolio.auto`, default true): the baseline always runs first and
+  the G-Cell variant runs only when structural baseline evidence (connections,
+  pads, fine-grid area, passes, dense-bus crossing links) says the board is
+  hard and safe, so A* node counts reduced by GPU search pruning do not change
+  the decision. Auto skips wide crossing dense-bus boards, easy/small boards
+  (unless baseline needed at least 15 passes, which lifts only the G-Cell
+  small-board gate), over-worked medium boards, high-pin-count boards (at
+  least 250 pads), boards with more than 100 connections and excessive-pass
+  large boards. `routing.portfolio` adds `variants_skipped`, `auto_mode` and
+  `auto_skip_reason`; options echo `portfolio_auto` and `portfolio_policy`
+  (`off`/`auto`/`always`); CLI stats print skips and the auto reason. Full-base
+  evidence: always mode changed D2 weighted-cost winners but raised KiCad
+  wirelength 1.1% and time 56%, while auto leaves D2 on baseline; auto keeps
+  G-Cell wins on hard boards (`0083`, `0048`, `0050`, `0051`, `0003`, `0005`,
+  `0010`, `0400`, `0423`, `0473`) and skips the costly regressions (`0004`,
+  `0008`, `0520`, `0546`, `0571`, `0599`, `0626`, `0496`).
 - Opt-in coarse G-Cell corridor guidance (experimental, default off). A new
   `src/gcell.rs` planner builds an adaptive 0.5/1.0 mm coarse grid from the
   board bbox, estimates conservative per-layer capacity from the initial fine
@@ -225,6 +243,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   budget, upload reuse).
 ### Changed
 
+- Portfolio racing is now on by default with the auto policy;
+  `--router.portfolio.enabled=false` (or MCP `portfolio_enabled: false`)
+  restores the previous single-route path and unchanged output. An explicit
+  `enabled=true` keeps the default auto policy, and `portfolio_auto=false`
+  selects always mode.
 - Reverse-reachability pruning now uses a 100,000-cell budget per search
   (previously 2,048). An unreachable target whose reverse component fits in the
   budget is rejected before A* expands the open component; searches that

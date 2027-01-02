@@ -527,7 +527,70 @@ The D3-B harness A/B (10 boards, full harness triplet; baseline `rurouting-main-
 
 Tuning at the same baseline: an off-corridor factor of 1.0 (one full coarse-cell traversal per entry) kept 0473 at 92/92 but in 5 passes with 40.87M nodes, 0599 at 3 passes/90.7M nodes and 0626 at 4 passes/56.9M nodes; 0.35/0.25 did not remove 0599's extra passes, and layer-agnostic corridors (`layer_agnostic=true`) at factor 1.0 put 0473 at 12 passes/182.1M nodes. Skipping short corridors (`min_corridor_cells=4`) put 0473 at 15 passes/190.9M nodes. Limiting corridors to round 1 (`max_guided_rounds=1`) gave 0599 7 passes/108.1M nodes and left the other boards essentially unchanged; bus gating was a no-op on boards without dense-bus links. The defaults therefore keep factor 0.5 and layer-specific corridors. Because an enabled variant is not guaranteed non-regressing, G-Cell remains off by default and is intended as a portfolio variant or a per-board opt-in.
 
-### Portfolio racing validation (opt-in)
+### Portfolio auto policy: full-base evidence
+
+Portfolio racing now defaults to the auto policy (`--router.portfolio.enabled`
+default true, `--router.portfolio.auto` default true; see
+[Router architecture](router.md#portfolio-racing-auto-by-default)). The
+evidence below compares the same flag-off baseline (`finalmain_*`, main
+`54dfda8`), always mode
+(`--router.portfolio.enabled=true --router.portfolio.auto=false
+--router.portfolio.variants baseline,gcell --router.portfolio.max_variants 2`, result
+directories `reference/scratch/runs/pa_always_*`) and auto mode
+(`reference/scratch/runs/pa_auto_*`). Always-mode data completed D2 (128),
+D3-B (10) and the nine non-wide-bus D3-C boards; D3-A was stopped at 80 of 99
+boards when host load stalled the last DRCs. The auto validation slice covers
+all of D3-B, the first four D3-C boards, the D3-A hard subset (`0048`, `0049`,
+`0050`, `0051`, `0083`) and 28 D2 boards. `0496` was not rerun: both the
+wide-bus and excessive-pass gates keep it on baseline (38 passes on 3.96M
+cells), so its auto row equals the reused baseline row.
+
+Always mode versus flag-off:
+
+- **D2 (128)**: clean 128/128 both; mean wirelength 345.891 vs 342.158 mm
+  (+1.1%), mean vias 3.492 vs 3.727 (-6.3%), mean time 2.589 vs 1.656 s
+  (+56%). Weighted cost favored G-Cell on 89 boards, but many of those wins
+  traded KiCad wirelength; auto skips every D2 board (small-board gate).
+- **D3-B (10)**: clean 10/10 both; mean time 12.79 vs 6.72 s (+90%) because
+  `0004` and `0008` took 17 passes under G-Cell and regressed (+9.03% and
+  +0.07% weighted cost). G-Cell won `0003` (WL 201.152 -> 191.670 mm), `0005`
+  (WL 227.219 -> 201.829 mm, vias 10 -> 13) and `0010` (WL 811.289 -> 808.924
+  mm, vias 13 -> 5); baseline kept the other seven.
+- **D3-C (9)**: clean 9/9 both; mean time 43.38 vs 10.57 s (+310%) because
+  `0520` took 44 s and `0599` 238 s. `0520` traded 10 extra vias and 40 s for
+  -1.55% weighted cost; `0599` traded 24 extra vias for -0.58%; `0546`, `0571`
+  and `0626` kept baseline. Auto skips `0520` (265 pads), `0546`, `0571`,
+  `0599` and `0626` (connections above 100).
+- **D3-A (80/99)**: always mode found large gains on small refined boards
+  (`0048` -5.85% weighted cost and 10.9 -> 6.8 s; `0051` -16.20% and
+  21.0 -> 11.8 s; `0050` -1.19%) and losses the winner rule keeps on baseline
+  (`0049` +13.27%, `0052` +78%, `0054` +18%, `0033` +12%). `0024` (11 passes)
+  spent about 17 extra seconds with no gain.
+
+Auto validation slice (all clean):
+
+- **D3-B (10/10 clean)**: mean wirelength 422.108 vs 425.832 mm (-0.87%),
+  mean vias 15.0 vs 15.5, mean time 7.60 vs 6.72 s (+13.0%). Auto raced G-Cell
+  on 8 boards, selected it on `0003`, `0005` and `0010`, and skipped `0004`
+  and `0008` (over-worked medium boards).
+- **D3-C (first four boards, all clean)**: G-Cell selected on `0400` (weighted
+  cost 8.079M -> 7.058M, -12.64%), `0423` (5.998M -> 5.623M, -6.24%) and
+  `0473` (15.056M -> 14.222M, -5.54%); baseline kept `0448` (+2.03% G-Cell
+  candidate).
+- **D3-A hard subset (all clean)**: G-Cell selected on `0048` (-5.85%), `0050`
+  (-1.19%), `0051` (-16.20%) and `0083` (weighted cost 6.202M -> 5.300M,
+  -14.54%; nodes 90.3M -> 72.2M); baseline kept `0049` (+13.27% G-Cell
+  candidate). Baseline negotiation of at least 15 passes lifted the G-Cell
+  small-board gate for this class.
+- **D2 sample (28 boards)**: every board skipped G-Cell with `small board with
+  few connections`, and all 28 SES files were byte-identical to the flag-off
+  baseline.
+
+The full auto 246-board run plus the reused `0496` row, and the refreshed D*
+rows for geometry-changing boards, run after merge; D2* is unchanged because
+auto leaves D2 on baseline.
+
+### Portfolio racing validation (earlier opt-in slice)
 
 `--router.portfolio.enabled` runs the configured options (`baseline`, with
 the opt-in G-Cell corridor planner disabled) and the `gcell` variant

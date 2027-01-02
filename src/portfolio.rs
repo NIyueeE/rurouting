@@ -34,12 +34,66 @@ pub const MAX_PORTFOLIO_VARIANTS: usize = 8;
 pub const DEFAULT_PORTFOLIO_VARIANTS: [&str; 2] = ["baseline", "gcell"];
 /// Default upper bound on variants run by one route.
 pub const DEFAULT_PORTFOLIO_MAX_VARIANTS: usize = 4;
+/// Default portfolio racing switch (`false` keeps the single-route path).
+/// Racing is on by default: the baseline variant always runs first, so the
+/// emitted copper and DRC stay baseline-equivalent unless the gated G-Cell
+/// candidate strictly improves the deterministic winner score.
+pub const DEFAULT_PORTFOLIO_ENABLED: bool = true;
+/// Default auto-gating switch when portfolio racing is enabled.
+///
+/// Auto skips G-Cell on easy/small, wide-bus, high-pin-count and over-worked
+/// boards; `false` races every selected variant (always mode).
+pub const DEFAULT_PORTFOLIO_AUTO: bool = true;
 /// Conservative preflight reserve for one extra retained candidate result.
 ///
 /// A sequential portfolio keeps the champion's traces and vias alive while the
 /// next candidate runs. Map and search buffers are not multiplied because only
 /// one candidate is active at a time.
 pub(crate) const RETAINED_RESULT_BYTES: u64 = 8 * 1024 * 1024;
+/// Auto policy: maximum baseline connection count for running G-Cell.
+///
+/// Wide many-connection boards (`0599` 141, `0626` 210, `0546` 144, `0571`
+/// 162) turned a G-Cell win into many extra passes/nodes or a larger-via
+/// layout; auto keeps them on the baseline path.
+pub(crate) const AUTO_MAX_BASELINE_CONNECTIONS: usize = 100;
+/// Auto policy: baseline pad count at which the board is treated as a
+/// high-pin-count dense board that G-Cell should leave alone.
+///
+/// `0520` (265 pads, 85 connections) kept a 1.55% weighted-cost win only by
+/// adding 10 vias and 40 seconds; no board with 250 or more pads improved
+/// in the full-base sweep.
+pub(crate) const AUTO_MAX_BASELINE_PADS: usize = 250;
+/// Auto policy: baseline pass count at which a medium-size board is treated
+/// as already over-worked rather than hard-but-promising.
+///
+/// `0004` (17 passes, 38 connections) and `0008` (17 passes, 55 connections)
+/// spent many baseline passes yet regressed under G-Cell (+9.03% and +0.07%
+/// cost, +25s and +18s); auto leaves such over-worked medium boards on the
+/// baseline path.
+pub(crate) const AUTO_MAX_MODERATE_PASSES: u32 = 10;
+/// Auto policy: fine-grid cell count that marks a many-pass board as large
+/// rather than over-worked (`0083` has 11 passes on 3.93M cells and wins
+/// 14.7% cost); mirrors the shared G-Cell small-board grid threshold.
+pub(crate) const AUTO_MIN_HARD_GRID_CELLS: usize = 3_000_000;
+/// Auto policy: connections below which a small board is skipped; mirrors
+/// the shared G-Cell small-board gate (`DEFAULT_GCELL_MIN_CONNECTIONS`).
+pub(crate) const AUTO_SMALL_BOARD_CONNECTIONS: usize = 24;
+/// Auto policy: baseline pass count on a large grid above which a second full
+/// route is too costly to attempt.
+///
+/// `0496` spent 38 passes on 3.96M cells (about 901M A* nodes); rerunning it
+/// for G-Cell costs minutes, so auto keeps it on the baseline path even if its
+/// dense-bus crossing count changes.
+pub(crate) const AUTO_MAX_LARGE_BOARD_PASSES: u32 = 20;
+/// Auto policy: baseline pass count that proves a small board is hard rather
+/// than easy, so the small-board skip no longer applies.
+///
+/// `0048` (16 passes), `0050` (23), `0051` (21) and `0086` (16) run deep
+/// baseline negotiation on a small refined grid and improved under G-Cell
+/// (`0051` cost -16.2% and 21.0s -> 11.8s, `0048` -5.85%); 11-pass `0024`
+/// spent 17 extra seconds with no gain, and single-pass small boards are
+/// cheap and dominated by weighted-cost tie-breaks.
+pub(crate) const AUTO_SMALL_BOARD_HARD_PASSES: u32 = 15;
 
 /// One deterministic routing strategy in the portfolio registry.
 ///
@@ -125,6 +179,7 @@ pub fn selected_variant_names(names: &[String], max_variants: usize) -> Vec<Stri
     let variants = parse_variant_names(names).unwrap_or_else(|_| vec![PortfolioVariant::Baseline]);
     PortfolioOptions {
         enabled: true,
+        auto: false,
         variants,
         max_variants,
     }
@@ -140,6 +195,11 @@ pub struct PortfolioOptions {
     /// Enable portfolio racing; disabled by default so flag-off output is
     /// unchanged.
     pub enabled: bool,
+    /// Auto-gating: run the baseline variant first and launch the G-Cell
+    /// variant only when deterministic baseline evidence says the board is
+    /// hard and structurally safe for coarse guidance (skips wide crossing
+    /// dense-bus, easy/small and wide many-connection boards).
+    pub auto: bool,
     /// Ordered registered variants considered for the race.
     pub variants: Vec<PortfolioVariant>,
     /// Maximum number of variants actually run; later entries are dropped.
@@ -149,7 +209,8 @@ pub struct PortfolioOptions {
 impl Default for PortfolioOptions {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: DEFAULT_PORTFOLIO_ENABLED,
+            auto: DEFAULT_PORTFOLIO_AUTO,
             variants: PortfolioVariant::ALL.to_vec(),
             max_variants: DEFAULT_PORTFOLIO_MAX_VARIANTS,
         }
@@ -176,6 +237,18 @@ impl PortfolioOptions {
             }
         }
         selected
+    }
+}
+
+/// Stable policy label for `(enabled, auto)` option state.
+#[must_use]
+pub const fn policy_name(enabled: bool, auto: bool) -> &'static str {
+    if !enabled {
+        "off"
+    } else if auto {
+        "auto"
+    } else {
+        "always"
     }
 }
 
@@ -278,6 +351,12 @@ pub struct PortfolioStats {
     pub variants_truncated: bool,
     /// Variants attempted before the race ended.
     pub variants_run: usize,
+    /// Variants skipped by the auto policy before they were attempted.
+    pub variants_skipped: usize,
+    /// True when the auto policy was active for this race.
+    pub auto_mode: bool,
+    /// Why the auto policy skipped a variant, when it did.
+    pub auto_skip_reason: Option<String>,
     /// Stable name of the selected champion variant.
     pub winner: String,
     /// Zero-based racing index of the selected champion variant.
@@ -319,6 +398,9 @@ impl PortfolioStats {
             "variants_configured": self.variants_configured,
             "variants_truncated": self.variants_truncated,
             "variants_run": self.variants_run,
+            "variants_skipped": self.variants_skipped,
+            "auto_mode": self.auto_mode,
+            "auto_skip_reason": self.auto_skip_reason,
             "winner": self.winner,
             "winner_index": self.winner_index,
             "champion_completed": self.champion_completed,
@@ -372,6 +454,74 @@ struct Candidate {
     stats: PortfolioVariantStats,
 }
 
+/// Baseline evidence the auto policy uses to decide whether to run G-Cell.
+#[derive(Debug, Clone, Copy)]
+struct AutoBaseline {
+    connections: usize,
+    pads: usize,
+    dense_bus_crossing_links: usize,
+    grid_cells: usize,
+    passes: u32,
+}
+
+impl AutoBaseline {
+    fn from_result(board: &Board, result: &RoutingResult) -> Self {
+        Self {
+            connections: result.stats.connections,
+            pads: board.pads.len(),
+            dense_bus_crossing_links: result.stats.dense_bus_crossing_links,
+            grid_cells: result
+                .stats
+                .grid_width
+                .saturating_mul(result.stats.grid_height),
+            passes: result.stats.passes,
+        }
+    }
+}
+
+/// Deterministic auto policy: returns why the G-Cell variant is skipped from
+/// baseline evidence, or `None` to run it.
+///
+/// The gate is structural on purpose: reported A* node counts change when GPU
+/// hybrid search prunes searches, while connections, pads, grid area, passes
+/// and dense-bus crossings identify the same boards on CPU and GPU.
+///
+/// The structural checks mirror the G-Cell gate (wide crossing dense bus,
+/// small board with few connections) so auto never launches a variant that
+/// G-Cell itself would skip. A small board that needed at least
+/// [`AUTO_SMALL_BOARD_HARD_PASSES`] baseline passes is not easy, so auto
+/// keeps it eligible (and lifts the G-Cell small-board gate for that variant
+/// once the shared gate is present). The remaining checks keep the costly
+/// full-base regressions on the baseline path.
+fn auto_gcell_skip_reason(baseline: &AutoBaseline) -> Option<&'static str> {
+    if baseline.dense_bus_crossing_links >= crate::router::WIDE_CROSSING_BUS_LINKS {
+        return Some("wide crossing dense bus");
+    }
+    let small_board = baseline.connections < AUTO_SMALL_BOARD_CONNECTIONS
+        && baseline.grid_cells < AUTO_MIN_HARD_GRID_CELLS;
+    if small_board && baseline.passes < AUTO_SMALL_BOARD_HARD_PASSES {
+        return Some("small board with few connections");
+    }
+    if baseline.connections > AUTO_MAX_BASELINE_CONNECTIONS {
+        return Some("connections above auto gcell limit");
+    }
+    if baseline.pads >= AUTO_MAX_BASELINE_PADS {
+        return Some("pad count above auto gcell limit");
+    }
+    if baseline.connections >= AUTO_SMALL_BOARD_CONNECTIONS
+        && baseline.passes >= AUTO_MAX_MODERATE_PASSES
+        && baseline.grid_cells < AUTO_MIN_HARD_GRID_CELLS
+    {
+        return Some("over-worked medium board below the large-board grid range");
+    }
+    if baseline.passes >= AUTO_MAX_LARGE_BOARD_PASSES
+        && baseline.grid_cells >= AUTO_MIN_HARD_GRID_CELLS
+    {
+        return Some("large board with excessive baseline passes");
+    }
+    None
+}
+
 /// Runs one deterministic portfolio race and returns the champion result.
 ///
 /// The caller must have reset the thread-local GPU map policy before the call;
@@ -406,6 +556,9 @@ pub(crate) fn route_board_portfolio(
     let mut total_gpu_search_fallbacks = 0_usize;
     let mut total_gpu_search_ms = 0_u64;
     let mut variants_run = 0_usize;
+    let mut variants_skipped = 0_usize;
+    let mut auto_skip_reason: Option<String> = None;
+    let mut baseline_auto: Option<AutoBaseline> = None;
     control.report(RoutePhase::Grid, None, None, None, None, None, None);
     for (index, &variant) in variants.iter().enumerate() {
         // The baseline (index 0) always starts, so an already-expired deadline
@@ -416,6 +569,19 @@ pub(crate) fn route_board_portfolio(
         {
             stop_status = Some(status);
             break;
+        }
+        if index > 0
+            && options.portfolio.auto
+            && matches!(variant, PortfolioVariant::Gcell)
+            && !options.gcell.enabled
+            && let Some(baseline) = baseline_auto
+            && let Some(reason) = auto_gcell_skip_reason(&baseline)
+        {
+            variants_skipped = variants_skipped.saturating_add(1);
+            if auto_skip_reason.is_none() {
+                auto_skip_reason = Some(reason.to_string());
+            }
+            continue;
         }
         let variant_options = variant.options(options);
         crate::grid::reset_gpu_route_state(variant_options.map.effective_gpu_policy());
@@ -472,6 +638,9 @@ pub(crate) fn route_board_portfolio(
         variants_run = variants_run.saturating_add(1);
         let outcome = result.status;
         summaries.push(stats.clone());
+        if index == 0 {
+            baseline_auto = Some(AutoBaseline::from_result(board, &result));
+        }
         let candidate = Candidate {
             result,
             score,
@@ -515,6 +684,9 @@ pub(crate) fn route_board_portfolio(
         variants_configured: variants.len(),
         variants_truncated,
         variants_run,
+        variants_skipped,
+        auto_mode: options.portfolio.auto,
+        auto_skip_reason,
         winner: winner_name,
         winner_index,
         champion_completed,
@@ -608,7 +780,10 @@ pub(crate) mod test_hooks {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_PORTFOLIO_MAX_VARIANTS, PortfolioOptions, PortfolioVariant, VariantScore,
+        AUTO_MAX_BASELINE_CONNECTIONS, AUTO_MAX_BASELINE_PADS, AUTO_MAX_LARGE_BOARD_PASSES,
+        AUTO_MAX_MODERATE_PASSES, AUTO_MIN_HARD_GRID_CELLS, AUTO_SMALL_BOARD_CONNECTIONS,
+        AUTO_SMALL_BOARD_HARD_PASSES, AutoBaseline, DEFAULT_PORTFOLIO_MAX_VARIANTS,
+        PortfolioOptions, PortfolioVariant, VariantScore, auto_gcell_skip_reason, policy_name,
         resolved_status, score_is_better,
     };
     use crate::router::{RouteStatus, RouterOptions};
@@ -628,9 +803,11 @@ mod tests {
     }
 
     #[test]
-    fn default_portfolio_is_off_with_baseline_first_and_gcell_second() {
+    fn default_portfolio_is_auto_on_with_baseline_first_and_gcell_second() {
         let options = PortfolioOptions::default();
-        assert!(!options.enabled);
+        assert!(options.enabled);
+        assert!(options.auto);
+        assert_eq!(policy_name(options.enabled, options.auto), "auto");
         assert_eq!(
             options.selected_variants(),
             vec![PortfolioVariant::Baseline, PortfolioVariant::Gcell]
@@ -660,6 +837,7 @@ mod tests {
     fn selected_variants_dedupe_and_limit_in_order() {
         let options = PortfolioOptions {
             enabled: true,
+            auto: false,
             variants: vec![
                 PortfolioVariant::Baseline,
                 PortfolioVariant::Gcell,
@@ -681,6 +859,7 @@ mod tests {
         );
         let empty = PortfolioOptions {
             enabled: true,
+            auto: false,
             variants: Vec::new(),
             max_variants: 0,
         };
@@ -705,6 +884,7 @@ mod tests {
     fn selected_variants_always_prepends_baseline_and_clamps_max() {
         let options = PortfolioOptions {
             enabled: true,
+            auto: false,
             variants: vec![PortfolioVariant::Gcell],
             max_variants: 99,
         };
@@ -714,6 +894,7 @@ mod tests {
         );
         let baseline_only = PortfolioOptions {
             enabled: true,
+            auto: false,
             variants: vec![PortfolioVariant::Baseline],
             max_variants: 8,
         };
@@ -768,5 +949,110 @@ mod tests {
             ),
             RouteStatus::TimeBudgetExceeded
         );
+    }
+
+    #[test]
+    fn auto_gate_mirrors_structural_gates_and_skips_costly_regressions() {
+        let baseline =
+            |connections: usize, pads: usize, bus: usize, cells: usize, passes: u32| AutoBaseline {
+                connections,
+                pads,
+                dense_bus_crossing_links: bus,
+                grid_cells: cells,
+                passes,
+            };
+        // Shared structural gates: wide crossing dense bus and small boards.
+        assert_eq!(
+            auto_gcell_skip_reason(&baseline(80, 160, 8, 3_000_000, 1)),
+            Some("wide crossing dense bus")
+        );
+        assert_eq!(
+            auto_gcell_skip_reason(&baseline(16, 29, 0, 2_000_000, 1)),
+            Some("small board with few connections")
+        );
+        // Sparse large boards (0083-like) and small many-connection boards
+        // (0003-like) pass the shared gate.
+        assert_eq!(
+            auto_gcell_skip_reason(&baseline(17, 135, 0, 3_930_000, 11)),
+            None
+        );
+        assert_eq!(
+            auto_gcell_skip_reason(&baseline(32, 60, 0, 320_000, 1)),
+            None
+        );
+        // Costly full-base regressions stay on the baseline path.
+        assert_eq!(
+            auto_gcell_skip_reason(&baseline(141, 362, 0, 3_030_000, 2)),
+            Some("connections above auto gcell limit")
+        );
+        assert_eq!(
+            auto_gcell_skip_reason(&baseline(85, 265, 0, 1_410_000, 1)),
+            Some("pad count above auto gcell limit")
+        );
+        assert_eq!(
+            auto_gcell_skip_reason(&baseline(38, 75, 0, 2_560_000, 17)),
+            Some("over-worked medium board below the large-board grid range")
+        );
+        assert_eq!(
+            auto_gcell_skip_reason(&baseline(55, 121, 0, 2_360_000, 17)),
+            Some("over-worked medium board below the large-board grid range")
+        );
+        // A many-pass board on a large grid is hard, not over-worked (0083).
+        assert_eq!(
+            auto_gcell_skip_reason(&baseline(17, 135, 0, 3_930_000, 11)),
+            None
+        );
+        // A small board with deep baseline negotiation is hard enough to race
+        // (0048/0049/0050/0051/0086-like); easy or shallower small boards
+        // stay on baseline (0052, 0054, 0024, 0098-like).
+        assert_eq!(
+            auto_gcell_skip_reason(&baseline(13, 45, 0, 610_000, 16)),
+            None
+        );
+        assert_eq!(
+            auto_gcell_skip_reason(&baseline(10, 25, 0, 440_000, 7)),
+            Some("small board with few connections")
+        );
+        assert_eq!(
+            auto_gcell_skip_reason(&baseline(15, 22, 0, 90_000, 10)),
+            Some("small board with few connections")
+        );
+        assert_eq!(
+            auto_gcell_skip_reason(&baseline(10, 25, 0, 1_680_000, 11)),
+            Some("small board with few connections")
+        );
+        assert_eq!(
+            auto_gcell_skip_reason(&baseline(20, 146, 0, 3_580_000, 1)),
+            None
+        );
+        assert_eq!(
+            auto_gcell_skip_reason(&baseline(24, 31, 0, 1_340_000, 6)),
+            None
+        );
+        // 0496-like wide bus (83 connections, 38 passes) is skipped by the
+        // shared wide-bus gate; even without a wide bus, the large-board pass
+        // cost gate keeps it on baseline.
+        assert_eq!(
+            auto_gcell_skip_reason(&baseline(83, 163, 8, 3_960_000, 38)),
+            Some("wide crossing dense bus")
+        );
+        assert_eq!(
+            auto_gcell_skip_reason(&baseline(83, 163, 0, 3_960_000, 38)),
+            Some("large board with excessive baseline passes")
+        );
+        assert_eq!(AUTO_MAX_BASELINE_CONNECTIONS, 100);
+        assert_eq!(AUTO_MAX_BASELINE_PADS, 250);
+        assert_eq!(AUTO_MAX_MODERATE_PASSES, 10);
+        assert_eq!(AUTO_MIN_HARD_GRID_CELLS, 3_000_000);
+        assert_eq!(AUTO_SMALL_BOARD_CONNECTIONS, 24);
+        assert_eq!(AUTO_SMALL_BOARD_HARD_PASSES, 15);
+        assert_eq!(AUTO_MAX_LARGE_BOARD_PASSES, 20);
+    }
+    #[test]
+    fn policy_names_describe_off_auto_and_always() {
+        assert_eq!(policy_name(false, false), "off");
+        assert_eq!(policy_name(false, true), "off");
+        assert_eq!(policy_name(true, true), "auto");
+        assert_eq!(policy_name(true, false), "always");
     }
 }

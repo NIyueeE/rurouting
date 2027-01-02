@@ -915,19 +915,67 @@ route-evaluated trial, screening counts, displacement, timing and fallback
 state.
 
 
-## Portfolio racing (opt-in)
+## Portfolio racing (auto by default)
 
-`src/portfolio.rs` implements the opt-in driver behind
-`--router.portfolio.enabled`. It wraps a normal route in a deterministic,
-sequential race over a fixed ordered list of `RouterOptions` variants. The
-registry currently holds `baseline` (configured options with the opt-in G-Cell
-corridor planner disabled) and `gcell` (the same options with G-Cell corridor
-guidance enabled); a later `PathFinder` variant is registered by adding its
-enum arm and option transformation. `--router.portfolio.variants` selects and
-orders the list and must start with `baseline`; `--router.portfolio.max_variants`
-truncates it deterministically to 1-8 entries and records the truncation as
-`variants_truncated`. The baseline is always index 0 and remains the fallback
-the other variants must beat.
+`src/portfolio.rs` implements the portfolio driver behind
+`--router.portfolio.enabled` (default `true` with the `auto` policy). It wraps
+a normal route in a deterministic, sequential race over a fixed ordered list of
+`RouterOptions` variants. The registry currently holds `baseline` (configured
+options with the opt-in G-Cell corridor planner disabled) and `gcell` (the same
+options with G-Cell corridor guidance enabled); a later `PathFinder` variant is
+registered by adding its enum arm and option transformation.
+`--router.portfolio.variants` selects and orders the list and must start with
+`baseline`; `--router.portfolio.max_variants` truncates it deterministically to
+1-8 entries and records the truncation as `variants_truncated`. The baseline is
+always index 0 and remains the fallback the other variants must beat.
+
+### Auto policy
+
+`--router.portfolio.enabled` accepts `true`, `false` or `auto`; `true` and
+`auto` both enable racing, and `--router.portfolio.auto <true|false>` selects
+the policy (`true` by default). With auto policy the baseline always runs
+first, and the driver decides whether to launch a later `gcell` variant from
+baseline evidence that is structural on purpose: connections, pads, fine-grid
+area (`grid_width * grid_height`), passes and dense-bus crossing links. It does
+not use reported A* node counts, because GPU hybrid search prunes searches and
+changes that count without changing routes; the same boards are therefore
+selected with GPU search off or on.
+
+Auto skips the `gcell` variant and records the first reason in
+`routing.portfolio.auto_skip_reason` (counting skips in `variants_skipped`) when
+baseline evidence says the board is easy, unsafe or too costly:
+
+- **wide crossing dense bus**: `dense_bus_crossing_links >= 8`, the same
+  `WIDE_CROSSING_BUS_LINKS` threshold used by multi-pin attach and by the
+  shared G-Cell structural gate.
+- **small board with few connections**: `connections < 24` and fine-grid cells
+  `< 3,000,000`, the shared G-Cell small-board gate, unless baseline needed at
+  least 15 passes. Deep baseline negotiation proves a small board is hard
+  rather than easy; for that candidate auto lifts the G-Cell small-board gate
+  while keeping the wide-bus and coarse-plan cost gates. Single-pass small
+  boards stay on baseline because their weighted-cost deltas are tie-break
+  noise and the second route barely pays for itself.
+- **connections above 100**, **pad count at least 250** and **over-worked
+  medium boards** (`connections >= 24`, `passes >= 10`, fine-grid cells
+  `< 3,000,000`): full-base sweeps showed large via increases, extra passes or
+  doubled wall time, or high-fanout boards where the coarse plan competes with
+  fanout.
+- **large board with excessive baseline passes**: `passes >= 20` on a grid of
+  at least 3,000,000 cells (the 0496 shape). A second full route there costs
+  minutes, so auto leaves it on baseline even if its crossing count changes.
+
+Auto's skip gates do not override an explicit opt-in: when the configured
+options already enable G-Cell (`gcell_enabled=true`), the G-Cell candidate
+always runs after the baseline (standalone G-Cell without the race requires
+`portfolio_enabled=false`).
+
+`--router.portfolio.auto=false` with racing enabled is the **always** mode:
+every selected variant runs and the champion is chosen by score. With racing
+disabled (`--router.portfolio.enabled=false`) the single-route code path is
+used and output is unchanged apart from the options echo. The resolved policy
+is reported as `requested_options.portfolio_policy` (`off`, `auto` or
+`always`), and `routing.portfolio.auto_mode` plus `auto_skip_reason` describe
+the auto decision.
 
 Each variant runs through the same single-route path as a standalone call,
 including same-grid sequential retry, adaptive refinement, pad-escape neckdown
@@ -1139,12 +1187,17 @@ legalization in VLSI, adapted to PCB clearances and a KiCad-native flow.
   server-initiated requests, OAuth/OIDC or built-in TLS. Use a TLS reverse
   proxy for remote exposure and set `RURUTING_MCP_TOKEN`; only protocol
   revision 2025-06-18 is supported (other requested versions negotiate to it).
-- Portfolio racing is opt-in and sequential: variants do not run on separate
-  cores, so the default two-variant race about doubles routing work and only
-  one map set/search pool is live at a time. Selection uses routed connections,
-  repair recoveries and weighted route cost only (no DRC term), `route_cost`
-  assumes a shared base grid pitch, and progress/checkpoint callbacks are
-  emitted only for the champion (one final snapshot, not live bests during the
-  race). Selection assumes each variant's router-reported result is physically
-  connected and DRC-clean; it does not rerun connectivity or DRC on the
-  emitted SES. The registry currently ships `baseline` and `gcell`.
+- Portfolio racing defaults to auto mode and is sequential: variants do not run
+  on separate cores, and only one map set/search pool is live at a time. Auto
+  resolves G-Cell after the baseline and runs it only on structurally hard
+  boards, but every selected variant runs a full route when not skipped, so
+  always mode (`portfolio.auto=false`) doubles the work on every board and
+  preflight memory reserves one retained result per selected variant. Selection
+  uses routed connections, repair recoveries and weighted route cost only (no
+  DRC term), `route_cost` assumes a shared base grid pitch, and
+  progress/checkpoint callbacks are emitted only for the champion (one final
+  snapshot, not live bests during the race). Selection assumes each variant's
+  router-reported result is physically connected and DRC-clean; it does not
+  rerun connectivity or DRC on the emitted SES. The registry currently ships
+  `baseline` and `gcell`; PathFinder and copper-attach candidates are not
+  registered because their measured results were mixed or regressive.

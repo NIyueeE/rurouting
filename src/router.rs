@@ -670,6 +670,10 @@ pub struct RouteStats {
     pub window_repair_recovered: usize,
     /// Connections recovered by the structured dense-bus last-mile repair.
     pub dense_bus_recovered: usize,
+    /// Connections assigned to a crossing dense-bus group (`bus_crossing`).
+    /// Portfolio auto-gating uses the same `WIDE_CROSSING_BUS_LINKS` threshold
+    /// as multi-pin attach to skip boards that depend on lane planning.
+    pub dense_bus_crossing_links: usize,
     /// Fanout candidate pads considered.
     pub fanout_candidates: usize,
     /// Fanout candidates that produced no via.
@@ -1631,6 +1635,10 @@ fn stopped_before_maps(
             fanout_vias: 0,
             window_repair_recovered: 0,
             dense_bus_recovered: 0,
+            dense_bus_crossing_links: connections
+                .iter()
+                .filter(|connection| connection.bus_crossing)
+                .count(),
             fanout_candidates: 0,
             fanout_skipped: 0,
             teardrops: 0,
@@ -2134,6 +2142,10 @@ fn route_board_once(
         fanout_vias: fanout_vias.len(),
         window_repair_recovered,
         dense_bus_recovered,
+        dense_bus_crossing_links: connections
+            .iter()
+            .filter(|connection| connection.bus_crossing)
+            .count(),
         fanout_candidates,
         fanout_skipped,
         teardrops: teardrop_traces.len(),
@@ -8348,7 +8360,7 @@ struct AttachSources {
 /// last-mile repair, and attach sources in the main rounds can stop the window
 /// repair from closing the last links (0496). Selected by the dense-bus model,
 /// not by board identity.
-const WIDE_CROSSING_BUS_LINKS: usize = 8;
+pub(crate) const WIDE_CROSSING_BUS_LINKS: usize = 8;
 
 /// Returns the pad cells of every pin currently in `connection.from`'s connected
 /// component on the same net, or an empty list when the extension does not
@@ -11455,6 +11467,8 @@ mod tests {
         options.optimizer = false;
         options.max_threads = 1;
         options.negotiation_rounds = 1;
+        options.portfolio.enabled = false;
+        options.portfolio.auto = false;
         let result = route_board_with_control(&board, &options, &control);
         assert_eq!(result.stats.routed, 1);
         assert!(
@@ -11596,6 +11610,11 @@ mod tests {
             pass_no_improvement_limit: 0,
             cycle_detection: false,
             angle_restriction: super::AngleRestriction::AnyAngle,
+            portfolio: crate::portfolio::PortfolioOptions {
+                enabled: false,
+                auto: false,
+                ..crate::portfolio::PortfolioOptions::default()
+            },
             ..RouterOptions::default()
         };
         let run_partial = |octilinear_style: bool| {
@@ -16179,6 +16198,11 @@ mod tests {
                 enabled,
                 ..crate::gcell::GcellOptions::default()
             },
+            portfolio: crate::portfolio::PortfolioOptions {
+                enabled: false,
+                auto: false,
+                ..crate::portfolio::PortfolioOptions::default()
+            },
             max_threads: 1,
             ..RouterOptions::default()
         }
@@ -16825,6 +16849,7 @@ mod tests {
         let mut options = portfolio_test_options();
         options.portfolio = crate::portfolio::PortfolioOptions {
             enabled: true,
+            auto: false,
             variants: variants.to_vec(),
             max_variants,
         };
@@ -16845,23 +16870,38 @@ mod tests {
     #[test]
     fn portfolio_flag_off_is_identical_to_default_route() {
         let board = two_pin_board();
-        let plain_options = portfolio_test_options();
+        let default_options = portfolio_test_options();
         let mut configured_off = portfolio_test_options();
         configured_off.portfolio = crate::portfolio::PortfolioOptions {
             enabled: false,
+            auto: false,
             variants: vec![crate::portfolio::PortfolioVariant::Gcell],
             max_variants: 1,
         };
-        let plain = route_board(&board, &plain_options);
+        assert!(default_options.portfolio.enabled);
+        assert!(default_options.portfolio.auto);
+        let default = route_board(&board, &default_options);
         let configured = route_board(&board, &configured_off);
-        assert!(plain.stats.portfolio.is_none());
+        let portfolio = default
+            .stats
+            .portfolio
+            .as_ref()
+            .unwrap_or_else(|| panic!("default portfolio stats"));
+        assert!(portfolio.auto_mode);
+        assert_eq!(portfolio.variants_run, 1);
+        assert_eq!(portfolio.variants_skipped, 1);
+        assert_eq!(portfolio.winner, "baseline");
+        assert_eq!(
+            portfolio.auto_skip_reason.as_deref(),
+            Some("small board with few connections")
+        );
         assert!(configured.stats.portfolio.is_none());
-        assert_eq!(plain.traces, configured.traces);
-        assert_eq!(plain.vias, configured.vias);
-        assert_eq!(plain.unrouted.len(), configured.unrouted.len());
-        assert_eq!(plain.status, configured.status);
-        assert_eq!(plain.stats.nodes, configured.stats.nodes);
-        assert_eq!(plain.stats.passes, configured.stats.passes);
+        assert_eq!(default.traces, configured.traces);
+        assert_eq!(default.vias, configured.vias);
+        assert_eq!(default.unrouted.len(), configured.unrouted.len());
+        assert_eq!(default.status, configured.status);
+        assert_eq!(default.stats.nodes, configured.stats.nodes);
+        assert_eq!(default.stats.passes, configured.stats.passes);
     }
 
     #[test]
@@ -16878,10 +16918,13 @@ mod tests {
             base.map.pitch = Some(100);
             base.map.copper_to_edge = 0;
             base.max_threads = 1;
+            base.portfolio.enabled = false;
+            base.portfolio.auto = false;
             let off = route_board(&board, &base);
             let mut on = base.clone();
             on.portfolio = crate::portfolio::PortfolioOptions {
                 enabled: true,
+                auto: false,
                 variants: vec![crate::portfolio::PortfolioVariant::Baseline],
                 max_variants: 1,
             };
@@ -17258,5 +17301,62 @@ mod tests {
         assert_eq!(cancelled_stats.stop_reason.as_deref(), Some("cancelled"));
         assert_eq!(cancelled_stats.variants[0].status, "completed");
         assert_eq!(cancelled_stats.variants.len(), 1);
+    }
+
+    #[test]
+    fn portfolio_auto_skips_gcell_on_easy_board() {
+        let board = two_pin_board();
+        let mut options = portfolio_variant_options(
+            &[
+                crate::portfolio::PortfolioVariant::Baseline,
+                crate::portfolio::PortfolioVariant::Gcell,
+            ],
+            2,
+        );
+        options.portfolio.auto = true;
+        let result = route_board(&board, &options);
+        let stats = result
+            .stats
+            .portfolio
+            .as_ref()
+            .unwrap_or_else(|| panic!("portfolio stats"));
+        assert!(stats.auto_mode);
+        assert_eq!(stats.variants_configured, 2);
+        assert_eq!(stats.variants_run, 1);
+        assert_eq!(stats.variants_skipped, 1);
+        assert_eq!(stats.winner, "baseline");
+        assert_eq!(stats.winner_index, 0);
+        assert_eq!(stats.variants.len(), 1);
+        assert_eq!(
+            stats.auto_skip_reason.as_deref(),
+            Some("small board with few connections")
+        );
+        assert_eq!(stats.stop_reason, None);
+        assert!(stats.champion_completed);
+        assert!(result.stats.gcell.is_none());
+    }
+
+    #[test]
+    fn portfolio_auto_races_explicitly_enabled_gcell() {
+        let board = two_pin_board();
+        let mut options = portfolio_variant_options(
+            &[
+                crate::portfolio::PortfolioVariant::Baseline,
+                crate::portfolio::PortfolioVariant::Gcell,
+            ],
+            2,
+        );
+        options.portfolio.auto = true;
+        options.gcell.enabled = true;
+        let result = route_board(&board, &options);
+        let stats = result
+            .stats
+            .portfolio
+            .as_ref()
+            .unwrap_or_else(|| panic!("portfolio stats"));
+        assert!(stats.auto_mode);
+        assert_eq!(stats.variants_run, 2);
+        assert_eq!(stats.variants_skipped, 0);
+        assert_eq!(stats.auto_skip_reason, None);
     }
 }

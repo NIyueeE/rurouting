@@ -108,7 +108,8 @@ struct Cli {
     gcell_corridor_dilation: Option<u32>,
     gcell_off_penalty_factor: Option<f64>,
     gcell_capacity_scale_permille: Option<u32>,
-    portfolio_enabled: Option<bool>,
+    portfolio_enabled: Option<String>,
+    portfolio_auto: Option<bool>,
     portfolio_variants: Vec<String>,
     portfolio_max_variants: Option<usize>,
     gcell_target_cells: Option<usize>,
@@ -252,6 +253,39 @@ pub fn run(args: &[String]) -> ExitCode {
         },
         None => PlacementEvaluation::default(),
     };
+    let (portfolio_enabled, portfolio_auto) = {
+        let mut enabled = crate::portfolio::DEFAULT_PORTFOLIO_ENABLED;
+        let mut auto = crate::portfolio::DEFAULT_PORTFOLIO_AUTO;
+        let mut disabled_explicitly = false;
+        if let Some(value) = cli.portfolio_enabled.as_deref() {
+            match value {
+                "auto" => {
+                    enabled = true;
+                    auto = true;
+                }
+                "true" => enabled = true,
+                "false" => {
+                    enabled = false;
+                    auto = false;
+                    disabled_explicitly = true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(value) = cli.portfolio_auto {
+            if value && disabled_explicitly {
+                eprintln!(
+                    "rurouting: router.portfolio.auto=true conflicts with router.portfolio.enabled=false"
+                );
+                return ExitCode::from(2);
+            }
+            auto = value;
+            if auto {
+                enabled = true;
+            }
+        }
+        (enabled, auto)
+    };
     let config = RouteConfig {
         max_passes: cli.max_passes.unwrap_or(10),
         max_ripups: cli.max_ripups.unwrap_or(200),
@@ -360,7 +394,8 @@ pub fn run(args: &[String]) -> ExitCode {
         gcell_corridor_dilation: cli.gcell_corridor_dilation.unwrap_or(1),
         gcell_off_penalty_factor: cli.gcell_off_penalty_factor.unwrap_or(0.5),
         gcell_capacity_scale_permille: cli.gcell_capacity_scale_permille.unwrap_or(1000),
-        portfolio_enabled: cli.portfolio_enabled.unwrap_or(false),
+        portfolio_enabled,
+        portfolio_auto,
         portfolio_variants: if cli.portfolio_variants.is_empty() {
             crate::portfolio::DEFAULT_PORTFOLIO_VARIANTS
                 .iter()
@@ -685,14 +720,20 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         if let Some(portfolio) = &stats.portfolio {
             println!(
-                "portfolio: {}/{} variant(s) run, truncated {}, winner {} (index {}, completed {}), stop {}",
+                "portfolio: {}/{} variant(s) run, skipped {}, truncated {}, auto {}, winner {} (index {}, completed {}), stop {}{}",
                 portfolio.variants_run,
                 portfolio.variants_configured,
+                portfolio.variants_skipped,
                 portfolio.variants_truncated,
+                portfolio.auto_mode,
                 portfolio.winner,
                 portfolio.winner_index,
                 portfolio.champion_completed,
                 portfolio.stop_reason.as_deref().unwrap_or("none"),
+                portfolio
+                    .auto_skip_reason
+                    .as_deref()
+                    .map_or_else(String::new, |reason| format!(", skip {reason}")),
             );
             for variant in &portfolio.variants {
                 println!(
@@ -1618,7 +1659,15 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                         Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
                 }
                 "router.portfolio.enabled" => {
-                    cli.portfolio_enabled =
+                    let value = take_value(args, &mut index, inline, name)?;
+                    let lower = value.to_ascii_lowercase();
+                    if lower != "auto" {
+                        parse_bool(&value)?;
+                    }
+                    cli.portfolio_enabled = Some(lower);
+                }
+                "router.portfolio.auto" => {
+                    cli.portfolio_auto =
                         Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
                 }
                 "router.portfolio.variants" => {
@@ -2103,7 +2152,9 @@ OPTIONS:
   --router.gcell.corridor_dilation <n>      corridor near-ring radius in cells (default 1)
   --router.gcell.off_penalty_factor <n>     off-corridor entry penalty multiplier (default 0.5)
   --router.gcell.capacity_scale_permille <n> coarse capacity scale in permille (default 1000)
-  --router.portfolio.enabled <true|false>   opt-in deterministic portfolio racing (default false)
+  --router.portfolio.enabled <true|false|auto>
+                                            portfolio racing: true/auto = baseline first then gated G-Cell, false = off (default true/auto)
+  --router.portfolio.auto <true|false>      auto-gate G-Cell when racing (default true); false races every selected variant
   --router.portfolio.variants <a,b>         ordered variants to race: baseline,gcell (default baseline,gcell)
   --router.portfolio.max_variants <n>       maximum variants run per route, 1-8 (default 4)
   --router.gcell.target_cells <n>           adaptive 0.5 mm cell budget (default 20000)

@@ -216,6 +216,9 @@ pub struct RouteConfig {
     pub gcell_capacity_scale_permille: u32,
     /// Enable opt-in deterministic portfolio racing across router variants.
     pub portfolio_enabled: bool,
+    /// Auto-gate the G-Cell portfolio variant: run it only when deterministic
+    /// baseline evidence marks the board hard and structurally safe.
+    pub portfolio_auto: bool,
     /// Ordered variant names considered by portfolio racing.
     pub portfolio_variants: Vec<String>,
     /// Maximum number of variants run by one route.
@@ -337,7 +340,8 @@ impl Default for RouteConfig {
             gcell_corridor_dilation: 1,
             gcell_off_penalty_factor: 0.5,
             gcell_capacity_scale_permille: 1000,
-            portfolio_enabled: false,
+            portfolio_enabled: crate::portfolio::DEFAULT_PORTFOLIO_ENABLED,
+            portfolio_auto: crate::portfolio::DEFAULT_PORTFOLIO_AUTO,
             portfolio_variants: crate::portfolio::DEFAULT_PORTFOLIO_VARIANTS
                 .iter()
                 .map(|name| (*name).to_string())
@@ -525,6 +529,12 @@ impl RouteConfig {
     }
 
     fn validate_portfolio(&self) -> Result<(), String> {
+        if self.portfolio_auto && !self.portfolio_enabled {
+            return Err(
+                "portfolio_auto requires portfolio_enabled=true or portfolio_enabled=auto"
+                    .to_string(),
+            );
+        }
         if self.portfolio_variants.is_empty() {
             return Err("portfolio_variants must include at least one variant".to_string());
         }
@@ -732,6 +742,7 @@ impl RouteConfig {
     fn portfolio_options(&self) -> crate::portfolio::PortfolioOptions {
         crate::portfolio::PortfolioOptions {
             enabled: self.portfolio_enabled,
+            auto: self.portfolio_auto,
             variants: crate::portfolio::parse_variant_names(&self.portfolio_variants)
                 .unwrap_or_else(|_| vec![crate::portfolio::PortfolioVariant::Baseline]),
             max_variants: self.portfolio_max_variants,
