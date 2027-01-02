@@ -172,6 +172,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   single-cell guard was fixed by that guard (re-run clean at 191.670 mm, 15
   vias). `0496` was not re-run as a portfolio race; see
   `docs/benchmarks.md` for the tables.
+  With GPU hybrid search on (`gpu_search_enabled=true`,
+  `gpu_search_min_nodes=0`), flag-off/baseline-only SES stayed byte-identical
+  to main and the race produced the same champion/SES as with GPU search off;
+  the G-Cell variant's GPU searches fell back on `coarse_guidance` and
+  per-variant `gpu_search_*` counters plus `total_gpu_search_*` totals are
+  reported in `routing.portfolio`.
 
 - Opt-in GPU hybrid search (Stage 2). `--router.gpu.search_enabled true` (MCP
   `gpu_search_enabled: true`) runs CPU A* up to `gpu_search_min_nodes` (default

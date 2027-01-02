@@ -556,6 +556,15 @@ race reported 0 unconnected and 0 error-level DRC records, matched the
 baseline/G-Cell cost ordering on every board, and produced the same SES bytes
 as the winning variant's standalone run.
 
+The interaction with GPU hybrid search was checked separately on D2
+`board_00000`, D3-B `0003` and hard `0473` with `--router.gpu.search_enabled=true
+--router.gpu.search_min_nodes=0`: flag-off and baseline-only SES stayed
+byte-identical to main, and the race with GPU search on produced the same
+champion and SES bytes as with GPU search off. The G-Cell candidate's GPU
+searches fell back on coarse guidance (`coarse_guidance`), e.g. on `0473` 99 of
+164 searches versus 182 fields and 0 fallbacks for baseline; per-variant
+`gpu_search_*` counters and totals appear in `routing.portfolio`.
+
 Two caveats belong with these numbers. The weighted `route_cost` is the
 router's optimizer cost (Manhattan trace length plus the base grid pitch times
 `optimizer_via_penalty_pitches` per via), so a G-Cell cost win can trade

@@ -463,6 +463,14 @@ flag-off 一致性 4/4,竞赛干净 4/4,G-Cell 赢得 `0003_sensorboard_DiffIR`
 15 块板的竞赛结果均为 0 未连接、0 error 级 DRC 记录,每块板均符合
 baseline/G-Cell 代价排序,且冠军 SES 与对应变体单独运行逐字节相同。
 
+与 GPU 混合搜索的交互在 D2 `board_00000`、D3-B `0003` 与硬板 `0473` 上单独
+检查(`--router.gpu.search_enabled=true --router.gpu.search_min_nodes=0`):关闭
+组合竞赛与仅 baseline 的 SES 仍与 main 逐字节相同,开启 GPU 搜索的竞赛产生与
+关闭时相同的冠军和 SES 字节。G-Cell 候选的 GPU 搜索会因粗走廊引导回退
+(`coarse_guidance`),例如 `0473` 的 164 次搜索中有 99 次回退,而 baseline 为
+182 个 field、0 次回退;逐变体 `gpu_search_*` 计数与总计出现在
+`routing.portfolio` 中。
+
 这些数字有两点限定。加权 `route_cost` 是布线器优化器代价(曼哈顿走线长度加
 基准网格间距乘以 `optimizer_via_penalty_pitches` 的每过孔惩罚),因此 G-Cell
 的代价胜利可能以更高的 KiCad 欧氏线长换取更少过孔或更轴对齐的几何(例如 D2

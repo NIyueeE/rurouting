@@ -9694,6 +9694,16 @@ mod tests {
         assert_eq!(variants[0].get("gcell"), Some(&json!(false)));
         assert_eq!(variants[1].get("name"), Some(&json!("gcell")));
         assert_eq!(variants[1].get("gcell"), Some(&json!(true)));
+        for variant in variants {
+            assert_eq!(variant.get("gpu_search_enabled"), Some(&json!(false)));
+            assert_eq!(variant.get("gpu_search_searches"), Some(&json!(0)));
+            assert_eq!(variant.get("gpu_search_fields"), Some(&json!(0)));
+            assert_eq!(variant.get("gpu_search_fallbacks"), Some(&json!(0)));
+        }
+        assert_eq!(portfolio.get("total_gpu_search_searches"), Some(&json!(0)));
+        assert_eq!(portfolio.get("total_gpu_search_fields"), Some(&json!(0)));
+        assert_eq!(portfolio.get("total_gpu_search_fallbacks"), Some(&json!(0)));
+        assert_eq!(portfolio.get("total_gpu_search_ms"), Some(&json!(0)));
         let diagnostics = structured
             .get("diagnostics")
             .and_then(Value::as_array)
