@@ -144,6 +144,7 @@ struct RawDsn {
     clearance_rules: Vec<RawClearanceRule>,
     class_pair_rules: Vec<RawClassPair>,
     flip_style_rotate_first: bool,
+    plane_windows_skipped: usize,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -412,7 +413,15 @@ fn parse_plane(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), Strin
         return Ok(());
     };
     for shape_scope in parts.iter().skip(2) {
-        if shape_scope.list().is_none() {
+        let Some(inner) = shape_scope.list() else {
+            continue;
+        };
+        // Specctra plane `window` scopes describe cutouts inside a plane
+        // polygon. The model represents planes as solid polygons, so the
+        // cutouts are skipped and reported once per document instead of
+        // failing the whole design.
+        if inner.first().and_then(Sexp::atom) == Some("window") {
+            raw.plane_windows_skipped = raw.plane_windows_skipped.saturating_add(1);
             continue;
         }
         let info = parse_shape_scope(shape_scope, scale)?;
@@ -1241,6 +1250,15 @@ fn build_board(
         diagnostics.push(Diagnostic::warning(
             "invalid_outline_dropped",
             format!("dropped {invalid_outlines} degenerate board outline(s)"),
+        ));
+    }
+    if raw.plane_windows_skipped > 0 {
+        diagnostics.push(Diagnostic::warning(
+            "plane_window_skipped",
+            format!(
+                "skipped {} plane window cutout scope(s); planes are treated as solid polygons",
+                raw.plane_windows_skipped
+            ),
         ));
     }
     Ok((
@@ -2385,6 +2403,34 @@ mod tests {
             .collect();
         assert!(codes.contains(&"fixed_copper_map_unconverted"), "{codes:?}");
         assert!(codes.contains(&"fixed_copper_map_unknown_key"), "{codes:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn skips_plane_window_cutouts_with_a_warning() -> Result<(), String> {
+        let dsn = r"(pcb plane_window
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer TopLayer (type signal) (property (index 0)))
+    (layer BottomLayer (type power) (property (index 1)))
+    (boundary (path pcb 0 0 0 100000 0 100000 100000 0 100000 0 0))
+    (plane GND
+      (polygon BottomLayer 0 0 0 100000 0 100000 100000 0 100000 0 0)
+      (window (polygon BottomLayer 0 10000 10000 20000 10000 20000 20000 10000 20000 10000 10000)))
+  )
+  (network
+    (net GND (pins))
+    (class default GND (rule (width 250) (clearance 200))))
+  (wiring)
+)";
+        let (board, diagnostics) = parse_dsn_with_diagnostics(dsn, "plane_window")?;
+        assert_eq!(board.planes.len(), 1, "solid plane polygon is kept");
+        let codes: Vec<&str> = diagnostics
+            .iter()
+            .map(|entry| entry.code.as_str())
+            .collect();
+        assert!(codes.contains(&"plane_window_skipped"), "{codes:?}");
         Ok(())
     }
 }

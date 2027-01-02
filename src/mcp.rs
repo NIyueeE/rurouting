@@ -70,12 +70,13 @@ Route behavior:
 - route is synchronous and long-running; avoid starting overlapping routes for the same board. stdio clients can send notifications/cancelled (hard cancel, no output); HTTP clients can use the async /jobs contract with status, POST /jobs/<id>/stop (graceful stop, finalizes DRC/output and retains the best snapshot) and /cancel endpoints, or the MCP job_submit/job_status/job_stop/job_cancel/job_artifacts/job_artifact tools. HTTP /mcp itself is stateless synchronous JSON; job state is shared server-side.
 - Omit grid_pitch_um to keep adaptive grid refinement. max_threads=0 requests all available logical processors, bounded by server limits.
 - max_grid_refinements bounds automatic finer-grid levels (0 disables them); max_grid_cells_per_layer caps the grid and selects the finest feasible pitch under that cap.
-- stagnation_round_limit defaults to 2 consecutive non-improving negotiation rounds; 0 disables that early stop so negotiation_rounds and time_budget_ms bound the run.
+- stagnation_round_limit defaults to 2 consecutive non-improving negotiation rounds; 0 disables that early stop. oscillation_detection (default true) separately stops negotiation when non-improving rounds repeat or alternate their failed-connection set for oscillation_round_limit matches (default 2; 0 disables it), reporting negotiation_stopped oscillation, routing.oscillation and a negotiation_oscillated diagnostic. Window repair tries deterministic alternate configurations after the baseline and dense-bus repairs only when the opt-in window_repair_alternates is true (default false); routing.window_repair_recovered, window_repair_alternate_recovered, window_repair_variants and dense_bus_recovered report repair outcomes.
 - max_passes=0 removes the pass ceiling; max_ripups and the pass_no_*_limit guards bound each round, and routing.rounds reports end_routed, best_routed and stopped_by. keep_best_pass retains the best pass state for the optimizer.
 - Cost-model, optimizer, adaptive-grid, refinement, fanout/teardrop and octilinear policies are options (for example via_cost, foreign_net_penalty, history_step, history_band_pitches, present_congestion, present_congestion_weight, present_congestion_history_step, reachability_budget_cells, optimizer_via_penalty_pitches, optimizer_detour_threshold_percent, adaptive_grid_pitch_divisor, grid_refinement_factor, fanout_max_distance_cells, teardrop_width_ratio and octilinear_max_iterations); requested_options and effective_options echo them.
-- GPU policy is explicit through gpu_enabled, gpu_policy (auto/always/off), gpu_min_builds, gpu_auto_min_elements, gpu_auto_max_elements, gpu_adapter, gpu_backend, gpu_max_elements and gpu_max_tiles. Opt-in GPU hybrid search is controlled by gpu_search_enabled (default false), gpu_search_min_nodes (default 400000) and gpu_search_mode (prune default or path experimental): CPU A* runs up to the threshold, then an exact GPU reverse cost-to-go field prunes the continuing CPU A* (prune keeps the exact CPU path) or extracts the path (path; tie order can differ); unsupported modes fall back to CPU. routing.gpu_search reports attempts, routes, uploads, fallbacks, ms and reasons, and routing.nodes counts CPU pops only. The default auto policy keeps early map builds on the CPU and attempts the GPU only for later rebuilds inside the size window; gpu_policy=always attempts every eligible build and gpu_policy=off or gpu_enabled=false never uses the GPU. effective_options.gpu_fallback_reason, gpu_policy_reason, gpu_policy_skips and diagnostics explain CPU use, and /health reports the last actual GPU adapter/backend plus retained_jobs, max_retained_jobs and config-size limits.
+- GPU policy is explicit through gpu_enabled, gpu_policy (auto/always/off), gpu_min_builds, gpu_auto_min_elements, gpu_auto_max_elements, gpu_adapter, gpu_backend, gpu_max_elements and gpu_max_tiles. GPU hybrid search defaults on through gpu_search_policy=auto (boards with at least 2500000 layer-cells or 40 connections; skipped boards report auto_skipped without counting fallbacks), with gpu_search_enabled as the master switch (default true; false forces off; an explicit true without gpu_search_policy keeps the legacy always behavior), gpu_search_min_nodes (default 400000) and gpu_search_mode (prune default or path experimental): CPU A* runs up to the threshold, then an exact GPU reverse cost-to-go field prunes the continuing CPU A* (prune keeps the exact CPU path) or extracts the path (path; tie order can differ); unsupported modes and active present-congestion/coarse-guidance costs fall back to CPU. routing.gpu_search reports enabled, policy, attempts, routes, uploads, fallbacks, ms and reasons (auto skips are not fallbacks), and routing.nodes counts CPU pops only. The default auto policy keeps early map builds on the CPU and attempts the GPU only for later rebuilds inside the size window; gpu_policy=always attempts every eligible build and gpu_policy=off or gpu_enabled=false never uses the GPU. effective_options.gpu_fallback_reason, gpu_policy_reason, gpu_policy_skips and diagnostics explain CPU use, and /health reports the last actual GPU adapter/backend plus retained_jobs, max_retained_jobs and config-size limits.
 - Coarse G-Cell corridor guidance is opt-in and disabled by default. RouterOptions.gcell / MCP gcell_* arguments control the adaptive coarse grid (gcell_pitch_um, gcell_target_cells, gcell_max_cells), coarse PathFinder negotiation (gcell_max_iterations, gcell_present_weight, gcell_history_weight, gcell_via_cost, gcell_bend_cost, gcell_capacity_scale_permille, gcell_max_expansions, gcell_max_expansions_per_connection), corridor handoff (gcell_corridor_dilation, gcell_off_penalty_factor, gcell_min_corridor_cells, gcell_layer_agnostic, gcell_guide_bus_links), repair/stage gating (gcell_repair_guidance, gcell_max_guided_rounds) and structural/cost gates (gcell_gate_wide_bus, gcell_min_connections, gcell_min_grid_cells, gcell_max_plan_iterations). The structural gates skip planning (SES/DRC stay baseline, routing.gcell.skipped_reason reports why) on wide crossing dense buses (>= 8 crossing links) and on small boards with few connections (below both gcell_min_connections and gcell_min_grid_cells); the cost gate drops guides when coarse negotiation exceeds gcell_max_plan_iterations, does not converge or exhausts its expansion budget. The planner emits one soft corridor per mapped connection; the detailed A* charges a finite per-coarse-cell-entry penalty and never changes passability, angle rules, via slots or DRC. With gcell_enabled=false the planner is not called and SES/DRC/statistics are identical to a build without G-Cell apart from additive routing.gcell:null and gcell_* option fields. routing.gcell reports grid, capacity, mapped/corridor/skipped counts, iterations, overflow, convergence, budget state and emitted penalties.
-- The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. The optimizer runs only on completed routes; a partial or stopped snapshot reports optimizer_skipped_partial instead of implying optimization. GPU obstacle-map rasterization is auto-policed when built with the gpu feature: the first gpu_min_builds (default 8) map builds of a route stay on the CPU, and later rebuilds use the GPU only when the map is inside the gpu_auto_min_elements..gpu_auto_max_elements window and within gpu_max_elements/gpu_max_tiles. CPU is the fallback; GPU accelerates obstacle maps, and the opt-in gpu_search_enabled path accelerates long A* searches (default off).
+- Geometry-based BGA escape is controlled by bga_escape (auto/on/off, default off; opt-in) and bga_escape_min_pads (default 16): auto detects BGA-like single-layer SMD pad arrays purely from pad geometry (never names), processes outer-ring pads first and places radial-outward stub+via escapes through the existing via/clearance/DFM maps; components that are not BGA-like and boards without detected arrays are unchanged. routing.bga_escape reports the detected arrays, candidate/via/skip counts (null when the stage did not run). Explicit differential-pair metadata is supplied only through rurouting-diff-pairs/1 (diff_pairs inline object/JSON or diff_pairs_file; never inferred from net names): {schema, pairs:[{name?, a, b, gap?, width?, target_skew?}]} in micrometres. Pair-aware routing (diff_pair_routing auto/on/off, default auto) applies the pair trace width (`<= class width and >= board default width`), requires gap `<= pairwise class clearance`, orders the leader `a` before the follower `b`, guides the follower with a soft distance-band cost derived from the leader's routed copper (never changing hard legality), and reports exact post-route minimum gap and coupling; diff_pair_meander (auto/on/off, default auto) equalizes the shorter net with 45-degree meanders validated by the exact clearance and board-edge rules. routing.diff_pairs reports per-pair length, skew before/after, target, exact gap, coupling ratio and meander status (null when no metadata). Coupled dual-net negotiation and arbitrary multi-pin pair coupling are not implemented; pair members stay ordinary single-net A* routes with the soft guide and width/gap policy.
+- The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. The optimizer runs only on completed routes; a partial or stopped snapshot reports optimizer_skipped_partial instead of implying optimization. GPU obstacle-map rasterization is auto-policed when built with the gpu feature: the first gpu_min_builds (default 8) map builds of a route stay on the CPU, and later rebuilds use the GPU only when the map is inside the gpu_auto_min_elements..gpu_auto_max_elements window and within gpu_max_elements/gpu_max_tiles. CPU is the fallback; GPU accelerates obstacle maps, and the gpu_search_policy=auto path accelerates long A* searches on large or dense boards (default auto).
 - angle_restriction defaults to 45_degree for newly routed copper; 90_degree and any_angle are explicit overrides. The rule is enforced while constructing and optimizing routes, not only in a post-pass. Fixed input traces outside the selected angle appear in fixed_non_octilinear_copper and are never rewritten; connections left unrouted under a non-any-angle rule report angle_restriction_unrouted.
 - Via DFM defaults are via_in_pad=false, via_touching_pad=false, hole_to_hole_clearance_um=250 and hole_clearance_um=250. DSN inputs can map drills with via_drills_um or default_via_drill_um; KiCad project net classes supply via_drill without extra mapping. Missing drill data reports via_drill_unknown and effective_options.via_dfm_checked=false instead of silently treating uncheckable holes as clean. via_dfm_fixed_copper defaults to warn: via DFM findings that exist entirely in fixed input copper are reported in drc.fixed_input_violations and do not block success, while new-copper findings stay in drc.violations; error and ignore are explicit alternatives. The drc tool returns input diagnostics, fixed_copper conversion counts and DRC effective_options (including via_dfm_checked).
 - time_budget_ms is a cooperative wall-clock budget; when it expires route returns status partial with the best complete snapshot. graceful stop returns status partial with stop_reason=user_stop and writes the configured outputs; hard cancel remains no-output. memory_budget_mb is a soft admission/preflight budget.
@@ -3146,7 +3147,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "route",
             "title": "Route PCB",
-            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Optional router-guided placement micro-adjustment (placement_enabled=true) nudges movable components within placement_radius_um while keeping DSN/KiCad-locked and placement_fixed_components immovable; candidates are judged by real routing, the result includes a placement report and moved components, and placement_report_output/adjusted_dsn_output/adjusted_pcb_output write the report and adjusted design copies. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. A supplied routing-intent.json (easyeda-routing-intent/1) or inline routing_intent declares pourNets and fixedObstacleNets: those nets are excluded from routing targets, routing.unrouted and failed connections, but their copper remains a physical obstacle in the map and real DRC (even when their class is also in ignore_net_classes); __ROUTING_NO_NET_OBSTACLES__ is always a fixed no-connect obstacle. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Results include pin_escape (connections with no passable pin cell on the returned grid, plus unreachable_pin_refs and an optional pad_escape preview), routing.reachable_connections/routing.unreachable_connections and reason_codes that separate route_unreachable_connections, route_fixed_input_drc and route_new_copper_drc; DRC entries carry pad component/pin references, class/class2 net-class names and new_copper/fixed-input plus same-footprint/placement-fixable counts. pad_escape_width_um sets an absolute local pad-escape neckdown width; unset keeps the 90% class-width neckdown. Routing, placement, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint, GPU policy and G-Cell options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names. Coarse G-Cell guidance is opt-in (gcell_enabled=false by default) and reports its optional statistics in routing.gcell (null when disabled). Opt-in portfolio racing (portfolio_enabled=false by default) races the ordered baseline/G-Cell variants sequentially and reports routing.portfolio (null when disabled). SES verification is on by default (verify_ses=auto): after routing it re-reads the serialized SES and runs the independent verifier (fresh design reload, SES reparse, exact DRC) against the in-memory route, returning ses_verification and failing success on mismatch; ses_verification_output writes the report. verify_ses=true/always forces verification when no route output is requested; verify_ses=false/never disables it and leaves routing and SES output unchanged. Verification never changes emitted SES bytes.",
+            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Optional router-guided placement micro-adjustment (placement_enabled=true) nudges movable components within placement_radius_um while keeping DSN/KiCad-locked and placement_fixed_components immovable; candidates are judged by real routing, the result includes a placement report and moved components, and placement_report_output/adjusted_dsn_output/adjusted_pcb_output write the report and adjusted design copies. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. A supplied routing-intent.json (easyeda-routing-intent/1) or inline routing_intent declares pourNets and fixedObstacleNets: those nets are excluded from routing targets, routing.unrouted and failed connections, but their copper remains a physical obstacle in the map and real DRC (even when their class is also in ignore_net_classes); __ROUTING_NO_NET_OBSTACLES__ is always a fixed no-connect obstacle. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Results include pin_escape (connections with no passable pin cell on the returned grid, plus unreachable_pin_refs and an optional pad_escape preview), routing.reachable_connections/routing.unreachable_connections and reason_codes that separate route_unreachable_connections, route_fixed_input_drc and route_new_copper_drc; DRC entries carry pad component/pin references, class/class2 net-class names and new_copper/fixed-input plus same-footprint/placement-fixable counts. pad_escape_width_um sets an absolute local pad-escape neckdown width; unset keeps the 90% class-width neckdown. Routing, placement, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint, GPU policy and G-Cell options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names. Coarse G-Cell guidance is opt-in (gcell_enabled=false by default) and reports its optional statistics in routing.gcell (null when disabled). Portfolio racing defaults to the auto policy (portfolio_enabled=true): the baseline always runs first, the G-Cell variant runs only when structural baseline evidence says the board is hard and safe, and the champion keeps the best deterministic score; routing.portfolio is null when portfolio_enabled=false. SES verification is on by default (verify_ses=auto): after routing it re-reads the serialized SES and runs the independent verifier (fresh design reload, SES reparse, exact DRC) against the in-memory route, returning ses_verification and failing success on mismatch; ses_verification_output writes the report. verify_ses=true/always forces verification when no route output is requested; verify_ses=false/never disables it and leaves routing and SES output unchanged. Verification never changes emitted SES bytes. bga_escape (auto/on/off, default off) runs a geometry-only BGA escape/fanout planner for detected BGA-like pad arrays (outer-ring-first radial outward stub+vias through the exact via/clearance/DFM maps) and reports routing.bga_escape; diff_pairs/diff_pairs_file supply explicit rurouting-diff-pairs/1 metadata (no net-name inference) with diff_pair_routing and diff_pair_meander (auto/on/off) controlling pair width/leader-first/follower coupling guide and the shorter-net meander equalization, reported in routing.diff_pairs with skew, exact gap and coupling metrics. Opt-in copper_attach=true lets multi-pin A* start on routed same-net trace/via copper of the connection's component, with dependency tracking through rip-up, repair and the optimizer; boards with dense-bus links and runs with octilinear_style_enabled=true keep pad-only attach; effective_options.copper_attach reports whether attach is requested and not combined with octilinear cleanup (dense-bus gating is applied per board).",
             "inputSchema": route_input_schema(),
             "outputSchema": route_output_schema(),
             "annotations": {
@@ -3811,6 +3812,35 @@ fn routing_options_schema() -> Value {
             "minimum": 0,
             "description": "Maximum fanout ring distance in grid cells (default 16)."
         },
+        "bga_escape": {
+            "type": "string",
+            "enum": ["auto", "on", "off"],
+            "description": "Geometry-based BGA escape/fanout policy: auto detects BGA-like single-layer SMD pad arrays and escapes only those components; on forces the radial escape for every component with at least bga_escape_min_pads pads on one layer; off disables the stage (default off; opt-in)."
+        },
+        "bga_escape_min_pads": {
+            "type": "integer",
+            "minimum": 2,
+            "description": "Minimum single-layer SMD pads for a BGA-like pad array (default 16)."
+        },
+        "diff_pairs": {
+            "type": ["object", "string"],
+            "description": "Explicit rurouting-diff-pairs/1 metadata: {schema, pairs:[{name?, a, b, gap?, width?, target_skew?}]} with values in micrometres; inline object or JSON text. Pair membership is never inferred from net names. Cannot be combined with diff_pairs_file."
+        },
+        "diff_pairs_file": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Path to a rurouting-diff-pairs/1 JSON file; relative paths in a job_config resolve from the job file directory."
+        },
+        "diff_pair_routing": {
+            "type": "string",
+            "enum": ["auto", "on", "off"],
+            "description": "Pair-aware routing policy when explicit metadata is present (pair trace width, leader-first ordering, follower distance-band coupling guide and exact gap reporting): auto enables with metadata, on requires metadata, off disables (default auto)."
+        },
+        "diff_pair_meander": {
+            "type": "string",
+            "enum": ["auto", "on", "off"],
+            "description": "Shorter-net length equalization post-pass (45-degree meander validated by exact clearance and board-edge rules, with skew reporting): auto enables with metadata, on requires metadata, off disables (default auto)."
+        },
         "teardrops_enabled": {
             "type": "boolean",
             "description": "Add widened teardrop stubs at pad-to-trace junctions (default false)."
@@ -3854,6 +3884,19 @@ fn routing_options_schema() -> Value {
             "type": "integer",
             "minimum": 0,
             "description": "Consecutive negotiation rounds without improvement that stop the loop; 0 disables the early stop (default 2)."
+        },
+        "oscillation_detection": {
+            "type": "boolean",
+            "description": "Stop negotiation early when non-improving rounds repeat or alternate their failed-connection set (default true)."
+        },
+        "oscillation_round_limit": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Repeated or alternating failed sets without improvement that stop negotiation; 0 disables the early stop (default 2)."
+        },
+        "window_repair_alternates": {
+            "type": "boolean",
+            "description": "Opt-in: try deterministic alternate window configurations after the baseline window repair leaves connections open (default false)."
         },
         "max_steps": {
             "type": "integer",
@@ -3906,7 +3949,12 @@ fn routing_options_schema() -> Value {
         },
         "gpu_search_enabled": {
             "type": "boolean",
-            "description": "Opt-in hybrid search: run CPU A* up to gpu_search_min_nodes, then use an exact GPU reverse cost-to-go field on the shared wgpu device (default false; requires the gpu feature and gpu_enabled)."
+            "description": "Master switch for GPU hybrid search (default true; false forces off; an explicit true without gpu_search_policy keeps the legacy always behavior; requires the gpu feature and gpu_enabled)."
+        },
+        "gpu_search_policy": {
+            "type": "string",
+            "enum": ["auto", "always", "off"],
+            "description": "GPU hybrid search scheduling policy: auto (default) attempts the GPU field only on boards with at least 2500000 layer-cells or 40 connections; always attempts every search above gpu_search_min_nodes; off disables it."
         },
         "gpu_search_min_nodes": {
             "type": "integer",
@@ -3921,6 +3969,10 @@ fn routing_options_schema() -> Value {
         "octilinear_style_enabled": {
             "type": "boolean",
             "description": "Rewrite final traces into clearance-checked octilinear segments (default false)."
+        },
+        "copper_attach": {
+            "type": "boolean",
+            "description": "Opt-in copper-cell mid-trace attach for multi-pin nets: A* may start on routed same-net trace/via copper of the connection's component. Dependency tracking carries attached branches through rip-up, repair and the optimizer; boards with dense-bus links and runs with octilinear_style_enabled=true keep pad-only attach (default false)."
         },
         "octilinear_max_iterations": {
             "type": "integer",
@@ -3956,8 +4008,15 @@ fn routing_options_schema() -> Value {
             "description": "Optional separate live-best DRC path; defaults to drc_output."
         },
         "portfolio_enabled": {
+            "oneOf": [
+                {"type": "boolean"},
+                {"type": "string", "enum": ["auto"]},
+            ],
+            "description": "Portfolio racing: true/'auto' = baseline first then gated G-Cell, false = off (default true with auto policy; see effective_options.portfolio_policy). Champion is chosen by (routed, repair_recovered, route_cost, variant_index), never wall time."
+        },
+        "portfolio_auto": {
             "type": "boolean",
-            "description": "Race deterministic router-option variants sequentially and keep the champion by (routed, repair_recovered, route_cost, variant_index) (default false)."
+            "description": "Auto-gate the G-Cell variant when portfolio racing is enabled: baseline always runs first; G-Cell runs only when structural baseline evidence (connections, pads, grid area, passes, dense-bus crossings) says the board is hard and structurally safe (skips wide crossing dense-bus, easy/small, over-worked and high-pin-count boards). Default true; false races every selected variant. portfolio_enabled='auto' sets this true."
         },
         "portfolio_variants": {
             "type": "array",
@@ -4579,6 +4638,7 @@ fn portfolio_stats_schema() -> Value {
         "additionalProperties": false,
         "required": [
             "variants_configured", "variants_truncated", "variants_run",
+            "variants_skipped", "auto_mode", "auto_skip_reason",
             "winner", "winner_index", "champion_completed", "stop_reason",
             "total_elapsed_ms", "total_nodes", "total_gpu_maps",
             "total_gpu_search_searches", "total_gpu_search_fields",
@@ -4589,6 +4649,9 @@ fn portfolio_stats_schema() -> Value {
             "variants_configured": {"type": "integer"},
             "variants_truncated": {"type": "boolean"},
             "variants_run": {"type": "integer"},
+            "variants_skipped": {"type": "integer"},
+            "auto_mode": {"type": "boolean"},
+            "auto_skip_reason": {"type": ["string", "null"]},
             "winner": {"type": "string"},
             "winner_index": {"type": "integer"},
             "champion_completed": {"type": "boolean"},
@@ -4679,6 +4742,80 @@ fn gcell_stats_json(stats: Option<&crate::gcell::GcellStats>) -> Value {
     })
 }
 
+fn bga_escape_stats_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mode", "arrays", "components", "candidates", "vias", "skipped"],
+        "properties": {
+            "mode": {"type": "string", "enum": ["auto", "on", "off"]},
+            "arrays": {"type": "integer"},
+            "components": {"type": "array", "items": {"type": "string"}},
+            "candidates": {"type": "integer"},
+            "vias": {"type": "integer"},
+            "skipped": {"type": "integer"},
+        },
+    })
+}
+
+fn diff_pair_report_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["routing_mode", "meander_mode", "declared", "error", "pairs"],
+        "properties": {
+            "routing_mode": {"type": "string", "enum": ["auto", "on", "off"]},
+            "meander_mode": {"type": "string", "enum": ["auto", "on", "off"]},
+            "declared": {"type": "boolean"},
+            "error": {"type": ["string", "null"]},
+            "pairs": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                        "name", "a", "b", "width_um", "declared_gap_um",
+                        "class_clearance_um", "gap_um", "pitch_um", "target_skew_um",
+                        "length_a_um", "length_b_um", "skew_before_um", "skew_after_um",
+                        "skew_ok", "min_gap_um", "gap_ok", "coupling_ratio",
+                        "meander_status", "meander_bumps", "meander_added_um",
+                        "meander_rejected"
+                    ],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "a": {"type": "string"},
+                        "b": {"type": "string"},
+                        "width_um": {"type": ["number", "null"]},
+                        "declared_gap_um": {"type": ["number", "null"]},
+                        "class_clearance_um": {"type": "number"},
+                        "gap_um": {"type": "number"},
+                        "pitch_um": {"type": "number"},
+                        "target_skew_um": {"type": "number"},
+                        "length_a_um": {"type": "number"},
+                        "length_b_um": {"type": "number"},
+                        "skew_before_um": {"type": "number"},
+                        "skew_after_um": {"type": "number"},
+                        "skew_ok": {"type": "boolean"},
+                        "min_gap_um": {"type": ["number", "null"]},
+                        "gap_ok": {"type": "boolean"},
+                        "coupling_ratio": {"type": "number"},
+                        "meander_status": {
+                            "type": "string",
+                            "enum": [
+                                "disabled", "already_within_target", "equalized",
+                                "best_effort", "infeasible", "missing_copper"
+                            ]
+                        },
+                        "meander_bumps": {"type": "integer"},
+                        "meander_added_um": {"type": "number"},
+                        "meander_rejected": {"type": "integer"},
+                    },
+                },
+            },
+        },
+    })
+}
+
 fn gcell_stats_schema() -> Value {
     let object = json!({
         "type": "object",
@@ -4765,12 +4902,16 @@ fn route_output_schema() -> Value {
                     "optimizer_cost_before", "optimizer_cost_after", "fanout_vias",
                     "fanout_candidates", "fanout_skipped", "teardrops",
                     "teardrops_skipped", "negotiation_rounds", "negotiation_stopped",
+                    "oscillation", "window_repair_recovered",
+                    "window_repair_alternate_recovered", "window_repair_variants",
+                    "dense_bus_recovered",
                     "present_congestion", "present_congestion_gated",
                     "present_congestion_history_cells",
                     "grid_pitch", "grid_pitch_reason", "grid_width", "grid_height", "gpu_maps",
                     "gpu_search", "grid_refinements", "grid_refinement_attempts",
                     "grid_refinement_skipped", "sequential_retry_attempts",
-                    "style_traces", "rounds", "portfolio", "gcell"
+                    "style_traces", "rounds", "portfolio", "gcell",
+                    "bga_escape", "diff_pairs"
                 ],
                 "properties": {
                     "connections": {"type": "integer"},
@@ -4792,6 +4933,42 @@ fn route_output_schema() -> Value {
                     "teardrops_skipped": {"type": "integer"},
                     "negotiation_rounds": {"type": "integer"},
                     "negotiation_stopped": {"type": ["string", "null"]},
+                    "oscillation": {
+                        "oneOf": [
+                            {"type": "null"},
+                            {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                    "pattern", "round", "matches",
+                                    "failed_connections", "rounds_without_improvement"
+                                ],
+                                "properties": {
+                                    "pattern": {"type": "string", "enum": ["repeated", "alternating"]},
+                                    "round": {"type": "integer"},
+                                    "matches": {"type": "integer"},
+                                    "failed_connections": {"type": "integer"},
+                                    "rounds_without_improvement": {"type": "integer"}
+                                }
+                            }
+                        ]
+                    },
+                    "window_repair_recovered": {"type": "integer"},
+                    "window_repair_alternate_recovered": {"type": "integer"},
+                    "window_repair_variants": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["variant", "attempts", "recovered"],
+                            "properties": {
+                                "variant": {"type": "string"},
+                                "attempts": {"type": "integer"},
+                                "recovered": {"type": "integer"}
+                            }
+                        }
+                    },
+                    "dense_bus_recovered": {"type": "integer"},
                     "present_congestion": {"type": "boolean"},
                     "present_congestion_gated": {"type": "boolean"},
                     "present_congestion_history_cells": {"type": "integer"},
@@ -4807,11 +4984,15 @@ fn route_output_schema() -> Value {
                         "type": "object",
                         "additionalProperties": false,
                         "required": [
-                            "enabled", "searches", "fields", "pruned", "routes", "uploads",
-                            "fallbacks", "ms", "reasons"
+                            "enabled", "policy", "searches", "fields", "pruned", "routes",
+                            "uploads", "fallbacks", "ms", "reasons"
                         ],
                         "properties": {
                             "enabled": {"type": "boolean"},
+                            "policy": {
+                                "type": "string",
+                                "enum": ["auto", "always", "off"]
+                            },
                             "searches": {"type": "integer"},
                             "fields": {"type": "integer"},
                             "pruned": {"type": "integer"},
@@ -4838,6 +5019,18 @@ fn route_output_schema() -> Value {
                         ],
                     },
                     "gcell": gcell_stats_schema(),
+                    "bga_escape": {
+                        "oneOf": [
+                            {"type": "null"},
+                            bga_escape_stats_schema(),
+                        ],
+                    },
+                    "diff_pairs": {
+                        "oneOf": [
+                            {"type": "null"},
+                            diff_pair_report_schema(),
+                        ],
+                    },
                 },
             },
             "unrouted": {
@@ -6177,6 +6370,15 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_bool(args, "cycle_detection")? {
         config.cycle_detection = value;
     }
+    if let Some(value) = arg_bool(args, "oscillation_detection")? {
+        config.oscillation_detection = value;
+    }
+    if let Some(value) = arg_u32(args, "oscillation_round_limit")? {
+        config.oscillation_round_limit = value;
+    }
+    if let Some(value) = arg_bool(args, "window_repair_alternates")? {
+        config.window_repair_alternates = value;
+    }
     if let Some(value) = arg_bool(args, "keep_best_pass")? {
         config.keep_best_pass = value;
     }
@@ -6276,6 +6478,46 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_u32(args, "fanout_max_distance_cells")? {
         config.fanout_max_distance_cells = value;
     }
+    if let Some(value) = arg_str(args, "bga_escape") {
+        if crate::bga::BgaEscapeMode::parse(value).is_none() {
+            return Err("bga_escape must be auto, on or off".to_string());
+        }
+        config.bga_escape = value.to_string();
+    }
+    if let Some(value) = arg_u32(args, "bga_escape_min_pads")? {
+        config.bga_escape_min_pads =
+            usize::try_from(value).map_err(|_| "bga_escape_min_pads too large")?;
+    }
+    if let Some(value) = args.get("diff_pairs").filter(|value| !value.is_null()) {
+        config.diff_pairs = if value.is_object() {
+            crate::diff_pair::DiffPairs::parse_value(value, "diff_pairs argument")?
+        } else if let Some(text) = value.as_str() {
+            crate::diff_pair::DiffPairs::parse_str(text, "diff_pairs argument")?
+        } else {
+            return Err("'diff_pairs' must be an object or a JSON string".to_string());
+        };
+    }
+    if let Some(path) = arg_str(args, "diff_pairs_file").filter(|path| !path.is_empty()) {
+        if config.diff_pairs.is_declared() {
+            return Err("diff_pairs and diff_pairs_file are mutually exclusive".to_string());
+        }
+        let text = fs::read_to_string(path)
+            .map_err(|error| format!("cannot read diff_pairs_file {path}: {error}"))?;
+        config.diff_pairs =
+            crate::diff_pair::DiffPairs::parse_str(&text, &format!("diff_pairs_file {path}"))?;
+    }
+    if let Some(value) = arg_str(args, "diff_pair_routing") {
+        if crate::diff_pair::DiffPairMode::parse(value).is_none() {
+            return Err("diff_pair_routing must be auto, on or off".to_string());
+        }
+        config.diff_pair_routing = value.to_string();
+    }
+    if let Some(value) = arg_str(args, "diff_pair_meander") {
+        if crate::diff_pair::DiffPairMode::parse(value).is_none() {
+            return Err("diff_pair_meander must be auto, on or off".to_string());
+        }
+        config.diff_pair_meander = value.to_string();
+    }
     if let Some(value) = arg_bool(args, "teardrops_enabled")? {
         config.teardrops = value;
     }
@@ -6340,9 +6582,12 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_u32(args, "gpu_auto_max_elements")? {
         config.gpu_auto_max_elements = value;
     }
-    if let Some(value) = arg_bool(args, "gpu_search_enabled")? {
-        config.gpu_search_enabled = value;
-    }
+    let (gpu_search_enabled, gpu_search_policy) = crate::gpu_search::resolve_policy(
+        arg_bool(args, "gpu_search_enabled")?,
+        arg_str(args, "gpu_search_policy"),
+    )?;
+    config.gpu_search_enabled = gpu_search_enabled;
+    config.gpu_search_policy = gpu_search_policy.as_str().to_string();
     if let Some(value) = arg_u64(args, "gpu_search_min_nodes")? {
         config.gpu_search_min_nodes = value;
     }
@@ -6351,6 +6596,9 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     }
     if let Some(value) = arg_bool(args, "octilinear_style_enabled")? {
         config.octilinear_style = value;
+    }
+    if let Some(value) = arg_bool(args, "copper_attach")? {
+        config.copper_attach = value;
     }
     if let Some(value) = arg_u32(args, "octilinear_max_iterations")? {
         config.octilinear_max_iterations = value;
@@ -6483,8 +6731,27 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_u64(args, "placement_time_budget_ms")? {
         config.placement.time_budget_ms = value;
     }
-    if let Some(value) = arg_bool(args, "portfolio_enabled")? {
-        config.portfolio_enabled = value;
+    match args.get("portfolio_enabled") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(value)) => {
+            config.portfolio_enabled = *value;
+            if !*value {
+                config.portfolio_auto = false;
+            }
+        }
+        Some(Value::String(value)) if value.eq_ignore_ascii_case("auto") => {
+            config.portfolio_enabled = true;
+            config.portfolio_auto = true;
+        }
+        Some(_) => {
+            return Err("'portfolio_enabled' must be a boolean or \"auto\"".to_string());
+        }
+    }
+    if let Some(value) = arg_bool(args, "portfolio_auto")? {
+        if value && !config.portfolio_enabled {
+            return Err("'portfolio_auto' requires portfolio racing to be enabled".to_string());
+        }
+        config.portfolio_auto = value;
     }
     if let Some(value) = arg_string_list(args, "portfolio_variants")? {
         config.portfolio_variants = value;
@@ -6558,6 +6825,7 @@ fn load_job_config(path: &str) -> Result<Value, String> {
                 | "adjusted_dsn_output"
                 | "adjusted_pcb_output"
                 | "fixed_copper_map"
+                | "diff_pairs_file"
                 | "ses_verification_output"
                 | "manifest_output"
         ) {
@@ -6666,6 +6934,8 @@ fn requested_options_json(
         "pass_no_ripup_limit": config.pass_no_ripup_limit,
         "pass_no_improvement_limit": config.pass_no_improvement_limit,
         "cycle_detection": config.cycle_detection,
+        "oscillation_detection": config.oscillation_detection,
+        "oscillation_round_limit": config.oscillation_round_limit,
         "keep_best_pass": config.keep_best_pass,
         "verify_ses": config.verify_ses.as_str(),
         "grid_pitch_um": config.grid_pitch_um,
@@ -6699,6 +6969,11 @@ fn requested_options_json(
         "fanout_min_pins": config.fanout_min_pins,
         "fanout_min_distance_cells": config.fanout_min_distance_cells,
         "fanout_max_distance_cells": config.fanout_max_distance_cells,
+        "bga_escape": config.bga_escape,
+        "bga_escape_min_pads": config.bga_escape_min_pads,
+        "diff_pairs": config.diff_pairs.to_json(),
+        "diff_pair_routing": config.diff_pair_routing,
+        "diff_pair_meander": config.diff_pair_meander,
         "teardrops_enabled": config.teardrops,
         "teardrop_width_ratio": config.teardrop_width_ratio,
         "teardrop_length_ratio": config.teardrop_length_ratio,
@@ -6708,6 +6983,7 @@ fn requested_options_json(
         "teardrop_max_width_um": config.teardrop_max_width_um,
         "negotiation_rounds": config.negotiation_rounds,
         "stagnation_round_limit": config.stagnation_round_limit,
+        "window_repair_alternates": config.window_repair_alternates,
         "max_steps": config.max_steps,
         "priority_net_classes": config.priority_net_classes,
         "ignore_net_classes": config.ignore_net_classes,
@@ -6733,9 +7009,11 @@ fn requested_options_json(
         "gpu_auto_min_elements": config.gpu_auto_min_elements,
         "gpu_auto_max_elements": config.gpu_auto_max_elements,
         "gpu_search_enabled": config.gpu_search_enabled,
+        "gpu_search_policy": config.gpu_search_policy,
         "gpu_search_min_nodes": config.gpu_search_min_nodes,
         "gpu_search_mode": config.gpu_search_mode,
         "octilinear_style_enabled": config.octilinear_style,
+        "copper_attach": config.copper_attach,
         "octilinear_max_iterations": config.octilinear_max_iterations,
         "angle_restriction": config.angle_restriction,
         "via_in_pad": config.via_in_pad,
@@ -6752,6 +7030,8 @@ fn requested_options_json(
         "checkpoint_output": config.checkpoint_output,
         "checkpoint_drc_output": config.checkpoint_drc_output,
         "portfolio_enabled": config.portfolio_enabled,
+        "portfolio_auto": config.portfolio_auto,
+        "portfolio_policy": crate::portfolio::policy_name(config.portfolio_enabled, config.portfolio_auto),
         "portfolio_variants": config.portfolio_variants,
         "portfolio_max_variants": config.portfolio_max_variants,
         "gcell_enabled": config.gcell_enabled,
@@ -6833,6 +7113,8 @@ fn effective_options_json(
         "pass_no_ripup_limit": config.pass_no_ripup_limit,
         "pass_no_improvement_limit": config.pass_no_improvement_limit,
         "cycle_detection": config.cycle_detection,
+        "oscillation_detection": config.oscillation_detection,
+        "oscillation_round_limit": config.oscillation_round_limit,
         "keep_best_pass": config.keep_best_pass,
         "verify_ses": config.verify_ses.as_str(),
         "verify_ses_ran": verify_ses_ran,
@@ -6869,6 +7151,11 @@ fn effective_options_json(
         "fanout_min_pins": config.fanout_min_pins,
         "fanout_min_distance_cells": config.fanout_min_distance_cells,
         "fanout_max_distance_cells": config.fanout_max_distance_cells,
+        "bga_escape": config.bga_escape,
+        "bga_escape_min_pads": config.bga_escape_min_pads,
+        "diff_pairs": config.diff_pairs.to_json(),
+        "diff_pair_routing": config.diff_pair_routing,
+        "diff_pair_meander": config.diff_pair_meander,
         "teardrops_enabled": config.teardrops,
         "teardrop_width_ratio": config.teardrop_width_ratio,
         "teardrop_length_ratio": config.teardrop_length_ratio,
@@ -6878,6 +7165,7 @@ fn effective_options_json(
         "teardrop_max_width_um": config.teardrop_max_width_um,
         "negotiation_rounds": config.negotiation_rounds,
         "stagnation_round_limit": config.stagnation_round_limit,
+        "window_repair_alternates": config.window_repair_alternates,
         "max_steps": config.max_steps,
         "priority_net_classes": config.priority_net_classes,
         "ignore_net_classes": config.ignore_net_classes,
@@ -6903,6 +7191,7 @@ fn effective_options_json(
         "gpu_auto_min_elements": config.gpu_auto_min_elements,
         "gpu_auto_max_elements": config.gpu_auto_max_elements,
         "gpu_search_enabled": routing.stats.gpu_search.enabled,
+        "gpu_search_policy": routing.stats.gpu_search.policy,
         "gpu_search_min_nodes": config.gpu_search_min_nodes,
         "gpu_search_mode": config.gpu_search_mode,
         "gpu_used": routing.stats.gpu_status.used,
@@ -6915,6 +7204,7 @@ fn effective_options_json(
         "gpu_policy_skips": routing.stats.gpu_status.policy_skips,
         "gpu_policy_reason": routing.stats.gpu_status.policy_reason,
         "octilinear_style_enabled": config.octilinear_style,
+        "copper_attach": config.copper_attach && !config.octilinear_style,
         "octilinear_max_iterations": config.octilinear_max_iterations,
         "angle_restriction": config.angle_restriction,
         "via_in_pad": config.via_in_pad,
@@ -6963,6 +7253,8 @@ fn effective_options_json(
         "checkpoint_output": config.checkpoint_output,
         "checkpoint_drc_output": config.checkpoint_drc_output,
         "portfolio_enabled": config.portfolio_enabled,
+        "portfolio_auto": config.portfolio_auto,
+        "portfolio_policy": crate::portfolio::policy_name(config.portfolio_enabled, config.portfolio_auto),
         "portfolio_variants": config.portfolio_variants,
         "portfolio_max_variants": config.portfolio_max_variants,
         "portfolio_selected_variants": if config.portfolio_enabled {
@@ -7110,6 +7402,7 @@ fn run_route_with_prepared_inner(
     } = load_design(args, &config.fixed_copper_nets)?;
     config.routing_intent = routing_intent;
     requested_config.routing_intent = config.routing_intent.clone();
+    config.validate_diff_pairs_for_board(&board)?;
     let include_session = arg_bool(args, "include_session")?.unwrap_or(false);
     let output = arg_str(args, "output");
     let drc_output = arg_str(args, "drc_output");
@@ -7492,15 +7785,32 @@ fn run_route_with_prepared_inner(
             ),
         });
     }
+    if let Some(oscillation) = &routing.stats.oscillation {
+        diagnostics.push(Diagnostic {
+            code: "negotiation_oscillated".to_string(),
+            severity: "info".to_string(),
+            message: format!(
+                "negotiation stopped after {} round(s) at routed {}/{} because the {} failed-set pattern matched {} time(s) without improvement (oscillation_round_limit={})",
+                routing.stats.negotiation_rounds,
+                routing.stats.routed,
+                routing.stats.connections,
+                oscillation.pattern.as_str(),
+                oscillation.matches,
+                effective_config.oscillation_round_limit
+            ),
+        });
+    }
     if let Some(portfolio) = &routing.stats.portfolio {
         diagnostics.push(Diagnostic {
             code: "portfolio_summary".to_string(),
             severity: "info".to_string(),
             message: format!(
-                "portfolio ran {}/{} selected variant(s) (truncated {}) in {} ms with {} A* node(s) total; winner {} (index {}, completed {}) with {}/{} routed and route cost {}; race stop {}",
+                "portfolio ran {}/{} selected variant(s), skipped {}, truncated {}, auto {} in {} ms with {} A* node(s) total; winner {} (index {}, completed {}) with {}/{} routed and route cost {}; race stop {}; auto skip {}",
                 portfolio.variants_run,
                 portfolio.variants_configured,
+                portfolio.variants_skipped,
                 portfolio.variants_truncated,
+                portfolio.auto_mode,
                 portfolio.total_elapsed_ms,
                 portfolio.total_nodes,
                 portfolio.winner,
@@ -7522,8 +7832,59 @@ fn run_route_with_prepared_inner(
                     .find(|variant| variant.index == portfolio.winner_index)
                     .map_or(0, |variant| variant.route_cost),
                 portfolio.stop_reason.as_deref().unwrap_or("none"),
+                portfolio.auto_skip_reason.as_deref().unwrap_or("none"),
             ),
         });
+    }
+    if let Some(bga) = &routing.stats.bga_escape {
+        diagnostics.push(Diagnostic {
+            code: "bga_escape_summary".to_string(),
+            severity: "info".to_string(),
+            message: format!(
+                "bga_escape mode {} ran on {} detected/forced array(s) ({}), placing {} via(s) from {} candidate(s) and skipping {}",
+                bga.mode,
+                bga.arrays,
+                bga.components.join(", "),
+                bga.vias,
+                bga.candidates,
+                bga.skipped,
+            ),
+        });
+    }
+    if let Some(diff_pairs) = &routing.stats.diff_pairs {
+        if let Some(error) = &diff_pairs.error {
+            diagnostics.push(Diagnostic {
+                code: "diff_pairs_metadata_error".to_string(),
+                severity: "error".to_string(),
+                message: format!("differential-pair metadata was not applied: {error}"),
+            });
+        }
+        for pair in &diff_pairs.pairs {
+            diagnostics.push(Diagnostic {
+                code: "diff_pair_summary".to_string(),
+                severity: "info".to_string(),
+                message: format!(
+                    "diff_pair {} ({} -> {}): length {:.3}/{:.3} um, skew {:.3} -> {:.3} um (target {:.3} um, ok {}), min gap {} um (required {:.3} um, ok {}), coupling {:.1}%, meander {} with {} bump(s) and {} rejected candidate(s)",
+                    pair.name,
+                    pair.a,
+                    pair.b,
+                    pair.length_a_um,
+                    pair.length_b_um,
+                    pair.skew_before_um,
+                    pair.skew_after_um,
+                    pair.target_skew_um,
+                    pair.skew_ok,
+                    pair.min_gap_um
+                        .map_or_else(|| "n/a".to_string(), |gap| format!("{gap:.3}")),
+                    pair.gap_um,
+                    pair.gap_ok,
+                    pair.coupling_ratio * 100.0,
+                    pair.meander_status.as_str(),
+                    pair.meander_bumps,
+                    pair.meander_rejected,
+                ),
+            });
+        }
     }
     if effective_config.optimizer && effective_config.optimizer_passes > 0 {
         if routing.status == RouteStatus::Completed {
@@ -8010,6 +8371,29 @@ fn run_route_with_prepared_inner(
             "teardrops_skipped": routing_stats.teardrops_skipped,
             "negotiation_rounds": routing_stats.negotiation_rounds,
             "negotiation_stopped": routing_stats.negotiation_stopped,
+            "oscillation": routing_stats.oscillation.as_ref().map(|oscillation| {
+                json!({
+                    "pattern": oscillation.pattern.as_str(),
+                    "round": oscillation.round,
+                    "matches": oscillation.matches,
+                    "failed_connections": oscillation.failed_connections,
+                    "rounds_without_improvement": oscillation.rounds_without_improvement,
+                })
+            }),
+            "window_repair_recovered": routing_stats.window_repair_recovered,
+            "window_repair_alternate_recovered": routing_stats.window_repair_alternate_recovered,
+            "dense_bus_recovered": routing_stats.dense_bus_recovered,
+            "window_repair_variants": routing_stats
+                .window_repair_variants
+                .iter()
+                .map(|variant| {
+                    json!({
+                        "variant": variant.variant,
+                        "attempts": variant.attempts,
+                        "recovered": variant.recovered,
+                    })
+                })
+                .collect::<Vec<Value>>(),
             "present_congestion": routing_stats.present_congestion,
             "present_congestion_gated": routing_stats.present_congestion_gated,
             "present_congestion_history_cells": routing_stats.present_congestion_history_cells,
@@ -8029,6 +8413,14 @@ fn run_route_with_prepared_inner(
                 .as_ref()
                 .map(crate::portfolio::PortfolioStats::to_json),
             "gcell": gcell_stats_json(routing_stats.gcell.as_ref()),
+            "bga_escape": routing_stats
+                .bga_escape
+                .as_ref()
+                .map(crate::bga::BgaEscapeStats::to_json),
+            "diff_pairs": routing_stats
+                .diff_pairs
+                .as_ref()
+                .map(crate::diff_pair::DiffPairReport::to_json),
             "rounds": routing_stats
                 .rounds
                 .iter()
@@ -8167,6 +8559,11 @@ fn interrupted_summary(
             "teardrops_skipped": 0,
             "negotiation_rounds": 0,
             "negotiation_stopped": null,
+            "oscillation": null,
+            "window_repair_recovered": 0,
+            "window_repair_alternate_recovered": 0,
+            "dense_bus_recovered": 0,
+            "window_repair_variants": [],
             "present_congestion": false,
             "present_congestion_gated": false,
             "present_congestion_history_cells": 0,
@@ -9735,6 +10132,7 @@ mod tests {
                 "max_threads": 1,
                 "gpu_enabled": false,
                 "portfolio_enabled": true,
+                "portfolio_auto": false,
                 "portfolio_variants": ["baseline", "gcell"],
                 "portfolio_max_variants": 2,
             }),
@@ -9763,12 +10161,23 @@ mod tests {
             structured.pointer("/effective_options/portfolio_selected_variants"),
             Some(&json!(["baseline", "gcell"]))
         );
+        assert_eq!(
+            structured.pointer("/requested_options/portfolio_auto"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            structured.pointer("/effective_options/portfolio_policy"),
+            Some(&json!("always"))
+        );
         let portfolio = structured
             .pointer("/routing/portfolio")
             .and_then(Value::as_object)
             .ok_or_else(|| "missing routing.portfolio".to_string())?;
         assert_eq!(portfolio.get("variants_configured"), Some(&json!(2)));
         assert_eq!(portfolio.get("variants_run"), Some(&json!(2)));
+        assert_eq!(portfolio.get("variants_skipped"), Some(&json!(0)));
+        assert_eq!(portfolio.get("auto_mode"), Some(&json!(false)));
+        assert_eq!(portfolio.get("auto_skip_reason"), Some(&Value::Null));
         assert_eq!(portfolio.get("variants_truncated"), Some(&json!(false)));
         assert_eq!(portfolio.get("champion_completed"), Some(&json!(true)));
         assert_eq!(portfolio.get("stop_reason"), Some(&Value::Null));
@@ -9803,6 +10212,57 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn route_portfolio_auto_gates_gcell_and_echoes_policy() -> Result<(), String> {
+        let result = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "portfolio_enabled": "auto",
+                "portfolio_variants": ["baseline", "gcell"],
+                "portfolio_max_variants": 2,
+            }),
+        )?;
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        assert_eq!(
+            structured.pointer("/requested_options/portfolio_enabled"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            structured.pointer("/requested_options/portfolio_auto"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            structured.pointer("/effective_options/portfolio_policy"),
+            Some(&json!("auto"))
+        );
+        let portfolio = structured
+            .pointer("/routing/portfolio")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "missing routing.portfolio".to_string())?;
+        assert_eq!(portfolio.get("auto_mode"), Some(&json!(true)));
+        assert_eq!(portfolio.get("variants_configured"), Some(&json!(2)));
+        assert_eq!(portfolio.get("variants_run"), Some(&json!(1)));
+        assert_eq!(portfolio.get("variants_skipped"), Some(&json!(1)));
+        assert_eq!(
+            portfolio.get("auto_skip_reason"),
+            Some(&json!("small board with few connections"))
+        );
+        assert_eq!(portfolio.get("winner"), Some(&json!("baseline")));
+        let variants = portfolio
+            .get("variants")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing portfolio variants".to_string())?;
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants[0].get("name"), Some(&json!("baseline")));
+        Ok(())
+    }
+
     fn normalized_routing(mut routing: Value) -> Value {
         if let Some(rounds) = routing.get_mut("rounds").and_then(Value::as_array_mut) {
             for round in rounds {
@@ -9829,6 +10289,7 @@ mod tests {
                 "max_threads": 1,
                 "gpu_enabled": false,
                 "output": off_output.to_string_lossy(),
+                "portfolio_enabled": false,
             }),
         )?;
         let on = call_tool_result(
@@ -9839,6 +10300,7 @@ mod tests {
                 "gpu_enabled": false,
                 "output": on_output.to_string_lossy(),
                 "portfolio_enabled": true,
+                "portfolio_auto": false,
                 "portfolio_variants": ["baseline"],
                 "portfolio_max_variants": 1,
             }),
@@ -9914,6 +10376,10 @@ mod tests {
                 json!({"portfolio_enabled": true, "portfolio_max_variants": 9}),
                 "between 1 and 8",
             ),
+            (
+                json!({"portfolio_enabled": false, "portfolio_auto": true}),
+                "requires portfolio racing to be enabled",
+            ),
         ] {
             let mut request =
                 json!({"design": fixture("two_pin.dsn"), "max_threads": 1, "gpu_enabled": false});
@@ -9942,6 +10408,7 @@ mod tests {
                 "max_threads": 1,
                 "gpu_enabled": false,
                 "memory_budget_mb": 256,
+                "portfolio_enabled": false,
             }),
         )?;
         let race = call_tool_result(
@@ -10248,6 +10715,31 @@ mod tests {
         }
         let config = super::config_from_args(&json!({"gpu_enabled": true}))?;
         assert!(config.gpu);
+        let default_search = super::config_from_args(&json!({}))?;
+        assert!(default_search.gpu_search_enabled);
+        assert_eq!(default_search.gpu_search_policy, "auto");
+        let legacy_search = super::config_from_args(&json!({"gpu_search_enabled": true}))?;
+        assert!(legacy_search.gpu_search_enabled);
+        assert_eq!(legacy_search.gpu_search_policy, "always");
+        let off_search = super::config_from_args(&json!({"gpu_search_policy": "off"}))?;
+        assert!(!off_search.gpu_search_enabled);
+        assert_eq!(off_search.gpu_search_policy, "off");
+        let auto_search = super::config_from_args(&json!({
+            "gpu_search_enabled": true,
+            "gpu_search_policy": "auto",
+        }))?;
+        assert!(auto_search.gpu_search_enabled);
+        assert_eq!(auto_search.gpu_search_policy, "auto");
+        for invalid in [
+            json!({"gpu_search_policy": "sometimes"}),
+            json!({"gpu_search_enabled": false, "gpu_search_policy": "always"}),
+            json!({"gpu_search_enabled": true, "gpu_search_policy": "off"}),
+        ] {
+            assert!(
+                super::config_from_args(&invalid).is_err(),
+                "expected error for {invalid}"
+            );
+        }
         assert!(super::config_from_args(&json!({"gpu_policy": "sometimes"})).is_err());
         assert!(
             super::config_from_args(&json!({
@@ -10279,6 +10771,10 @@ mod tests {
             "gpu_min_builds",
             "gpu_auto_min_elements",
             "gpu_auto_max_elements",
+            "gpu_search_enabled",
+            "gpu_search_policy",
+            "gpu_search_min_nodes",
+            "gpu_search_mode",
         ] {
             assert!(
                 route
@@ -11143,6 +11639,7 @@ mod tests {
                 "max_steps": 1,
                 "negotiation_rounds": 4,
                 "stagnation_round_limit": 0,
+                "oscillation_detection": false,
                 "gpu_enabled": false,
             }),
         )?;
@@ -11170,6 +11667,62 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn route_reports_oscillation_stop_and_can_disable_it() -> Result<(), String> {
+        let oscillated = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "max_steps": 1,
+                "negotiation_rounds": 6,
+                "stagnation_round_limit": 0,
+                "gpu_enabled": false,
+            }),
+        )?;
+        let structured = oscillated
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        assert_eq!(
+            structured
+                .pointer("/routing/negotiation_rounds")
+                .and_then(Value::as_u64),
+            Some(3)
+        );
+        assert_eq!(
+            structured
+                .pointer("/routing/negotiation_stopped")
+                .and_then(Value::as_str),
+            Some("oscillation")
+        );
+        assert_eq!(
+            structured
+                .pointer("/routing/oscillation/pattern")
+                .and_then(Value::as_str),
+            Some("repeated")
+        );
+        assert_eq!(
+            structured
+                .pointer("/routing/oscillation/round")
+                .and_then(Value::as_u64),
+            Some(3)
+        );
+        assert_eq!(
+            structured
+                .pointer("/routing/oscillation/matches")
+                .and_then(Value::as_u64),
+            Some(2)
+        );
+        let diagnostics = structured
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing diagnostics".to_string())?;
+        assert!(diagnostics.iter().any(|entry| {
+            entry.get("code").and_then(Value::as_str) == Some("negotiation_oscillated")
+        }));
+        Ok(())
+    }
     #[test]
     fn route_reports_round_diagnostics_and_round_policy_options() -> Result<(), String> {
         let result = call_tool_result(
@@ -14422,6 +14975,15 @@ mod tests {
             Some(&json!(true))
         );
         assert_eq!(
+            structured.pointer("/requested_options/gpu_search_policy"),
+            Some(&json!("always")),
+            "explicit gpu_search_enabled=true without a policy keeps the legacy always meaning"
+        );
+        assert_eq!(
+            structured.pointer("/effective_options/gpu_search_policy"),
+            Some(&json!("always"))
+        );
+        assert_eq!(
             structured
                 .pointer("/requested_options/gpu_search_min_nodes")
                 .and_then(Value::as_u64),
@@ -14449,6 +15011,7 @@ mod tests {
             .pointer("/routing/gpu_search")
             .ok_or_else(|| "missing routing.gpu_search".to_string())?;
         assert_eq!(search.get("enabled").and_then(Value::as_bool), Some(false));
+        assert_eq!(search.get("policy").and_then(Value::as_str), Some("always"));
         assert_eq!(search.get("searches").and_then(Value::as_u64), Some(0));
         let reasons = search
             .get("reasons")
@@ -14509,6 +15072,109 @@ mod tests {
                 "expected device_unavailable in {reasons:?}"
             );
         }
+        // Default auto policy: a small board is skipped with its own reason
+        // (not a fallback) and echoes the auto policy as requested/effective.
+        let auto = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "optimizer_enabled": false,
+            }),
+        )?;
+        let structured = auto
+            .get("structuredContent")
+            .ok_or_else(|| "missing auto structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        assert_eq!(
+            structured.pointer("/requested_options/gpu_search_enabled"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            structured.pointer("/requested_options/gpu_search_policy"),
+            Some(&json!("auto"))
+        );
+        assert_eq!(
+            structured.pointer("/effective_options/gpu_search_enabled"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            structured.pointer("/effective_options/gpu_search_policy"),
+            Some(&json!("auto"))
+        );
+        let search = structured
+            .pointer("/routing/gpu_search")
+            .ok_or_else(|| "missing auto gpu_search".to_string())?;
+        assert_eq!(search.get("enabled").and_then(Value::as_bool), Some(false));
+        assert_eq!(search.get("policy").and_then(Value::as_str), Some("auto"));
+        assert_eq!(search.get("searches").and_then(Value::as_u64), Some(0));
+        assert_eq!(search.get("fallbacks").and_then(Value::as_u64), Some(0));
+        let reasons = search
+            .get("reasons")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "auto skip reasons must be an object".to_string())?;
+        let expected = if cfg!(feature = "gpu") {
+            "auto_skipped"
+        } else {
+            "gpu_feature_missing"
+        };
+        assert!(
+            reasons.contains_key(expected),
+            "expected {expected} in {reasons:?}"
+        );
+        assert_eq!(
+            structured
+                .pointer("/routing/routed")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        // Explicit policy plus master switch resolves without conflicting.
+        let explicit_auto = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "optimizer_enabled": false,
+                "gpu_search_enabled": true,
+                "gpu_search_policy": "auto",
+                "gpu_search_min_nodes": 0,
+            }),
+        )?;
+        let structured = explicit_auto
+            .get("structuredContent")
+            .ok_or_else(|| "missing explicit auto structuredContent".to_string())?;
+        assert_eq!(
+            structured.pointer("/requested_options/gpu_search_policy"),
+            Some(&json!("auto"))
+        );
+        assert_eq!(
+            structured.pointer("/effective_options/gpu_search_policy"),
+            Some(&json!("auto"))
+        );
+        let search = structured
+            .pointer("/routing/gpu_search")
+            .ok_or_else(|| "missing explicit auto gpu_search".to_string())?;
+        assert_eq!(search.get("policy").and_then(Value::as_str), Some("auto"));
+        let conflict = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "gpu_search_enabled": false,
+                "gpu_search_policy": "always",
+            }),
+        )?;
+        assert_eq!(
+            conflict.get("isError"),
+            Some(&json!(true)),
+            "contradictory explicit search policy must be rejected"
+        );
+        assert!(
+            conflict
+                .pointer("/content/0/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("conflicts with gpu_search_policy")),
+            "conflict error must name the conflicting option: {conflict}"
+        );
         Ok(())
     }
 
@@ -14527,6 +15193,7 @@ mod tests {
                 "gcell_enabled": true,
                 "gcell_pitch_um": 500.0,
                 "gcell_target_cells": 1_000,
+                "portfolio_enabled": false,
                 "gcell_max_cells": 10_000,
                 "gcell_max_iterations": 2,
                 "gcell_present_weight": 30,
@@ -15115,6 +15782,298 @@ mod tests {
                 .pointer("/properties/ses_verification_output")
                 .is_some()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bga_escape_and_diff_pair_options_are_published_in_schemas() -> Result<(), String> {
+        let route = tool_definition("route")?;
+        for property in [
+            "bga_escape",
+            "bga_escape_min_pads",
+            "diff_pairs",
+            "diff_pairs_file",
+            "diff_pair_routing",
+            "diff_pair_meander",
+        ] {
+            assert!(
+                route
+                    .pointer(&format!("/inputSchema/properties/{property}"))
+                    .is_some(),
+                "route input schema missing {property}"
+            );
+        }
+        for property in ["bga_escape", "diff_pairs"] {
+            assert!(
+                route
+                    .pointer(&format!(
+                        "/outputSchema/properties/routing/properties/{property}"
+                    ))
+                    .is_some(),
+                "route output schema missing routing.{property}"
+            );
+        }
+        let job_schema = super::job_file_schema();
+        for property in [
+            "bga_escape",
+            "bga_escape_min_pads",
+            "diff_pairs",
+            "diff_pairs_file",
+            "diff_pair_routing",
+            "diff_pair_meander",
+        ] {
+            assert!(
+                job_schema
+                    .pointer(&format!("/properties/{property}"))
+                    .is_some(),
+                "job schema missing {property}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn route_bga_escape_reports_detected_array_and_can_be_disabled() -> Result<(), String> {
+        let result = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("bga_escape.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "max_grid_refinements": 0,
+                "negotiation_rounds": 1,
+                "bga_escape": "auto",
+            }),
+        )?;
+        assert_ne!(result.get("isError"), Some(&json!(true)), "{result}");
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        assert_eq!(
+            structured.pointer("/routing/bga_escape/mode"),
+            Some(&json!("auto"))
+        );
+        assert_eq!(
+            structured.pointer("/routing/bga_escape/arrays"),
+            Some(&json!(1))
+        );
+        assert_eq!(
+            structured.pointer("/routing/bga_escape/components"),
+            Some(&json!(["U1"]))
+        );
+        assert_eq!(
+            structured.pointer("/routing/bga_escape/vias"),
+            Some(&json!(16))
+        );
+        assert_eq!(
+            structured.pointer("/routing/bga_escape/candidates"),
+            Some(&json!(16))
+        );
+        assert_eq!(
+            structured.pointer("/routing/bga_escape/skipped"),
+            Some(&json!(0))
+        );
+        assert_eq!(structured.pointer("/success"), Some(&json!(true)));
+        assert!(
+            structured
+                .pointer("/diagnostics")
+                .and_then(Value::as_array)
+                .is_some_and(|items| items
+                    .iter()
+                    .any(|item| item["code"] == "bga_escape_summary")),
+            "{structured}"
+        );
+
+        let off = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("bga_escape.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "max_grid_refinements": 0,
+                "negotiation_rounds": 1,
+                "bga_escape": "off",
+            }),
+        )?;
+        assert_ne!(off.get("isError"), Some(&json!(true)), "{off}");
+        let off_structured = off
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), off_structured, "route")?;
+        assert_eq!(
+            off_structured.pointer("/routing/bga_escape"),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            off_structured.pointer("/routing/fanout_vias"),
+            Some(&json!(0))
+        );
+
+        let bad = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("bga_escape.dsn"),
+                "bga_escape": "sometimes",
+            }),
+        );
+        assert!(
+            bad.is_err(),
+            "invalid bga_escape enum must be rejected: {bad:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture exercises inline/file metadata, no-metadata null output and validation errors"
+    )]
+    fn route_diff_pair_metadata_reports_skew_gap_and_meander() -> Result<(), String> {
+        let metadata = json!({
+            "schema": "rurouting-diff-pairs/1",
+            "pairs": [{"name": "TX", "a": "TXP", "b": "TXN", "gap": 200, "width": 150, "target_skew": 50}],
+        });
+        for pair_input in [
+            json!({"diff_pairs": metadata.clone()}),
+            json!({"diff_pairs_file": fixture("diff_pair.json")}),
+        ] {
+            let mut arguments = json!({
+                "design": fixture("diff_pair.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "max_grid_refinements": 0,
+            });
+            if let (Some(target), Some(extra)) = (arguments.as_object_mut(), pair_input.as_object())
+            {
+                for (key, value) in extra {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            let result = call_tool_result("route", &arguments)?;
+            assert_ne!(result.get("isError"), Some(&json!(true)), "{result}");
+            let structured = result
+                .get("structuredContent")
+                .ok_or_else(|| "missing structuredContent".to_string())?;
+            validate_schema(&route_output_schema(), structured, "route")?;
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/declared"),
+                Some(&json!(true))
+            );
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/pairs/0/name"),
+                Some(&json!("TX"))
+            );
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/pairs/0/a"),
+                Some(&json!("TXP"))
+            );
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/pairs/0/b"),
+                Some(&json!("TXN"))
+            );
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/pairs/0/width_um"),
+                Some(&json!(150.0))
+            );
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/pairs/0/gap_um"),
+                Some(&json!(200.0))
+            );
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/pairs/0/target_skew_um"),
+                Some(&json!(50.0))
+            );
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/pairs/0/skew_ok"),
+                Some(&json!(true))
+            );
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/pairs/0/gap_ok"),
+                Some(&json!(true))
+            );
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/pairs/0/meander_status"),
+                Some(&json!("equalized"))
+            );
+            assert!(
+                structured
+                    .pointer("/routing/diff_pairs/pairs/0/skew_after_um")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|skew| skew <= 50.001),
+                "{structured}"
+            );
+            assert!(
+                structured
+                    .pointer("/routing/diff_pairs/pairs/0/min_gap_um")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|gap| gap >= 199.9),
+                "{structured}"
+            );
+            assert!(
+                structured
+                    .pointer("/routing/diff_pairs/pairs/0/coupling_ratio")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|ratio| ratio > 0.3),
+                "{structured}"
+            );
+            assert_eq!(structured.pointer("/success"), Some(&json!(true)));
+            assert_eq!(
+                structured.pointer("/drc/violations"),
+                Some(&json!([])),
+                "{structured}"
+            );
+        }
+
+        // Without metadata the pair stage stays inactive and reports null.
+        let plain = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("diff_pair.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "max_grid_refinements": 0,
+            }),
+        )?;
+        let plain_structured = plain
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), plain_structured, "route")?;
+        assert_eq!(
+            plain_structured.pointer("/routing/diff_pairs"),
+            Some(&Value::Null)
+        );
+
+        // Validation errors surface before routing.
+        for (extra, needle) in [
+            (
+                json!({"diff_pair_routing": "on"}),
+                "requires explicit diff-pair metadata",
+            ),
+            (
+                json!({"diff_pairs": {"schema": "rurouting-diff-pairs/1", "pairs": [{"a": "TXP", "b": "TXN", "gap": 500}]}}),
+                "exceeds the pairwise class clearance",
+            ),
+            (
+                json!({"diff_pairs": metadata, "diff_pairs_file": fixture("diff_pair.json")}),
+                "mutually exclusive",
+            ),
+        ] {
+            let mut arguments = json!({"design": fixture("diff_pair.dsn")});
+            if let (Some(target), Some(extra_map)) = (arguments.as_object_mut(), extra.as_object())
+            {
+                for (key, value) in extra_map {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            let error = call_tool_result("route", &arguments)?;
+            assert_eq!(error.get("isError"), Some(&json!(true)), "{error}");
+            let text = error
+                .pointer("/content/0/text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            assert!(text.contains(needle), "expected {needle:?} in {error}");
+        }
         Ok(())
     }
 }

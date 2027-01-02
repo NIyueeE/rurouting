@@ -67,20 +67,34 @@ back 连接打包为嵌套扇出后布通 83/83 条连接,没有非连通性 DRC
   [代理布线指南](docs/agent.zh.md)。
 - GPU 障碍图栅格化由 `gpu` Cargo feature 提供,默认使用 auto 建图策略:
   早期建图留在 CPU,只有后续重建位于尺寸窗口内时才尝试 GPU;没有受支持的
-  适配器时自动回退 CPU。 可选的 GPU 混合搜索
+  适配器时自动回退 CPU。GPU 混合搜索也通过 `--router.gpu.search_policy=auto`
+  默认启用:只对网格层单元数至少 2,500,000 或连接数至少 40 的板计算精确 A*
+  cost-to-go 场,在初始化引擎前跳过小板。`always`/`off` 可覆盖策略,旧
+  `--router.gpu.search_enabled` 开关保留显式 true/false 的语义;默认 `prune`
+  模式保持 CPU 路径,`path` 提取为实验性,回退为 CPU。
   (`--router.gpu.search_enabled`)还可在 CPU 前缀之后为长搜索计算精确的 A*
   cost-to-go 场;默认 `prune` 模式保持 CPU 路径,`path` 提取为实验性,回退为
   CPU;该功能默认关闭。
+- 确定性顺序组合竞赛默认以自动模式开启(`--router.portfolio.enabled` 默认
+  true;`--router.portfolio.auto` 默认 true):baseline 始终先运行,G-Cell 候选
+  只在结构上困难的板上运行,因此 G-Cell 未严格胜出时布线输出保持与 baseline
+  等价。always 模式(`portfolio_auto=false`)运行每个选中变体;见
+  [布线器架构](docs/router.zh.md)与[基准与性能](docs/benchmarks.zh.md)。
 - 其他可选引擎阶段(全部默认关闭):粗粒度 G-Cell 走廊引导
-  (`--router.gcell.enabled`)、仅用于软/拆线搜索的近似 PathFinder 风格当前
+  (`--router.gcell.enabled`)、多引脚网络的铜单元中途接入
+  (`--router.attach.copper`)、仅用于软/拆线搜索的近似 PathFinder 风格当前
   拥塞代价(`--router.autorouter.present_congestion`,实验性,不建议用于密集
-  总线板),以及确定性的顺序组合竞赛(`--router.portfolio.enabled`,
-  `baseline` 对 `gcell`)。见[布线器架构](docs/router.zh.md)与
-  [基准与性能](docs/benchmarks.zh.md)。
+  总线板)。
 - 路由策略可通过 CLI、MCP 与 `rurouting-job/1` 配置:轮/pass 保护条件、
   成本模型、优化器、自适应网格/细化、fanout 与泪滴几何、octilinear 清理、
   角度限制、过孔 DFM 与钻孔映射、GPU 策略/适配器/后端/上限,以及服务器作业
   保留限制,并提供结构化诊断。
+- 基于几何的 BGA 逃逸/fanout(`--router.bga_escape`,需显式开启,默认 `off`):仅根据
+  焊盘几何识别单层 SMD 的类 BGA 阵列,并按外环优先、径向向外放置短引线与过孔。
+  显式 `rurouting-diff-pairs/1` 元数据(`--diff_pairs` 或 MCP
+  `diff_pairs`/`diff_pairs_file`;绝不从网络名推断配对关系)可启用差分对
+  线宽、先导网络优先排序、跟随网络的软耦合引导,以及较短网络的蛇形等长后处理,
+  并在 `routing.diff_pairs` 中报告每对的 skew、精确间距与耦合比例。
 - 可选的由布线结果引导的布局微调搜索:在现有布局附近做有界小范围移动
   (默认仅平移,旋转需显式开启)。它是引擎研发选项,不属于代理工作流。锁定与
   用户指定固定器件绝不移动,大器件默认受保护;只有完整布线结果改善时才采用

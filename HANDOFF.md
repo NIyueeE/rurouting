@@ -30,9 +30,197 @@ what is still open.
 ## Current state (2027-01-02)
 
 The bullets below are chronological. The first bullet records the current
-unreleased state after v0.4.0; the dense-bus/fan entries are authoritative for
+unreleased state after v0.4.0;
+
+- Phase 3 integration and default validation (2027-01-02, PR #85, integration
+  tree `6cfd8d9` validated with release binary `rurouting-phase3-6cfd8d9`,
+  sha256 `b2f8a6ac...`; later `5900dae` changed only an MCP description
+  sentence, a usage example and a DSN test). The consolidated PR merges the
+  default promotions and roadmap-tail branches on top of #79/#80/#82: GPU
+  hybrid search auto default (`--router.gpu.search_policy=auto`, prune, 400k
+  nodes, gate `states>=2.5M || connections>=40`), portfolio racing auto
+  default (`portfolio_enabled=true`, `portfolio_auto=true`, shared
+  `gcell_auto_gate` with the hard-small-board lift), SES verification auto
+  default (#79), repair oscillation detection on with order-repeat window guard
+  and alternate variants opt-in (`window_repair_alternates=false`), G-Cell
+  gates and present-congestion gating (both opt-in/off; present
+  `history_step=0`), copper-cell attach opt-in `off`, BGA escape opt-in
+  `off`, explicit `rurouting-diff-pairs/1` diff pairs (auto only with
+  metadata), and the quoted-string UTF-8 fix (`fix/ses-quoted-utf8`
+  `e0a65a3`). Superseded PRs #81/#83/#84 are closed; their commits are
+  preserved in #85. **Validation (full base 247 including `0496`, full D* 247, all
+  default options):** every split Clean Pass, 0 unconnected, 0 DRC;
+  `compare_phase3.py` verdict COMPLETE — no regressions or unexpected changes.
+  Base geometry changes exactly on the portfolio-auto winners: D3-A
+  `0048`/`0050`/`0051`/`0083`, D3-B `0003`/`0005`/`0010`, D3-C
+  `0400`/`0423`/`0473`; D2 and `0496` rows/SES identical; four D3-A
+  boards (`0003`/`0061`/`0074`/`0094`) change only the quoted logo
+  image-name SES line (UTF-8 fix; default `-do` now exits 0, verified with 0
+  mismatches). Base means: D2 342.158 mm unchanged; D3-A 121.011 -> 119.746;
+  D3-B 425.832 -> 422.108; D3-C non-0496 1205.123 -> 1188.007; `0496`
+  631.113378/90/526 unchanged (83/83). A* nodes: base non-0496 1005.25M ->
+  597.66M (-40.5%), with `0496` 1906.70M -> 1184.63M (-37.9%); D* D2*
+  558.38M -> 287.05M, D3-A* 187.29M -> 113.47M, D3-B* 80.90M -> 56.03M,
+  D3-C* 1505.56M -> 709.97M (total 2332.13M -> 1166.53M, -50.0%). D* changes:
+  D3-A* `0048`/`0050`/`0083` (`0051` expected-but-unchanged raw-identical;
+  base D3-A `0051` changed — placement/routing interaction), D3-B*
+  `0003`/`0005`/`0010` (`0005` placement fallback False->True, moved 2->0,
+  split fallbacks 2->3), D3-C* `0400`/`0423` (all other rows including
+  `0473`/`0496` match the combined baseline geometry; `0496` placement was
+  rerun: 0 moved, fallback true, 1910 s; its SES differs from the combined row
+  only in the `host_version` metadata line). Reports:
+  `reference/scratch/runs/finalp3_report.md`, `finalp3_comparison.txt`,
+  `reference/scratch/finalp3/D_STAR_P3_REPORT.md`,
+  `reference/scratch/finalp3_audit/summary.md`,
+  `reference/scratch/reviewer/phase3_review.md`,
+  `reference/scratch/bga_diffpair/POSTMERGE_VALIDATION.md`. Residual limits:
+  diff-pair ADC coupling 0% under merged defaults (skew target still met via
+  meander; soft follower guide, no coupled dual-net negotiation — the pre-merge
+  22.8% was a different default context); BGA/copper opt-in; G-Cell/present
+  opt-in; one non-reproducible `0473` exit-139-after-output flake; two
+  OOM-killed rows (`0626`, `0599`) reran clean; wall times load-confounded.
+
+- BGA escape/fanout and explicit diff-pair support (2027-01-02, feature
+  `feat/bga-diffpair`, opt-in BGA, auto diff pairs only with explicit
+  metadata). `src/bga.rs` detects BGA-like single-layer SMD pad arrays purely
+  from geometry (regular lattice, interior pads, >=16 pads, uniform pitch;
+  never names); `create_bga_escape` escapes detected arrays outer-ring-first
+  with radial-outward stub+vias checked through `via_passable`/`line_clear`
+  and the exact maps. `--router.bga_escape <auto|on|off>` defaults to `off`
+  (opt-in) because fixture evidence is mixed: on bounded runs
+  (`max_passes 6`, `negotiation_rounds 2`, no refinement, CPU) the
+  false-positive garland keeps 38/38 with `off` (32.7M nodes, 8.5 s, 502.24 mm,
+  27 vias) but regresses to 37/38 with `auto` (133.3M nodes, 36.6 s, 539.93 mm,
+  59 vias; generic `fanout` on is 32/38), the partial-escape garland keeps
+  5/24 with `off` (325.6M nodes, 79.12 mm, 2 vias) and drops to 3/24 with
+  `auto` (388.9M nodes, 52.34 mm, 4 vias; generic `fanout` on is identical to
+  off), and PocketBone-BGA400 is unchanged at 193/195 (228.8M nodes,
+  1463.83 mm, 205 vias; `auto` detects one 91-pad array and places 0 legal
+  vias). Feature `off` reproduces the baseline byte-for-byte on all three.
+  On HARD with a 120 s MCP time budget (partial snapshots, load-dependent)
+  baseline fanout off routes 287/356 (300.7M nodes, 130.9 s, 7234.38 mm, 416
+  vias, 0 DRC) and generic fanout on regresses to 278/356 (336.8M nodes,
+  121.8 s, 7042.50 mm, 675 vias); `bga_escape auto` routes 293/356 (342.6M
+  nodes, 126.6 s, 7829.66 mm, 747 vias; 1 array U1, 381 candidates, 214 vias
+  placed, 167 skipped) and auto+fanout is the same 293/356 (339.8M nodes, 121.0
+  s). So the stage helps HARD (+6 vs off, +15 vs generic fanout) but regresses
+  the garland fixtures; it stays opt-in. Five real D3-A boards (exacad_sorted
+  0001-0005) with the feature binary (bga off, no metadata) matched the
+  baseline byte-for-byte in SES and DRC JSON (sha256), with
+  `routing.bga_escape`/`routing.diff_pairs` null; a geometry scan of the 122
+  base DSNs found no BGA-like pad image.
+  `routing.bga_escape` (and CLI `bga_escape:`) reports mode, arrays,
+  components, candidates, vias and skipped.
+  Diff-pair metadata uses explicit `rurouting-diff-pairs/1` documents
+  (`--diff_pairs <json|file>`, `--diff_pairs_file`, MCP `diff_pairs`/
+  `diff_pairs_file`, job fields; never inferred from net names) with
+  `pairs: [{name?, a, b, gap?, width?, target_skew?}]` in micrometres;
+  `--router.diff_pair_routing` and `--router.diff_pair_meander`
+  (`auto|on|off`, both default `auto` when metadata is present) apply pair
+  trace width (<= class width, >= board default), leader-first ordering, a soft
+  follower distance-band guide derived from the leader's copper, exact
+  post-route gap/coupling reporting and a shorter-net 45-degree meander pass
+  validated by `drc::shape_is_clear` and the board-edge rule. Validation
+  rejects a gap above the pairwise class clearance and widths outside the
+  class/default bounds. Synthetic fixture (`tests/fixtures/diff_pair.dsn` +
+  `diff_pair.json`, gap 200, width 150, target skew 50): 3/3 clean, min gap
+  300 um (ok), coupling 76.4%, skew 1002.4 -> 8.3 um, meander equalized (8
+  bumps, +994.1 um); with meander off skew stays 1002.4 um (ok false); with
+  routing off coupling is 0% and min gap 2400 um; routing-off+meander-off and
+  no-metadata runs are identical (WL 30.164 mm). Priority-net-classes-adc-pair
+  with explicit TXN/TXP metadata (gap 200, width 200, target skew 200): plane
+  `window` cutouts are now skipped with a `plane_window_skipped` warning
+  (38 scopes) and the board routes 47/47 clean in 4.08 s (408.73 mm / 52 vias
+  without metadata) with pair lengths 48.56/48.76 mm, skew 2185.8 -> 197.6 um
+  (target ok), min gap 295.0 um (ok), coupling 22.8%, meander equalized (8
+  bumps, +1988.2 um, 152 rejected), total WL 459.89 mm / 56 vias; meander off
+  leaves 47/47 clean. Under the merged Phase 3 defaults the same ADC metadata
+  run still routes 47/47 clean and meets the skew target via meander (2394.5
+  -> 74.9 um) but keeps the lanes apart (min gap 2349.5 um, coupling 0.0%;
+  portfolio auto changes the winner route). Coupled dual-net negotiation is
+  not implemented; skew, exact gap and coupling are reported honestly. Evidence:
+  `reference/scratch/bga_diffpair/REPORT.md` and `runs_*`; tests: 13 targeted
+  unit/MCP tests plus CLI tests for BGA escape, diff-pair metadata/validation
+  and error paths. the dense-bus/fan entries are authoritative for
 0.4.0, and earlier D3-C 9/10, 82/83, 77/83 and v0.2.5/v0.3.0 validation numbers
 record the state at the time of those changes.
+
+- M5 oscillation detection + alternate window repair (2027-01-02, branch
+  `feat/repair-variants`, PR #81, unreleased after v0.4.0; merged main
+  `75ab193` with SES verification default before the final push). Oscillation detection is
+  default on: each negotiation round records its sorted failed-connection set,
+  and non-improving rounds that repeat the same set or alternate between two
+  sets for `oscillation_round_limit` matches (default 2) stop early with
+  `routing.negotiation_stopped: "oscillation"`, structured `routing.oscillation`
+  (`pattern`, `round`, `matches`, `failed_connections`,
+  `rounds_without_improvement`) and a `negotiation_oscillated` diagnostic.
+  Stagnation precedence and default `stagnation_round_limit=2` keep default
+  results unchanged; `oscillation_detection` and `oscillation_round_limit` are
+  echoed in requested/effective options. On spin configs
+  (`stagnation_round_limit=0`, ten rounds) the SMD demo drops from 10 rounds/39
+  passes/18.51M A* nodes to 3/11/5.12M and CONGFLOCK from 10/40/282k to 3/12/91k
+  at the same routed/DRC; `oscillation_detection=false` restores all ten
+  rounds. Default baseline window repair now ends a window round when its
+  promoted order repeats (identical deterministic searches), leaving copper
+  unchanged and cutting A* nodes on failure fixtures: SMD 7.23M -> 5.12M,
+  CONGFLOCK 182k -> 91k, `bm06` 63.45M -> 49.45M, `Issue558` 157.07M ->
+  153.56M; clean/no-repair fixtures are node-identical. The opt-in
+  `--router.autorouter.window_repair_alternates` (default false) adds six
+  deterministic alternate window configs (wide 4 mm/12, narrow 1 mm/6,
+  foreign-first, reverse-length, corridor-rank, bounded exact order
+  enumeration for windows of at most four connections) under a shared 20-trial
+  budget divided fairly across configs with the same commit gate; trials on
+  SMD/CONGFLOCK/`bm06`/`Issue558` recovered no extra connections while adding
+  A* nodes, so it stays opt-in. New routing stats:
+  `window_repair_recovered`, `window_repair_alternate_recovered`,
+  `window_repair_variants` and `dense_bus_recovered` (CLI and MCP). Unit tests
+  cover repeated/alternating tracker patterns, oscillation stop/disable,
+  alternate recovery after baseline failure, inert alternates when baseline
+  recovers, and order enumeration; MCP schema/output, CLI parsing and bilingual
+  router/usage/benchmarks/performance docs are updated. A pre-merge D3-B split
+  run was 10/10 Clean Pass and field-identical to `finalmain_d3b`; the full 247/D*
+  validation completed clean in the Phase 3 integration validation at the top
+  of this file. Evidence under
+  `reference/scratch/repair_variants/`.
+
+- Fixed quoted-string UTF-8 decoding (task-26, 2027-01-02, unreleased after
+  v0.4.0; branch `fix/ses-quoted-utf8`). `src/sexpr.rs` `read_quoted`
+  accumulated each byte via `char::from(byte)` (Latin-1) while `read_atom`
+  decoded UTF-8 and `ses::write_name` wrote UTF-8. Four D3-A DSNs quote a
+  non-ASCII logo image name (`logo-beehive:logo-beehive-7_2х6_7mm` /
+  `...13_2х12_3mm`, raw bytes `D1 85` = U+0445), so in-memory placement images
+  became Latin-1 mojibake, were written as UTF-8 into SES, and were
+  double-decoded by the SES reader; default `verify_ses=auto` therefore made
+  direct CLI `-de <dsn> -do <ses>` exit 1 with `placement_image_mismatch` /
+  `placement_in_memory_mismatch` on `0003_kitspace_grove_adaptor`,
+  `0061_kitspace_temp_breakout`, `0074_kitspace_12V5A_breakout` and
+  `0094_kitspace_gas_sensor` (found by full-base validation of PR #79).
+  `read_quoted` now accumulates raw bytes (escapes inserted as bytes), decodes
+  UTF-8, and falls back to Latin-1 only for invalid byte sequences; quoted and
+  unquoted names decode identically. Validation: release build
+  `target-ses-quoted`, sha256 `d8edb218...`, on the four affected boards with
+  harness design paths: old binary exit 1 with 4 `placement_image_mismatch`/
+  `placement_in_memory_mismatch` findings, new binary exit 0 in quiet `-do`
+  and in `-do -drc` (report `verified: true`, `drc.agreement: true`, 0
+  mismatches, `drc_clean: true`, 0 DRC violations, effective `auto`/true),
+  and standalone `--ses` also verifies with 0 mismatches. Routing fields and
+  A* nodes are identical old vs new; the SES diff is exactly one component
+  image line per board (the logo component, now the unquoted faithful DSN UTF-8
+  name with raw `D1 85` bytes), and the normalized SES matches the recorded
+  `finalmain_d3a` baseline byte-for-byte. A 19-board sample (4 D2, 9 D3-A
+  including unquoted non-ASCII `0041`/`0048`, 3 D3-B, 3 D3-C including
+  `0571`/`0626`) all exit 0 with routing fields and A* nodes equal to
+  `finalmain_*`; non-affected SES are byte-identical and the affected four
+  differ only in the component image line. Evidence:
+  `reference/scratch/ses_quoted_validation/{results.json,run.log,sample/results.json,sample.log}`.
+  Tests: 3 new sexpr unit tests (quoted UTF-8 + escapes, quoted vs unquoted
+  decoding, Latin-1 fallback),
+  `ses::reader_tests::round_trips_non_ascii_quoted_and_unquoted_names` and
+  `verify::tests::quoted_non_ascii_image_name_round_trips_through_verify`;
+  targeted release runs pass and full `just verify` is green on the final tree
+  (fmt, docs gate, clippy, 332 lib + 27 CLI default tests, 303 lib + 27 CLI
+  `--no-default-features`). The other non-ASCII base DSNs (five D3-A and D3-C
+  `0571`/`0626`) carry UTF-8 only in unquoted `PN` atoms and are unchanged.
 
 - SES verification is now on by default for routed runs (task-22, 2027-01-02,
   unreleased after v0.4.0; branch `feat/verify-ses-default`, PR #79).
@@ -116,6 +304,82 @@ record the state at the time of those changes.
   stays default-off and experimental; `0473` +0.2 mm is the only
   default-config geometry change. Evidence dirs: `reference/scratch/runs/pfgate_*`,
   `t21_*`, `/tmp/pf_fix`, `reference/scratch/runs/t21_d3c_present_only`.
+
+- Portfolio auto policy promoted to default (2027-01-02, branch `feat/portfolio-auto`, PR #83; unreleased after v0.4.0). `--router.portfolio.enabled` now defaults to true with the auto policy (`--router.portfolio.auto` default true): the baseline always runs first and G-Cell runs only on structurally hard boards selected from connections, pads, fine-grid area, passes and dense-bus crossing links (GPU-invariant; reported A* nodes are not used), skipping D2/easy/small, wide crossing dense-bus, high-pin-count (>=250 pads), over-worked medium and excessive-pass large boards. Small boards with >=15 baseline passes lift only the candidate's shared G-Cell small-board thresholds (`min_connections`/`min_grid_cells=0`; 0048/0050/0051 recovered; 11-pass 0024 skipped); the structural part calls shared `gcell_auto_gate` after PR #80. Evidence: always vs off complete on D2 (mean WL +1.1%, time +56%), D3-B (+90%) and D3-C (+310%) and partial on D3-A (80/99); auto D3-B 10/10 clean and +13% time, D3-C wins 0400/0423/0473 kept and 0448 baseline, D3-A hard subset 0048/0050/0051/0083 G-Cell wins with 0049 baseline, 28-board D2 auto sample all skipped with byte-identical SES. Full auto 246 (`0496` row reused; wide-bus + 38-pass gates keep baseline) and D* refresh completed clean in the Phase 3 integration validation at the top; D3-A 0048/0050/0051/0083 wins confirmed, D3-A* 0051 unchanged under placement. G-Cell remains opt-in; always mode remains available via `portfolio_auto=false`.
+- GPU search auto policy/default (task-17, unreleased): `feat/gpu-search-auto`
+  (base main `54dfda8`, merged main `75ab193`) promotes GPU hybrid search to default-on through
+  `--router.gpu.search_policy <auto|always|off>` (MCP `gpu_search_policy`,
+  default `auto`) with `gpu_search_enabled` as the master switch default true
+  (`false` forces off; explicit `true` without a policy keeps legacy `always`;
+  contradictory explicit pairs are rejected at the input boundary). `auto`
+  enables the exact prune field only on boards with
+  `grid.cells() * layers >= 2,500,000` or `connections >= 40`; `prune` remains
+  default and `path` experimental; the per-search threshold stays
+  `gpu_search_min_nodes=400000` (D2 12-board CPU sweep: off 43.13 -> 400k
+  32.74 -> 1M 37.78 -> 2M 41.55 -> 4M 42.61). `auto` skips small boards before
+  engine init, records `auto_skipped` as a skip reason (not a fallback;
+  `fallbacks` unchanged), reports `gpu_feature_missing`/`gpu_disabled`/
+  `gpu_policy_off` when unavailable, echoes requested/effective
+  `gpu_search_policy` + effective `gpu_search_enabled`, adds `policy` to
+  `routing.gpu_search` and the CLI `gpu search:` line, and keeps the CLI line
+  quiet under `auto` with zero attempts (explicit `always` keeps it). The
+  preflight `memory_estimate_bytes.gpu_search` now applies the auto gate.
+  Full base 247 + `0496` paired prune-on@400k vs off on the current-main
+  binary: 247/247 SES byte-identical, total A* nodes 1906.7M -> 1209.1M
+  (-36.6%); the auto gate covers 156 eligible base boards (139 attempts;
+  518 attempts/516 fields) + `0496` (491/450), 695.9M of 697.5M saved nodes
+  (excludes D3-A 0035/0051/0077/0085/0086/0091: 1.66M, 0.24%); auto-default
+  base nodes 606.9M vs 1005.3M off (-39.6%). Clean alternating 25-board
+  sample: CPU 202.69 -> 171.54 s (-15.4%), wall 188.26 -> 155.09 s, SES 25/25.
+  `0496` scored prune: Clean Pass, DRC 0, WL 631.113/90 vias identical, SES
+  `ae8eb900...`, 757.86 s vs 747.9 s off (load 10-12; independent on-only run
+  775 vs 1025 s). Present-congestion and coarse G-Cell searches still fall
+  back under `auto` (auto+present and auto+G-Cell tests added). Evidence:
+  `reference/scratch/gpu_auto/` (paired rows, sweep, analysis),
+  `reference/scratch/gpu_search/review/AUTO_GATE_REPORT.md` and
+  `auto_analysis/clean_pairs/`. Auto-default validation on this branch (release
+  `rurouting-gpu-auto-2f4771d`, sha256 `b3671d2a...`): 247/247 SES identical
+  to off and always-on; base 246 nodes 607.68M vs 1005.26M off (-39.55%), with
+  `0496` 1210.22M vs 1906.70M off (-36.5%, +0.09% vs always); attempts 512
+  base + 491 `0496`, `auto_skipped` from per-attempt gating on `0024`/`0004`
+  (coarse/retry grids skipped, SES identical); `0496` auto row 602.54M /
+  491-451-387-40 matches the scored prune run. Independent gpu-profiler
+  validation agreed: full base 246/246 SES/nodes/attempts (nodes 607.68M,
+  attempts 512, fields 510, fallbacks 2, auto_skipped 6), flag-off full base
+  246/246 SES+nodes identical to default with no GPU line, present/G-Cell
+  fallbacks under auto, D* spots `00090`/`0083`/`0473` reproduce always-on
+  nodes; report `review/AUTO_GATE_REPORT.md` §8. Note PR #79's default SES
+  verification exits 1 on D3-A `0003`/`0061`/`0074`/`0094` from a non-ASCII
+  placement-image encoding round-trip (reproduced with flag-off and the
+  verify-default binary; drc-verifier follow-up), not GPU.
+
+- Opt-in copper-cell mid-trace attach (2027-01-02, branch
+  `feat/copper-attach` (b784765) merged into `integration/phase3`, unreleased, default off): main-round A*
+  for MST multi-pin connections may start on passable cells inside routed
+  same-net trace/via copper of the connection's component, not only component
+  pads. `RouteCopper` records `copper_dep` (owner route + join cell) and the
+  anchor pin; rip-up expands to transitive copper dependents (refusing if the
+  closure hits protected routes), repair windows expand to dependents, the
+  optimizer skips routes with copper-attached children, `octilinear_style`
+  cleanup skips parents, neckdown recovery disables copper attach, and any
+  board with a dense-bus link keeps pad-only attach. A final output gate drops
+  any branch whose owner copper no longer covers its join cell; debug builds
+  assert the invariant at every route-set commit. New options
+  `--router.attach.copper` / MCP `copper_attach` (requested/effective echo;
+  effective false when `octilinear_style` is on). Unit tests cover trace/via
+  copper rasterization, lowest-index owner, component anchors, T-junction
+  shortening, rip-up cascade/protect refusal, optimizer parent skip,
+  45/90-degree, determinism, plane-target exclusion, dense-bus/octilinear
+  gates, validator/drop gate and flag-off identity. First evidence: D3-B
+  opt-in 10/10 Clean Pass, 0 DRC/unconnected, mean WL 425.832 -> 424.959 mm
+  (-0.20%), but vias 15.5 -> 16.1 and A* nodes +1.0%; fixtures SMD neutral,
+  CONGFLOCK +4 passes/+40% nodes at same 5/10 and 9 DRC, Issue558 +1 pass/+3.1%
+  nodes at same 94/94 and 0 DRC; flag-off candidate identical to main on all
+  three fixtures, and on D3-B `0001`/`0002`/`0003`/`0005` its SES and DRC JSON
+  were byte-identical to main. Full base-247 and D* validation still pending;
+  keep default off.
+  Evidence: `reference/scratch/runs/copper_d3b` and
+  `reference/scratch/runs/copper_fixtures`.
 - Phase 2 rule-based roadmap increment integrated (2027-01-02, feature merges
   through `580a8fd`, unreleased after v0.4.0; PRs #69-#77). Merged: multi-pin A* attach,
   auto GPU map policy, parallel optimizer and 100k reachability, opt-in
@@ -123,8 +387,8 @@ record the state at the time of those changes.
   opt-in G-Cell corridor guidance (plus the shared optimizer single-cell
   guard), opt-in GPU hybrid search (prune default; path experimental) and
   opt-in portfolio racing (`baseline`/`gcell`). All new stages except the
-  attach/optimizer/runtime fixes and the default-on SES verification (first
-  bullet) default to off; default routing, SES and DRC are unchanged. Combined
+  attach/optimizer/runtime fixes and the default-on SES verification and GPU search auto policy (first two
+  bullets) default to off; default routing, SES and DRC are unchanged. Combined
   default validation: D2 128/128, D3-A 99/99, D3-B
   10/10, D3-C 10/10 and `0496` 83/83 are field/SES/node-identical to the
   post-attach combined baseline with 0 DRC/unconnected; D* 128/128, 99/99,
@@ -180,7 +444,8 @@ record the state at the time of those changes.
   flag-off SES matched `main` on `two_pin` and D2 `board_00000`; prune flag-on/off
   SES and DRC JSON stayed byte-identical on `0626`/`0473`/`0599`/`0083` (nodes
   22.57M/12.52M/25.83M/36.08M; 2 `budget` fallbacks on `0599`); present and
-  coarse fallback tests pass. Default stays off.
+  coarse fallback tests pass. Default stayed off at task-14; superseded by
+  the task-17 auto policy bullet above.
   Evidence directories: `reference/scratch/gpu_search/review/` (gpu-profiler)
   and `reference/scratch/gpu_search/measure/` (gpu-astar).
 
@@ -782,21 +1047,25 @@ that still need a home there:
   modules 1 (DSN clean, exact integer geometry, flat clearance, raster maps and
   DRC sweep), 2-MST, detailed A*, cycle/stagnation/window repair, the exact DRC
   engine, multi-pin attach, opt-in soft/rip-up present-congestion cost, opt-in
-  G-Cell corridor guidance, opt-in portfolio racing (`baseline`/`gcell`) and
-  the SES round-trip verifier (module 8; now default-on for routed runs, first
-  current-state bullet) are implemented. Still open or
+  G-Cell corridor guidance, portfolio racing (`baseline`/`gcell`, auto
+  default-on) and the SES round-trip verifier (module 8; now default-on for
+  routed runs, first current-state bullet) are implemented. Still open or
   partial: full per-resource PathFinder present occupancy with temporary
   sharing/legalization, copper-cell mid-trace attach, push-and-shove (currently
-  a documented non-goal), CP-SAT or local exact repair, BGA escape/fanout,
-  diff-pair input/geometry and meander, oscillation detection, and broader
-  validation on harder/292-board D3-C and BGA/diff-pair fixtures. G-Cell and
+  a documented non-goal), CP-SAT or local exact repair, joint BGA layer/lane
+  escape planning (opt-in geometry-based per-pad BGA escape/fanout now exists
+  but regressed the current BGA fixtures and defaults to off), coupled
+  dual-net differential-pair negotiation (explicit metadata, soft follower
+  coupling and meander equalization now exist; default auto with metadata),
+  oscillation detection, and broader validation on harder/292-board D3-C and
+  BGA/diff-pair fixtures. G-Cell and
   present congestion stay opt-in/default-off because hard-board results are
   mixed (`0496` regresses under present congestion; G-Cell regresses `0099`
-  and needs more passes on `0599`). Portfolio races baseline/G-Cell; a
-  wide-bus gate for present congestion/G-Cell, tie-safe GPU residency/batching
-  or auto policy, copper mid-trace attach, oscillation/window variants, and
-  diff-pair/BGA fixtures are the next candidates. The audit has exact hook
-  points and risk notes.
+  and needs more passes on `0599`). Portfolio auto policy is default-on (see
+  the newest chronological bullet); G-Cell standalone remains opt-in with its
+  structural and cost gates. Copper mid-trace attach, oscillation/window
+  variants, diff-pair/BGA fixtures and GPU residency/batching are the next
+  candidates. The audit has exact hook points and risk notes.
 - GPU acceleration roadmap (2027-01-01): GPU map rasterization is exact but not
   a speedup at current sizes; optimizer A* remains the hottest stage. Stage 1
   exact reverse reachability is merged. Stage 2 GPU hybrid search merged opt-in

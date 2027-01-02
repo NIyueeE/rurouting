@@ -2102,6 +2102,63 @@ mod tests {
     }
 
     #[test]
+    fn quoted_non_ascii_image_name_round_trips_through_verify() {
+        let dsn = r#"(pcb non_ascii
+          (resolution um 10)
+          (unit um)
+          (structure
+            (layer F.Cu (type signal) (property (index 0)))
+            (boundary (path pcb 0  0 0  20000 0  20000 -20000  0 -20000  0 0))
+            (rule (width 250) (clearance 200))
+          )
+          (placement
+            (component "logo beehive 7_2х6_7mm"
+              (place U1 3000 -10000 front 0)
+              (place U2 17000 -10000 front 0)
+            )
+          )
+          (library
+            (image "logo beehive 7_2х6_7mm"
+              (pin Pad800 1 0 0)
+            )
+            (padstack Pad800
+              (shape (circle F.Cu 800))
+              (attach off)
+            )
+          )
+          (network
+            (net SIG (pins U1-1 U2-1))
+            (class default SIG (rule (width 250) (clearance 200)))
+          )
+        )"#;
+        let config = route_config();
+        let original = crate::dsn::parse_dsn(dsn, "non_ascii")
+            .unwrap_or_else(|error| panic!("parse: {error}"));
+        assert_eq!(
+            original.components[0].image, "logo beehive 7_2х6_7mm",
+            "quoted UTF-8 image names must not decode as Latin-1 mojibake"
+        );
+        let routed = route(original.clone(), &config, "non_ascii");
+        assert_eq!(routed.board.components[0].image, "logo beehive 7_2х6_7mm");
+        assert!(
+            routed.ses.contains("(component \"logo beehive 7_2х6_7mm\""),
+            "{}",
+            routed.ses
+        );
+        assert!(!routed.ses.contains('Ã'));
+        assert!(!routed.ses.contains('Â'));
+        let parsed = crate::ses::parse_ses(&routed.ses)
+            .unwrap_or_else(|error| panic!("parse SES: {error}\n{}", routed.ses));
+        assert_eq!(parsed.components[0].image, "logo beehive 7_2х6_7mm");
+        let verification = verify_routed(&original, &config, "non_ascii", &routed);
+        let json = verification.to_json();
+        assert!(verification.verified(), "{json}");
+        assert_eq!(json["counts"]["mismatches"], 0);
+        assert_eq!(json["placement"]["mismatches"], 0);
+        assert_eq!(json["drc"]["agreement"], true);
+    }
+
+    #[test]
     fn fixed_copper_is_not_double_counted() {
         let config = route_config();
         let map = [

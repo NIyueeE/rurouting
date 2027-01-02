@@ -63,6 +63,7 @@ rurouting profile -de tests/fixtures/two_pin.dsn
 | `.kicad_pro` | minimum track/connection width, copper-to-edge clearance (including an explicit zero) and net-class `via_drill` |
 | `.kicad_pcb` | setup trace minima, zone clearance floors, copper `gr_text` keepouts and footprint/pad local clearances |
 | `routing-intent.json` | supplemental `easyeda-routing-intent/1` sidecar for pour-deferred nets and fixed physical obstacles |
+| diff-pair metadata | explicit `rurouting-diff-pairs/1` JSON supplied with `--diff_pairs`/`--diff_pairs_file`, MCP `diff_pairs`/`diff_pairs_file` or a job-file field; pair membership is never inferred from net names |
 | `.ses` | verification-only Specctra session for `--ses` / MCP `drc` `ses`/`ses_text`; not a routing input |
 
 Join supplemental files with `+` after the primary input:
@@ -81,11 +82,59 @@ only be passed to `--ses` (or MCP `drc` `ses`/`ses_text`) for independent
 verification. The `.json` reader expects the Freerouting `KiCad` JSON schema,
 not a `.kicad_pcb` file renamed to `.json`.
 
+### Differential-pair metadata
+
+Differential pairs are never inferred from net names. Pair groups come from an
+explicit `rurouting-diff-pairs/1` JSON document passed as `--diff_pairs <json|file>`
+(inline JSON starting with `{` or a file path), `--diff_pairs_file <file>`, MCP
+`diff_pairs` (object or JSON text) / `diff_pairs_file` (path), or the same
+fields in a `rurouting-job/1` file. All distances are in micrometres:
+
+```json
+{
+  "schema": "rurouting-diff-pairs/1",
+  "pairs": [
+    {"name": "TX", "a": "TXP", "b": "TXN", "gap": 200, "width": 150, "target_skew": 50}
+  ]
+}
+```
+
+`a` is the leader routed first and `b` the follower; `name`, `gap`, `width`
+and `target_skew` are optional (`name` defaults to `a/b`, `gap` to the pairwise
+class clearance, `width` to the class widths, and `target_skew` to 0 = match as
+closely as the geometry allows). Every net may appear in at most one group,
+`a` must differ from `b`, and each group may name only existing nets.
+
+The declared values are validated against the board before routing:
+`width` may narrow the pair traces below their class widths but must not
+exceed either class width or fall below the board default width (the obstacle
+maps are built from class widths and stay conservative only for narrower
+traces); `gap` must not exceed the pairwise class clearance, because the
+ordinary exact clearance map is the hard legality gate and a larger declared
+gap would otherwise be silently violated. Raise the net-class clearance when a
+wider pair gap is needed.
+
+With metadata present, `--router.diff_pair_routing <auto|on|off>` (default
+`auto`) enables the pair trace width, leader-first ordering, the follower's
+soft distance-band coupling guide derived from the leader's routed copper and
+exact post-route gap/coupling reporting; `--router.diff_pair_meander
+<auto|on|off>` (default `auto`) enables the shorter-net length equalization
+pass. `on` requires metadata; `off` disables that stage even when metadata is
+supplied. Without metadata nothing changes and `routing.diff_pairs` is null.
+Coupled dual-net negotiation is not implemented: each pair net is still routed
+by the ordinary single-net A*, so the declared gap and width are enforced and
+measured, the follower is softly guided alongside the leader, and the shorter
+net is equalized by a final meander pass, but the two nets are not routed as
+one simultaneous geometric object. Long, asymmetric or multi-pin pairs may
+therefore end with a lower coupling ratio; the per-pair report states the
+actual lengths, skew before/after, target, exact minimum gap, coupling ratio
+and meander status instead of hiding it.
+
 ### Specctra DSN
 
 | Scope | Supported |
 |-------|-----------|
-| `structure` | layers, boundary shapes (duplicate representations are normalized), via names, width/clearance rules, named keepouts including `wire_keepout`, planes; no-op `grid` scopes are skipped without warnings |
+| `structure` | layers, boundary shapes (duplicate representations are normalized), via names, width/clearance rules, named keepouts including `wire_keepout`, planes; no-op `grid` scopes are skipped without warnings; plane `window` cutout scopes are skipped with a `plane_window_skipped` warning because planes are modeled as solid polygons |
 | `placement` | components, placements, rotation, front/back, `lock_type position`, `place_control` flip style |
 | `library` | images, pins (including pin-local rotation) and image keepouts; padstacks with circle, rect, polygon and path shapes |
 | `network` | nets with pins and `fromto`, net classes with width/clearance rules and `(circuit (use_via ...))` selections |
@@ -284,6 +333,12 @@ rurouting profile -de <design.dsn> [options]
   (default 0 = disabled).
 - `--router.autorouter.cycle_detection <true|false>`: end a round when the
   route, pending set and remaining rip-up budget repeat (default true).
+- `--router.autorouter.oscillation_detection <true|false>`: end negotiation
+  early when non-improving rounds repeat or alternate their failed-connection
+  set (default true). See [router](router.md) for the pattern and resets.
+- `--router.autorouter.oscillation_round_limit <n>`: repeated or alternating
+  failed sets without improvement that trigger the oscillation stop (default 2;
+  0 disables the early stop).
 - `--router.autorouter.keep_best_pass <true|false>`: return and optimize the
   best pass state of each round instead of its final pass (default false).
 - `--router.autorouter.negotiation_rounds <n>`: negotiated-congestion rounds;
@@ -291,6 +346,10 @@ rurouting profile -de <design.dsn> [options]
 - `--router.autorouter.stagnation_round_limit <n>`: stop when this many
   consecutive negotiation rounds fail to improve the best routed count;
   0 disables the early stop (default 2).
+- `--router.autorouter.window_repair_alternates <true|false>`: opt-in; after
+  the baseline window repair (and dense-bus repair, when it runs) leaves
+  connections open, try deterministic alternate window configurations and
+  orderings within a fixed, fairly divided trial budget (default false).
 - `--router.autorouter.max_steps <n>`: deterministic per-search A* step limit
   (default 10000000; 0 removes the limit).
 - `--router.autorouter.via_cost <n>`: step cost added for a via; orthogonal
@@ -369,6 +428,27 @@ rurouting profile -de <design.dsn> [options]
 - `--router.fanout.min_distance_cells <n>` and
   `--router.fanout.max_distance_cells <n>`: fanout ring distance bounds in grid
   cells (defaults 2 and 16).
+- `--router.bga_escape <auto|on|off>`: geometry-based BGA escape/fanout
+  (default `off`, opt-in). `auto` detects BGA-like pad arrays from pad geometry alone
+  (a component's single-layer SMD pads forming a regular row/column lattice
+  with interior pads, at least `--router.bga_escape_min_pads` pads) and escapes
+  only those components; `on` additionally forces the radial escape for any
+  component-layer group with enough SMD pads; `off` disables the stage. Escape
+  places a short stub plus a legal via per pad, outer-ring pads first in the
+  most outward direction the exact via/clearance/DFM maps allow, so outer vias
+  sit outside the array and inner vias fill adjacent interstitial sites while
+  the escape corridors stay open. Generic `fanout` skips pads already handled
+  by BGA escape.
+- `--router.bga_escape_min_pads <n>`: minimum single-layer SMD pads for a
+  BGA-like array (default 16).
+- `--diff_pairs <json|file>`, `--diff_pairs_file <file>`: explicit
+  `rurouting-diff-pairs/1` metadata; see
+  [Differential-pair metadata](#differential-pair-metadata).
+- `--router.diff_pair_routing <auto|on|off>` and
+  `--router.diff_pair_meander <auto|on|off>`: pair-aware routing (width,
+  leader-first ordering, follower guide, gap/coupling report) and shorter-net
+  meander equalization; both default to `auto`, which activates only when
+  explicit pair metadata is present.
 - `--router.teardrops.enabled <true|false>`: add widened teardrop stubs at
   pad-to-trace junctions (default false).
 - `--router.teardrops.width_ratio <n>` and
@@ -381,6 +461,13 @@ rurouting profile -de <design.dsn> [options]
   default 45-degree routing rule does not depend on this flag.
 - `--router.octilinear_style.max_iterations <n>`: simplification iterations per
   trace (default 3).
+- `--router.attach.copper <true|false>`: opt-in copper-cell mid-trace attach
+  for multi-pin nets (default false). Main-round A* may also start on routed
+  same-net trace/via copper of the connection's component, and dependency
+  tracking makes rip-up, window repair and the optimizer move attached branches
+  with their owner. Boards with dense-bus links, guided dense-bus links and
+  runs with `octilinear_style` enabled keep pad-only attach. See
+  [Router architecture](router.md#routing-algorithm).
 - `--angle_restriction <45_degree|90_degree|any_angle>`: board-level angle
   policy for newly routed copper (default `45_degree`). `45_degree` allows
   horizontal, vertical and 45-degree segments; `90_degree` only horizontal and
@@ -421,14 +508,26 @@ rurouting profile -de <design.dsn> [options]
   output.
 - `--checkpoint_drc_output <file>`: live-best DRC path; defaults to the `-drc`
   output.
- - `--router.portfolio.enabled <true|false>`: opt-in deterministic portfolio
-   racing across router-option variants (default false; off keeps the
-   single-route code path and output unchanged). Variants run sequentially and
-   the champion is chosen by `(routed descending, repair_recovered ascending,
-   route_cost ascending, variant_index ascending)`, never by wall time. The
-   baseline variant always runs first and only completed variants are
-   eligible; an interrupted race reports the stop status while keeping the
-   best completed champion (`routing.portfolio.champion_completed`).
+ - `--router.portfolio.enabled <true|false|auto>`: deterministic portfolio
+   racing across router-option variants (default `true` with the `auto`
+   policy; `false` keeps the single-route code path and output unchanged).
+   Variants run sequentially and the champion is chosen by `(routed
+   descending, repair_recovered ascending, route_cost ascending, variant_index
+   ascending)`, never by wall time. The baseline variant always runs first and
+   only completed variants are eligible; an interrupted race reports the stop
+   status while keeping the best completed champion
+   (`routing.portfolio.champion_completed`). `true` and `auto` both enable
+   racing; the resolved policy is echoed as `portfolio_policy`.
+ - `--router.portfolio.auto <true|false>`: auto-gate the G-Cell variant when
+   racing (default `true`). Auto runs the baseline first, then launches G-Cell
+   only when structural baseline evidence (connections, pads, fine-grid area,
+   passes, dense-bus crossing links) says the board is hard and safe; it skips
+   wide crossing dense-bus, easy/small, over-worked, high-pin-count and
+   excessive-pass large boards. Small boards that needed at least 15 baseline
+   passes lift only the candidate's `min_connections`/`min_grid_cells`
+   small-board thresholds (the shared `gcell_auto_gate` keeps wide-bus and
+   coarse-plan cost gates). `false` is always mode and
+   races every selected variant; `auto=true` with `enabled=false` is rejected.
  - `--router.portfolio.variants <a,b>`: ordered variant names; must start with
    `baseline` (default `baseline,gcell`). `baseline` runs the configured options
    with the opt-in G-Cell corridor planner disabled; `gcell` enables it.
@@ -487,14 +586,26 @@ rurouting profile -de <design.dsn> [options]
   auto).
 - `--router.gpu.max_elements <n>` and `--router.gpu.max_tiles <n>`: GPU
   layer-cell and work-tile ceilings (defaults 40000000 and 4000000).
-- `--router.gpu.search_enabled <true|false>`: opt-in GPU hybrid search for
-  long A* searches (default false). It runs CPU A* up to
-  `gpu_search_min_nodes`, then computes an exact reverse cost-to-go field on
-  the shared GPU device and extracts the path; every unsupported or invalid
-  case falls back to CPU A*. It requires the `gpu` feature and enabled GPU
-  map rasterization (`gpu_enabled=true`, `gpu_policy` other than `off`).
+- `--router.gpu.search_enabled <true|false>`: master switch for GPU hybrid
+  search (default true). `false` forces the policy off; an explicit `true`
+  without `--router.gpu.search_policy` keeps the legacy meaning `always`.
+  The search requires the `gpu` feature and enabled GPU map rasterization
+  (`gpu_enabled=true`, `gpu_policy` other than `off`).
+- `--router.gpu.search_policy <auto|always|off>`: GPU hybrid search scheduling
+  policy (default `auto`). `auto` runs the exact GPU reverse cost-to-go field
+  only on boards with at least 2500000 grid layer-cells or 40 connections, so
+  small boards are skipped before engine initialization; the gate is evaluated
+  per route attempt/grid, so refined or retried levels below the threshold are
+  skipped too (merged stats may report `auto_skipped` next to enabled
+  attempts). `always` attempts every search above `gpu_search_min_nodes`;
+  `off` disables it. Contradictory
+  explicit combinations (`search_enabled=false` with `auto`/`always`, or
+  `search_enabled=true` with `off`) exit with code 2. Active
+  present-congestion cost and coarse G-Cell guidance always fall back to CPU
+  A*, including under `auto`.
 - `--router.gpu.search_min_nodes <n>`: CPU A* node threshold before a search
-  may switch to the GPU field (default 400000).
+  may switch to the GPU field (default 400000; the `auto` policy keeps it at
+  400000 because higher thresholds lose most of the node savings).
 - `--router.gpu.search_mode <prune|path>`: GPU search hand-off mode (default
   `prune`): `prune` returns the exact cost-to-go field and optimal bound to the
   continuing CPU A*, which keeps its heuristic, tie order and parent pointers and
@@ -567,10 +678,12 @@ those finer-grid retries but keeps the same-grid sequential retry. With
 the optional octilinear cleanup
 enabled, a changed result prints
 `style: N trace(s) rewritten with octilinear segments`.
-When GPU hybrid search is enabled, has attempts or records a disabled/skip
-reason, the CLI prints one bounded `gpu search: enabled=..., mode=...,
-N attempt(s), F field(s), P prune(s), R path(s), U upload(s), B fallback(s),
-T ms reasons [...]` line; flag-off runs print nothing.
+When GPU hybrid search has attempts, is effectively enabled under an explicit
+`always` policy, or records an unavailable reason, the CLI prints one bounded
+`gpu search: enabled=..., policy=..., mode=..., N attempt(s), F field(s),
+P prune(s), R path(s), U upload(s), B fallback(s), T ms reasons [...]` line;
+the default `auto` policy prints nothing when it skipped a board or made no
+attempt, and `off`/`search_enabled=false` runs print nothing.
 Fixed input traces outside the active angle rule print a `fixed copper:`
 warning; missing DSN drill data prints a `via drill data is missing` warning.
 Fixed-copper map conversions print `fixed copper: ...`; unknown or unconvertible
@@ -873,9 +986,12 @@ do not belong in the file.
   "pass_no_ripup_limit": 1,
   "pass_no_improvement_limit": 0,
   "cycle_detection": true,
+  "oscillation_detection": true,
+  "oscillation_round_limit": 2,
   "keep_best_pass": false,
   "negotiation_rounds": 4,
   "stagnation_round_limit": 2,
+  "window_repair_alternates": false,
   "max_grid_cells_per_layer": 4000000,
   "max_grid_refinements": 2,
   "max_steps": 10000000,
@@ -883,6 +999,8 @@ do not belong in the file.
   "optimizer_detour_threshold_percent": 50,
   "adaptive_grid_pitch_divisor": 4,
   "fanout_max_distance_cells": 16,
+  "bga_escape": "off",
+  "bga_escape_min_pads": 16,
   "teardrop_width_ratio": 2,
   "octilinear_max_iterations": 3,
   "angle_restriction": "45_degree",
@@ -896,15 +1014,19 @@ do not belong in the file.
   "gpu_min_builds": 8,
   "gpu_auto_min_elements": 1000000,
   "gpu_auto_max_elements": 20000000,
-  "gpu_search_enabled": false,
+  "gpu_search_enabled": true,
+  "gpu_search_policy": "auto",
   "gpu_search_min_nodes": 400000,
   "gpu_search_mode": "prune",
   "optimizer_enabled": true,
   "fanout_enabled": false,
+  "diff_pair_routing": "auto",
+  "diff_pair_meander": "auto",
   "teardrops_enabled": false,
   "plane_as_obstacle": false,
   "gpu_enabled": true,
   "octilinear_style_enabled": false,
+  "copper_attach": false,
   "gcell_enabled": false,
   "gcell_layer_agnostic": false,
   "gcell_off_penalty_factor": 0.5,
@@ -913,7 +1035,8 @@ do not belong in the file.
   "checkpoint_drc": false,
   "checkpoint_output": "board.live.ses",
   "checkpoint_drc_output": "board.live.drc.json",
-  "portfolio_enabled": false,
+  "portfolio_enabled": true,
+  "portfolio_auto": true,
   "portfolio_variants": ["baseline", "gcell"],
   "portfolio_max_variants": 4,
   "placement_enabled": false,
@@ -940,14 +1063,21 @@ subset. `adjusted_dsn_output` and `adjusted_pcb_output` require a file-based
 `design` containing a `.dsn` and a supplemental `.kicad_pcb` respectively.
 `routing-intent.json` can be part of the `design` string or a sibling of the
 design; a `routing_intent` object in the job file is also accepted (but not
-combined with file/sibling intent).
+combined with file/sibling intent). `diff_pairs` (inline `rurouting-diff-pairs/1`
+object) or `diff_pairs_file` (path resolved from the job file directory) supply
+explicit differential-pair metadata; `bga_escape`, `bga_escape_min_pads`,
+`diff_pair_routing` and `diff_pair_meander` use the same names as on the CLI.
 
-Portfolio racing is exposed on `route` as `portfolio_enabled`,
+Portfolio racing is exposed on `route` as `portfolio_enabled`, `portfolio_auto`,
 `portfolio_variants` and `portfolio_max_variants` (job files use the same
-names). `requested_options` echoes those three fields; `effective_options`
-adds `portfolio_selected_variants`, the ordered deduplicated variant list after
+names). `portfolio_enabled` is true by default with the auto policy and accepts
+a boolean or `"auto"`; `portfolio_auto` defaults to true and `false` runs the
+always race. `requested_options` echoes those fields; `effective_options` adds
+`portfolio_policy` (`off`, `auto` or `always`) and
+`portfolio_selected_variants`, the ordered deduplicated variant list after
 `max_variants` truncation. When enabled, `routing.portfolio` reports
-`variants_configured`, `variants_truncated`, `variants_run`, `winner`,
+`variants_configured`, `variants_truncated`, `variants_run`,
+`variants_skipped`, `auto_mode`, `auto_skip_reason`, `winner`,
 `winner_index`, `champion_completed`, `stop_reason`, `total_elapsed_ms`,
 `total_nodes`, `total_gpu_maps` and a `variants` array whose entries carry
 `index`, `name`, `routed`, `connections`, `repair_recovered`, `route_cost`,
@@ -956,7 +1086,7 @@ adds `portfolio_selected_variants`, the ordered deduplicated variant list after
 `passes`, `gpu_maps`, optimizer counters, `rounds`, `gcell`) describe the
 champion variant; `routing.portfolio.total_*` sums the attempted variant
 work. The `portfolio_summary` diagnostic carries the winner, variant count,
-total work and race stop reason.
+total work, race stop reason and auto skip reason.
   Each variant and the portfolio totals also carry GPU hybrid-search counters
   (`gpu_search_enabled`, `gpu_search_searches`, `gpu_search_fields`,
   `gpu_search_routes`, `gpu_search_pruned`, `gpu_search_fallbacks`,
@@ -982,6 +1112,13 @@ Negotiation also stops early after `stagnation_round_limit` consecutive rounds
 without improvement (default 2; 0 disables it); that stop is reported as
 `routing.negotiation_stopped: "stagnation"` and a `negotiation_stagnated`
 diagnostic with the rounds used and best routed count.
+Oscillation detection can stop negotiation earlier on a spinning failed set:
+`routing.negotiation_stopped: "oscillation"` carries the pattern, match count
+and failed-set size in `routing.oscillation` plus a `negotiation_oscillated`
+diagnostic. Window and dense-bus repairs report
+`routing.window_repair_recovered`, `routing.window_repair_alternate_recovered`,
+`routing.window_repair_variants` and `routing.dense_bus_recovered`; see
+[router](router.md) for the repair stages and defaults.
 
 A graceful stop is separate from cancellation. `POST /jobs/<id>/stop` sets
 `stop_requested`: a queued job leaves the queue without running, and a running
@@ -1010,6 +1147,20 @@ cancellation still skips cleanup and writes no output. The optimizer remains
 completed-only; a partial or stopped route reports `optimizer_skipped_partial`
 and `effective_options.optimizer_applied: false`, while
 `effective_options.octilinear_applied` reflects whether cleanup ran.
+
+`copper_attach` (CLI `--router.attach.copper`) is an opt-in multi-pin
+extension that lets main-round A* start on routed same-net trace or via copper
+of the connection's component, not just on component pin pads. Each attached
+route records its owning route and join cell; rip-up expands to transitive
+dependents, window repair includes them in its window, the optimizer skips a
+route with copper-attached children, and the final gate drops any branch whose
+owner copper no longer covers its join cell instead of emitting stranded
+copper. Dense-bus boards (any `bus_group` or `bus_crossing` link), guided
+dense-bus links and runs with `octilinear_style_enabled=true` keep the existing
+pad-only attach. `requested_options` echoes `copper_attach`;
+`effective_options.copper_attach` is true only when it is requested and not
+combined with `octilinear_style_enabled`. Default false; the feature is
+evaluated in [Benchmarks and performance](benchmarks.md).
 
 When a completed route still leaves connections unrouted, the router makes one
 automatic pad-escape retry. By default it reroutes with the widths of the
@@ -1073,20 +1224,25 @@ graceful-stop output atomically replaces the last checkpoint and records the
 final result round/pass in the sidecar. `GET /jobs/<id>` reports
 `stop_requested`, `stop_reason`, `checkpoint` and `last_checkpoint_ms`.
 
-With portfolio enabled, each selected variant runs a full route (including
-same-grid retry, refinement, neckdown and optimizer) with a probe control
-that shares the deadline, cancellation and stop flags but suppresses progress,
-round and snapshot callbacks. Total wall time is roughly the sum of the
-selected variants, so the default two-variant race about doubles routing work;
-lower `portfolio_max_variants` or use the single-route flags when the budget is
-tight. The `gcell` variant enables the opt-in G-Cell corridor planner; see
-[Router architecture](router.md#portfolio-racing-opt-in) for the selection
-rule and limitations. Only the champion replays its round summaries and offers
-a single final snapshot, so checkpointing writes only the champion and long
-runs receive no live-best checkpoint until the race ends. A `partial` status
-with a completed champion means a later variant was interrupted; the champion
-copper is still the best completed result. A race that reaches
-`max_variants` with every selected variant completed is a normal completed run.
+Portfolio racing is on by default in auto mode. The baseline always runs first;
+when auto accepts the board, each selected variant runs a full route (including
+same-grid retry, refinement, neckdown and optimizer) with a probe control that
+shares the deadline, cancellation and stop flags but suppresses progress, round
+and snapshot callbacks. Total wall time is the sum of the variants actually
+run, so always mode (`portfolio_auto=false`) about doubles routing work on
+every board, while auto adds G-Cell work only on structurally hard boards.
+Preflight memory still reserves one retained result per selected variant
+because skips are decided after the baseline finishes; lower
+`portfolio_max_variants` or disable racing when the budget is tight. The
+`gcell` variant enables the opt-in G-Cell corridor planner; see
+[Router architecture](router.md#portfolio-racing-auto-by-default) for the
+auto gates, selection rule and limitations. Only the champion replays its round
+summaries and offers a single final snapshot, so checkpointing writes only the
+champion and long runs receive no live-best checkpoint until the race ends. A
+`partial` status with a completed champion means a later variant was
+interrupted; the champion copper is still the best completed result. A race that
+reaches `max_variants` with every selected variant completed is a normal
+completed run.
 Selection does not run DRC; DRC remains a post-route check.
 
 `route` exposes placement micro-adjustment through
@@ -1134,20 +1290,23 @@ counts the maps retained in the reported result), the
 selected GPU `gpu_selected_adapter`, `gpu_selected_backend`,
 `gpu_device_type` and `gpu_driver`, `gpu_fallback_reason` for a failed GPU
 attempt, and `gpu_policy_skips`/`gpu_policy_reason` when the auto policy keeps
-map builds on the CPU. `requested_options` echoes `gpu_search_enabled`, `gpu_search_min_nodes` and
-`gpu_search_mode`; `effective_options.gpu_search_enabled` is true only when GPU
-search was actually enabled for the run, and `routing.gpu_search` reports
-`enabled`, `searches`, `fields`, `pruned`, `routes`, `uploads`, `fallbacks`,
-`ms` and per-reason `reasons` counts (see [GPU hybrid
-search](router.md#gpu-hybrid-search)). `routing.nodes` and `search_steps`
-count CPU pops only.
+map builds on the CPU. `requested_options` echoes `gpu_search_enabled`,
+`gpu_search_policy`, `gpu_search_min_nodes` and `gpu_search_mode`;
+`effective_options` echoes the resolved `gpu_search_policy` and
+`gpu_search_enabled` (true only when GPU search was actually enabled for the
+run), and `routing.gpu_search` reports `enabled`, `policy`, `searches`,
+`fields`, `pruned`, `routes`, `uploads`, `fallbacks`, `ms` and per-reason
+`reasons` counts (see [GPU hybrid search](router.md#gpu-hybrid-search)).
+Boards skipped by `auto` report `auto_skipped` in `reasons` and do not
+increment `fallbacks`. `routing.nodes` and `search_steps` count CPU pops only.
 It also echoes the resolved `angle_restriction`, `via_in_pad`,
 `via_touching_pad`, `via_dfm_fixed_copper`, fixed-copper map, hole clearances
 and drill mapping, and adds `fixed_non_octilinear_copper`,
 `via_drills_resolved`, `via_drills_total` and `via_dfm_checked`.
 `memory_estimate_bytes` gives the preflight estimate breakdown, including a
 `gpu_search` component for device buffers held by GPU hybrid search and the
-per-worker prune field in prune mode (0 when disabled). Its `portfolio` field
+per-worker prune field in prune mode (0 when disabled or when the `auto` gate
+excludes the board). Its `portfolio` field
 reserves 8 MiB per extra selected variant for retained champion copper (the
 sequential race keeps one map set and search buffer pool live, so `maps`,
 `history`, `worker_search` and `gpu_search` are not multiplied), and
@@ -1155,7 +1314,7 @@ sequential race keeps one map set and search buffer pool live, so `maps`,
 whose estimate exceeds its effective `memory_budget_mb`; lower
 `portfolio_max_variants` or raise the budget to admit it. Diagnostics
 
-include bounded `optimizer_summary`, `fanout_summary` and `teardrop_summary`
+include bounded `optimizer_summary`, `fanout_summary`, `bga_escape_summary`, `diff_pair_summary` and `teardrop_summary`
 entries with candidate, improved and skipped counts, plus
 `grid_refinement_summary`, `grid_pitch_selected` and `sequential_retry` when
 those automatic paths run. Partial snapshots also report
@@ -1475,10 +1634,25 @@ without routing. GPU rasterization uses the auto map policy by default in the
 default build and covers obstacle maps only; an opt-in GPU hybrid search can
 take over long A* searches, and CPU is the fallback.
 
+Geometry-based BGA escape/fanout is available for detected BGA-like pad arrays
+(`--router.bga_escape auto`, opt-in because fixture evidence shows mixed
+results; default `off`): pad arrays are detected from pad
+geometry only, escaped outer-ring-first with radial-outward stub+via
+placements checked through the exact via, clearance and DFM maps, and reported
+in `routing.bga_escape`. It is a local per-pad escape/fanout stage, not a
+joint plane/layer escape router across the whole array, and it does not infer
+BGA-like parts from component or image names. Explicit differential-pair
+metadata (`rurouting-diff-pairs/1`) enables pair trace width, leader-first
+ordering, a soft follower coupling guide, exact post-route gap/coupling
+reporting and a shorter-net meander equalization pass; coupled dual-net
+negotiation and widening a pair beyond its net-class clearance or width are not
+supported. Both stages are no-ops without BGA geometry or pair metadata.
+
 Not implemented: a native GUI, a general-purpose REST API, schematic
 generation, text-to-PCB or netlist synthesis, geometric push-and-shove, global
 automatic placement, side flips or component swaps, routing from an initial
-`.ses` session, full `KiCad` thermal, antipad and zone topology, and full BGA
-escape routing. An `.ses` file is accepted only as verification input. The
-agent product is DSN routing only. The detailed algorithmic limits are in
-[Router limitations](router.md#limitations).
+`.ses` session, full `KiCad` thermal, antipad and zone topology, plane window
+cutouts (treated as solid planes), full joint BGA escape/layer planning, and
+coupled dual-net differential-pair negotiation. An `.ses` file is accepted
+only as verification input. The agent product is DSN routing only. The detailed
+algorithmic limits are in [Router limitations](router.md#limitations).

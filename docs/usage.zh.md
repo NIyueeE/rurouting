@@ -56,6 +56,7 @@ rurouting profile -de tests/fixtures/two_pin.dsn
 | `.kicad_pro` | 最小走线/连接宽度、铜到板边间距(包括显式零值)与网类 `via_drill` |
 | `.kicad_pcb` | setup 走线下限、铜皮间距下限、铜层 `gr_text` keepout 与逐封装/焊盘局部间距 |
 | `routing-intent.json` | 补充:`easyeda-routing-intent/1` 侧车文件,声明 pour-deferred 网络与固定物理障碍 |
+| 差分对元数据 | 显式 `rurouting-diff-pairs/1` JSON,通过 `--diff_pairs`/`--diff_pairs_file`、MCP `diff_pairs`/`diff_pairs_file` 或作业文件字段提供;配对关系绝不从网络名推断 |
 | `.ses` | 仅用于校验的 Specctra 会话,供 `--ses` / MCP `drc` 的 `ses`/`ses_text` 使用;不是布线输入 |
 
 补充文件用 `+` 接在主输入之后:
@@ -72,11 +73,47 @@ rurouting profile -de tests/fixtures/two_pin.dsn
 `ses`/`ses_text`)用于独立校验。`.json` 读取器期望 Freerouting 的 `KiCad` JSON
 模式,不是把 `.kicad_pcb` 改名为 `.json`。
 
+### 差分对元数据
+
+差分对绝不从网络名推断。配对组来自显式的 `rurouting-diff-pairs/1` JSON 文档,
+通过 `--diff_pairs <json|file>`(以 `{` 开头的内联 JSON 或文件路径)、
+`--diff_pairs_file <file>`、MCP `diff_pairs`(对象或 JSON 文本)/`diff_pairs_file`
+(路径),或 `rurouting-job/1` 文件中的同名字段提供。所有距离单位均为微米:
+
+```json
+{
+  "schema": "rurouting-diff-pairs/1",
+  "pairs": [
+    {"name": "TX", "a": "TXP", "b": "TXN", "gap": 200, "width": 150, "target_skew": 50}
+  ]
+}
+```
+
+`a` 是先布线的先导网络,`b` 是跟随网络;`name`、`gap`、`width` 与
+`target_skew` 均可选(`name` 默认为 `a/b`,`gap` 默认为两网之间的网类间距,
+`width` 默认为各网类线宽,`target_skew` 默认为 0,即尽可能贴近)。每个网络最多
+属于一个配对组,`a` 必须不同于 `b`,且每个组只能引用设计中存在的网络。
+
+布线前会对照板子校验声明值:`width` 可以把差分对走线变窄到网类线宽以下,但不得
+超过任一网类线宽,也不得低于板级默认线宽(障碍图按网类线宽构造,只有更窄的走线
+才保持保守);`gap` 不得超过两网之间的网类间距,因为普通精确间距图才是硬合法性
+门槛,更大的声明间距会被静默违反。需要更宽的差分对间距时应提高网类间距。
+
+存在元数据时,`--router.diff_pair_routing <auto|on|off>`(默认 `auto`)启用
+差分对线宽、先导优先排序、由先导已布铜导出的跟随网络软距离带耦合引导,以及布线后
+精确间距/耦合报告;`--router.diff_pair_meander <auto|on|off>`(默认 `auto`)启用
+较短网络的等长后处理。`on` 要求提供元数据;`off` 即使有元数据也禁用该阶段。
+没有元数据时行为不变,`routing.diff_pairs` 为 null。未实现双网耦合协商:
+每个差分对网络仍由普通单网 A* 布线,因此声明的间距与线宽会被强制执行并测量,
+跟随网络受软引导贴着先导网络走,较短网络由最终蛇形后处理等长,但两个网络不是作为
+一个同步的几何整体布线。较长、不对称或多引脚差分对因此可能耦合比例偏低;逐对报告
+会如实给出实际长度、等长前后 skew、目标、精确最小间距、耦合比例与蛇形状态。
+
 ### Specctra DSN
 
 | 作用域 | 支持内容 |
 |--------|----------|
-| `structure` | 层、板框形状(重复表示会归一化)、过孔名、width/clearance 规则、具名禁布区(含 `wire_keepout`)、平面;无实际作用的 `grid` 作用域会被静默跳过 |
+| `structure` | 层、板框形状(重复表示会归一化)、过孔名、width/clearance 规则、具名禁布区(含 `wire_keepout`)、平面;无实际作用的 `grid` 作用域会被静默跳过;平面 `window` 挖空作用域会跳过并给出 `plane_window_skipped` 警告,因为平面被建模为实心多边形 |
 | `placement` | 元件、放置、旋转、正反面、`lock_type position`、`place_control` 翻转风格 |
 | `library` | 封装、引脚(含 pin 局部旋转)与 image keepout;焊盘栈(circle、rect、polygon、path 形状) |
 | `network` | 带 pins/fromto 的网络、带 width/clearance 规则与 `(circuit (use_via ...))` 选择的网类 |
@@ -245,12 +282,20 @@ rurouting profile -de <design.dsn> [options]
   超过该轮最佳布通数时结束该轮(默认 0,关闭)。
 - `--router.autorouter.cycle_detection <true|false>`:当走线、待布集合与剩余
   拆线预算重复时结束该轮(默认 true)。
+- `--router.autorouter.oscillation_detection <true|false>`:当未提升轮重复或
+  交替同一/两个失败连接集合时提前结束协商(默认 true);模式与清零规则见
+  [router](router.zh.md)。
+- `--router.autorouter.oscillation_round_limit <n>`:未提升的重复或交替失败
+  集合达到该匹配次数时触发振荡停止(默认 2;0 表示关闭该提前停止)。
 - `--router.autorouter.keep_best_pass <true|false>`:返回并优化每轮最佳
   pass,而不是最后一个 pass(默认 false)。
 - `--router.autorouter.negotiation_rounds <n>`:协商拥塞轮数;1 表示关闭
   (默认 4)。
 - `--router.autorouter.stagnation_round_limit <n>`:连续这么多轮协商没有
   提升最佳布通数时提前停止;0 表示关闭该提前停止(默认 2)。
+- `--router.autorouter.window_repair_alternates <true|false>`:需显式开启;基线窗口修复
+  (以及运行时的密集总线修复)之后仍有未布通连接时,在固定且公平分配的试验
+  预算内尝试确定性的备用窗口配置与排序(默认 false)。
 - `--router.autorouter.max_steps <n>`:每次 A* 搜索的确定性步数上限
   (默认 10000000;0 表示不限)。
 - `--router.autorouter.via_cost <n>`:过孔步进代价;正交步进为 10,对角步进
@@ -320,6 +365,22 @@ rurouting profile -de <design.dsn> [options]
 - `--router.fanout.min_distance_cells <n>` 与
   `--router.fanout.max_distance_cells <n>`:fanout 环搜索距离上下界,以网格
   单元为单位(默认 2 与 16)。
+- `--router.bga_escape <auto|on|off>`:基于几何的 BGA 逃逸/fanout(默认
+  `off`,需显式开启)。`auto` 仅根据焊盘几何识别类 BGA 阵列(某元件单层 SMD 焊盘构成
+  规则行列晶格且包含内部焊盘,数量不少于 `--router.bga_escape_min_pads`),
+  只对这些元件执行逃逸;`on` 还会对任意拥有足够单层 SMD 焊盘的元件强制径向
+  逃逸;`off` 禁用该阶段。逃逸为每个焊盘放置短引线与合法过孔,外环焊盘优先,
+  并在精确过孔/间距/DFM 图允许范围内选择最向外的方向,使外环过孔落在阵列外、
+  内环过孔填入相邻间隙位置,同时保持逃逸通道畅通。通用 `fanout` 会跳过已由
+  BGA 逃逸处理的焊盘。
+- `--router.bga_escape_min_pads <n>`:类 BGA 阵列所需的最小单层 SMD 焊盘数
+  (默认 16)。
+- `--diff_pairs <json|file>`、`--diff_pairs_file <file>`:显式
+  `rurouting-diff-pairs/1` 元数据,见[差分对元数据](#差分对元数据)。
+- `--router.diff_pair_routing <auto|on|off>` 与
+  `--router.diff_pair_meander <auto|on|off>`:差分对感知布线(线宽、先导优先
+  排序、跟随引导、间距/耦合报告)与较短网络蛇形等长;两者默认 `auto`,仅在存在
+  显式配对元数据时生效。
 - `--router.teardrops.enabled <true|false>`:在焊盘与走线交界添加加宽的
   teardrop 短线段(默认 false)。
 - `--router.teardrops.width_ratio <n>` 与
@@ -331,6 +392,11 @@ rurouting profile -de <design.dsn> [options]
   略增线长或弯折)。默认的 45 度布线规则不依赖该开关。
 - `--router.octilinear_style.max_iterations <n>`:每条走线的简化迭代数
   (默认 3)。
+- `--router.attach.copper <true|false>`:多引脚网络的可选铜单元中途接入
+  (默认 false)。主轮 A* 还可以从该连接所在连通分量的同网已布走线/过孔铜上
+  起步;依赖跟踪会让拆线、窗口修复与优化器在移动父走线时一并移动接入分支。
+  存在密集总线链路的板、带引导的密集总线链路以及启用 `octilinear_style` 的
+  运行仍只使用焊盘接入。见[布线器架构](router.zh.md#布线算法)。
 - `--angle_restriction <45_degree|90_degree|any_angle>`:新布走线的板级角度
   规则(默认 `45_degree`)。`45_degree` 允许水平、垂直与 45 度段;
   `90_degree` 只允许水平/垂直;`any_angle` 保留任意角度捷径。固定输入铜
@@ -361,12 +427,20 @@ rurouting profile -de <design.dsn> [options]
   (默认 false)。
 - `--checkpoint_output <file>`:实时最佳 SES 路径;默认使用 `-do` 输出。
 - `--checkpoint_drc_output <file>`:实时最佳 DRC 路径;默认使用 `-drc` 输出。
- - `--router.portfolio.enabled <true|false>`:启用可选的确定性组合竞赛
-   (默认 false;关闭时保持单次布线代码路径与输出不变)。各变体顺序运行,冠军按
-   `(routed 降序、repair_recovered 升序、route_cost 升序、variant_index 升序)`
-   选择,绝不按墙钟时间选择。baseline 变体始终第一个运行,只有已完成的变体
-   才有资格获胜;中途被打断的竞赛报告停止状态,同时保留最佳已完成冠军
-   (`routing.portfolio.champion_completed`)。
+ - `--router.portfolio.enabled <true|false|auto>`:确定性组合竞赛
+   (默认 `true`,采用 `auto` 策略;`false` 保持单次布线代码路径与输出不变)。
+   各变体顺序运行,冠军按 `(routed 降序、repair_recovered 升序、route_cost
+   升序、variant_index 升序)` 选择,绝不按墙钟时间选择。baseline 变体始终
+   第一个运行,只有已完成的变体才有资格获胜;中途被打断的竞赛报告停止状态,
+   同时保留最佳已完成冠军(`routing.portfolio.champion_completed`)。`true` 与
+   `auto` 都启用竞赛;解析后的策略回显为 `portfolio_policy`。
+ - `--router.portfolio.auto <true|false>`:竞赛时自动门控 G-Cell 变体
+   (默认 `true`)。自动策略先运行 baseline,只有结构化的基线证据(连接数、
+   焊盘数、细网格面积、轮次、密集总线跨越链路数)表明板子困难且安全时才启动
+   G-Cell;它会跳过宽跨越密集总线、简单/小板、过度工作、高引脚数以及轮次
+   过多的板。需要至少 15 轮基线的板只解除候选的 `min_connections`/`min_grid_cells`
+   小板阈值(共享 `gcell_auto_gate` 仍保留宽总线与粗规划代价门)。`false` 为 always
+   模式,运行每个选中变体;`auto=true` 与 `enabled=false` 同时给出会被拒绝。
  - `--router.portfolio.variants <a,b>`:有序变体名;必须以 `baseline` 开头
    (默认 `baseline,gcell`)。`baseline` 关闭可选的 G-Cell 走廊规划后运行
    当前选项;`gcell` 开启它。未知名称与重复名称会被拒绝。
@@ -415,13 +489,21 @@ rurouting profile -de <design.dsn> [options]
 - `--router.gpu.backend <auto|vulkan|dx12>`:GPU 后端选择(默认 auto)。
 - `--router.gpu.max_elements <n>` 与 `--router.gpu.max_tiles <n>`:GPU
   层单元数与工作瓦片数上限(默认 40000000 与 4000000)。
-- `--router.gpu.search_enabled <true|false>`:对长 A* 搜索启用可选的 GPU 混合
-  搜索(默认 false)。先用 CPU A* 运行到 `gpu_search_min_nodes`,再在共享
-  GPU 设备上计算精确反向 cost-to-go 场并提取路径;所有不支持或无效情形都会
-  回退 CPU A*。需要 `gpu` feature 且启用 GPU 建图(`gpu_enabled=true`,
-  `gpu_policy` 不为 `off`)。
+- `--router.gpu.search_enabled <true|false>`:GPU 混合搜索总开关(默认 true)。
+  `false` 强制关闭策略;未同时指定 `--router.gpu.search_policy` 的显式 `true`
+  保持旧含义 `always`。该搜索需要 `gpu` feature 且启用 GPU 建图
+  (`gpu_enabled=true`,`gpu_policy` 不为 `off`)。
+- `--router.gpu.search_policy <auto|always|off>`:GPU 混合搜索调度策略(默认
+  `auto`)。`auto` 只对网格层单元数至少 2500000 或连接数至少 40 的板运行精确
+  GPU 反向 cost-to-go 场,小板在初始化引擎前即被跳过;闸门按每次路由尝试/网格
+  评估,因此低于阈值的细化或重试层也会被跳过(合并统计可能在已启用尝试旁报告
+  `auto_skipped`)。`always` 对超过 `gpu_search_min_nodes` 的每次搜索都尝试;
+  `off` 关闭。矛盾的显式组合
+  (`search_enabled=false` 配 `auto`/`always`,或 `search_enabled=true` 配
+  `off`)以退出码 2 拒绝。生效的当前拥塞代价与粗粒度 G-Cell 引导在所有策略下
+  (含 `auto`)都回退 CPU A*。
 - `--router.gpu.search_min_nodes <n>`:搜索可切换到 GPU 场之前的 CPU A* 节点
-  阈值(默认 400000)。
+  阈值(默认 400000;`auto` 策略保持 400000,因为更高阈值会损失大部分节点节省)。
 - `--router.gpu.search_mode <prune|path>`:GPU 搜索交接模式(默认
   `prune`):`prune` 把精确 cost-to-go 场与最优界交给继续运行的 CPU A*,后者保留
   启发式、平局顺序与父指针,因此保持 CPU 路径;`path` 从场中提取路径(实验性;
@@ -480,9 +562,11 @@ rurouting profile -de <design.dsn> [options]
 找到可行的中间层。显式 `--router.grid_pitch_um` 会禁用自动细网格重试,但仍
 保留同网格顺序重试。启用可选 octilinear 清理且结果有改写
 时会打印 `style: N trace(s) rewritten with octilinear segments`。
-GPU 混合搜索已启用、有尝试或记录了禁用/跳过原因时,CLI 会打印一行有界的
-`gpu search: enabled=..., mode=..., N attempt(s), F field(s), P prune(s),
-R path(s), U upload(s), B fallback(s), T ms reasons [...]`;关闭时不会打印。
+GPU 混合搜索有尝试、在显式 `always` 策略下实际启用或记录了不可用原因时,
+CLI 会打印一行有界的 `gpu search: enabled=..., policy=..., mode=...,
+N attempt(s), F field(s), P prune(s), R path(s), U upload(s), B fallback(s),
+T ms reasons [...]`;默认 `auto` 策略在跳过板或没有尝试时不打印,`off`/
+`search_enabled=false` 运行也不打印。
 不符合当前角度规则的固定输入走线会打印 `fixed copper:` 警告;DSN 缺少钻孔
 数据时会打印 `via drill data is missing` 警告。固定铜映射转换会打印
 `fixed copper: ...`;未知或无法转换的键会打印警告。`-drc` 写出的 JSON 报告
@@ -721,9 +805,12 @@ route 参数名,未知字段和不支持的 schema 版本会被拒绝,凭据不�
   "pass_no_ripup_limit": 1,
   "pass_no_improvement_limit": 0,
   "cycle_detection": true,
+  "oscillation_detection": true,
+  "oscillation_round_limit": 2,
   "keep_best_pass": false,
   "negotiation_rounds": 4,
   "stagnation_round_limit": 2,
+  "window_repair_alternates": false,
   "max_grid_cells_per_layer": 4000000,
   "max_grid_refinements": 2,
   "max_steps": 10000000,
@@ -731,6 +818,8 @@ route 参数名,未知字段和不支持的 schema 版本会被拒绝,凭据不�
   "optimizer_detour_threshold_percent": 50,
   "adaptive_grid_pitch_divisor": 4,
   "fanout_max_distance_cells": 16,
+  "bga_escape": "off",
+  "bga_escape_min_pads": 16,
   "teardrop_width_ratio": 2,
   "octilinear_max_iterations": 3,
   "angle_restriction": "45_degree",
@@ -744,15 +833,19 @@ route 参数名,未知字段和不支持的 schema 版本会被拒绝,凭据不�
   "gpu_min_builds": 8,
   "gpu_auto_min_elements": 1000000,
   "gpu_auto_max_elements": 20000000,
-  "gpu_search_enabled": false,
+  "gpu_search_enabled": true,
+  "gpu_search_policy": "auto",
   "gpu_search_min_nodes": 400000,
   "gpu_search_mode": "prune",
   "optimizer_enabled": true,
   "fanout_enabled": false,
+  "diff_pair_routing": "auto",
+  "diff_pair_meander": "auto",
   "teardrops_enabled": false,
   "plane_as_obstacle": false,
   "gpu_enabled": true,
   "octilinear_style_enabled": false,
+  "copper_attach": false,
   "gcell_enabled": false,
   "gcell_layer_agnostic": false,
   "gcell_off_penalty_factor": 0.5,
@@ -761,7 +854,8 @@ route 参数名,未知字段和不支持的 schema 版本会被拒绝,凭据不�
   "checkpoint_drc": false,
   "checkpoint_output": "board.live.ses",
   "checkpoint_drc_output": "board.live.drc.json",
-  "portfolio_enabled": false,
+  "portfolio_enabled": true,
+  "portfolio_auto": true,
   "portfolio_variants": ["baseline", "gcell"],
   "portfolio_max_variants": 4,
   "placement_enabled": false,
@@ -786,21 +880,27 @@ CLI 一节列出的所有路由选项(包括成本模型、优化器、自适应
 `adjusted_dsn_output` 与 `adjusted_pcb_output` 分别要求基于文件的 `design`
 含 `.dsn` 与补充 `.kicad_pcb`。`routing-intent.json` 可以出现在 `design`
 字符串中或设计同目录;作业文件也接受 `routing_intent` 对象,但不能与文件/相邻
-意图同时使用。
+意图同时使用。`diff_pairs`(内联 `rurouting-diff-pairs/1` 对象)或
+`diff_pairs_file`(路径从作业文件目录解析)提供显式差分对元数据;
+`bga_escape`、`bga_escape_min_pads`、`diff_pair_routing` 与
+`diff_pair_meander` 与 CLI 同名。
 
-组合竞赛在 `route` 上暴露为 `portfolio_enabled`、`portfolio_variants` 与
-`portfolio_max_variants`(作业文件使用同名)。`requested_options` 回显这三个字段;
-`effective_options` 增加 `portfolio_selected_variants`,即按 `max_variants`
-截断后的有序去重变体列表。启用时,`routing.portfolio` 报告
-`variants_configured`、`variants_truncated`、`variants_run`、`winner`、
-`winner_index`、`champion_completed`、`stop_reason`、`total_elapsed_ms`、
-`total_nodes`、`total_gpu_maps` 以及 `variants` 数组,条目包含 `index`、
-`name`、`routed`、`connections`、`repair_recovered`、`route_cost`、
-`status`、`nodes`、`passes`、`gpu_maps`、`elapsed_ms` 与 `gcell`;关闭时为
-`null`。顶层 `routing` 计数(`routed`、`nodes`、`passes`、`gpu_maps`、
-优化器计数、`rounds`、`gcell`)描述冠军变体;`routing.portfolio.total_*`
-汇总已尝试变体的工作量。`portfolio_summary` 诊断携带冠军、变体数量、总工作量
-与竞赛停止原因。
+组合竞赛在 `route` 上暴露为 `portfolio_enabled`、`portfolio_auto`、
+`portfolio_variants` 与 `portfolio_max_variants`(作业文件使用同名)。
+`portfolio_enabled` 默认为 true 并采用自动策略,接受布尔值或 `"auto"`;
+`portfolio_auto` 默认为 true,`false` 为 always 模式。`requested_options`
+回显这些字段;`effective_options` 增加 `portfolio_policy`(`off`、`auto` 或
+`always`)与 `portfolio_selected_variants`,即按 `max_variants` 截断后的有序
+去重变体列表。启用时,`routing.portfolio` 报告 `variants_configured`、
+`variants_truncated`、`variants_run`、`variants_skipped`、`auto_mode`、
+`auto_skip_reason`、`winner`、`winner_index`、`champion_completed`、
+`stop_reason`、`total_elapsed_ms`、`total_nodes`、`total_gpu_maps` 以及
+`variants` 数组,条目包含 `index`、`name`、`routed`、`connections`、
+`repair_recovered`、`route_cost`、`status`、`nodes`、`passes`、`gpu_maps`、
+`elapsed_ms` 与 `gcell`;关闭时为 `null`。顶层 `routing` 计数(`routed`、
+`nodes`、`passes`、`gpu_maps`、优化器计数、`rounds`、`gcell`)描述冠军变体;
+`routing.portfolio.total_*` 汇总已尝试变体的工作量。`portfolio_summary` 诊断
+携带冠军、变体数量、总工作量、竞赛停止原因与自动跳过原因。
   每个变体与组合总计还带有 GPU 混合搜索计数(`gpu_search_enabled`、
   `gpu_search_searches`、`gpu_search_fields`、`gpu_search_routes`、
   `gpu_search_pruned`、`gpu_search_fallbacks`、`gpu_search_ms`;总计使用
@@ -822,6 +922,13 @@ DRC 信息(未取消时)以及 `requested_options`/`effective_options`;请求的
 也会提前停止(默认 2;0 表示关闭),并以
 `routing.negotiation_stopped: "stagnation"` 与带已用轮数和最佳布通数的
 `negotiation_stagnated` 诊断报告。
+振荡检测可在失败集合反复出现时更早停止协商:
+`routing.negotiation_stopped: "oscillation"` 在 `routing.oscillation`
+中给出模式、匹配次数与失败集合大小,并附带 `negotiation_oscillated` 诊断。
+窗口与密集总线修复通过
+`routing.window_repair_recovered`、`routing.window_repair_alternate_recovered`、
+`routing.window_repair_variants` 与 `routing.dense_bus_recovered` 报告;
+修复阶段与默认值见 [router](router.zh.md)。
 
 优雅停止与取消不同。`POST /jobs/<id>/stop` 设置 `stop_requested`:排队作业
 直接离开队列而不运行;运行中的作业在下一个安全边界停止,保留全局最佳快照,
@@ -844,6 +951,17 @@ partial、优雅停止与检查点)都遵守该规则;`90_degree` 把搜索限�
 结果报告 `optimizer_skipped_partial` 且
 `effective_options.optimizer_applied: false`,
 `effective_options.octilinear_applied` 反映清理是否执行。
+
+`copper_attach`(CLI `--router.attach.copper`)是可选的多引脚扩展:主轮 A*
+除了组件引脚焊盘外,还可以从该连接所在连通分量的同网已布走线或过孔铜上
+起步。每条接入走线记录所属父走线与接入单元;拆线会扩展到传递依赖,窗口修复
+会把依赖一并纳入窗口,优化器会跳过拥有铜接入子走线的走线,最终出口检查会在
+父铜不再覆盖接入单元时丢弃该分支而不是输出悬空铜。存在密集总线链路(任意
+`bus_group` 或 `bus_crossing` 链路)的板、带引导的密集总线链路以及启用
+`octilinear_style_enabled=true` 的运行仍只使用原有焊盘接入。
+`requested_options` 回显 `copper_attach`;`effective_options.copper_attach`
+仅在请求且未与 `octilinear_style_enabled` 同时启用时为真。默认 false;该功能
+的评测见[基准与性能](benchmarks.zh.md)。
 
 当 `completed` 的布线仍留下未布通连接时,布线器会再做一次自动的焊盘逃逸
 降宽重试。默认把受影响网类的宽度降低 10%(不低于最窄网类宽度)后重布;
@@ -892,12 +1010,15 @@ padstack 通常只有铜形状而没有钻孔数据,因此 DSN 输入可按 pads
 sidecar,其中记录最终结果的 round/pass。`GET /jobs/<id>` 报告
 `stop_requested`、`stop_reason`、`checkpoint` 与 `last_checkpoint_ms`。
 
-启用组合竞赛时,每个选中变体都会运行一次完整布线(含同网格重试、细网格
-细化、降宽与优化器),使用探测控制共享截止时间、取消与停止标志,但抑制进度、
-轮次与快照回调。总墙钟时间约为各变体时间之和,因此默认双变体竞赛会把布线
-工作量翻倍;预算紧张时请降低 `portfolio_max_variants` 或使用单次布线选项。
-`gcell` 变体会启用可选的 G-Cell 走廊规划;选择规则与限制见
-[布线器架构](router.zh.md#组合竞赛可选)。只有冠军会重放其轮次摘要并提交
+组合竞赛默认以自动模式开启。baseline 始终先运行;自动策略接受该板时,每个
+选中变体都会运行一次完整布线(含同网格重试、细网格细化、降宽与优化器),使用
+探测控制共享截止时间、取消与停止标志,但抑制进度、轮次与快照回调。总墙钟
+时间是实际运行变体时间之和,因此 always 模式(`portfolio_auto=false`)会在每块
+板上约使布线工作量翻倍,而自动策略只在结构上困难的板上增加 G-Cell 工作。
+预检内存仍为每个选中变体预留一个保留结果,因为跳过在 baseline 结束后才决定;
+预算紧张时请降低 `portfolio_max_variants` 或关闭竞赛。`gcell` 变体会启用可选
+的 G-Cell 走廊规划;自动门控、选择规则与限制见
+[布线器架构](router.zh.md#组合竞赛默认自动)。只有冠军会重放其轮次摘要并提交
 一次最终快照,因此检查点只会写入冠军,长任务在竞赛结束前不会收到实时最佳
 检查点。带 `partial` 状态但冠军已完成,表示后续变体被打断;冠军铜仍是已完成
 的最佳结果。达到 `max_variants` 且所有选中变体都已完成,属于正常的
@@ -941,14 +1062,16 @@ pass 状态,优化器会在这个保留状态上运行。
 `gpu_selected_adapter`/`gpu_selected_backend`/`gpu_device_type`/`gpu_driver`,
 真实 GPU 尝试失败时的 `gpu_fallback_reason`,以及 auto 策略把建图留在 CPU 时的
 `gpu_policy_skips`/`gpu_policy_reason`。`requested_options` 回显
-`gpu_search_enabled`、`gpu_search_min_nodes` 与 `gpu_search_mode`;
-`effective_options.gpu_search_enabled` 仅在实际启用 GPU 搜索时为 true,
-`routing.gpu_search` 报告 `enabled`、`searches`、`fields`、`pruned`、`routes`、
-`uploads`、`fallbacks`、`ms` 与按原因统计的 `reasons`(见
-[GPU 混合搜索](router.zh.md#gpu-混合搜索))。`routing.nodes` 与 `search_steps`
+`gpu_search_enabled`、`gpu_search_policy`、`gpu_search_min_nodes` 与
+`gpu_search_mode`;`effective_options` 回显解析后的 `gpu_search_policy` 与
+`gpu_search_enabled`(仅在实际启用 GPU 搜索时为 true),`routing.gpu_search`
+报告 `enabled`、`policy`、`searches`、`fields`、`pruned`、`routes`、`uploads`、
+`fallbacks`、`ms` 与按原因统计的 `reasons`(见
+[GPU 混合搜索](router.zh.md#gpu-混合搜索))。被 `auto` 跳过的板在 `reasons` 中
+报告 `auto_skipped`,且不计入 `fallbacks`。`routing.nodes` 与 `search_steps`
 只统计 CPU 弹出。`memory_estimate_bytes` 给出预检内存估算的分项,其中
 `gpu_search` 为 GPU 混合搜索占用的设备缓冲与 prune 模式下每 worker 的 prune 场
-(禁用时为 0);其 `portfolio` 字段为每个额外选中变体预留 8 MiB 用于保留的冠军铜
+(禁用或被 `auto` 闸门排除时为 0);其 `portfolio` 字段为每个额外选中变体预留 8 MiB 用于保留的冠军铜
 (顺序竞赛同时只保留一套障碍图与搜索缓冲,因此 `maps`、`history`、`worker_search`
 与 `gpu_search` 不会倍增),`portfolio_variants` 报告选中的变体数。准入仍会拒绝
 估算超过其生效 `memory_budget_mb` 的作业;请降低 `portfolio_max_variants` 或提高
@@ -956,7 +1079,7 @@ pass 状态,优化器会在这个保留状态上运行。
 `via_in_pad`、`via_touching_pad`、`via_dfm_fixed_copper`、固定铜网表、
 钻孔间距与钻孔映射,并增加 `fixed_non_octilinear_copper`、
 `via_drills_resolved`、`via_drills_total` 与 `via_dfm_checked`。诊断包含
-有界的 `optimizer_summary`、`fanout_summary`
+有界的 `optimizer_summary`、`fanout_summary`、`bga_escape_summary`、`diff_pair_summary`
 与 `teardrop_summary`,分别报告候选、改进和跳过数量;自动离开默认路径时还会
 报告 `grid_refinement_summary`、`grid_pitch_selected` 与 `sequential_retry`。
 partial 快照还会报告 `optimizer_skipped_partial`、`octilinear_cleanup`(或
@@ -1225,8 +1348,20 @@ MCP 层遵循 MCP 2025-06-18 的
 GPU 混合搜索可接管长 A* 搜索;CPU 是
 回退路径。
 
+已提供基于几何的 BGA 逃逸/fanout(`--router.bga_escape auto`,因夹具证据
+表现混合而默认 `off`,需显式开启):
+仅从焊盘几何识别类 BGA 阵列,按外环优先、径向向外放置短引线与过孔,所有候选
+都经过精确过孔、间距与 DFM 图检查,并在 `routing.bga_escape` 中报告。它是
+逐焊盘的局部逃逸/fanout 阶段,不是覆盖整个阵列的联合平面/层逃逸布线器,
+也不会根据元件或封装名推断类 BGA 器件。显式差分对元数据
+(`rurouting-diff-pairs/1`)可启用差分对线宽、先导优先排序、跟随网络软耦合
+引导、布线后精确间距/耦合报告与较短网络蛇形等长后处理;不支持双网耦合协商,
+也不支持把差分对线宽或间距放宽到网类线宽/间距之外。没有 BGA 几何或配对元数据
+时这两个阶段都是空操作。
+
 尚未实现:native GUI、通用 REST API、原理图生成、文本转 PCB 或网表综合、几何
 推挤式 shove、全局自动布局、翻面或器件交换、以初始 `.ses` 会话作为布线输入、
-完整的 `KiCad` 热焊盘/反焊盘/铜皮拓扑,以及完整的 BGA 逃逸布线。`.ses` 文件只作为
+完整的 `KiCad` 热焊盘/反焊盘/铜皮拓扑、平面 `window` 挖空(平面按实心处理)、
+完整的联合 BGA 逃逸/层规划,以及双网耦合差分对协商。`.ses` 文件只作为
 校验输入接受。代理产品只覆盖 DSN 布线。
 算法层面的详细限制见[布线器限制](router.zh.md#限制)。

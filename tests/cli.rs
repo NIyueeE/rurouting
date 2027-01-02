@@ -563,6 +563,9 @@ fn negotiated_routing_flags_are_parsed() -> Result<(), Box<dyn Error>> {
         .arg("--router.autorouter.pass_no_ripup_limit=0")
         .arg("--router.autorouter.pass_no_improvement_limit=3")
         .arg("--router.autorouter.cycle_detection=false")
+        .arg("--router.autorouter.oscillation_detection=false")
+        .arg("--router.autorouter.oscillation_round_limit=3")
+        .arg("--router.autorouter.window_repair_alternates=false")
         .arg("--router.autorouter.keep_best_pass=true")
         .arg("--router.autorouter.via_cost=100")
         .arg("--router.autorouter.foreign_net_penalty=300")
@@ -1225,9 +1228,9 @@ fn routing_intent_excludes_pour_and_fixed_nets_but_keeps_real_drc() -> Result<()
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "one end-to-end test covers baseline identity, opt-in/path mode and option validation"
+    reason = "one end-to-end test covers auto default, legacy opt-in/path flags and option validation"
 )]
-fn gpu_search_flag_is_opt_in_and_keeps_cpu_output() -> Result<(), Box<dyn Error>> {
+fn gpu_search_default_auto_policy_and_legacy_flags_keep_cpu_output() -> Result<(), Box<dyn Error>> {
     let run = |extra: &[&str], ses: &Path| -> Result<std::process::Output, Box<dyn Error>> {
         let mut command = Command::new(binary());
         command
@@ -1251,10 +1254,63 @@ fn gpu_search_flag_is_opt_in_and_keeps_cpu_output() -> Result<(), Box<dyn Error>
     );
     assert!(
         !String::from_utf8_lossy(&baseline.stdout).contains("gpu search:"),
-        "the gpu search line must not appear when the flag is off"
+        "the default auto policy must stay quiet when the GPU is unavailable"
     );
     let baseline_text = std::fs::read_to_string(&baseline_ses)?;
-    let cases: [(&str, &[&str]); 4] = [
+
+    // Default auto policy on a small board skips the GPU field silently and
+    // keeps the CPU routing output byte-identical.
+    let quiet_cases: [(&str, &[&str]); 4] = [
+        ("default", &[]),
+        (
+            "auto-explicit",
+            &[
+                "--router.gpu.enabled=true",
+                "--router.gpu.policy=auto",
+                "--router.gpu.search_policy=auto",
+                "--router.gpu.search_min_nodes=0",
+            ],
+        ),
+        (
+            "auto-with-enabled",
+            &[
+                "--router.gpu.enabled=true",
+                "--router.gpu.policy=auto",
+                "--router.gpu.search_enabled=true",
+                "--router.gpu.search_policy=auto",
+                "--router.gpu.search_min_nodes=0",
+            ],
+        ),
+        (
+            "policy-off",
+            &[
+                "--router.gpu.enabled=true",
+                "--router.gpu.search_policy=off",
+                "--router.gpu.search_min_nodes=0",
+            ],
+        ),
+    ];
+    for (name, arguments) in quiet_cases {
+        let ses = temp_path(&format!("gpu-search-{name}"), "ses");
+        let output = run(arguments, &ses)?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{name}: {stderr}");
+        assert!(
+            !stdout.contains("gpu search:"),
+            "{name}: auto/off must not print the gpu search line: {stdout}"
+        );
+        assert_eq!(
+            baseline_text,
+            std::fs::read_to_string(&ses)?,
+            "{name}: skipped or off GPU search must keep two-pin routing output identical"
+        );
+        let _ = std::fs::remove_file(&ses);
+    }
+
+    // Explicit legacy `search_enabled=true` (without a policy) keeps the old
+    // always behavior and the historical diagnostic line even with the GPU off.
+    let legacy_cases: [(&str, &[&str]); 5] = [
         (
             "disabled-reason",
             &[
@@ -1264,11 +1320,20 @@ fn gpu_search_flag_is_opt_in_and_keeps_cpu_output() -> Result<(), Box<dyn Error>
             ],
         ),
         (
-            "opt-in",
+            "legacy-enabled",
             &[
                 "--router.gpu.enabled=true",
                 "--router.gpu.policy=auto",
                 "--router.gpu.search_enabled=true",
+                "--router.gpu.search_min_nodes=0",
+            ],
+        ),
+        (
+            "policy-always",
+            &[
+                "--router.gpu.enabled=true",
+                "--router.gpu.policy=auto",
+                "--router.gpu.search_policy=always",
                 "--router.gpu.search_min_nodes=0",
             ],
         ),
@@ -1293,7 +1358,7 @@ fn gpu_search_flag_is_opt_in_and_keeps_cpu_output() -> Result<(), Box<dyn Error>
             ],
         ),
     ];
-    for (name, arguments) in cases {
+    for (name, arguments) in legacy_cases {
         let ses = temp_path(&format!("gpu-search-{name}"), "ses");
         let output = run(arguments, &ses)?;
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1303,10 +1368,14 @@ fn gpu_search_flag_is_opt_in_and_keeps_cpu_output() -> Result<(), Box<dyn Error>
             stdout.contains("gpu search:"),
             "{name}: missing gpu search line: {stdout}"
         );
+        assert!(
+            stdout.contains("policy=always"),
+            "{name}: missing policy=always: {stdout}"
+        );
         assert_eq!(
             baseline_text,
             std::fs::read_to_string(&ses)?,
-            "{name}: opt-in search must keep two-pin routing output identical"
+            "{name}: enabled GPU search must keep two-pin routing output identical"
         );
         if name == "disabled-reason" {
             let expected = if cfg!(feature = "gpu") {
@@ -1323,11 +1392,47 @@ fn gpu_search_flag_is_opt_in_and_keeps_cpu_output() -> Result<(), Box<dyn Error>
     }
     let invalid_ses = temp_path("gpu-search-mode-invalid", "ses");
     let invalid = run(&["--router.gpu.search_mode=bogus"], &invalid_ses)?;
-    assert!(!invalid.status.success());
+    assert_eq!(invalid.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&invalid.stderr).contains("gpu_search_mode must be prune or path")
     );
     let _ = std::fs::remove_file(&invalid_ses);
+
+    let invalid_policy_ses = temp_path("gpu-search-policy-invalid", "ses");
+    let invalid_policy = run(&["--router.gpu.search_policy=bogus"], &invalid_policy_ses)?;
+    assert_eq!(invalid_policy.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&invalid_policy.stderr)
+            .contains("gpu_search_policy must be auto, always or off")
+    );
+    let _ = std::fs::remove_file(&invalid_policy_ses);
+
+    for (name, arguments, message) in [
+        (
+            "conflict-enabled-false-policy",
+            &[
+                "--router.gpu.search_enabled=false",
+                "--router.gpu.search_policy=always",
+            ][..],
+            "gpu_search_enabled=false conflicts with gpu_search_policy=always",
+        ),
+        (
+            "conflict-enabled-true-off",
+            &[
+                "--router.gpu.search_enabled=true",
+                "--router.gpu.search_policy=off",
+            ][..],
+            "gpu_search_enabled=true conflicts with gpu_search_policy=off",
+        ),
+    ] {
+        let ses = temp_path(&format!("gpu-search-{name}"), "ses");
+        let output = run(arguments, &ses)?;
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(stderr.contains(message), "{name}: {stderr}");
+        let _ = std::fs::remove_file(&ses);
+    }
+
     let _ = std::fs::remove_file(&baseline_ses);
     Ok(())
 }
@@ -1479,12 +1584,14 @@ fn portfolio_flags_race_variants_and_baseline_only_matches_flag_off() -> Result<
                 String::from_utf8_lossy(&result.stderr).into_owned(),
             ))
         };
-    let (off_ok, off_stdout, off_stderr) = run(&[], &off_path)?;
+    // Auto racing is on by default, so the flag-off comparison must disable it explicitly.
+    let (off_ok, off_stdout, off_stderr) = run(&["--router.portfolio.enabled=false"], &off_path)?;
     assert!(off_ok, "stderr: {off_stderr}");
     assert!(!off_stdout.contains("portfolio:"), "{off_stdout}");
     let (baseline_ok, baseline_stdout, baseline_stderr) = run(
         &[
             "--router.portfolio.enabled=true",
+            "--router.portfolio.auto=false",
             "--router.portfolio.variants=baseline",
             "--router.portfolio.max_variants=1",
         ],
@@ -1492,8 +1599,7 @@ fn portfolio_flags_race_variants_and_baseline_only_matches_flag_off() -> Result<
     )?;
     assert!(baseline_ok, "stderr: {baseline_stderr}");
     for expected in [
-        "portfolio: 1/1 variant(s) run",
-        "truncated false",
+        "portfolio: 1/1 variant(s) run, skipped 0, truncated false, auto false",
         "winner baseline (index 0, completed true)",
         "stop none",
     ] {
@@ -1507,6 +1613,7 @@ fn portfolio_flags_race_variants_and_baseline_only_matches_flag_off() -> Result<
     let (race_ok, race_stdout, race_stderr) = run(
         &[
             "--router.portfolio.enabled=true",
+            "--router.portfolio.auto=false",
             "--router.portfolio.variants=baseline,gcell",
             "--router.portfolio.max_variants=2",
         ],
@@ -1514,7 +1621,7 @@ fn portfolio_flags_race_variants_and_baseline_only_matches_flag_off() -> Result<
     )?;
     assert!(race_ok, "stderr: {race_stderr}");
     for expected in [
-        "portfolio: 2/2 variant(s) run",
+        "portfolio: 2/2 variant(s) run, skipped 0, truncated false, auto false",
         "winner baseline (index 0, completed true)",
         "portfolio[0] baseline:",
         "portfolio[1] gcell:",
@@ -2316,5 +2423,352 @@ fn route_verify_ses_matches_ignored_class_and_intent_categories() -> Result<(), 
         let _ = std::fs::remove_file(path);
     }
     let _ = std::fs::remove_dir_all(&directory);
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end test covers default auto gating, explicit auto/always policies, conflicts and invalid values"
+)]
+fn portfolio_auto_policy_gates_gcell_and_parses_policy_values() -> Result<(), Box<dyn Error>> {
+    let off_path = temp_path("portfolio-auto-off", "ses");
+    let default_path = temp_path("portfolio-auto-default", "ses");
+    let auto_path = temp_path("portfolio-auto", "ses");
+    let always_path = temp_path("portfolio-auto-always", "ses");
+    let run =
+        |arguments: &[&str], output: &Path| -> Result<(bool, String, String), Box<dyn Error>> {
+            let result = Command::new(binary())
+                .arg("-de")
+                .arg(fixture("two_pin.dsn"))
+                .arg("-do")
+                .arg(output)
+                .arg("--router.max_threads=1")
+                .arg("--router.gpu.enabled=false")
+                .args(arguments)
+                .output()?;
+            Ok((
+                result.status.success(),
+                String::from_utf8(result.stdout)?,
+                String::from_utf8_lossy(&result.stderr).into_owned(),
+            ))
+        };
+    let (off_ok, off_stdout, off_stderr) = run(&["--router.portfolio.enabled=false"], &off_path)?;
+    assert!(off_ok, "stderr: {off_stderr}");
+    assert!(!off_stdout.contains("portfolio:"), "{off_stdout}");
+    // Default run: racing is on with the auto policy, and G-Cell is gated.
+    let (default_ok, default_stdout, default_stderr) = run(&[], &default_path)?;
+    assert!(default_ok, "stderr: {default_stderr}");
+    for expected in [
+        "portfolio: 1/2 variant(s) run, skipped 1, truncated false, auto true",
+        "winner baseline (index 0, completed true)",
+        "stop none, skip small board with few connections",
+    ] {
+        assert!(default_stdout.contains(expected), "{default_stdout}");
+    }
+    assert_eq!(
+        std::fs::read(&off_path)?,
+        std::fs::read(&default_path)?,
+        "default auto-skipped race must keep the baseline SES"
+    );
+    // The explicit auto alias and policy flags select the same auto policy.
+    let (auto_ok, auto_stdout, auto_stderr) = run(
+        &[
+            "--router.portfolio.enabled=auto",
+            "--router.portfolio.variants=baseline,gcell",
+            "--router.portfolio.max_variants=2",
+        ],
+        &auto_path,
+    )?;
+    assert!(auto_ok, "stderr: {auto_stderr}");
+    for expected in [
+        "portfolio: 1/2 variant(s) run, skipped 1, truncated false, auto true",
+        "winner baseline (index 0, completed true)",
+        "stop none, skip small board with few connections",
+    ] {
+        assert!(auto_stdout.contains(expected), "{auto_stdout}");
+    }
+    assert_eq!(
+        std::fs::read(&off_path)?,
+        std::fs::read(&auto_path)?,
+        "auto-skipped race must keep the baseline SES"
+    );
+    // enabled=true keeps the default auto policy; auto=false is the always mode.
+    let (enabled_ok, enabled_stdout, enabled_stderr) = run(
+        &[
+            "--router.portfolio.enabled=true",
+            "--router.portfolio.variants=baseline,gcell",
+            "--router.portfolio.max_variants=2",
+        ],
+        &auto_path,
+    )?;
+    assert!(enabled_ok, "stderr: {enabled_stderr}");
+    assert!(
+        enabled_stdout
+            .contains("portfolio: 1/2 variant(s) run, skipped 1, truncated false, auto true"),
+        "{enabled_stdout}"
+    );
+    let (always_ok, always_stdout, always_stderr) = run(
+        &[
+            "--router.portfolio.enabled=true",
+            "--router.portfolio.auto=false",
+            "--router.portfolio.variants=baseline,gcell",
+            "--router.portfolio.max_variants=2",
+        ],
+        &always_path,
+    )?;
+    assert!(always_ok, "stderr: {always_stderr}");
+    assert!(
+        always_stdout
+            .contains("portfolio: 2/2 variant(s) run, skipped 0, truncated false, auto false"),
+        "{always_stdout}"
+    );
+    assert_eq!(
+        std::fs::read(&off_path)?,
+        std::fs::read(&always_path)?,
+        "a losing G-Cell variant must keep the baseline SES"
+    );
+    let conflict = run(
+        &[
+            "--router.portfolio.enabled=false",
+            "--router.portfolio.auto=true",
+        ],
+        &always_path,
+    )?;
+    assert!(!conflict.0);
+    assert!(
+        conflict
+            .2
+            .contains("conflicts with router.portfolio.enabled=false"),
+        "{}",
+        conflict.2
+    );
+    let invalid = run(&["--router.portfolio.enabled=sometimes"], &always_path)?;
+    assert!(!invalid.0);
+    assert!(invalid.2.contains("invalid boolean"), "{}", invalid.2);
+    let _ = std::fs::remove_file(&off_path);
+    let _ = std::fs::remove_file(&default_path);
+    let _ = std::fs::remove_file(&auto_path);
+    let _ = std::fs::remove_file(&always_path);
+    Ok(())
+}
+
+#[test]
+fn diff_pair_metadata_couples_routes_equalizes_skew_and_stays_clean() -> Result<(), Box<dyn Error>>
+{
+    let ses_path = temp_path("diff-pair", "ses");
+    let drc_path = temp_path("diff-pair", "json");
+    let output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("diff_pair.dsn"))
+        .arg("-do")
+        .arg(&ses_path)
+        .arg("-drc")
+        .arg(&drc_path)
+        .arg("--diff_pairs")
+        .arg(fixture("diff_pair.json"))
+        .arg("--router.autorouter.max_grid_refinements")
+        .arg("0")
+        .arg("--router.gpu.enabled")
+        .arg("false")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("diff_pair TX: TXP -> TXN"), "{stdout}");
+    assert!(stdout.contains("(target 50.000 um, ok true)"), "{stdout}");
+    assert!(stdout.contains("gap 200.000 um (min "), "{stdout}");
+    assert!(stdout.contains("ok true), coupling"), "{stdout}");
+    assert!(stdout.contains("meander equalized"), "{stdout}");
+    let ses = std::fs::read_to_string(&ses_path)?;
+    assert!(ses.contains("(net TXP"), "{ses}");
+    assert!(ses.contains("(net TXN"), "{ses}");
+    let drc = std::fs::read_to_string(&drc_path)?;
+    let value: serde_json::Value = serde_json::from_str(&drc)?;
+    assert!(
+        value["violations"].as_array().is_some_and(Vec::is_empty),
+        "routed pair must be DRC clean: {value}"
+    );
+
+    // Meander off keeps the natural skew: the pair is still coupled and clean,
+    // but the target is missed and the report says so.
+    let off_ses = temp_path("diff-pair-off", "ses");
+    let off_output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("diff_pair.dsn"))
+        .arg("-do")
+        .arg(&off_ses)
+        .arg("--diff_pairs")
+        .arg(fixture("diff_pair.json"))
+        .arg("--router.diff_pair_meander")
+        .arg("off")
+        .arg("--router.autorouter.max_grid_refinements")
+        .arg("0")
+        .arg("--router.gpu.enabled")
+        .arg("false")
+        .output()?;
+    let off_stdout = String::from_utf8_lossy(&off_output.stdout);
+    assert!(off_output.status.success(), "{off_stdout}");
+    assert!(
+        off_stdout.contains("(target 50.000 um, ok false)"),
+        "{off_stdout}"
+    );
+    assert!(off_stdout.contains("meander disabled"), "{off_stdout}");
+
+    let _ = std::fs::remove_file(&ses_path);
+    let _ = std::fs::remove_file(&drc_path);
+    let _ = std::fs::remove_file(&off_ses);
+    Ok(())
+}
+
+#[test]
+fn diff_pair_metadata_errors_are_rejected_before_routing() -> Result<(), Box<dyn Error>> {
+    // A declared gap above the pairwise class clearance cannot be enforced by
+    // the exact map, so it is rejected instead of being silently violated.
+    let gap_output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("diff_pair.dsn"))
+        .arg("-do")
+        .arg(temp_path("diff-pair-gap", "ses"))
+        .arg("--diff_pairs")
+        .arg(r#"{"schema":"rurouting-diff-pairs/1","pairs":[{"a":"TXP","b":"TXN","gap":500}]}"#)
+        .output()?;
+    assert_eq!(gap_output.status.code(), Some(2));
+    let gap_stderr = String::from_utf8_lossy(&gap_output.stderr);
+    assert!(
+        gap_stderr.contains("exceeds the pairwise class clearance"),
+        "{gap_stderr}"
+    );
+
+    // Forced modes need metadata.
+    let on_output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("diff_pair.dsn"))
+        .arg("-do")
+        .arg(temp_path("diff-pair-on", "ses"))
+        .arg("--router.diff_pair_routing")
+        .arg("on")
+        .output()?;
+    assert_eq!(on_output.status.code(), Some(2));
+    let on_stderr = String::from_utf8_lossy(&on_output.stderr);
+    assert!(
+        on_stderr.contains("requires explicit diff-pair metadata"),
+        "{on_stderr}"
+    );
+
+    // Inline JSON and a metadata file are mutually exclusive and malformed
+    // metadata is a user error.
+    let mutex_output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("diff_pair.dsn"))
+        .arg("-do")
+        .arg(temp_path("diff-pair-mutex", "ses"))
+        .arg("--diff_pairs")
+        .arg(fixture("diff_pair.json"))
+        .arg("--diff_pairs_file")
+        .arg(fixture("diff_pair.json"))
+        .output()?;
+    assert_eq!(mutex_output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&mutex_output.stderr).contains("mutually exclusive"),
+        "{}",
+        String::from_utf8_lossy(&mutex_output.stderr)
+    );
+    let bad_output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("diff_pair.dsn"))
+        .arg("-do")
+        .arg(temp_path("diff-pair-bad", "ses"))
+        .arg("--diff_pairs")
+        .arg(r#"{"schema":"rurouting-diff-pairs/1","pairs":[{"a":"TXP","b":"TXP"}]}"#)
+        .output()?;
+    assert_eq!(bad_output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_output.stderr).contains("must be different nets"),
+        "{}",
+        String::from_utf8_lossy(&bad_output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn bga_escape_runs_geometric_stage_and_can_be_disabled() -> Result<(), Box<dyn Error>> {
+    let ses_path = temp_path("bga-escape", "ses");
+    let drc_path = temp_path("bga-escape", "json");
+    let output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("bga_escape.dsn"))
+        .arg("-do")
+        .arg(&ses_path)
+        .arg("-drc")
+        .arg(&drc_path)
+        .arg("--router.gpu.enabled")
+        .arg("false")
+        .arg("--router.autorouter.max_grid_refinements")
+        .arg("0")
+        .arg("--router.autorouter.negotiation_rounds")
+        .arg("1")
+        .arg("--router.bga_escape")
+        .arg("auto")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains(
+            "bga_escape: mode auto, 1 array(s), 16 via(s) from 16 candidate(s), 0 skipped"
+        ),
+        "{stdout}"
+    );
+    let drc = std::fs::read_to_string(&drc_path)?;
+    let value: serde_json::Value = serde_json::from_str(&drc)?;
+    assert!(
+        value["violations"].as_array().is_some_and(Vec::is_empty),
+        "BGA escape copper must be DRC clean: {value}"
+    );
+
+    let off_ses = temp_path("bga-escape-off", "ses");
+    let off_output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("bga_escape.dsn"))
+        .arg("-do")
+        .arg(&off_ses)
+        .arg("--router.bga_escape")
+        .arg("off")
+        .arg("--router.gpu.enabled")
+        .arg("false")
+        .arg("--router.autorouter.max_grid_refinements")
+        .arg("0")
+        .arg("--router.autorouter.negotiation_rounds")
+        .arg("1")
+        .output()?;
+    let off_stdout = String::from_utf8_lossy(&off_output.stdout);
+    assert!(off_output.status.success(), "{off_stdout}");
+    assert!(!off_stdout.contains("bga_escape:"), "{off_stdout}");
+
+    let bad_output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("bga_escape.dsn"))
+        .arg("-do")
+        .arg(temp_path("bga-escape-bad", "ses"))
+        .arg("--router.bga_escape")
+        .arg("sometimes")
+        .output()?;
+    assert_eq!(bad_output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_output.stderr).contains("must be auto, on or off"),
+        "{}",
+        String::from_utf8_lossy(&bad_output.stderr)
+    );
+
+    let _ = std::fs::remove_file(&ses_path);
+    let _ = std::fs::remove_file(&drc_path);
+    let _ = std::fs::remove_file(&off_ses);
     Ok(())
 }

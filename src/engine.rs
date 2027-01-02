@@ -40,6 +40,15 @@ pub struct RouteConfig {
     pub pass_no_improvement_limit: u32,
     /// Stop a round when the full route, pending and rip-up-budget state repeats.
     pub cycle_detection: bool,
+    /// Stop negotiation early when non-improving rounds repeat or alternate
+    /// their failed-connection set.
+    pub oscillation_detection: bool,
+    /// Consecutive repeated or alternating failed sets without improvement
+    /// that stop negotiation; 0 disables the early stop.
+    pub oscillation_round_limit: u32,
+    /// Try alternate window configurations after the baseline window repair
+    /// leaves connections unrouted (opt-in; off by default).
+    pub window_repair_alternates: bool,
     /// Keep and return the best pass of a round instead of its final pass.
     pub keep_best_pass: bool,
     /// SES verification policy: `auto` (default), `always` or `never`.
@@ -124,8 +133,13 @@ pub struct RouteConfig {
     pub gpu_auto_min_elements: u32,
     /// Upper bound of the auto-policy element window in layer-cells.
     pub gpu_auto_max_elements: u32,
-    /// Use the opt-in GPU hybrid search when built with the gpu feature.
+    /// Master switch for the GPU hybrid search when built with the gpu
+    /// feature. An explicit `true` without a policy keeps the legacy meaning
+    /// `always`; the option boundary resolves the pair before routing.
     pub gpu_search_enabled: bool,
+    /// GPU search scheduling policy: `auto` (default board gate), `always`
+    /// or `off`.
+    pub gpu_search_policy: String,
     /// CPU A* node threshold before a search may switch to the GPU field.
     pub gpu_search_min_nodes: u64,
     /// GPU hybrid search mode: `prune` (default) or `path`.
@@ -152,6 +166,16 @@ pub struct RouteConfig {
     pub fanout: bool,
     /// Minimum unique pins for a component to receive fanout vias.
     pub fanout_min_pins: usize,
+    /// Geometry-based BGA escape/fanout policy: `auto`, `on` or `off`.
+    pub bga_escape: String,
+    /// Minimum single-layer SMD pads for a BGA-like pad array.
+    pub bga_escape_min_pads: usize,
+    /// Explicit differential-pair metadata document.
+    pub diff_pairs: crate::diff_pair::DiffPairs,
+    /// Pair-aware routing policy: `auto`, `on` or `off`.
+    pub diff_pair_routing: String,
+    /// Shorter-net length equalization policy: `auto`, `on` or `off`.
+    pub diff_pair_meander: String,
     /// Add widened teardrop trace segments at pad-to-trace junctions.
     pub teardrops: bool,
     /// Negotiated-congestion rounds after the first pass (1 = off).
@@ -166,6 +190,8 @@ pub struct RouteConfig {
     pub gpu: bool,
     /// Rewrite final traces into clearance-checked octilinear segments.
     pub octilinear_style: bool,
+    /// Opt-in copper-cell mid-trace attach for multi-pin nets.
+    pub copper_attach: bool,
     /// Board-level trace angle policy: `45_degree`, `90_degree` or `any_angle`.
     pub angle_restriction: String,
     /// Allow a via center inside a same-net SMD pad.
@@ -219,6 +245,9 @@ pub struct RouteConfig {
     pub gcell_capacity_scale_permille: u32,
     /// Enable opt-in deterministic portfolio racing across router variants.
     pub portfolio_enabled: bool,
+    /// Auto-gate the G-Cell portfolio variant: run it only when deterministic
+    /// baseline evidence marks the board hard and structurally safe.
+    pub portfolio_auto: bool,
     /// Ordered variant names considered by portfolio racing.
     pub portfolio_variants: Vec<String>,
     /// Maximum number of variants run by one route.
@@ -264,6 +293,9 @@ impl Default for RouteConfig {
             pass_no_ripup_limit: 1,
             pass_no_improvement_limit: 0,
             cycle_detection: true,
+            oscillation_detection: true,
+            oscillation_round_limit: 2,
+            window_repair_alternates: false,
             keep_best_pass: false,
             verify_ses: VerifySesMode::Auto,
             grid_pitch_um: None,
@@ -304,7 +336,8 @@ impl Default for RouteConfig {
             gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
             gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
             gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
-            gpu_search_enabled: false,
+            gpu_search_enabled: true,
+            gpu_search_policy: crate::gpu_search::DEFAULT_GPU_SEARCH_POLICY.to_string(),
             gpu_search_min_nodes: crate::gpu_search::DEFAULT_GPU_SEARCH_MIN_NODES,
             gpu_search_mode: "prune".to_string(),
             copper_to_edge_um: DEFAULT_COPPER_TO_EDGE_UM,
@@ -317,6 +350,11 @@ impl Default for RouteConfig {
             routing_intent: crate::intent::RoutingIntent::default(),
             fanout: false,
             fanout_min_pins: 12,
+            bga_escape: "off".to_string(),
+            bga_escape_min_pads: crate::bga::DEFAULT_BGA_MIN_PADS,
+            diff_pairs: crate::diff_pair::DiffPairs::default(),
+            diff_pair_routing: "auto".to_string(),
+            diff_pair_meander: "auto".to_string(),
             teardrops: false,
             negotiation_rounds: 4,
             stagnation_round_limit: 2,
@@ -324,6 +362,7 @@ impl Default for RouteConfig {
             priority_net_classes: Vec::new(),
             gpu: cfg!(feature = "gpu"),
             octilinear_style: false,
+            copper_attach: false,
             angle_restriction: "45_degree".to_string(),
             via_in_pad: false,
             via_touching_pad: false,
@@ -349,7 +388,8 @@ impl Default for RouteConfig {
             gcell_corridor_dilation: 1,
             gcell_off_penalty_factor: 0.5,
             gcell_capacity_scale_permille: 1000,
-            portfolio_enabled: false,
+            portfolio_enabled: crate::portfolio::DEFAULT_PORTFOLIO_ENABLED,
+            portfolio_auto: crate::portfolio::DEFAULT_PORTFOLIO_AUTO,
             portfolio_variants: crate::portfolio::DEFAULT_PORTFOLIO_VARIANTS
                 .iter()
                 .map(|name| (*name).to_string())
@@ -444,6 +484,18 @@ impl RouteConfig {
                 "fanout_max_distance_cells must not be below fanout_min_distance_cells".to_string(),
             );
         }
+        if crate::bga::BgaEscapeMode::parse(&self.bga_escape).is_none() {
+            return Err("bga_escape must be auto, on or off".to_string());
+        }
+        if self.bga_escape_min_pads < 2 {
+            return Err("bga_escape_min_pads must be at least 2".to_string());
+        }
+        if crate::diff_pair::DiffPairMode::parse(&self.diff_pair_routing).is_none() {
+            return Err("diff_pair_routing must be auto, on or off".to_string());
+        }
+        if crate::diff_pair::DiffPairMode::parse(&self.diff_pair_meander).is_none() {
+            return Err("diff_pair_meander must be auto, on or off".to_string());
+        }
         for (name, value) in [
             ("teardrop_width_ratio", self.teardrop_width_ratio),
             ("teardrop_length_ratio", self.teardrop_length_ratio),
@@ -487,6 +539,7 @@ impl RouteConfig {
             return Err("gpu_max_tiles must be at least 1".to_string());
         }
         crate::grid::GpuPolicy::parse(&self.gpu_policy)?;
+        crate::gpu_search::GpuSearchPolicy::parse(&self.gpu_search_policy)?;
         crate::gpu_search::GpuSearchMode::parse(&self.gpu_search_mode)?;
         if self.gpu_auto_max_elements == 0 {
             return Err("gpu_auto_max_elements must be at least 1".to_string());
@@ -541,6 +594,12 @@ impl RouteConfig {
     }
 
     fn validate_portfolio(&self) -> Result<(), String> {
+        if self.portfolio_auto && !self.portfolio_enabled {
+            return Err(
+                "portfolio_auto requires portfolio_enabled=true or portfolio_enabled=auto"
+                    .to_string(),
+            );
+        }
         if self.portfolio_variants.is_empty() {
             return Err("portfolio_variants must include at least one variant".to_string());
         }
@@ -625,6 +684,21 @@ impl RouteConfig {
         )
     }
 
+    /// Validates differential-pair metadata against a loaded board.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error for an `on` mode without metadata, an
+    /// unknown net, a duplicated net, an unsupported pair width or a gap above
+    /// the pairwise class clearance.
+    pub fn validate_diff_pairs_for_board(&self, board: &Board) -> Result<(), String> {
+        let routing = crate::diff_pair::DiffPairMode::parse(&self.diff_pair_routing)
+            .ok_or_else(|| "diff_pair_routing must be auto, on or off".to_string())?;
+        let meander = crate::diff_pair::DiffPairMode::parse(&self.diff_pair_meander)
+            .ok_or_else(|| "diff_pair_meander must be auto, on or off".to_string())?;
+        crate::diff_pair::resolve(board, &self.diff_pairs, routing, meander).map(|_| ())
+    }
+
     /// Converts the configuration to board-unit router options.
     #[expect(
         clippy::too_many_lines,
@@ -632,6 +706,15 @@ impl RouteConfig {
     )]
     #[must_use]
     pub fn to_router_options(&self, board: &Board) -> RouterOptions {
+        let parsed_policy = crate::gpu_search::GpuSearchPolicy::parse(&self.gpu_search_policy)
+            .unwrap_or(crate::gpu_search::GpuSearchPolicy::Auto);
+        // The engine boundary also honors a bare master switch: `false`
+        // forces off and `policy=off` implies `enabled=false`.
+        let (gpu_search_enabled, gpu_search_policy) = if self.gpu_search_enabled {
+            (parsed_policy.is_enabled(), parsed_policy)
+        } else {
+            (false, crate::gpu_search::GpuSearchPolicy::Off)
+        };
         let units_per_micrometer = board.resolution.units_per_micrometer();
         let pitch = self
             .grid_pitch_um
@@ -647,6 +730,8 @@ impl RouteConfig {
             pass_no_ripup_limit: self.pass_no_ripup_limit,
             pass_no_improvement_limit: self.pass_no_improvement_limit,
             cycle_detection: self.cycle_detection,
+            oscillation_detection: self.oscillation_detection,
+            oscillation_round_limit: self.oscillation_round_limit,
             keep_best_pass: self.keep_best_pass,
             map: MapOptions {
                 pitch,
@@ -683,9 +768,17 @@ impl RouteConfig {
             max_threads: self.max_threads,
             fanout: self.fanout,
             fanout_min_pins: self.fanout_min_pins,
+            bga_escape: crate::bga::BgaEscapeMode::parse(&self.bga_escape).unwrap_or_default(),
+            bga_escape_min_pads: self.bga_escape_min_pads,
+            diff_pairs: self.diff_pairs.clone(),
+            diff_pair_routing: crate::diff_pair::DiffPairMode::parse(&self.diff_pair_routing)
+                .unwrap_or_default(),
+            diff_pair_meander: crate::diff_pair::DiffPairMode::parse(&self.diff_pair_meander)
+                .unwrap_or_default(),
             teardrops: self.teardrops,
             negotiation_rounds: self.negotiation_rounds,
             stagnation_round_limit: self.stagnation_round_limit,
+            window_repair_alternates: self.window_repair_alternates,
             max_grid_refinements: self.max_grid_refinements,
             pad_escape_width,
             via_cost: self.via_cost,
@@ -695,7 +788,8 @@ impl RouteConfig {
             present_congestion_weight: self.present_congestion_weight,
             present_congestion_history_step: self.present_congestion_history_step,
             reachability_budget_cells: self.reachability_budget_cells,
-            gpu_search_enabled: self.gpu_search_enabled,
+            gpu_search_enabled,
+            gpu_search_policy,
             gpu_search_min_nodes: self.gpu_search_min_nodes,
             gpu_search_mode: crate::gpu_search::GpuSearchMode::parse(&self.gpu_search_mode)
                 .unwrap_or_default(),
@@ -717,6 +811,7 @@ impl RouteConfig {
             max_steps: self.max_steps,
             priority_net_classes: self.priority_net_classes.clone(),
             octilinear_style: self.octilinear_style,
+            copper_attach: self.copper_attach,
             angle_restriction: crate::router::AngleRestriction::parse(&self.angle_restriction)
                 .unwrap_or_default(),
             dfm: resolve_dfm_options(board, self),
@@ -752,6 +847,7 @@ impl RouteConfig {
     fn portfolio_options(&self) -> crate::portfolio::PortfolioOptions {
         crate::portfolio::PortfolioOptions {
             enabled: self.portfolio_enabled,
+            auto: self.portfolio_auto,
             variants: crate::portfolio::parse_variant_names(&self.portfolio_variants)
                 .unwrap_or_else(|_| vec![crate::portfolio::PortfolioVariant::Baseline]),
             max_variants: self.portfolio_max_variants,
@@ -1252,8 +1348,11 @@ pub fn estimate_routing_memory_breakdown(
         .saturating_mul(cells)
         .saturating_mul(16);
     let gpu_search_bytes = if options.gpu_search_enabled
+        && options.gpu_search_policy.is_enabled()
         && options.map.gpu
         && options.map.effective_gpu_policy() != crate::grid::GpuPolicy::Off
+        && (options.gpu_search_policy != crate::gpu_search::GpuSearchPolicy::Auto
+            || crate::router::gpu_search_auto_eligible(board, options, grid.cells()))
     {
         // Work buffers (dist: 4 bytes/state, two frontiers: 2 * 2 words each)
         // plus up to three class map snapshots, the history buffer and a small

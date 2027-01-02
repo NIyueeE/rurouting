@@ -1,0 +1,13 @@
+{
+  "schema": "rurouting-diff-pairs/1",
+  "pairs": [
+    {
+      "name": "TX",
+      "a": "TXP",
+      "b": "TXN",
+      "gap": 200,
+      "width": 150,
+      "target_skew": 50
+    }
+  ]
+}

@@ -1,7 +1,8 @@
 //! Headless command-line interface modelled on the Freerouting CLI.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::Value;
@@ -29,6 +30,8 @@ struct Cli {
     pass_no_ripup_limit: Option<u32>,
     pass_no_improvement_limit: Option<u32>,
     cycle_detection: Option<bool>,
+    oscillation_detection: Option<bool>,
+    oscillation_round_limit: Option<u32>,
     keep_best_pass: Option<bool>,
     max_threads: Option<usize>,
     optimizer: Option<bool>,
@@ -44,9 +47,16 @@ struct Cli {
     plane_as_obstacle: Option<bool>,
     fanout: Option<bool>,
     fanout_min_pins: Option<usize>,
+    bga_escape: Option<String>,
+    bga_escape_min_pads: Option<usize>,
+    diff_pairs: Option<String>,
+    diff_pairs_file: Option<PathBuf>,
+    diff_pair_routing: Option<String>,
+    diff_pair_meander: Option<String>,
     teardrops: Option<bool>,
     negotiation_rounds: Option<u32>,
     stagnation_round_limit: Option<u32>,
+    window_repair_alternates: Option<bool>,
     max_steps: Option<u64>,
     via_cost: Option<u32>,
     foreign_net_penalty: Option<u32>,
@@ -95,9 +105,11 @@ struct Cli {
     gpu_auto_min_elements: Option<u32>,
     gpu_auto_max_elements: Option<u32>,
     gpu_search_enabled: Option<bool>,
+    gpu_search_policy: Option<String>,
     gpu_search_min_nodes: Option<u64>,
     gpu_search_mode: Option<String>,
     octilinear_style: Option<bool>,
+    copper_attach: Option<bool>,
     gcell_enabled: Option<bool>,
     gcell_pitch_um: Option<f64>,
     gcell_max_iterations: Option<u32>,
@@ -108,7 +120,8 @@ struct Cli {
     gcell_corridor_dilation: Option<u32>,
     gcell_off_penalty_factor: Option<f64>,
     gcell_capacity_scale_permille: Option<u32>,
-    portfolio_enabled: Option<bool>,
+    portfolio_enabled: Option<String>,
+    portfolio_auto: Option<bool>,
     portfolio_variants: Vec<String>,
     portfolio_max_variants: Option<usize>,
     gcell_target_cells: Option<usize>,
@@ -256,6 +269,57 @@ pub fn run(args: &[String]) -> ExitCode {
         },
         None => PlacementEvaluation::default(),
     };
+    let (portfolio_enabled, portfolio_auto) = {
+        let mut enabled = crate::portfolio::DEFAULT_PORTFOLIO_ENABLED;
+        let mut auto = crate::portfolio::DEFAULT_PORTFOLIO_AUTO;
+        let mut disabled_explicitly = false;
+        if let Some(value) = cli.portfolio_enabled.as_deref() {
+            match value {
+                "auto" => {
+                    enabled = true;
+                    auto = true;
+                }
+                "true" => enabled = true,
+                "false" => {
+                    enabled = false;
+                    auto = false;
+                    disabled_explicitly = true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(value) = cli.portfolio_auto {
+            if value && disabled_explicitly {
+                eprintln!(
+                    "rurouting: router.portfolio.auto=true conflicts with router.portfolio.enabled=false"
+                );
+                return ExitCode::from(2);
+            }
+            auto = value;
+            if auto {
+                enabled = true;
+            }
+        }
+        (enabled, auto)
+    };
+    let diff_pairs =
+        match load_diff_pairs(cli.diff_pairs.as_deref(), cli.diff_pairs_file.as_deref()) {
+            Ok(diff_pairs) => diff_pairs,
+            Err(error) => {
+                eprintln!("rurouting: {error}");
+                return ExitCode::from(2);
+            }
+        };
+    let (gpu_search_enabled, gpu_search_policy) = match crate::gpu_search::resolve_policy(
+        cli.gpu_search_enabled,
+        cli.gpu_search_policy.as_deref(),
+    ) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            eprintln!("rurouting: {error}");
+            return ExitCode::from(2);
+        }
+    };
     let config = RouteConfig {
         max_passes: cli.max_passes.unwrap_or(10),
         max_ripups: cli.max_ripups.unwrap_or(200),
@@ -263,6 +327,8 @@ pub fn run(args: &[String]) -> ExitCode {
         pass_no_ripup_limit: cli.pass_no_ripup_limit.unwrap_or(1),
         pass_no_improvement_limit: cli.pass_no_improvement_limit.unwrap_or(0),
         cycle_detection: cli.cycle_detection.unwrap_or(true),
+        oscillation_detection: cli.oscillation_detection.unwrap_or(true),
+        oscillation_round_limit: cli.oscillation_round_limit.unwrap_or(2),
         keep_best_pass: cli.keep_best_pass.unwrap_or(false),
         verify_ses: cli.verify_ses.unwrap_or_default(),
         grid_pitch_um: cli.grid_pitch_um,
@@ -282,9 +348,17 @@ pub fn run(args: &[String]) -> ExitCode {
         max_threads: cli.max_threads.unwrap_or(0),
         fanout: cli.fanout.unwrap_or(false),
         fanout_min_pins: cli.fanout_min_pins.unwrap_or(12),
+        bga_escape: cli.bga_escape.unwrap_or_else(|| "off".to_string()),
+        bga_escape_min_pads: cli
+            .bga_escape_min_pads
+            .unwrap_or(crate::bga::DEFAULT_BGA_MIN_PADS),
+        diff_pairs,
+        diff_pair_routing: cli.diff_pair_routing.unwrap_or_else(|| "auto".to_string()),
+        diff_pair_meander: cli.diff_pair_meander.unwrap_or_else(|| "auto".to_string()),
         teardrops: cli.teardrops.unwrap_or(false),
         negotiation_rounds: cli.negotiation_rounds.unwrap_or(4),
         stagnation_round_limit: cli.stagnation_round_limit.unwrap_or(2),
+        window_repair_alternates: cli.window_repair_alternates.unwrap_or(false),
         max_steps: cli.max_steps.unwrap_or(10_000_000),
         angle_restriction: cli
             .angle_restriction
@@ -349,12 +423,14 @@ pub fn run(args: &[String]) -> ExitCode {
         gpu_auto_max_elements: cli
             .gpu_auto_max_elements
             .unwrap_or(crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS),
-        gpu_search_enabled: cli.gpu_search_enabled.unwrap_or(false),
+        gpu_search_enabled,
+        gpu_search_policy: gpu_search_policy.as_str().to_string(),
         gpu_search_min_nodes: cli
             .gpu_search_min_nodes
             .unwrap_or(crate::gpu_search::DEFAULT_GPU_SEARCH_MIN_NODES),
         gpu_search_mode: cli.gpu_search_mode.unwrap_or_else(|| "prune".to_string()),
         octilinear_style: cli.octilinear_style.unwrap_or(false),
+        copper_attach: cli.copper_attach.unwrap_or(false),
         gcell_enabled: cli.gcell_enabled.unwrap_or(false),
         gcell_pitch_um: cli.gcell_pitch_um,
         gcell_max_iterations: cli.gcell_max_iterations.unwrap_or(4),
@@ -365,7 +441,8 @@ pub fn run(args: &[String]) -> ExitCode {
         gcell_corridor_dilation: cli.gcell_corridor_dilation.unwrap_or(1),
         gcell_off_penalty_factor: cli.gcell_off_penalty_factor.unwrap_or(0.5),
         gcell_capacity_scale_permille: cli.gcell_capacity_scale_permille.unwrap_or(1000),
-        portfolio_enabled: cli.portfolio_enabled.unwrap_or(false),
+        portfolio_enabled,
+        portfolio_auto,
         portfolio_variants: if cli.portfolio_variants.is_empty() {
             crate::portfolio::DEFAULT_PORTFOLIO_VARIANTS
                 .iter()
@@ -432,6 +509,10 @@ pub fn run(args: &[String]) -> ExitCode {
         },
     };
     if let Err(error) = config.validate() {
+        eprintln!("rurouting: {error}");
+        return ExitCode::from(2);
+    }
+    if let Err(error) = config.validate_diff_pairs_for_board(&board) {
         eprintln!("rurouting: {error}");
         return ExitCode::from(2);
     }
@@ -683,6 +764,42 @@ pub fn run(args: &[String]) -> ExitCode {
                 stats.fanout_vias, stats.fanout_candidates, stats.fanout_skipped
             );
         }
+        if let Some(bga) = &stats.bga_escape {
+            println!(
+                "bga_escape: mode {}, {} array(s), {} via(s) from {} candidate(s), {} skipped",
+                bga.mode, bga.arrays, bga.vias, bga.candidates, bga.skipped
+            );
+        }
+        if let Some(diff_pairs) = &stats.diff_pairs {
+            if let Some(error) = &diff_pairs.error {
+                println!(
+                    "diff_pairs: metadata error ({error}); routing modes {}/{}",
+                    diff_pairs.routing_mode, diff_pairs.meander_mode
+                );
+            }
+            for pair in &diff_pairs.pairs {
+                println!(
+                    "diff_pair {}: {} -> {}, length {:.3}/{:.3} um, skew {:.3} -> {:.3} um (target {:.3} um, ok {}), gap {:.3} um (min {:.3} um, ok {}), coupling {:.1}%, meander {} ({} bump(s), +{:.3} um, {} rejected)",
+                    pair.name,
+                    pair.a,
+                    pair.b,
+                    pair.length_a_um,
+                    pair.length_b_um,
+                    pair.skew_before_um,
+                    pair.skew_after_um,
+                    pair.target_skew_um,
+                    pair.skew_ok,
+                    pair.gap_um,
+                    pair.min_gap_um.unwrap_or(f64::NAN),
+                    pair.gap_ok,
+                    pair.coupling_ratio * 100.0,
+                    pair.meander_status.as_str(),
+                    pair.meander_bumps,
+                    pair.meander_added_um,
+                    pair.meander_rejected,
+                );
+            }
+        }
         if stats.teardrops > 0 || stats.teardrops_skipped > 0 {
             println!(
                 "teardrops: {} stub(s) added, {} skipped",
@@ -694,6 +811,16 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         if let Some(reason) = &stats.negotiation_stopped {
             println!("negotiation: stopped early by {reason}");
+        }
+        if let Some(oscillation) = &stats.oscillation {
+            println!(
+                "oscillation: {} failed set over {} round(s) without improvement, {} match(es) at round {}, {} failed connection(s)",
+                oscillation.pattern.as_str(),
+                oscillation.rounds_without_improvement,
+                oscillation.matches,
+                oscillation.round,
+                oscillation.failed_connections,
+            );
         }
         if let Some(gcell) = &stats.gcell {
             if let Some(reason) = &gcell.skipped_reason {
@@ -718,14 +845,20 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         if let Some(portfolio) = &stats.portfolio {
             println!(
-                "portfolio: {}/{} variant(s) run, truncated {}, winner {} (index {}, completed {}), stop {}",
+                "portfolio: {}/{} variant(s) run, skipped {}, truncated {}, auto {}, winner {} (index {}, completed {}), stop {}{}",
                 portfolio.variants_run,
                 portfolio.variants_configured,
+                portfolio.variants_skipped,
                 portfolio.variants_truncated,
+                portfolio.auto_mode,
                 portfolio.winner,
                 portfolio.winner_index,
                 portfolio.champion_completed,
                 portfolio.stop_reason.as_deref().unwrap_or("none"),
+                portfolio
+                    .auto_skip_reason
+                    .as_deref()
+                    .map_or_else(String::new, |reason| format!(", skip {reason}")),
             );
             for variant in &portfolio.variants {
                 println!(
@@ -770,6 +903,29 @@ pub fn run(args: &[String]) -> ExitCode {
                 );
             }
         }
+        if stats.window_repair_recovered > 0 || !stats.window_repair_variants.is_empty() {
+            let attempts: usize = stats
+                .window_repair_variants
+                .iter()
+                .map(|variant| variant.attempts)
+                .sum();
+            println!(
+                "window repair: {} connection(s) recovered ({} alternate) in {} trial(s)",
+                stats.window_repair_recovered, stats.window_repair_alternate_recovered, attempts,
+            );
+            for variant in &stats.window_repair_variants {
+                println!(
+                    "window repair[{}]: {} trial(s), {} recovered",
+                    variant.variant, variant.attempts, variant.recovered
+                );
+            }
+        }
+        if stats.dense_bus_recovered > 0 {
+            println!(
+                "dense-bus repair: {} connection(s) recovered",
+                stats.dense_bus_recovered
+            );
+        }
         if stats.grid_refinement_attempts > 0 || stats.grid_refinement_skipped > 0 {
             println!(
                 "refinement: {} attempted, {} accepted, {} skipped",
@@ -794,10 +950,17 @@ pub fn run(args: &[String]) -> ExitCode {
         if neckdown > 0 {
             println!("neckdown: {neckdown} trace(s) keep a reduced pad-escape width");
         }
-        if stats.gpu_search.enabled
-            || stats.gpu_search.searches > 0
-            || !stats.gpu_search.reasons.is_empty()
-        {
+        // The default `auto` policy stays quiet when it did not attempt
+        // anything (skipped small boards or unavailable GPU); explicit
+        // `always` keeps the historical diagnostic line even with 0 attempts.
+        let show_gpu_search = if stats.gpu_search.policy == "auto" {
+            stats.gpu_search.searches > 0
+        } else {
+            stats.gpu_search.enabled
+                || stats.gpu_search.searches > 0
+                || !stats.gpu_search.reasons.is_empty()
+        };
+        if show_gpu_search {
             let reasons = if stats.gpu_search.reasons.is_empty() {
                 String::new()
             } else {
@@ -810,8 +973,9 @@ pub fn run(args: &[String]) -> ExitCode {
                 format!(" [{}]", list.join(", "))
             };
             println!(
-                "gpu search: enabled={}, mode={}, {} attempt(s), {} field(s), {} prune(s), {} path(s), {} upload(s), {} fallback(s), {} ms{}",
+                "gpu search: enabled={}, policy={}, mode={}, {} attempt(s), {} field(s), {} prune(s), {} path(s), {} upload(s), {} fallback(s), {} ms{}",
                 stats.gpu_search.enabled,
+                stats.gpu_search.policy,
                 router_options.gpu_search_mode.as_str(),
                 stats.gpu_search.searches,
                 stats.gpu_search.fields,
@@ -1448,6 +1612,14 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.cycle_detection =
                         Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "router.autorouter.oscillation_detection" => {
+                    cli.oscillation_detection =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.oscillation_round_limit" => {
+                    cli.oscillation_round_limit =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
                 "router.autorouter.keep_best_pass" => {
                     cli.keep_best_pass =
                         Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
@@ -1519,6 +1691,10 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.stagnation_round_limit =
                         Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "router.autorouter.window_repair_alternates" => {
+                    cli.window_repair_alternates =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
                 "router.autorouter.max_steps" => {
                     cli.max_steps = Some(parse_u64(&take_value(args, &mut index, inline, name)?)?);
                 }
@@ -1588,6 +1764,38 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 "router.autorouter.refinement_threads" => {
                     cli.refinement_threads =
                         Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.bga_escape" => {
+                    let value = take_value(args, &mut index, inline, name)?;
+                    if crate::bga::BgaEscapeMode::parse(&value).is_none() {
+                        return Err("router.bga_escape must be auto, on or off".to_string());
+                    }
+                    cli.bga_escape = Some(value);
+                }
+                "router.bga_escape_min_pads" => {
+                    cli.bga_escape_min_pads =
+                        Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "diff_pairs" => {
+                    cli.diff_pairs = Some(take_value(args, &mut index, inline, name)?);
+                }
+                "diff_pairs_file" => {
+                    cli.diff_pairs_file =
+                        Some(PathBuf::from(take_value(args, &mut index, inline, name)?));
+                }
+                "router.diff_pair_routing" => {
+                    let value = take_value(args, &mut index, inline, name)?;
+                    if crate::diff_pair::DiffPairMode::parse(&value).is_none() {
+                        return Err("router.diff_pair_routing must be auto, on or off".to_string());
+                    }
+                    cli.diff_pair_routing = Some(value);
+                }
+                "router.diff_pair_meander" => {
+                    let value = take_value(args, &mut index, inline, name)?;
+                    if crate::diff_pair::DiffPairMode::parse(&value).is_none() {
+                        return Err("router.diff_pair_meander must be auto, on or off".to_string());
+                    }
+                    cli.diff_pair_meander = Some(value);
                 }
                 "router.fanout.min_distance_cells" => {
                     cli.fanout_min_distance_cells =
@@ -1666,7 +1874,15 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                         Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
                 }
                 "router.portfolio.enabled" => {
-                    cli.portfolio_enabled =
+                    let value = take_value(args, &mut index, inline, name)?;
+                    let lower = value.to_ascii_lowercase();
+                    if lower != "auto" {
+                        parse_bool(&value)?;
+                    }
+                    cli.portfolio_enabled = Some(lower);
+                }
+                "router.portfolio.auto" => {
+                    cli.portfolio_auto =
                         Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
                 }
                 "router.portfolio.variants" => {
@@ -1769,6 +1985,9 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.gpu_search_enabled =
                         Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "router.gpu.search_policy" => {
+                    cli.gpu_search_policy = Some(take_value(args, &mut index, inline, name)?);
+                }
                 "router.gpu.search_min_nodes" => {
                     cli.gpu_search_min_nodes =
                         Some(parse_u64(&take_value(args, &mut index, inline, name)?)?);
@@ -1778,6 +1997,10 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 }
                 "router.octilinear_style.enabled" => {
                     cli.octilinear_style =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.attach.copper" => {
+                    cli.copper_attach =
                         Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
                 }
                 "angle_restriction" | "router.autorouter.angle_restriction" => {
@@ -2059,6 +2282,41 @@ fn parse_fixed_copper_map(value: &str) -> Result<BTreeMap<String, String>, Strin
     engine::parse_fixed_copper_map_text(value, "fixed_copper_nets")
 }
 
+/// Loads explicit diff-pair metadata from an inline JSON argument or a file.
+///
+/// `--diff_pairs` accepts either inline JSON (starting with `{`) or a file
+/// path; `--diff_pairs_file` always reads a file. Supplying both is an error.
+fn load_diff_pairs(
+    inline: Option<&str>,
+    file: Option<&Path>,
+) -> Result<crate::diff_pair::DiffPairs, String> {
+    if inline.is_some() && file.is_some() {
+        return Err("--diff_pairs and --diff_pairs_file are mutually exclusive".to_string());
+    }
+    if let Some(path) = file {
+        let text = fs::read_to_string(path)
+            .map_err(|error| format!("cannot read diff_pairs_file {}: {error}", path.display()))?;
+        return crate::diff_pair::DiffPairs::parse_str(
+            &text,
+            &format!("diff_pairs_file {}", path.display()),
+        );
+    }
+    let Some(value) = inline else {
+        return Ok(crate::diff_pair::DiffPairs::default());
+    };
+    let trimmed = value.trim();
+    if trimmed.starts_with('{') {
+        return crate::diff_pair::DiffPairs::parse_str(trimmed, "--diff_pairs");
+    }
+    let path = Path::new(trimmed);
+    let text = fs::read_to_string(path).map_err(|error| {
+        format!(
+            "--diff_pairs must be inline JSON (starting with '{{') or a readable file path: {error}"
+        )
+    })?;
+    crate::diff_pair::DiffPairs::parse_str(&text, &format!("--diff_pairs {}", path.display()))
+}
+
 const USAGE: &str = "\
 rurouting — headless Specctra DSN autorouter
 
@@ -2098,6 +2356,10 @@ OPTIONS:
                                             non-improving passes before ending a round (default 0 = off)
   --router.autorouter.cycle_detection <true|false>
                                             stop a round on a repeated full state (default true)
+  --router.autorouter.oscillation_detection <true|false>
+                                            stop negotiation early on repeated or alternating failed sets (default true)
+  --router.autorouter.oscillation_round_limit <n>
+                                            repeated/alternating failed sets without improvement that stop negotiation (default 2; 0 = off)
   --router.autorouter.keep_best_pass <true|false>
                                             return the best pass of a round (default false)
   -mt, --router.max_threads <n>             worker threads (0/auto = all available)
@@ -2119,10 +2381,18 @@ OPTIONS:
   --router.plane_as_obstacle <true|false>   treat planes as obstacles (default false)
   --router.fanout.enabled <true|false>      fanout vias for high-pin-count parts (default false)
   --router.fanout.min_pins <n>              minimum pins for fanout (default 12)
+  --router.bga_escape <auto|on|off>         geometry-based BGA escape/fanout (default off)
+  --router.bga_escape_min_pads <n>          minimum single-layer SMD pads for BGA detection (default 16)
+  --diff_pairs <json|file>                  explicit rurouting-diff-pairs/1 metadata (inline JSON or file)
+  --diff_pairs_file <file>                  explicit rurouting-diff-pairs/1 metadata file
+  --router.diff_pair_routing <auto|on|off>  pair width/ordering/coupling guide (default auto)
+  --router.diff_pair_meander <auto|on|off>  shorter-net length equalization (default auto)
   --router.teardrops.enabled <true|false>   add teardrop stubs at pad junctions (default false)
   --router.autorouter.negotiation_rounds <n> negotiated congestion rounds (default 4; 1 = off)
   --router.autorouter.stagnation_round_limit <n>
                                             stop after n stagnant rounds (default 2; 0 = off)
+  --router.autorouter.window_repair_alternates <true|false>
+                                            opt-in alternate window repair configurations after the baseline (default false)
   --router.autorouter.max_steps <n>         deterministic per-search step limit (default 10000000; 0 = unlimited)
   --router.autorouter.via_cost <n>          via step cost (default 80)
   --router.autorouter.foreign_net_penalty <n>
@@ -2164,6 +2434,7 @@ OPTIONS:
   --router.teardrops.max_width_um <um>      maximum teardrop width; 0 = no bound
   --router.octilinear_style.max_iterations <n>
                                             octilinear simplification iterations (default 3)
+  --router.attach.copper <true|false>       opt-in copper-cell mid-trace attach (default false)
   --router.gcell.enabled <true|false>       opt-in coarse G-Cell corridor guidance (default false)
   --router.gcell.pitch_um <um>              coarse pitch; unset = adaptive 0.5/1.0 mm
   --router.gcell.max_iterations <n>         coarse negotiation iterations (default 4)
@@ -2174,7 +2445,9 @@ OPTIONS:
   --router.gcell.corridor_dilation <n>      corridor near-ring radius in cells (default 1)
   --router.gcell.off_penalty_factor <n>     off-corridor entry penalty multiplier (default 0.5)
   --router.gcell.capacity_scale_permille <n> coarse capacity scale in permille (default 1000)
-  --router.portfolio.enabled <true|false>   opt-in deterministic portfolio racing (default false)
+  --router.portfolio.enabled <true|false|auto>
+                                            portfolio racing: true/auto = baseline first then gated G-Cell, false = off (default true/auto)
+  --router.portfolio.auto <true|false>      auto-gate G-Cell when racing (default true); false races every selected variant
   --router.portfolio.variants <a,b>         ordered variants to race: baseline,gcell (default baseline,gcell)
   --router.portfolio.max_variants <n>       maximum variants run per route, 1-8 (default 4)
   --router.gcell.target_cells <n>           adaptive 0.5 mm cell budget (default 20000)
@@ -2238,7 +2511,8 @@ OPTIONS:
   --router.gpu.backend <auto|vulkan|dx12>   GPU backend selection (default auto)
   --router.gpu.max_elements <n>             maximum GPU layer-cells (default 40000000)
   --router.gpu.max_tiles <n>                maximum GPU work tiles per rasterization (default 4000000)
-  --router.gpu.search_enabled <true|false>  opt-in hybrid search: CPU A* up to search_min_nodes, then an exact GPU reverse field (default false; requires the gpu feature and gpu enabled)
+  --router.gpu.search_enabled <true|false>  master switch for GPU hybrid search (default true; false forces off; an explicit true without a policy means always; requires the gpu feature and gpu enabled)
+  --router.gpu.search_policy <auto|always|off>  GPU search policy: auto (default) attempts the exact GPU reverse field only on boards with >= 2500000 layer-cells or >= 40 connections; always attempts every search above search_min_nodes; off disables it
   --router.gpu.search_min_nodes <n>         CPU A* node threshold before the GPU field may take over (default 400000)
   --router.gpu.search_mode <prune|path>     GPU search mode: prune continues CPU A* with the exact CPU path (default); path extracts a path from the field (experimental, tie order can differ)
   --gui.enabled=false         accepted; the GUI is not supported

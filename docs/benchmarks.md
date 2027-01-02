@@ -45,6 +45,14 @@ comparison; the 0.4.0 runs, including the D3-C per-board split and the D3-C*
 placement rerun, follow in later sections. The unreleased opt-in stages keep
 these defaults; their combined base and D* validation is in [Combined
 validation after the opt-in feature set](#combined-validation-after-the-opt-in-feature-set).
+The unreleased Phase 3 defaults (GPU search auto, portfolio auto, SES
+verification auto, repair oscillation/order-repeat) promote the best-validated
+configurations; their full base and D* validation is in [Phase 3 integrated
+defaults](#phase-3-integrated-defaults-pr-85).
+The unreleased Phase 3 defaults (GPU search auto, portfolio auto, SES
+verification auto, repair oscillation/order-repeat) promote the best-validated
+configurations; their full base and D* validation is in [Phase 3 integrated
+defaults](#phase-3-integrated-defaults-pr-85).
 
 | Split | Boards | Clean Pass | Unconn. | DRV | Routability | Pot. | Mean WL | Mean vias | Mean time |
 |-------|--------|------------|---------|-----|-------------|------|---------|-----------|-----------|
@@ -425,6 +433,54 @@ There are no Clean Pass, unconnected or error-level DRC regressions; 53 of the
 D* placement rows below were rerun with the same binary; `0496` reuses the
 0.4.0 D3-C* row because the wide-bus gate makes its routing identical.
 
+### Copper-cell mid-trace attach (opt-in)
+
+`--router.attach.copper` (MCP `copper_attach`, default false) extends the
+multi-pin source set with passable grid cells inside routed same-net trace and
+via copper of the connection's component; the dependency rules and board gates
+are in [Router algorithm](router.md#routing-algorithm). It is not enabled by
+default: the evaluated slice below improves wirelength slightly but raises vias
+and fixture search work, and the full 247-board validation is still pending.
+
+D3-B (all 10 boards, one flag-on harness run compared with the current-main
+`finalmain_d3b` row; wall time overlapped other validation work and is
+indicative only):
+
+| Mode | Clean Pass | Unconn. | DRC | Mean WL | Mean vias | Mean time | A* nodes |
+|------|------------|--------:|----:|---------|-----------|-----------|----------|
+| current main (off) | 10/10 | 0 | 0 | 425.832 mm | 15.5 | 6.72 s | 75,980,807 |
+| `--router.attach.copper=true` | 10/10 | 0 | 0 | 424.959 mm | 16.1 | 5.34 s | 76,739,499 |
+
+All ten rows change copper; there are no Clean Pass, unconnected or DRC
+regressions. Mean wirelength falls 0.872 mm (-0.20%) while mean vias rise 0.6
+(+3.9%) and A* nodes rise 1.0%. Per board, wirelength moves from -7.24 mm
+(`0007`) to +13.53 mm (`0009`); via changes are `0004` 18 -> 15, `0005`
+10 -> 9, `0006` 10 -> 13, `0007` 2 -> 4, `0008` 18 -> 19, `0009` 48 -> 49
+and `0010` 13 -> 16, with the other three boards unchanged. The mixed
+wirelength/via result and the fixture overhead below are why the option stays
+off by default; the lead runs the full base-247 and D* validation before any
+default promotion.
+
+Failure fixtures (direct CLI, same release binary, default options vs
+`--router.attach.copper=true`):
+
+| Fixture | Mode | Routed | Passes | A* nodes | DRC violations |
+|---------|------|--------|-------:|----------|---------------:|
+| `Issue508-SMD-routing-issue-demo` | main / off | 4/6 | 11 | 7,227,286 | 0 |
+| `Issue508-SMD-routing-issue-demo` | copper on | 4/6 | 11 | 7,227,286 | 0 |
+| `PCBench-retroreflectors-CONGFLOCK` | main / off | 5/10 | 12 | 182,088 | 9 |
+| `PCBench-retroreflectors-CONGFLOCK` | copper on | 5/10 | 16 | 254,982 | 9 |
+| `Issue558-dev-board` | main / off | 94/94 | 18 | 157,072,866 | 0 |
+| `Issue558-dev-board` | copper on | 94/94 | 19 | 161,996,584 | 0 |
+
+The SMD demo is unchanged; CONGFLOCK keeps the same routed count and the same
+nine existing findings while taking four more passes and 40% more nodes;
+Issue558 keeps 94/94 and zero DRC with one more pass and 3.1% more nodes
+(119 s vs 113 s wall). A candidate binary with the flag off produced identical
+routed counts, passes, node counts and DRC on all three fixtures; on D3-B
+`0001`, `0002`, `0003` and `0005` its SES and DRC JSON were byte-identical to
+main with the same passes and A* nodes.
+
 ### Present-congestion negotiation (opt-in, dense-bus gated)
 
 `--router.autorouter.present_congestion` is experimental and default-off
@@ -542,7 +598,70 @@ The D3-B harness A/B (10 boards, full harness triplet; baseline `rurouting-main-
 
 Tuning at the same baseline: an off-corridor factor of 1.0 (one full coarse-cell traversal per entry) kept 0473 at 92/92 but in 5 passes with 40.87M nodes, 0599 at 3 passes/90.7M nodes and 0626 at 4 passes/56.9M nodes; 0.35/0.25 did not remove 0599's extra passes, and layer-agnostic corridors (`layer_agnostic=true`) at factor 1.0 put 0473 at 12 passes/182.1M nodes. Skipping short corridors (`min_corridor_cells=4`) put 0473 at 15 passes/190.9M nodes. Limiting corridors to round 1 (`max_guided_rounds=1`) gave 0599 7 passes/108.1M nodes and left the other boards essentially unchanged; bus gating was a no-op on boards without dense-bus links. The defaults therefore keep factor 0.5 and layer-specific corridors. Because an enabled variant is not guaranteed non-regressing, G-Cell remains off by default and is intended as a portfolio variant or a per-board opt-in.
 
-### Portfolio racing validation (opt-in)
+### Portfolio auto policy: full-base evidence
+
+Portfolio racing now defaults to the auto policy (`--router.portfolio.enabled`
+default true, `--router.portfolio.auto` default true; see
+[Router architecture](router.md#portfolio-racing-auto-by-default)). The
+evidence below compares the same flag-off baseline (`finalmain_*`, main
+`54dfda8`), always mode
+(`--router.portfolio.enabled=true --router.portfolio.auto=false
+--router.portfolio.variants baseline,gcell --router.portfolio.max_variants 2`, result
+directories `reference/scratch/runs/pa_always_*`) and auto mode
+(`reference/scratch/runs/pa_auto_*`). Always-mode data completed D2 (128),
+D3-B (10) and the nine non-wide-bus D3-C boards; D3-A was stopped at 80 of 99
+boards when host load stalled the last DRCs. The auto validation slice covers
+all of D3-B, the first four D3-C boards, the D3-A hard subset (`0048`, `0049`,
+`0050`, `0051`, `0083`) and 28 D2 boards. `0496` was not rerun: both the
+wide-bus and excessive-pass gates keep it on baseline (38 passes on 3.96M
+cells), so its auto row equals the reused baseline row.
+
+Always mode versus flag-off:
+
+- **D2 (128)**: clean 128/128 both; mean wirelength 345.891 vs 342.158 mm
+  (+1.1%), mean vias 3.492 vs 3.727 (-6.3%), mean time 2.589 vs 1.656 s
+  (+56%). Weighted cost favored G-Cell on 89 boards, but many of those wins
+  traded KiCad wirelength; auto skips every D2 board (small-board gate).
+- **D3-B (10)**: clean 10/10 both; mean time 12.79 vs 6.72 s (+90%) because
+  `0004` and `0008` took 17 passes under G-Cell and regressed (+9.03% and
+  +0.07% weighted cost). G-Cell won `0003` (WL 201.152 -> 191.670 mm), `0005`
+  (WL 227.219 -> 201.829 mm, vias 10 -> 13) and `0010` (WL 811.289 -> 808.924
+  mm, vias 13 -> 5); baseline kept the other seven.
+- **D3-C (9)**: clean 9/9 both; mean time 43.38 vs 10.57 s (+310%) because
+  `0520` took 44 s and `0599` 238 s. `0520` traded 10 extra vias and 40 s for
+  -1.55% weighted cost; `0599` traded 24 extra vias for -0.58%; `0546`, `0571`
+  and `0626` kept baseline. Auto skips `0520` (265 pads), `0546`, `0571`,
+  `0599` and `0626` (connections above 100).
+- **D3-A (80/99)**: always mode found large gains on small refined boards
+  (`0048` -5.85% weighted cost and 10.9 -> 6.8 s; `0051` -16.20% and
+  21.0 -> 11.8 s; `0050` -1.19%) and losses the winner rule keeps on baseline
+  (`0049` +13.27%, `0052` +78%, `0054` +18%, `0033` +12%). `0024` (11 passes)
+  spent about 17 extra seconds with no gain.
+
+Auto validation slice (all clean):
+
+- **D3-B (10/10 clean)**: mean wirelength 422.108 vs 425.832 mm (-0.87%),
+  mean vias 15.0 vs 15.5, mean time 7.60 vs 6.72 s (+13.0%). Auto raced G-Cell
+  on 8 boards, selected it on `0003`, `0005` and `0010`, and skipped `0004`
+  and `0008` (over-worked medium boards).
+- **D3-C (first four boards, all clean)**: G-Cell selected on `0400` (weighted
+  cost 8.079M -> 7.058M, -12.64%), `0423` (5.998M -> 5.623M, -6.24%) and
+  `0473` (15.056M -> 14.222M, -5.54%); baseline kept `0448` (+2.03% G-Cell
+  candidate).
+- **D3-A hard subset (all clean)**: G-Cell selected on `0048` (-5.85%), `0050`
+  (-1.19%), `0051` (-16.20%) and `0083` (weighted cost 6.202M -> 5.300M,
+  -14.54%; nodes 90.3M -> 72.2M); baseline kept `0049` (+13.27% G-Cell
+  candidate). Baseline negotiation of at least 15 passes lifted the G-Cell
+  small-board gate for this class.
+- **D2 sample (28 boards)**: every board skipped G-Cell with `small board with
+  few connections`, and all 28 SES files were byte-identical to the flag-off
+  baseline.
+
+The full auto 246-board run plus the `0496` row, and the refreshed D* rows,
+were completed in the Phase 3 integrated validation below; D2* is unchanged
+because auto leaves D2 on baseline.
+
+### Portfolio racing validation (earlier opt-in slice)
 
 `--router.portfolio.enabled` runs the configured options (`baseline`, with
 the opt-in G-Cell corridor planner disabled) and the `gcell` variant
@@ -670,6 +789,121 @@ Failure fixtures (direct CLI, `--router.max_threads=4`, DRC from `-drc`):
 | `Issue558-dev-board` | 94/94 -> 94/94 | 18 -> 18 | 150.53M -> 150.53M | 0 -> 0 | 103.6 -> 98.8 | cost-gate skip |
 
 `Issue508` is the only fixture where G-Cell kept guides; it reached the same 4/6 routed with two fewer passes and 25% fewer A* nodes. The other two skipped and reproduced their baseline routing and DRC. `BGA_Escape_Test_HARD_v2` (300 nets, 2031 pads, six layers) exceeded the 300 s per-run fixture limit on baseline and was stopped; the two small BGA garland fixtures were not reached.
+
+### Phase 3 integrated defaults (PR #85)
+
+The Phase 3 integration PR merges the default-promotion and roadmap-tail work
+on top of the opt-in feature set: GPU hybrid search auto default (`prune`,
+400k node threshold), portfolio racing auto default, SES verification auto
+default, repair oscillation detection on with alternate window variants
+opt-in, G-Cell gates and present-congestion gating (both stay opt-in/off),
+copper-cell mid-trace attach (opt-in), BGA escape (opt-in) and explicit
+diff-pair metadata (auto only when metadata is present). The full validation
+below ran on integration tree `6cfd8d9` with release binary
+`rurouting-phase3-6cfd8d9` (sha256 `b2f8a6ac...`); the later `5900dae`
+commit only corrects an MCP description sentence, the usage job example and
+adds a DSN unit test, so routing behavior is unchanged. Evidence and reports
+are under `reference/scratch/runs/finalp3_*`, `reference/scratch/finalp3/`,
+`reference/scratch/finalp3_audit/`,
+`reference/scratch/reviewer/phase3_review.md`,
+`reference/scratch/bga_diffpair/POSTMERGE_VALIDATION.md` and
+`reference/scratch/gpu_search/review/AUTO_GATE_REPORT.md`.
+
+**Base splits (default options): all 247 boards (including `0496`) are 100%
+Clean Pass with 0 unconnected and 0 DRC.** Geometry changes exactly on the
+portfolio-auto G-Cell winners (D3-A `0048`/`0050`/`0051`/`0083`, D3-B
+`0003`/`0005`/`0010`, D3-C `0400`/`0423`/`0473`); D2 and `0496`
+rows/SES are identical to the previous main. Four D3-A boards
+(`0003`/`0061`/`0074`/`0094`) change only the quoted logo image-name line
+in SES (UTF-8 quoted-string fix) and keep the previous route geometry. Every
+other board is raw-SES identical, with GPU-auto node reductions only (and the
+new additive verification diagnostics).
+
+| Split | Boards | Clean Pass | DRC/unconn. | Mean WL mm (before -> after) | Mean vias | Mean tracks | A* nodes before -> after |
+|-------|-------:|-----------:|------------:|------------------------------|----------:|------------:|--------------------------:|
+| D2 | 128 | 128/128 | 0/0 | 342.158 -> 342.158 | 3.727 | 20.859 | 563.37M -> 290.22M (-48.5%) |
+| D3-A | 99 | 99/99 | 0/0 | 121.011 -> 119.746 | 2.687 -> 2.707 | 30.505 -> 30.535 | 197.31M -> 133.86M (-32.2%) |
+| D3-B | 10 | 10/10 | 0/0 | 425.832 -> 422.108 | 15.500 -> 15.000 | 112.1 -> 111.6 | 75.98M -> 56.76M (-25.3%) |
+| D3-C non-0496 | 9 | 9/9 | 0/0 | 1205.123 -> 1188.007 | 77.556 -> 74.889 | 375.7 -> 379.1 | 168.59M -> 116.82M (-30.7%) |
+| `0496` | 1 | 1/1 | 0/0 | 631.113 -> 631.113 | 90.0 | 526.0 | 901.44M -> 586.98M (-34.9%) |
+| **Total 247 (including `0496`)** | 247 | 247/247 | 0/0 | - | - | - | 1906.70M -> 1184.63M (-37.9%) |
+
+Changed rows (before -> after): D3-A `0048` 66.278859 -> 62.636325 mm;
+`0050` 95.887065 -> 97.313097 mm, vias 8 -> 6; `0051` 100.882871 ->
+84.042103 mm; `0083` 543.724476 -> 437.579192 mm, vias 15 -> 19. D3-B
+`0003` 201.151724 -> 191.670253 mm; `0005` 227.219136 -> 201.829436 mm,
+vias 10 -> 13; `0010` 811.288552 -> 808.923534 mm, vias 13 -> 5. D3-C
+`0400` 678.515192 -> 594.955183 mm, vias 77 -> 63; `0423` 520.397550 ->
+498.813457 mm, vias 50 -> 52; `0473` 1276.700736 -> 1227.799253 mm, vias
+100 -> 88. `0496` is 83/83 Clean Pass with unchanged 631.113378 mm / 90 vias
+/ 526 tracks and a byte-identical SES; 586,978,017 A* nodes vs 901,444,922
+before. Mean wall times in these runs are load-confounded (host load up to
+~50 with concurrent splits); the clean 25-board GPU sample measured CPU
+-15.4%, and scored `0496` wall-time evidence is in the GPU section.
+
+The D* placement splits were refreshed end to end (including `0496`
+placement): D2* 128/128, D3-A* 99/99, D3-B* 10/10 and D3-C* 10/10 are all
+Clean Pass with 0 unconnected / 0 DRC.
+
+| Split | Boards | Clean Pass | Changed geometry rows | Mean WL mm (before -> after) | Mean vias | A* nodes before -> after |
+|-------|-------:|-----------:|-----------------------|------------------------------|----------:|--------------------------:|
+| D2* | 128 | 128/128 | none | 341.571 -> 341.571 | 3.648 | 558.38M -> 287.05M (-48.6%) |
+| D3-A* | 99 | 99/99 | `0048`, `0050`, `0083` | 120.219 -> 119.119 | 2.556 -> 2.566 | 187.29M -> 113.47M (-39.4%) |
+| D3-B* | 10 | 10/10 | `0003`, `0005`, `0010` | 423.831 -> 421.253 | 15.8 -> 14.9 | 80.90M -> 56.03M (-30.7%) |
+| D3-C* | 10 | 10/10 | `0400`, `0423` | 1127.325 -> 1118.905 | 77.7 -> 76.7 | 1505.56M -> 709.97M (-52.8%) |
+
+D* notes: D3-A* `0048` 65.972646 -> 62.330112 mm, `0050` 95.291588 ->
+95.746550 mm with vias 8 -> 5, `0083` 542.908454 -> 437.192170 mm with vias
+15 -> 19; `0051` stays raw-identical (expected-but-unchanged; base D3-A
+`0051` changed, so this is a placement/routing interaction, not a
+regression). D3-B* `0003` 199.960302 -> 193.255684 mm, `0005` 226.195478 ->
+201.829436 mm with vias 10 -> 13 and placement fallback False -> True (moved
+2 -> 0, total split fallbacks 2 -> 3), `0010` 801.145321 -> 806.429200 mm
+with vias 16 -> 5. D3-C* `0400` 656.881127 -> 594.096604 mm, `0423`
+519.265700 -> 497.851635 mm; all other D3-C* rows including `0473` and
+`0496` match the combined placement baseline (`0496` 0 moved, fallback
+true, 631.113378 mm / 90 vias / 526 tracks). Placement trials/accepted are
+unchanged on D2* (2048/256), D3-A* (1013/148) and D3-B* (132/17); D3-B*
+`0005` falling back to baseline rather than moving two components is the
+expected consequence of the auto G-Cell route now winning on that board.
+
+**Verification and audit.** Independent SES verification passed on every
+expected geometry-changing board and on `0496` (0 mismatches, 0 DRC; audit
+coverage 15/15 base expected boards and 15/15 D* expected boards, no pending
+rows); the
+four formerly failing D3-A boards (`0003`/`0061`/`0074`/`0094`) now exit
+0 under default `-do` with `verified: true` and 0 mismatches, and their SES
+differs from the previous record only in the logo image-name line. Standalone
+verification of D* placement SES reports only the expected
+`placement_lock_mismatch` (placement search freezes components; lock counts
+match the combined baseline) with clean DRC/copper. `0496` pure-route still
+exits 0 with its unchanged DFM findings under `verify_ses=auto`. Two runs
+(`finalp3_d3c` `0626` and D3-C* `0599`) were killed by the container cgroup
+OOM under concurrent validation load; isolated/canonical reruns completed
+clean and match the baseline, and the canonical D3-C 9/9 and D3-C* 10/10 rows
+are clean. A single non-reproducible `0473` exit-139-after-output (all
+outputs and verification already passed; 5/5 repeats and the canonical run
+exited 0) is recorded as residual flake risk. Evidence:
+`finalp3_comparison.txt`, `finalp3_report.md`,
+`finalp3_audit/summary.md`, `phase3_review.md`.
+
+**Post-merge option checks.** BGA escape stays opt-in `off`: default-mode SES
+on the three bounded BGA fixtures is raw-byte identical to the baseline
+(`garland` 38/38, `partial` 5/24, `PocketBone` 193/195, 0 DRC), while
+`auto` keeps the pre-merge garland regressions (37/38 and 3/24). Diff-pair
+metadata is never inferred: without metadata `routing.diff_pairs` is empty
+and base behavior is unchanged; the synthetic fixture reproduces pre-merge
+numbers (3/3 clean, skew 1002.4 -> 8.3 um, min gap 300 um, coupling 76.4%).
+On `Priority-net-classes-adc-pair-4layer.dsn` with explicit TXN/TXP metadata
+the merged defaults route 47/47 clean and meet the skew target via meander
+(skew 2394.5 -> 74.9 um; gap constraint ok), but the two lanes are not kept
+adjacent (min gap 2349.5 um, coupling 0.0%) because the follower guide is soft
+and the merged winner route differs from the pre-merge branch evidence
+(459.89 mm / 56 vias / coupling 22.8%); coupled dual-net negotiation remains
+unimplemented and pair quality is reported as routing-context dependent.
+Copper-cell attach stays opt-in `off` (default-off identity on fixtures and
+D3-B; opt-in D3-B 10/10 clean, WL 425.832 -> 424.959 mm, vias 15.5 -> 16.1).
+
 
 ## Published PCBWorld-Bench results
 
@@ -943,15 +1177,21 @@ GPU use to rebuild-heavy boards in the favorable size window; the
 `--router.gpu.min_builds`, `gpu_auto_min_elements` and
 `gpu_auto_max_elements` options override the thresholds.
 
-### Opt-in GPU hybrid search
+### GPU hybrid search
 
-`--router.gpu.search_enabled true` (MCP `gpu_search_enabled: true`) enables the
-Stage 2 GPU hybrid search; it is off by default and flag-off routing is
-unchanged. `gpu_search_mode` selects `prune` (default) or `path`
-(experimental). The paired runs below used the RTX 2060 validation host (load
+GPU hybrid search is enabled by default through `gpu_search_policy=auto`, which
+runs the exact GPU cost-to-go field only on boards with at least 2,500,000 grid
+layer-cells or 40 connections. `--router.gpu.search_enabled true` (MCP
+`gpu_search_enabled: true`) or `--router.gpu.search_policy=always` selects
+`always` (every search above `gpu_search_min_nodes`);
+`--router.gpu.search_enabled=false` or `search_policy=off` disables the search
+and restores flag-off routing. `gpu_search_mode` selects `prune` (default) or
+`path` (experimental). The paired runs below used the RTX 2060 validation host
+(load
 ~20-40, benchmark DSN + `.kicad_pro` + `.kicad_pcb` inputs, default threads,
 `--router.gpu.enabled=true --router.gpu.search_enabled=true
---router.gpu.search_min_nodes=400000`); the table is path mode. Wirelength and
+--router.gpu.search_min_nodes=400000`), i.e. explicit `always`; the table is
+path mode. Wirelength and
 vias come from the SES; each mode ran once, so wall times are directional and
 host-load dependent. Flag-off runs are byte-identical to the `main` baseline on
 these boards (SES, routing stats and DRC JSON).
@@ -1005,8 +1245,9 @@ directional); on `0599` prune was faster than flag-off in the paired run
 [`budget`:33, `lane_guide`:8]; wall 725.2 s vs 747.9 s off; both internal DRC
 counts are 96 because the input itself is non-clean internally). Independent
 D2/D3 samples (`board_00000`, `board_00003`, `0024_memsarray`, `0001_maytal`,
-`0004_MOD`) were also SES-identical with DRC 0 at `on@400k` and `on@0`. Small
-boards can still be slower from one-time engine initialization (for example
+`0004_MOD`) were also SES-identical with DRC 0 at `on@400k` and `on@0`.
+Under explicit `always`/`on@0`, small boards can still be slower from one-time
+engine initialization (for example
 `board_00000` solo 1.18 -> 1.63 s, and an anomalous 14.4 s run under concurrent
 GPU load that did not reproduce); `gpu_search.ms` is diagnostic and includes
 initialization and contention. After syncing main (PathFinder present
@@ -1018,10 +1259,71 @@ fallbacks on `0599`), and flag-off SES matched `main` on `two_pin` and D2
 to CPU with reasons `present_congestion`/`coarse_guidance`, and router tests
 assert the CPU routing identity for each.
 
-`gpu_search` reports `uploads` and fallback `reasons`; the
-[performance notes](performance-notes.md#gpu-hybrid-search) explain the
-mechanism (single-engine serialization, path tie order, GPU work budget,
-upload reuse) and why the feature stays opt-in and off by default.
+#### Auto policy (default) validation
+
+On the current-main binary (`rurouting-final-580a8fd`), a paired direct-CLI
+pass over the 247-board base (D2 128, D3-A 99, D3-B 10 and D3-C 10, the last
+being the nine non-`0496` boards plus `0496`) compared off against prune on at
+explicit `always`@400k. Every board's SES was byte-identical (247/247; `0496`
+sha256 `ae8eb900...` identical) and `0496` also matched DRC JSON. CPU A* nodes:
+
+| Split | Boards | Boards with attempts | Nodes off | Nodes on@400k | Saved |
+|-------|-------:|---------------------:|----------:|--------------:|------:|
+| D2 | 128 | 120 | 563.4M | 290.2M | 48.5% |
+| D3-A | 99 | 11 | 197.3M | 136.7M | 30.7% |
+| D3-B | 10 | 5 | 76.0M | 57.4M | 24.5% |
+| D3-C (9) | 9 | 9 | 168.6M | 120.9M | 28.3% |
+| `0496` | 1 | 1 | 901.4M | 603.9M | 33.0% |
+
+The `auto` board gate (`states >= 2,500,000 || connections >= 40`) was chosen
+from these rows and a threshold sweep: all 128 D2 boards pass (minimum 2.594M
+layer-cells; 48.5% node savings), all D3-C boards pass (the 79-92 connection
+arm covers `0473`/`0400`/`0423` at 1.0-2.3M states), `0496` and `0083` pass by
+size, and only six low-value D3-A boards (`0035`, `0051`, `0077`, `0085`,
+`0086`, `0091`; 1.66M of 697.5M saved nodes, 0.24%, for eight attempts) fail
+the gate. It therefore covers 157 of the 247 boards (128 D2, 12 D3-A, 7
+D3-B, 9 non-`0496` D3-C and `0496`), 140 with attempts, i.e. 695.9M of the
+697.5M saved nodes. A D2 12-board `gpu_search_min_nodes` sweep measured CPU
+seconds off 43.13 -> 400k 32.74 -> 1M 37.78 -> 2M 41.55 -> 4M 42.61, so the
+gate keeps 400k. An independent clean alternating 25-board sample (9 D2, 6
+D3-A, 5 D3-B, 5 D3-C) measured CPU seconds 202.69 -> 171.54 (-15.4%) and wall
+188.26 -> 155.09 s, with SES identical 25/25; D2 alone was -16.7% CPU despite
+one GPU-wait wall outlier. Under explicit `always`, small boards can still pay
+one-time engine initialization (see path-mode samples above; `auto` skips
+those boards before initialization). `0496` scored prune runs (independent
+runs, merged binary) stayed Clean Pass with identical DRC 0, WL 631.113 mm and
+90 vias, SES `ae8eb900...`; wall 757.86 s vs 747.9 s off at host load 10-12
+(775 s vs 1025 s in the independent on-only scored run).
+
+An auto-default direct-CLI rerun on the merged branch (HEAD `2f4771d`, release
+`rurouting-gpu-auto-2f4771d`, sha256 `b3671d2a...`) over the same 247 boards
+was SES-byte-identical to both off and always-on for 247/247; an independent
+gpu-profiler run agreed on the 246-board non-`0496` base (246/246 SES,
+attempts and nodes identical, 0 exit diffs). Auto-default nodes were 290.22M
+(D2, 323 attempts/174 prunes), 139.06M (D3-A, 62/57), 57.46M (D3-B, 35/30),
+120.94M (D3-C-9, 92/70, 2 `budget` fallbacks) and 602.54M (`0496`,
+491 attempts/451 fields/387 prunes/40 fallbacks, matching the independent
+scored prune run; the paired always-on run's 603.94M/41 fallbacks differed by
+one budget-boundary fallback with identical SES): base 607.68M vs 1005.26M
+off (-39.55%) and 605.21M always-on (+2.47M), 247-board total 1210.22M vs
+1906.70M off (-36.5%) and 1209.16M always (+0.09%). The six excluded D3-A
+boards made 0 attempts. The +2.47M nodes vs always come from the gate being
+evaluated per route attempt/grid: coarse or retry grids below the threshold
+are skipped, so `0024` (auto 1 attempt/3.556M nodes vs always 5/2.855M) and
+D3-B `0004` (9 attempts/16.018M vs 11/15.913M) offload only their refined
+grid and report `auto_skipped` in merged `reasons` alongside enabled attempts;
+SES stayed identical for both. Four D3-A boards (`0003`, `0061`, `0074`,
+`0094`) exit 1 under the merged main because the default SES verification
+(PR #79) reports a non-ASCII placement-image mismatch; the same exits occur
+with `verify_ses=false` disabled (exit 0, identical SES) and with the
+pre-GPU verify-default binary, so they are not caused by GPU search.
+
+`gpu_search` reports `uploads`, fallback `reasons` and the effective `policy`
+(boards skipped by `auto` report `auto_skipped` and are not counted as
+fallbacks); the [performance notes](performance-notes.md#gpu-hybrid-search)
+explain the mechanism (single-engine serialization, path tie order, GPU work
+budget, upload reuse) and why `auto` gates small boards while `path` mode
+remains experimental.
 
 The v0.2.5 rerun (main after issues #40-#48; v0.3.0 keeps routing defaults and
 SES geometry unchanged) finished D2 128/128, D3-A 99/99, D3-B 10/10 and D3-C
@@ -1105,6 +1407,59 @@ final refinement/conflict-guard build had zero regressions, completed 28
 baseline timeouts, and improved all four `DAC2020_bm06` variants from 52/57 to
 57/57. A 20-fixture default-thread comparison also had zero regressions,
 including the `bm06` and `Issue558` completion gains above.
+
+### Failed-set oscillation and alternate window repair
+
+This increment was measured against the `finalmain` baseline (main `54dfda8`)
+with a release build and the same harness/container. Failure fixtures ran plain
+default routing (`-de ... -do ... -drc ...`); the determinism-relevant counter is
+A* nodes, since wall clocks are load-sensitive. Routed counts and DRC are
+unchanged on every fixture: default window rounds now stop when their promoted
+order repeats, and oscillation detection only acts on non-improving repeated or
+alternating failed sets.
+
+| Fixture | Routed (base -> new) | New-copper / fixed-input DRC | A* nodes (base -> new) |
+|---------|----------------------|------------------------------|------------------------|
+| `Issue508-SMD-routing-issue-demo.dsn` | 4/6 -> 4/6 | 0 / 0 -> 0 / 0 | 7,227,286 -> 5,115,624 (-29%) |
+| `PCBench-retroreflectors-CONGFLOCK.dsn` | 5/10 -> 5/10 | 0 / 9 -> 0 / 9 | 182,088 -> 91,194 (-50%) |
+| `Issue508-DAC2020_bm06.dsn` | 82/89 -> 82/89 | 0 / 0 -> 0 / 0 | 63,453,166 -> 49,448,954 (-22%) |
+| `Issue558-dev-board.dsn` | 94/94 -> 94/94 | 0 / 0 -> 0 / 0 | 157,072,166 -> 153,556,332 (-2.2%) |
+| `PCBench-SMDBreakouts-smd-breakout-quad.dsn` | 64/64 -> 64/64 | 0 / 0 -> 0 / 0 | 1,284,583 -> 1,284,583 (identical) |
+| `Issue508-DAC2020_bm07.dsn` | 86/86 -> 86/86 | 0 / 0 -> 0 / 0 | 35,316,205 -> 35,316,205 (identical) |
+| `Bga-escape-false-positive-garland-4layer.dsn` | 38/38 -> 38/38 | 0 / 0 -> 0 / 0 | 32,688,591 -> 32,688,591 (identical) |
+
+`BGA_Escape_Test_HARD_v2.dsn` and `Bga-partial-escape-garland-4layer.dsn` did not
+complete within a 300 s cap under the concurrent load and are not part of the
+comparison.
+
+Oscillation spin configuration (`stagnation_round_limit=0`,
+`negotiation_rounds=10`, alternates off) versus the baseline binary:
+
+| Fixture | Rounds (base -> new) | Passes | A* nodes | Routed / DRC |
+|---------|----------------------|--------|----------|--------------|
+| SMD demo | 10 -> 3 | 39 -> 11 | 18,514,553 -> 5,115,624 | 4/6, 0 DRC both |
+| CONGFLOCK | 10 -> 3 | 40 -> 12 | 282,363 -> 91,194 | 5/10, 9 fixed-input DRC both |
+
+The new runs report `negotiation_stopped: "oscillation"` (pattern `repeated`,
+2 matches at round 3, 2 and 5 failed connections). With
+`oscillation_detection=false` CONGFLOCK returns to 10 rounds and 40 passes. At
+the default `stagnation_round_limit=2`, both fixtures stop with the existing
+`"stagnation"` reason at round 3, matching the baseline.
+
+Opt-in alternate window repair (`window_repair_alternates=true`) attempted 22
+trials on the SMD demo, 25 on CONGFLOCK and 27 on `bm06` and recovered zero
+connections on any fixture; A* nodes rose from 5,115,624 to 19,285,961 (SMD),
+91,194 to 364,824 (CONGFLOCK), 49,448,954 to 73,493,372 (`bm06`) and
+153,556,332 to 163,085,438 (`Issue558`, alternates ran on a coarse attempt).
+`bga_fp` entered no repair. The opt-in default is therefore off; the variants
+and their `routing.window_repair_variants` counters remain available.
+
+A pre-merge D3-B split run (10 boards, same harness and KiCad 9.0.8)
+was 10/10 Clean Pass and field-identical to `finalmain_d3b` (mean wall 6.72 ->
+5.94 s under load). The D3-C hard-board run reached `0400`, `0423`, `0448` and
+`0473` clean (`0473` 92/92 Clean Pass) before being stopped for the PR; full
+247/D* validation, including `0496`, `0599`, `0626` and `0083`, runs as the
+post-merge validation.
 
 ## Scoring method
 
