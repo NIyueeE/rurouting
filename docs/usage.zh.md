@@ -464,6 +464,13 @@ rurouting profile -de <design.dsn> [options]
   `budget_exhausted`。
 - `--router.gcell.max_guided_rounds <n>`:应用粗走廊的协商轮数(默认 0,即
   每轮)。
+- `--router.gcell.gate_wide_bus <true|false>`:在含至少 8 条交叉密集总线
+  连接的板上跳过 G-Cell 规划(默认 true;`0496`、`0033`)。
+- `--router.gcell.min_connections <n>` 与 `--router.gcell.min_grid_cells <n>`:
+  小板门控;当连接数低于 `min_connections`(默认 24)且细网格单元数低于
+  `min_grid_cells`(默认 3000000)时跳过规划;任一项设为 `0` 即关闭对应条件。
+- `--router.gcell.max_plan_iterations <n>`:代价门控;当粗协商迭代数超过该值、
+  未收敛或耗尽预算时丢弃引导(默认 2;0 关闭门控)。
 - `--router.gcell.repair_guidance <true|false>`:允许在末段窗口与密集总线
   修复中使用粗引导(默认 false;软重试/拆线重布、优化器与缩颈恢复永不使用)。
 - `--router.gcell.enabled=true` 时 CLI 会在布线后打印 `gcell:` 摘要行(网格、
