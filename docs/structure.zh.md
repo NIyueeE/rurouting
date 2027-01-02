@@ -28,6 +28,7 @@
 | `src/gpu.rs` | `wgpu` 适配器选择、tile/job 编码、调度与障碍图 CPU 回退 |
 | `src/gpu.wgsl` | 用于 GPU 障碍图栅格化的精确 64 位 WGSL compute kernel |
 | `src/router.rs` | 带角度限制、可达性剪枝、引脚逃逸预检、可配置 pad-escape 降宽、状态循环/停滞早停、优雅停止、pass 级全局最佳快照回调、自适应细网格重试、过孔换层与 DFM、拆线重布、优化器与可选正交/45 度风格清理(覆盖会被序列化的快照)的 radix-heap A* 布线及 rayon 工作线程池 |
+| `src/portfolio.rs` | 可选确定性组合竞赛:有序变体注册表、顺序探测控制竞赛、按 routed/修复/代价/索引的冠军规则、逐变体 GPU 策略聚合、仅冠军的进度与检查点快照,以及结构化逐变体统计 |
 | `src/placement.rs` | 可选的由布线结果引导的布局微调:固定/可移动解析、有界候选移动、合法化检查、探测/完整布线评估、无回退比较、含基线画像与逐 trial 静态差值的试验报告,以及 DSN/KiCad 摆放改写 |
 | `src/drc.rs` | 间距与配置的过孔 DFM 检查及 JSON 报告,含焊盘 `component`/`pin` 引用、网类归属,以及新铜/固定输入、同封装/可摆放修复分类 |
 | `src/ses.rs` | 保留布局锁定信息的 Specctra SES 写出 |

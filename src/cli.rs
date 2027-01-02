@@ -101,6 +101,9 @@ struct Cli {
     gcell_corridor_dilation: Option<u32>,
     gcell_off_penalty_factor: Option<f64>,
     gcell_capacity_scale_permille: Option<u32>,
+    portfolio_enabled: Option<bool>,
+    portfolio_variants: Vec<String>,
+    portfolio_max_variants: Option<usize>,
     checkpoint_on_best: Option<bool>,
     checkpoint_interval_ms: Option<u64>,
     checkpoint_drc: Option<bool>,
@@ -330,6 +333,18 @@ pub fn run(args: &[String]) -> ExitCode {
         gcell_corridor_dilation: cli.gcell_corridor_dilation.unwrap_or(1),
         gcell_off_penalty_factor: cli.gcell_off_penalty_factor.unwrap_or(1.0),
         gcell_capacity_scale_permille: cli.gcell_capacity_scale_permille.unwrap_or(1000),
+        portfolio_enabled: cli.portfolio_enabled.unwrap_or(false),
+        portfolio_variants: if cli.portfolio_variants.is_empty() {
+            crate::portfolio::DEFAULT_PORTFOLIO_VARIANTS
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect()
+        } else {
+            cli.portfolio_variants.clone()
+        },
+        portfolio_max_variants: cli
+            .portfolio_max_variants
+            .unwrap_or(crate::portfolio::DEFAULT_PORTFOLIO_MAX_VARIANTS),
         checkpoint_on_best: cli.checkpoint_on_best.unwrap_or(false),
         checkpoint_interval_ms: cli.checkpoint_interval_ms.unwrap_or(0),
         checkpoint_drc: cli.checkpoint_drc.unwrap_or(false),
@@ -579,6 +594,34 @@ pub fn run(args: &[String]) -> ExitCode {
                     gcell.overflow_resources,
                     gcell.unrouted_connections,
                     gcell.base_cost,
+                );
+            }
+        }
+        if let Some(portfolio) = &stats.portfolio {
+            println!(
+                "portfolio: {}/{} variant(s) run, truncated {}, winner {} (index {}, completed {}), stop {}",
+                portfolio.variants_run,
+                portfolio.variants_configured,
+                portfolio.variants_truncated,
+                portfolio.winner,
+                portfolio.winner_index,
+                portfolio.champion_completed,
+                portfolio.stop_reason.as_deref().unwrap_or("none"),
+            );
+            for variant in &portfolio.variants {
+                println!(
+                    "portfolio[{}] {}: {}/{} routed, {} repair, cost {}, {} A* node(s), {} pass(es), {} GPU map(s), {} ms, status {}",
+                    variant.index,
+                    variant.name,
+                    variant.routed,
+                    variant.connections,
+                    variant.repair_recovered,
+                    variant.route_cost,
+                    variant.nodes,
+                    variant.passes,
+                    variant.gpu_maps,
+                    variant.elapsed_ms,
+                    variant.status,
                 );
             }
         }
@@ -1208,6 +1251,18 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.gcell_capacity_scale_permille =
                         Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "router.portfolio.enabled" => {
+                    cli.portfolio_enabled =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.portfolio.variants" => {
+                    cli.portfolio_variants =
+                        split_list(&take_value(args, &mut index, inline, name)?);
+                }
+                "router.portfolio.max_variants" => {
+                    cli.portfolio_max_variants =
+                        Some(parse_usize(&take_value(args, &mut index, inline, name)?)?);
+                }
                 "router.autorouter.priority_net_classes" => {
                     cli.priority_net_classes =
                         split_list(&take_value(args, &mut index, inline, name)?);
@@ -1621,6 +1676,9 @@ OPTIONS:
   --router.gcell.corridor_dilation <n>      corridor near-ring radius in cells (default 1)
   --router.gcell.off_penalty_factor <n>     off-corridor entry penalty multiplier (default 1.0)
   --router.gcell.capacity_scale_permille <n> coarse capacity scale in permille (default 1000)
+  --router.portfolio.enabled <true|false>   opt-in deterministic portfolio racing (default false)
+  --router.portfolio.variants <a,b>         ordered variants to race: baseline,gcell (default baseline,gcell)
+  --router.portfolio.max_variants <n>       maximum variants run per route, 1-8 (default 4)
   --angle_restriction <45_degree|90_degree|any_angle>
                                             board-level trace angle policy (default 45_degree)
   --via_in_pad <true|false>                 allow via centers inside same-net SMD pads (default false)

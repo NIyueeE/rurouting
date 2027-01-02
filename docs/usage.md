@@ -387,6 +387,21 @@ rurouting profile -de <design.dsn> [options]
   output.
 - `--checkpoint_drc_output <file>`: live-best DRC path; defaults to the `-drc`
   output.
+ - `--router.portfolio.enabled <true|false>`: opt-in deterministic portfolio
+   racing across router-option variants (default false; off keeps the
+   single-route code path and output unchanged). Variants run sequentially and
+   the champion is chosen by `(routed descending, repair_recovered ascending,
+   route_cost ascending, variant_index ascending)`, never by wall time. The
+   baseline variant always runs first and only completed variants are
+   eligible; an interrupted race reports the stop status while keeping the
+   best completed champion (`routing.portfolio.champion_completed`).
+ - `--router.portfolio.variants <a,b>`: ordered variant names; must start with
+   `baseline` (default `baseline,gcell`). `baseline` runs the configured options
+   with the opt-in G-Cell corridor planner disabled; `gcell` enables it.
+   Unknown names and duplicates are rejected.
+ - `--router.portfolio.max_variants <n>`: maximum variants run per route, 1-8
+   (default 4). Later entries are dropped deterministically and reported as
+   `routing.portfolio.variants_truncated`.
 - `--router.placement.enabled <true|false>`: enable router-guided placement
   micro-adjustment before the final route (default false).
 - `--router.placement.fixed_components <a,b>`: extra immovable component
@@ -710,6 +725,9 @@ do not belong in the file.
   "checkpoint_drc": false,
   "checkpoint_output": "board.live.ses",
   "checkpoint_drc_output": "board.live.drc.json",
+  "portfolio_enabled": false,
+  "portfolio_variants": ["baseline", "gcell"],
+  "portfolio_max_variants": 4,
   "placement_enabled": false,
   "placement_fixed_components": ["J1", "U1"],
   "placement_movable_components": [],
@@ -735,6 +753,22 @@ subset. `adjusted_dsn_output` and `adjusted_pcb_output` require a file-based
 `routing-intent.json` can be part of the `design` string or a sibling of the
 design; a `routing_intent` object in the job file is also accepted (but not
 combined with file/sibling intent).
+
+Portfolio racing is exposed on `route` as `portfolio_enabled`,
+`portfolio_variants` and `portfolio_max_variants` (job files use the same
+names). `requested_options` echoes those three fields; `effective_options`
+adds `portfolio_selected_variants`, the ordered deduplicated variant list after
+`max_variants` truncation. When enabled, `routing.portfolio` reports
+`variants_configured`, `variants_truncated`, `variants_run`, `winner`,
+`winner_index`, `champion_completed`, `stop_reason`, `total_elapsed_ms`,
+`total_nodes`, `total_gpu_maps` and a `variants` array whose entries carry
+`index`, `name`, `routed`, `connections`, `repair_recovered`, `route_cost`,
+`status`, `nodes`, `passes`, `gpu_maps`, `elapsed_ms` and `gcell`; it is
+`null` when disabled. Top-level `routing` counters (`routed`, `nodes`,
+`passes`, `gpu_maps`, optimizer counters, `rounds`, `gcell`) describe the
+champion variant; `routing.portfolio.total_*` sums the attempted variant
+work. The `portfolio_summary` diagnostic carries the winner, variant count,
+total work and race stop reason.
 
 ### Execution lifecycle
 
@@ -845,6 +879,22 @@ graceful-stop output atomically replaces the last checkpoint and records the
 final result round/pass in the sidecar. `GET /jobs/<id>` reports
 `stop_requested`, `stop_reason`, `checkpoint` and `last_checkpoint_ms`.
 
+With portfolio enabled, each selected variant runs a full route (including
+same-grid retry, refinement, neckdown and optimizer) with a probe control
+that shares the deadline, cancellation and stop flags but suppresses progress,
+round and snapshot callbacks. Total wall time is roughly the sum of the
+selected variants, so the default two-variant race about doubles routing work;
+lower `portfolio_max_variants` or use the single-route flags when the budget is
+tight. The `gcell` variant enables the opt-in G-Cell corridor planner; see
+[Router architecture](router.md#portfolio-racing-opt-in) for the selection
+rule and limitations. Only the champion replays its round summaries and offers
+a single final snapshot, so checkpointing writes only the champion and long
+runs receive no live-best checkpoint until the race ends. A `partial` status
+with a completed champion means a later variant was interrupted; the champion
+copper is still the best completed result. A race that reaches
+`max_variants` with every selected variant completed is a normal completed run.
+Selection does not run DRC; DRC remains a post-route check.
+
 `route` exposes placement micro-adjustment through
 `placement_enabled`, `placement_fixed_components`,
 `placement_movable_components`, `placement_max_movable_pins`,
@@ -895,7 +945,13 @@ It also echoes the resolved `angle_restriction`, `via_in_pad`,
 `via_touching_pad`, `via_dfm_fixed_copper`, fixed-copper map, hole clearances
 and drill mapping, and adds `fixed_non_octilinear_copper`,
 `via_drills_resolved`, `via_drills_total` and `via_dfm_checked`.
-`memory_estimate_bytes` gives the preflight estimate breakdown. Diagnostics
+`memory_estimate_bytes` gives the preflight estimate breakdown; its `portfolio`
+field reserves 8 MiB per extra selected variant for retained champion copper
+(the sequential race keeps one map set and search buffer pool live, so `maps`,
+`history` and `worker_search` are not multiplied), and `portfolio_variants`
+reports the selected count. Admission still rejects a job whose estimate
+exceeds its effective `memory_budget_mb`; lower `portfolio_max_variants` or
+raise the budget to admit it. Diagnostics
 include bounded `optimizer_summary`, `fanout_summary` and `teardrop_summary`
 entries with candidate, improved and skipped counts, plus
 `grid_refinement_summary`, `grid_pitch_selected` and `sequential_retry` when

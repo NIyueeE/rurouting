@@ -26,6 +26,7 @@ mod mcp;
 mod mcp_config;
 mod model;
 mod placement;
+mod portfolio;
 mod profile;
 mod router;
 mod ses;

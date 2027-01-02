@@ -24,7 +24,9 @@ For installation, input formats, the CLI and the MCP server, see
    `src/dfm.rs` shares resolved via drill and pad/hole rules with routing and
    DRC.
 4. `src/router.rs` decomposes nets into two-pin connections and routes them
-   with A*, including vias, rip-up and path straightening.
+   with A*, including vias, rip-up and path straightening; the opt-in driver
+   in `src/portfolio.rs` can race a fixed list of option variants sequentially
+   around that pipeline.
 5. `src/placement.rs` optionally refines the existing placement with
    router-guided small moves before the final route.
 6. `src/drc.rs` checks clearances with a sweep line over each layer.
@@ -656,6 +658,73 @@ the effective options, baseline/final metrics, moved components, every
 route-evaluated trial, screening counts, displacement, timing and fallback
 state.
 
+
+## Portfolio racing (opt-in)
+
+`src/portfolio.rs` implements the opt-in driver behind
+`--router.portfolio.enabled`. It wraps a normal route in a deterministic,
+sequential race over a fixed ordered list of `RouterOptions` variants. The
+registry currently holds `baseline` (configured options with the opt-in G-Cell
+corridor planner disabled) and `gcell` (the same options with G-Cell corridor
+guidance enabled); a later `PathFinder` variant is registered by adding its
+enum arm and option transformation. `--router.portfolio.variants` selects and
+orders the list and must start with `baseline`; `--router.portfolio.max_variants`
+truncates it deterministically to 1-8 entries and records the truncation as
+`variants_truncated`. The baseline is always index 0 and remains the fallback
+the other variants must beat.
+
+Each variant runs through the same single-route path as a standalone call,
+including same-grid sequential retry, adaptive refinement, pad-escape neckdown
+and the optimizer. Before each variant the thread-local GPU map-policy state is
+reset, and after it the variant's `GpuStatus` is aggregated exactly like a
+standalone route, so `auto`, `always` and `off` GPU policies and map-build
+counters behave the same as when the variant runs alone. Variants run
+sequentially on the calling thread: the configured thread budget is not
+multiplied, only one obstacle-map set and worker-search pool are live at a
+time, and no nested pools are created. The preflight memory estimate therefore
+does not multiply maps or search buffers; it reserves one retained result per
+extra selected variant for champion copper kept while the next candidate runs.
+
+Non-winning candidates run under `RouteControl::for_probe()`: they share the
+real deadline, cancellation and stop flags but emit no progress, round or
+snapshot callbacks. The champion is chosen after all eligible candidates finish
+by the score `(routed descending, repair_recovered ascending, route_cost
+ascending, variant_index ascending)`, never by elapsed time. `route_cost` is
+the sum of Manhattan trace lengths of the final copper (including fanout and
+teardrop traces) plus the via count times the base grid pitch multiplied by
+`optimizer_via_penalty_pitches`; the same base via penalty is used for every
+variant, so a variant that changed the grid pitch would need cost normalisation
+before direct comparison. `repair_recovered` counts connections recovered only
+by last-mile window or dense-bus repair.
+
+Only completed variants are eligible, and the baseline always runs first. If a
+later variant is cut short by the deadline, graceful stop or cancellation, the
+race stops, the best completed champion is returned, and the result reports the
+stop status with `routing.portfolio.stop_reason` and `champion_completed:
+true`; if the baseline itself is interrupted, its partial result and status are
+preserved. This matches the single-route refinement and neckdown path, which
+also returns the stop status while retaining the best completed state, and it
+keeps hard cancellation no-output. Reaching `max_variants` with every selected
+variant completed is a normal completed race. Selection is deterministic for a
+fixed input, option set, thread count and non-binding budget; as with the
+single-route partial path, which work finishes before a binding wall-clock
+deadline can depend on machine speed.
+
+Only the champion is reported through the real control: its round summaries are
+replayed through the round-progress callback, one terminal routing progress
+event is emitted, and one final `RouteSnapshot` of the champion copper is
+offered to the checkpoint sink. Non-winners never write checkpoints or
+progress, so checkpoints contain only the champion; on long boards the
+checkpoint sink therefore receives no live-best snapshot until the whole race
+ends. Selection uses routed connections, repair recoveries and weighted route
+cost, not DRC: routing legality is unchanged (G-Cell guidance is a soft
+penalty) and DRC remains a post-route check. Placement quick probes disable
+portfolio racing; full placement routes with the option enabled race normally,
+and checkpointing with placement remains rejected. Top-level route statistics
+(`routed`, `nodes`, `passes`, `gpu_maps`, optimizer counters, `rounds`,
+`gcell`) describe the champion; per-variant outcomes and summed work live in
+`routing.portfolio`.
+
 ## Prior art
 
 The batch pipeline follows Freerouting. The negotiated-congestion loop with
@@ -768,3 +837,10 @@ legalization in VLSI, adapted to PCB clearances and a KiCad-native flow.
   server-initiated requests, OAuth/OIDC or built-in TLS. Use a TLS reverse
   proxy for remote exposure and set `RURUTING_MCP_TOKEN`; only protocol
   revision 2025-06-18 is supported (other requested versions negotiate to it).
+- Portfolio racing is opt-in and sequential: variants do not run on separate
+  cores, so the default two-variant race about doubles routing work and only
+  one map set/search pool is live at a time. Selection uses routed connections,
+  repair recoveries and weighted route cost only (no DRC term), `route_cost`
+  assumes a shared base grid pitch, and progress/checkpoint callbacks are
+  emitted only for the champion (one final snapshot, not live bests during the
+  race). The registry currently ships `baseline` and `gcell`.

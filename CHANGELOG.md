@@ -47,6 +47,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attempts. GPU maps remain byte-identical to CPU maps, so routing output is
   unchanged.
 
+- Opt-in deterministic portfolio racing across router-option variants.
+  `--router.portfolio.enabled` (MCP `portfolio_enabled`) runs an ordered,
+  deterministic variant list sequentially and returns the champion chosen by
+  `(routed descending, repair_recovered ascending, route_cost ascending,
+  variant_index ascending)`, never by wall time. The registry ships `baseline`
+  (configured options with the opt-in G-Cell corridor planner disabled) and
+  `gcell` (G-Cell guidance enabled) and is extensible to PathFinder later.
+  `baseline` always runs first and is the fallback the other variants must
+  beat; `--router.portfolio.variants` selects and orders the list and
+  `--router.portfolio.max_variants` truncates it deterministically to 1-8
+  entries (`variants_truncated`). Non-winners run under `for_probe()` with the
+  shared deadline, cancellation and stop flags and no callbacks; each variant
+  resets and aggregates the thread-local GPU map policy exactly like a
+  standalone route; only the champion replays round progress and offers one
+  final checkpoint snapshot. Only completed variants are eligible: an
+  interrupted race reports the stop status while preserving the best completed
+  champion (`champion_completed`), and reaching `max_variants` with all
+  variants complete is a normal completed run. `routing.portfolio` reports
+  per-variant routed/repair/cost/nodes/passes/GPU maps/elapsed/status,
+  winner, truncation, stop reason and summed totals; top-level routing counters
+  describe the champion. `requested_options`/`effective_options` echo the
+  portfolio fields, `effective_options.portfolio_selected_variants` gives the
+  resolved sequence, and `memory_estimate_bytes.portfolio` reserves one
+  retained champion result per extra variant without multiplying maps or
+  search buffers (sequential racing keeps one map set/search pool live).
+  Placement quick probes disable portfolio racing. Default off; flag-off
+  output is byte-identical to the single-route path.
+
 ### Changed
 
 - Reverse-reachability pruning now uses a 100,000-cell budget per search

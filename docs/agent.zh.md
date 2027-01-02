@@ -452,6 +452,9 @@ job snapshot(见[作业工具响应](#作业工具响应))并管理仅路由作�
 - `route`:现有 route 工具。字段、成功规则、partial/停止/取消语义与布局研发选项
   均不变;结果增加公共信封、manifest 与可选 `manifest_output`。长任务可用
   `job_submit` 以相同参数异步提交。
+  route 也接受可选的组合竞赛字段 `portfolio_enabled`、`portfolio_variants` 与
+  `portfolio_max_variants`;详见[使用指南](usage.zh.md#执行生命周期)与
+  [布线器架构](router.zh.md#组合竞赛可选)。
 - `drc`:现有 DRC 工具。它检查输入板(或带固定铜映射的设计)而不布线,增加公共
   信封、manifest 与可选 `manifest_output`;接受 `ignore_net_classes`,把涉及
   被忽略网类的固定输入发现移入 `ignored_class_violations`;提供 `output` 时
@@ -837,6 +840,8 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
   停止信号:`SIGINT` 会终止进程,最后一份有效检查点仍可用。
 - **内存预算。** `memory_budget_mb` 是确定性的准入与网格/搜索预检预算,不是操作
   系统强制内存上限。
+  启用组合竞赛时,估算为每个额外选中变体预留一个保留的冠军结果,而不是额外
+  障碍图或搜索缓冲。
 - **检查点。** 长时间运行时,`checkpoint_on_best`、`checkpoint_interval_ms`、
   `checkpoint_drc`、`checkpoint_output` 与 `checkpoint_drc_output` 会原子写入实时
   全局最佳快照及 `.status.json` sidecar。检查点绝不会回退到布通数更低的 pass。

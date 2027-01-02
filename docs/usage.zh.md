@@ -334,6 +334,18 @@ rurouting profile -de <design.dsn> [options]
   (默认 false)。
 - `--checkpoint_output <file>`:实时最佳 SES 路径;默认使用 `-do` 输出。
 - `--checkpoint_drc_output <file>`:实时最佳 DRC 路径;默认使用 `-drc` 输出。
+ - `--router.portfolio.enabled <true|false>`:启用可选的确定性组合竞赛
+   (默认 false;关闭时保持单次布线代码路径与输出不变)。各变体顺序运行,冠军按
+   `(routed 降序、repair_recovered 升序、route_cost 升序、variant_index 升序)`
+   选择,绝不按墙钟时间选择。baseline 变体始终第一个运行,只有已完成的变体
+   才有资格获胜;中途被打断的竞赛报告停止状态,同时保留最佳已完成冠军
+   (`routing.portfolio.champion_completed`)。
+ - `--router.portfolio.variants <a,b>`:有序变体名;必须以 `baseline` 开头
+   (默认 `baseline,gcell`)。`baseline` 关闭可选的 G-Cell 走廊规划后运行
+   当前选项;`gcell` 开启它。未知名称与重复名称会被拒绝。
+ - `--router.portfolio.max_variants <n>`:每次布线最多运行的变体数,1-8
+   (默认 4)。后续条目会被确定性地丢弃,并报告在
+   `routing.portfolio.variants_truncated` 中。
 - `--router.placement.enabled <true|false>`:在最终布线前启用由布线结果引导的
   布局微调搜索(默认 false)。
 - `--router.placement.fixed_components <a,b>`:额外不可移动的元件位号;DSN 与
@@ -606,6 +618,9 @@ route 参数名,未知字段和不支持的 schema 版本会被拒绝,凭据不�
   "checkpoint_drc": false,
   "checkpoint_output": "board.live.ses",
   "checkpoint_drc_output": "board.live.drc.json",
+  "portfolio_enabled": false,
+  "portfolio_variants": ["baseline", "gcell"],
+  "portfolio_max_variants": 4,
   "placement_enabled": false,
   "placement_fixed_components": ["J1", "U1"],
   "placement_movable_components": [],
@@ -629,6 +644,20 @@ CLI 一节列出的所有路由选项(包括成本模型、优化器、自适应
 含 `.dsn` 与补充 `.kicad_pcb`。`routing-intent.json` 可以出现在 `design`
 字符串中或设计同目录;作业文件也接受 `routing_intent` 对象,但不能与文件/相邻
 意图同时使用。
+
+组合竞赛在 `route` 上暴露为 `portfolio_enabled`、`portfolio_variants` 与
+`portfolio_max_variants`(作业文件使用同名)。`requested_options` 回显这三个字段;
+`effective_options` 增加 `portfolio_selected_variants`,即按 `max_variants`
+截断后的有序去重变体列表。启用时,`routing.portfolio` 报告
+`variants_configured`、`variants_truncated`、`variants_run`、`winner`、
+`winner_index`、`champion_completed`、`stop_reason`、`total_elapsed_ms`、
+`total_nodes`、`total_gpu_maps` 以及 `variants` 数组,条目包含 `index`、
+`name`、`routed`、`connections`、`repair_recovered`、`route_cost`、
+`status`、`nodes`、`passes`、`gpu_maps`、`elapsed_ms` 与 `gcell`;关闭时为
+`null`。顶层 `routing` 计数(`routed`、`nodes`、`passes`、`gpu_maps`、
+优化器计数、`rounds`、`gcell`)描述冠军变体;`routing.portfolio.total_*`
+汇总已尝试变体的工作量。`portfolio_summary` 诊断携带冠军、变体数量、总工作量
+与竞赛停止原因。
 
 ### 执行生命周期
 
@@ -715,6 +744,17 @@ padstack 通常只有铜形状而没有钻孔数据,因此 DSN 输入可按 pads
 sidecar,其中记录最终结果的 round/pass。`GET /jobs/<id>` 报告
 `stop_requested`、`stop_reason`、`checkpoint` 与 `last_checkpoint_ms`。
 
+启用组合竞赛时,每个选中变体都会运行一次完整布线(含同网格重试、细网格
+细化、降宽与优化器),使用探测控制共享截止时间、取消与停止标志,但抑制进度、
+轮次与快照回调。总墙钟时间约为各变体时间之和,因此默认双变体竞赛会把布线
+工作量翻倍;预算紧张时请降低 `portfolio_max_variants` 或使用单次布线选项。
+`gcell` 变体会启用可选的 G-Cell 走廊规划;选择规则与限制见
+[布线器架构](router.zh.md#组合竞赛可选)。只有冠军会重放其轮次摘要并提交
+一次最终快照,因此检查点只会写入冠军,长任务在竞赛结束前不会收到实时最佳
+检查点。带 `partial` 状态但冠军已完成,表示后续变体被打断;冠军铜仍是已完成
+的最佳结果。达到 `max_variants` 且所有选中变体都已完成,属于正常的
+completed 运行。选择过程不运行 DRC;DRC 仍是布线后的检查。
+
 `route` 通过 `placement_enabled`、`placement_fixed_components`、
 `placement_movable_components`、`placement_max_movable_pins`、
 `placement_radius_um`、`placement_step_um`、`placement_rotations`、
@@ -753,7 +793,11 @@ pass 状态,优化器会在这个保留状态上运行。
 `gpu_selected_adapter`/`gpu_selected_backend`/`gpu_device_type`/`gpu_driver`,
 真实 GPU 尝试失败时的 `gpu_fallback_reason`,以及 auto 策略把建图留在 CPU 时的
 `gpu_policy_skips`/`gpu_policy_reason`。`memory_estimate_bytes` 给出
-预检内存估算的分项。它还会回显解析后的 `angle_restriction`、
+预检内存估算的分项;其 `portfolio` 字段为每个额外选中变体预留 8 MiB 用于
+保留的冠军铜(顺序竞赛同时只保留一套障碍图与搜索缓冲,因此 `maps`、
+`history` 与 `worker_search` 不会倍增),`portfolio_variants` 报告选中的
+变体数。准入仍会拒绝估算超过其生效 `memory_budget_mb` 的作业;请降低
+`portfolio_max_variants` 或提高预算。它还会回显解析后的 `angle_restriction`、
 `via_in_pad`、`via_touching_pad`、`via_dfm_fixed_copper`、固定铜网表、
 钻孔间距与钻孔映射,并增加 `fixed_non_octilinear_copper`、
 `via_drills_resolved`、`via_drills_total` 与 `via_dfm_checked`。诊断包含

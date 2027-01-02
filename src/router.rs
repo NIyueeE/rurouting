@@ -527,6 +527,8 @@ pub struct RouterOptions {
     pub dfm: DfmOptions,
     /// Coarse G-Cell corridor guidance options.
     pub gcell: crate::gcell::GcellOptions,
+    /// Deterministic opt-in portfolio racing options.
+    pub portfolio: crate::portfolio::PortfolioOptions,
 }
 
 impl Default for RouterOptions {
@@ -596,6 +598,7 @@ impl Default for RouterOptions {
             angle_restriction: AngleRestriction::FortyFiveDegree,
             dfm: DfmOptions::default(),
             gcell: crate::gcell::GcellOptions::default(),
+            portfolio: crate::portfolio::PortfolioOptions::default(),
         }
     }
 }
@@ -667,13 +670,15 @@ pub struct RouteStats {
     pub rounds: Vec<RoundStats>,
     /// Coarse G-Cell planning diagnostics when the planner ran.
     pub gcell: Option<crate::gcell::GcellStats>,
+    /// Portfolio race statistics when the opt-in portfolio driver ran.
+    pub portfolio: Option<crate::portfolio::PortfolioStats>,
 }
 
 impl RouteStats {
     /// Connections recovered only by a last-mile repair stage. A board that
     /// needed such a repair still gets finer-grid refinement even when the
     /// repaired attempt finishes every connection.
-    fn repair_recovered(&self) -> usize {
+    pub(crate) fn repair_recovered(&self) -> usize {
         self.window_repair_recovered
             .saturating_add(self.dense_bus_recovered)
     }
@@ -1059,11 +1064,29 @@ pub fn route_board_with_control(
 ) -> RoutingResult {
     crate::grid::reset_gpu_route_state(options.map.effective_gpu_policy());
     let mut result = route_board_with_control_impl(board, options, control, true);
-    result.stats.gpu_status = crate::grid::route_gpu_status(&result.stats.gpu_status);
+    // The portfolio driver resets and aggregates the thread-local GPU policy
+    // state for each variant, so the champion already carries its own status.
+    if !options.portfolio.enabled {
+        result.stats.gpu_status = crate::grid::route_gpu_status(&result.stats.gpu_status);
+    }
     result
 }
 
 fn route_board_with_control_impl(
+    board: &Board,
+    options: &RouterOptions,
+    control: &RouteControl,
+    allow_neckdown: bool,
+) -> RoutingResult {
+    if options.portfolio.enabled {
+        return crate::portfolio::route_board_portfolio(board, options, control, allow_neckdown);
+    }
+    route_board_with_control_single(board, options, control, allow_neckdown)
+}
+
+/// Runs one non-portfolio route, including sequential retry, refinement and
+/// pad-escape neckdown fallbacks.
+pub(crate) fn route_board_with_control_single(
     board: &Board,
     options: &RouterOptions,
     control: &RouteControl,
@@ -1246,6 +1269,7 @@ fn apply_neckdown_fallback(
     recovery_options.teardrops = false;
     recovery_options.octilinear_style = false;
     recovery_options.gcell.enabled = false;
+    recovery_options.portfolio.enabled = false;
     let mut recovery =
         route_board_with_control_impl(&recovery_board, &recovery_options, control, false);
     if recovery.status != RouteStatus::Completed {
@@ -1570,6 +1594,7 @@ fn stopped_before_maps(
             style_traces: 0,
             rounds: Vec::new(),
             gcell: None,
+            portfolio: None,
         },
         unrouted,
         status,
@@ -2008,6 +2033,7 @@ fn route_board_once(
         style_traces,
         rounds: round_stats,
         gcell: gcell_stats,
+        portfolio: None,
     };
     RoutingResult {
         traces,
@@ -6521,6 +6547,17 @@ fn polyline_length(points: &[Point]) -> i64 {
 fn route_cost(route: &RouteCopper, via_penalty: i64) -> i64 {
     let vias = i64::try_from(route.vias.len()).unwrap_or(0);
     route_length(route).saturating_add(vias.saturating_mul(via_penalty))
+}
+
+/// Weighted cost of a completed route result: total Manhattan trace length
+/// plus the via count times `via_penalty`.
+pub(crate) fn result_route_cost(traces: &[Trace], vias: &[Via], via_penalty: i64) -> i64 {
+    let length = traces
+        .iter()
+        .map(|trace| polyline_length(&trace.points))
+        .fold(0_i64, i64::saturating_add);
+    let via_count = i64::try_from(vias.len()).unwrap_or(i64::MAX);
+    length.saturating_add(via_count.saturating_mul(via_penalty))
 }
 
 fn total_route_cost(routes: &[Option<RouteCopper>], via_penalty: i64) -> i64 {
@@ -14607,5 +14644,456 @@ mod tests {
             searcher.coarse.is_none(),
             "suppressed stages must not install coarse guidance"
         );
+    }
+
+    fn portfolio_test_options() -> RouterOptions {
+        let mut options = RouterOptions::default();
+        options.map.gpu = false;
+        options.map.pitch = Some(100);
+        options.map.copper_to_edge = 0;
+        options.max_threads = 1;
+        options
+    }
+
+    fn portfolio_variant_options(
+        variants: &[crate::portfolio::PortfolioVariant],
+        max_variants: usize,
+    ) -> RouterOptions {
+        let mut options = portfolio_test_options();
+        options.portfolio = crate::portfolio::PortfolioOptions {
+            enabled: true,
+            variants: variants.to_vec(),
+            max_variants,
+        };
+        options
+    }
+
+    fn portfolio_variant_key(
+        variant: &crate::portfolio::PortfolioVariantStats,
+    ) -> (std::cmp::Reverse<usize>, usize, i64, usize) {
+        (
+            std::cmp::Reverse(variant.routed),
+            variant.repair_recovered,
+            variant.route_cost,
+            variant.index,
+        )
+    }
+
+    #[test]
+    fn portfolio_flag_off_is_identical_to_default_route() {
+        let board = two_pin_board();
+        let plain_options = portfolio_test_options();
+        let mut configured_off = portfolio_test_options();
+        configured_off.portfolio = crate::portfolio::PortfolioOptions {
+            enabled: false,
+            variants: vec![crate::portfolio::PortfolioVariant::Gcell],
+            max_variants: 1,
+        };
+        let plain = route_board(&board, &plain_options);
+        let configured = route_board(&board, &configured_off);
+        assert!(plain.stats.portfolio.is_none());
+        assert!(configured.stats.portfolio.is_none());
+        assert_eq!(plain.traces, configured.traces);
+        assert_eq!(plain.vias, configured.vias);
+        assert_eq!(plain.unrouted.len(), configured.unrouted.len());
+        assert_eq!(plain.status, configured.status);
+        assert_eq!(plain.stats.nodes, configured.stats.nodes);
+        assert_eq!(plain.stats.passes, configured.stats.passes);
+    }
+
+    #[test]
+    fn portfolio_baseline_only_matches_flag_off_across_gpu_policies() {
+        let board = two_pin_board();
+        for policy in [
+            crate::grid::GpuPolicy::Auto,
+            crate::grid::GpuPolicy::Always,
+            crate::grid::GpuPolicy::Off,
+        ] {
+            let mut base = RouterOptions::default();
+            base.map.gpu = true;
+            base.map.gpu_policy = policy;
+            base.map.pitch = Some(100);
+            base.map.copper_to_edge = 0;
+            base.max_threads = 1;
+            let off = route_board(&board, &base);
+            let mut on = base.clone();
+            on.portfolio = crate::portfolio::PortfolioOptions {
+                enabled: true,
+                variants: vec![crate::portfolio::PortfolioVariant::Baseline],
+                max_variants: 1,
+            };
+            let race = route_board(&board, &on);
+            assert_eq!(off.traces, race.traces, "policy {policy:?}");
+            assert_eq!(off.vias, race.vias, "policy {policy:?}");
+            assert_eq!(off.unrouted.len(), race.unrouted.len(), "policy {policy:?}");
+            assert_eq!(off.status, race.status, "policy {policy:?}");
+            assert_eq!(off.stats.nodes, race.stats.nodes, "policy {policy:?}");
+            assert_eq!(off.stats.passes, race.stats.passes, "policy {policy:?}");
+            assert_eq!(off.stats.gpu_maps, race.stats.gpu_maps, "policy {policy:?}");
+            assert_eq!(
+                off.stats.gpu_status, race.stats.gpu_status,
+                "policy {policy:?}"
+            );
+            let portfolio = race
+                .stats
+                .portfolio
+                .as_ref()
+                .unwrap_or_else(|| panic!("portfolio stats for {policy:?}"));
+            assert_eq!(portfolio.winner, "baseline");
+            assert_eq!(portfolio.winner_index, 0);
+            assert_eq!(portfolio.variants_run, 1);
+            assert_eq!(portfolio.variants_configured, 1);
+            assert!(!portfolio.variants_truncated);
+            assert!(portfolio.champion_completed);
+            assert_eq!(portfolio.stop_reason, None);
+        }
+    }
+
+    #[test]
+    fn portfolio_race_is_deterministic_and_applies_winner_rule() {
+        let board = blocked_round_board();
+        let options = portfolio_variant_options(
+            &[
+                crate::portfolio::PortfolioVariant::Baseline,
+                crate::portfolio::PortfolioVariant::Gcell,
+            ],
+            2,
+        );
+        let first = route_board(&board, &options);
+        let second = route_board(&board, &options);
+        assert_eq!(first.traces, second.traces);
+        assert_eq!(first.vias, second.vias);
+        assert_eq!(first.status, second.status);
+        assert_eq!(first.stats.routed, second.stats.routed);
+        assert_eq!(first.stats.nodes, second.stats.nodes);
+        let first_portfolio = first
+            .stats
+            .portfolio
+            .as_ref()
+            .unwrap_or_else(|| panic!("portfolio stats"));
+        let second_portfolio = second
+            .stats
+            .portfolio
+            .as_ref()
+            .unwrap_or_else(|| panic!("portfolio stats"));
+        assert_eq!(first_portfolio.winner, second_portfolio.winner);
+        assert_eq!(first_portfolio.winner_index, second_portfolio.winner_index);
+        assert_eq!(first_portfolio.variants_run, 2);
+        assert_eq!(first_portfolio.stop_reason, None);
+        assert!(first_portfolio.champion_completed);
+        assert_eq!(first_portfolio.variants.len(), 2);
+        assert_eq!(first_portfolio.variants[0].name, "baseline");
+        assert!(!first_portfolio.variants[0].gcell);
+        assert_eq!(first_portfolio.variants[1].name, "gcell");
+        assert!(first_portfolio.variants[1].gcell);
+        for (first_variant, second_variant) in first_portfolio
+            .variants
+            .iter()
+            .zip(second_portfolio.variants.iter())
+        {
+            assert_eq!(first_variant.index, second_variant.index);
+            assert_eq!(first_variant.routed, second_variant.routed);
+            assert_eq!(
+                first_variant.repair_recovered,
+                second_variant.repair_recovered
+            );
+            assert_eq!(first_variant.route_cost, second_variant.route_cost);
+            assert_eq!(first_variant.nodes, second_variant.nodes);
+            assert_eq!(first_variant.gpu_maps, second_variant.gpu_maps);
+            assert_eq!(first_variant.status, second_variant.status);
+        }
+        let baseline = &first_portfolio.variants[0];
+        let selected = &first_portfolio.variants[first_portfolio.winner_index];
+        assert!(portfolio_variant_key(selected) <= portfolio_variant_key(baseline));
+        assert_eq!(first.stats.nodes, selected.nodes);
+        assert_eq!(first.stats.routed, selected.routed);
+        assert_eq!(first.stats.gcell.is_some(), selected.gcell);
+        let gcell = &first_portfolio.variants[1];
+        let expected_winner =
+            usize::from(portfolio_variant_key(gcell) < portfolio_variant_key(baseline));
+        assert_eq!(first_portfolio.winner_index, expected_winner);
+    }
+
+    #[test]
+    fn portfolio_selection_and_max_variants_limit_are_recorded() {
+        let board = two_pin_board();
+        let limited = route_board(
+            &board,
+            &portfolio_variant_options(
+                &[
+                    crate::portfolio::PortfolioVariant::Baseline,
+                    crate::portfolio::PortfolioVariant::Gcell,
+                ],
+                1,
+            ),
+        );
+        let stats = limited
+            .stats
+            .portfolio
+            .as_ref()
+            .unwrap_or_else(|| panic!("portfolio stats"));
+        assert_eq!(stats.variants_run, 1);
+        assert_eq!(stats.variants_configured, 1);
+        assert!(stats.variants_truncated);
+        assert_eq!(stats.winner, "baseline");
+        assert_eq!(stats.variants.len(), 1);
+        assert!(limited.stats.gcell.is_none());
+        let full = route_board(
+            &board,
+            &portfolio_variant_options(
+                &[
+                    crate::portfolio::PortfolioVariant::Baseline,
+                    crate::portfolio::PortfolioVariant::Gcell,
+                ],
+                2,
+            ),
+        );
+        let full_stats = full
+            .stats
+            .portfolio
+            .as_ref()
+            .unwrap_or_else(|| panic!("portfolio stats"));
+        assert_eq!(full_stats.variants_run, 2);
+        assert_eq!(full_stats.variants_configured, 2);
+        assert!(!full_stats.variants_truncated);
+        assert_eq!(full_stats.variants.len(), 2);
+    }
+
+    #[test]
+    fn portfolio_deadline_stop_and_cancel_match_baseline_semantics() {
+        let board = two_pin_board();
+        let portfolio = portfolio_variant_options(
+            &[
+                crate::portfolio::PortfolioVariant::Baseline,
+                crate::portfolio::PortfolioVariant::Gcell,
+            ],
+            2,
+        );
+        let mut flag_off = portfolio.clone();
+        flag_off.portfolio.enabled = false;
+        let deadline_off = RouteControl::new(Some(Duration::ZERO), None, None);
+        let deadline_race = RouteControl::new(Some(Duration::ZERO), None, None);
+        let off = route_board_with_control(&board, &flag_off, &deadline_off);
+        let race = route_board_with_control(&board, &portfolio, &deadline_race);
+        assert_eq!(race.status, RouteStatus::TimeBudgetExceeded);
+        assert_eq!(race.status, off.status);
+        assert_eq!(race.traces, off.traces);
+        assert_eq!(race.vias, off.vias);
+        assert_eq!(race.unrouted.len(), off.unrouted.len());
+        let stats = race
+            .stats
+            .portfolio
+            .as_ref()
+            .unwrap_or_else(|| panic!("portfolio stats"));
+        assert_eq!(stats.variants_run, 1);
+        assert_eq!(stats.winner, "baseline");
+        assert!(!stats.champion_completed);
+        assert_eq!(stats.stop_reason.as_deref(), Some("time_budget"));
+        assert_eq!(stats.variants[0].status, "time_budget");
+
+        let stop = Arc::new(AtomicBool::new(true));
+        let stop_control = RouteControl::unlimited().with_stop(Some(Arc::clone(&stop)));
+        let stopped = route_board_with_control(&board, &portfolio, &stop_control);
+        assert_eq!(stopped.status, RouteStatus::Stopped);
+        let stopped_stats = stopped
+            .stats
+            .portfolio
+            .as_ref()
+            .unwrap_or_else(|| panic!("portfolio stats"));
+        assert_eq!(stopped_stats.winner, "baseline");
+        assert_eq!(stopped_stats.variants_run, 1);
+        assert_eq!(stopped_stats.stop_reason.as_deref(), Some("stopped"));
+        assert!(!stopped_stats.champion_completed);
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        let cancel_control = RouteControl::new(None, Some(cancel), None);
+        let cancelled = route_board_with_control(&board, &portfolio, &cancel_control);
+        assert_eq!(cancelled.status, RouteStatus::Cancelled);
+        let cancelled_stats = cancelled
+            .stats
+            .portfolio
+            .as_ref()
+            .unwrap_or_else(|| panic!("portfolio stats"));
+        assert_eq!(cancelled_stats.winner, "baseline");
+        assert_eq!(cancelled_stats.variants_run, 1);
+        assert_eq!(cancelled_stats.stop_reason.as_deref(), Some("cancelled"));
+        assert!(!cancelled_stats.champion_completed);
+    }
+
+    #[test]
+    fn portfolio_reports_only_champion_rounds_and_checkpoint_snapshot() {
+        let board = blocked_round_board();
+        let options = portfolio_variant_options(
+            &[
+                crate::portfolio::PortfolioVariant::Baseline,
+                crate::portfolio::PortfolioVariant::Gcell,
+            ],
+            2,
+        );
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let captured_snapshots = Arc::clone(&snapshots);
+        let sink: super::RouteSnapshotSink = Arc::new(move |snapshot: &RouteSnapshot| {
+            if let Ok(mut entries) = captured_snapshots.lock() {
+                entries.push((
+                    snapshot.routed,
+                    snapshot.connections,
+                    snapshot.round,
+                    snapshot.pass,
+                    snapshot.traces.len(),
+                    snapshot.vias.len(),
+                ));
+            }
+        });
+        let rounds = Arc::new(Mutex::new(Vec::new()));
+        let captured_rounds = Arc::clone(&rounds);
+        let round_sink: Arc<dyn Fn(RoundStats) + Send + Sync> =
+            Arc::new(move |round: RoundStats| {
+                if let Ok(mut entries) = captured_rounds.lock() {
+                    entries.push((
+                        round.round,
+                        round.passes,
+                        round.end_routed,
+                        round.best_routed,
+                    ));
+                }
+            });
+        let control = RouteControl::unlimited()
+            .with_snapshot_sink(Some(sink))
+            .with_round_progress(round_sink);
+        let result = route_board_with_control(&board, &options, &control);
+        let snapshot_entries = snapshots
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.clone());
+        assert_eq!(
+            snapshot_entries.len(),
+            1,
+            "only the champion offers a snapshot"
+        );
+        let expected_round =
+            (result.stats.negotiation_rounds > 0).then_some(result.stats.negotiation_rounds);
+        let expected_pass = (result.stats.passes > 0).then_some(result.stats.passes);
+        assert_eq!(
+            snapshot_entries.first().copied(),
+            Some((
+                result.stats.routed,
+                result.stats.connections,
+                expected_round,
+                expected_pass,
+                result.traces.len(),
+                result.vias.len(),
+            ))
+        );
+        let round_entries = rounds
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.clone());
+        let expected_rounds: Vec<(u32, u32, usize, usize)> = result
+            .stats
+            .rounds
+            .iter()
+            .map(|round| {
+                (
+                    round.round,
+                    round.passes,
+                    round.end_routed,
+                    round.best_routed,
+                )
+            })
+            .collect();
+        assert_eq!(round_entries, expected_rounds);
+    }
+
+    #[test]
+    fn portfolio_with_gcell_never_selects_a_worse_variant() {
+        for board in [two_pin_board(), blocked_round_board()] {
+            let options = portfolio_variant_options(
+                &[
+                    crate::portfolio::PortfolioVariant::Baseline,
+                    crate::portfolio::PortfolioVariant::Gcell,
+                ],
+                2,
+            );
+            let result = route_board(&board, &options);
+            let stats = result
+                .stats
+                .portfolio
+                .as_ref()
+                .unwrap_or_else(|| panic!("portfolio stats"));
+            assert_eq!(stats.variants_run, 2);
+            assert_eq!(stats.winner_index, 0);
+            // On tiny boards the race is a tie or baseline is better, never G-Cell.
+            let baseline = &stats.variants[0];
+            let gcell = &stats.variants[1];
+            assert!(portfolio_variant_key(baseline) <= portfolio_variant_key(gcell));
+            assert_eq!(stats.winner, "baseline");
+            assert!(result.stats.gcell.is_none());
+        }
+    }
+
+    #[test]
+    fn portfolio_completed_baseline_survives_stop_or_cancel_before_next_variant() {
+        let board = two_pin_board();
+        let options = portfolio_variant_options(
+            &[
+                crate::portfolio::PortfolioVariant::Baseline,
+                crate::portfolio::PortfolioVariant::Gcell,
+            ],
+            2,
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        crate::portfolio::test_hooks::trigger_after_variant(0, Arc::clone(&stop));
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&snapshots);
+        let sink: super::RouteSnapshotSink = Arc::new(move |snapshot: &RouteSnapshot| {
+            if let Ok(mut entries) = captured.lock() {
+                entries.push((snapshot.routed, snapshot.traces.len(), snapshot.vias.len()));
+            }
+        });
+        let control = RouteControl::unlimited()
+            .with_stop(Some(Arc::clone(&stop)))
+            .with_snapshot_sink(Some(sink));
+        let stopped = route_board_with_control(&board, &options, &control);
+        crate::portfolio::test_hooks::clear();
+        assert_eq!(stopped.status, RouteStatus::Stopped);
+        assert_eq!(stopped.stats.routed, 1);
+        let stopped_stats = stopped
+            .stats
+            .portfolio
+            .as_ref()
+            .unwrap_or_else(|| panic!("portfolio stats"));
+        assert_eq!(stopped_stats.variants_run, 1);
+        assert_eq!(stopped_stats.winner, "baseline");
+        assert!(stopped_stats.champion_completed);
+        assert_eq!(stopped_stats.stop_reason.as_deref(), Some("stopped"));
+        assert_eq!(stopped_stats.variants[0].status, "completed");
+        let snapshot_entries = snapshots
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.clone());
+        assert_eq!(
+            snapshot_entries,
+            vec![(
+                stopped.stats.routed,
+                stopped.traces.len(),
+                stopped.vias.len()
+            )]
+        );
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        crate::portfolio::test_hooks::trigger_after_variant(0, Arc::clone(&cancel));
+        let control = RouteControl::new(None, Some(Arc::clone(&cancel)), None);
+        let cancelled = route_board_with_control(&board, &options, &control);
+        crate::portfolio::test_hooks::clear();
+        assert_eq!(cancelled.status, RouteStatus::Cancelled);
+        assert_eq!(cancelled.stats.routed, 1);
+        let cancelled_stats = cancelled
+            .stats
+            .portfolio
+            .as_ref()
+            .unwrap_or_else(|| panic!("portfolio stats"));
+        assert_eq!(cancelled_stats.variants_run, 1);
+        assert_eq!(cancelled_stats.winner, "baseline");
+        assert!(cancelled_stats.champion_completed);
+        assert_eq!(cancelled_stats.stop_reason.as_deref(), Some("cancelled"));
+        assert_eq!(cancelled_stats.variants[0].status, "completed");
+        assert_eq!(cancelled_stats.variants.len(), 1);
     }
 }

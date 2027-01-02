@@ -1218,3 +1218,120 @@ fn routing_intent_excludes_pour_and_fixed_nets_but_keeps_real_drc() -> Result<()
     let _ = std::fs::remove_file(&drc_path);
     Ok(())
 }
+#[test]
+fn portfolio_flags_race_variants_and_baseline_only_matches_flag_off() -> Result<(), Box<dyn Error>>
+{
+    let off_path = temp_path("portfolio-off", "ses");
+    let baseline_path = temp_path("portfolio-baseline", "ses");
+    let race_path = temp_path("portfolio-race", "ses");
+    let run =
+        |arguments: &[&str], output: &Path| -> Result<(bool, String, String), Box<dyn Error>> {
+            let result = Command::new(binary())
+                .arg("-de")
+                .arg(fixture("two_pin.dsn"))
+                .arg("-do")
+                .arg(output)
+                .arg("--router.max_threads=1")
+                .arg("--router.gpu.enabled=false")
+                .args(arguments)
+                .output()?;
+            Ok((
+                result.status.success(),
+                String::from_utf8(result.stdout)?,
+                String::from_utf8_lossy(&result.stderr).into_owned(),
+            ))
+        };
+    let (off_ok, off_stdout, off_stderr) = run(&[], &off_path)?;
+    assert!(off_ok, "stderr: {off_stderr}");
+    assert!(!off_stdout.contains("portfolio:"), "{off_stdout}");
+    let (baseline_ok, baseline_stdout, baseline_stderr) = run(
+        &[
+            "--router.portfolio.enabled=true",
+            "--router.portfolio.variants=baseline",
+            "--router.portfolio.max_variants=1",
+        ],
+        &baseline_path,
+    )?;
+    assert!(baseline_ok, "stderr: {baseline_stderr}");
+    for expected in [
+        "portfolio: 1/1 variant(s) run",
+        "truncated false",
+        "winner baseline (index 0, completed true)",
+        "stop none",
+    ] {
+        assert!(baseline_stdout.contains(expected), "{baseline_stdout}");
+    }
+    assert_eq!(
+        std::fs::read(&off_path)?,
+        std::fs::read(&baseline_path)?,
+        "baseline-only SES must equal flag-off"
+    );
+    let (race_ok, race_stdout, race_stderr) = run(
+        &[
+            "--router.portfolio.enabled=true",
+            "--router.portfolio.variants=baseline,gcell",
+            "--router.portfolio.max_variants=2",
+        ],
+        &race_path,
+    )?;
+    assert!(race_ok, "stderr: {race_stderr}");
+    for expected in [
+        "portfolio: 2/2 variant(s) run",
+        "winner baseline (index 0, completed true)",
+        "portfolio[0] baseline:",
+        "portfolio[1] gcell:",
+    ] {
+        assert!(race_stdout.contains(expected), "{race_stdout}");
+    }
+    assert_eq!(
+        std::fs::read(&off_path)?,
+        std::fs::read(&race_path)?,
+        "a losing G-Cell variant must not change the champion SES"
+    );
+    let _ = std::fs::remove_file(&off_path);
+    let _ = std::fs::remove_file(&baseline_path);
+    let _ = std::fs::remove_file(&race_path);
+    Ok(())
+}
+
+#[test]
+fn portfolio_flags_reject_invalid_variants() -> Result<(), Box<dyn Error>> {
+    let ses_path = temp_path("portfolio-invalid", "ses");
+    for (arguments, expected) in [
+        (
+            vec![
+                "--router.portfolio.enabled=true",
+                "--router.portfolio.variants=gcell",
+            ],
+            "must start with 'baseline'",
+        ),
+        (
+            vec![
+                "--router.portfolio.enabled=true",
+                "--router.portfolio.variants=baseline,bogus",
+            ],
+            "unknown portfolio variant",
+        ),
+        (
+            vec![
+                "--router.portfolio.enabled=true",
+                "--router.portfolio.max_variants=9",
+            ],
+            "between 1 and 8",
+        ),
+    ] {
+        let output = Command::new(binary())
+            .arg("-de")
+            .arg(fixture("two_pin.dsn"))
+            .arg("-do")
+            .arg(&ses_path)
+            .arg("--router.max_threads=1")
+            .args(&arguments)
+            .output()?;
+        assert!(!output.status.success(), "{arguments:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{arguments:?}: {stderr}");
+    }
+    let _ = std::fs::remove_file(&ses_path);
+    Ok(())
+}

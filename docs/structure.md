@@ -28,6 +28,7 @@ scaffold and kept its lint policy and release pipeline.
 | `src/gpu.rs` | `wgpu` adapter selection, tile/job encoding, dispatch and CPU fallback for obstacle maps |
 | `src/gpu.wgsl` | exact 64-bit WGSL compute kernels for GPU obstacle rasterization |
 | `src/router.rs` | angle-restricted radix-heap A* router with reachability pruning, pin-escape preflight, configurable pad-escape neckdown, cycle/stagnation stops, graceful stop, pass-level global-best snapshot callbacks, adaptive grid refinement, via transitions and DFM, rip-up/reroute, optimizer, optional octilinear style cleanup on serialized snapshots and rayon worker pool |
+| `src/portfolio.rs` | opt-in deterministic portfolio racing: ordered variant registry, sequential probe-control races, winner rule over routed/repair/cost/index, per-variant GPU-policy aggregation, champion-only progress and checkpoint snapshots, and structured per-variant stats |
 | `src/placement.rs` | opt-in router-guided placement micro-adjustment: fixed/movable resolution, bounded candidate moves, legality checks, probe/full route evaluation, no-regression fallback, trial report with baseline profile and per-trial static deltas, and DSN/KiCad placement patching |
 | `src/drc.rs` | clearance and configured via-DFM checking with JSON report, pad `component`/`pin` references, net-class attribution, and new-copper/fixed-input plus same-footprint/placement-fixable classification |
 | `src/ses.rs` | Specctra SES writer with preserved placement locks |
