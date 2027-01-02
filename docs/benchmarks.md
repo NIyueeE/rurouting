@@ -1006,15 +1006,21 @@ GPU use to rebuild-heavy boards in the favorable size window; the
 `--router.gpu.min_builds`, `gpu_auto_min_elements` and
 `gpu_auto_max_elements` options override the thresholds.
 
-### Opt-in GPU hybrid search
+### GPU hybrid search
 
-`--router.gpu.search_enabled true` (MCP `gpu_search_enabled: true`) enables the
-Stage 2 GPU hybrid search; it is off by default and flag-off routing is
-unchanged. `gpu_search_mode` selects `prune` (default) or `path`
-(experimental). The paired runs below used the RTX 2060 validation host (load
+GPU hybrid search is enabled by default through `gpu_search_policy=auto`, which
+runs the exact GPU cost-to-go field only on boards with at least 2,500,000 grid
+layer-cells or 40 connections. `--router.gpu.search_enabled true` (MCP
+`gpu_search_enabled: true`) or `--router.gpu.search_policy=always` selects
+`always` (every search above `gpu_search_min_nodes`);
+`--router.gpu.search_enabled=false` or `search_policy=off` disables the search
+and restores flag-off routing. `gpu_search_mode` selects `prune` (default) or
+`path` (experimental). The paired runs below used the RTX 2060 validation host
+(load
 ~20-40, benchmark DSN + `.kicad_pro` + `.kicad_pcb` inputs, default threads,
 `--router.gpu.enabled=true --router.gpu.search_enabled=true
---router.gpu.search_min_nodes=400000`); the table is path mode. Wirelength and
+--router.gpu.search_min_nodes=400000`), i.e. explicit `always`; the table is
+path mode. Wirelength and
 vias come from the SES; each mode ran once, so wall times are directional and
 host-load dependent. Flag-off runs are byte-identical to the `main` baseline on
 these boards (SES, routing stats and DRC JSON).
@@ -1068,8 +1074,9 @@ directional); on `0599` prune was faster than flag-off in the paired run
 [`budget`:33, `lane_guide`:8]; wall 725.2 s vs 747.9 s off; both internal DRC
 counts are 96 because the input itself is non-clean internally). Independent
 D2/D3 samples (`board_00000`, `board_00003`, `0024_memsarray`, `0001_maytal`,
-`0004_MOD`) were also SES-identical with DRC 0 at `on@400k` and `on@0`. Small
-boards can still be slower from one-time engine initialization (for example
+`0004_MOD`) were also SES-identical with DRC 0 at `on@400k` and `on@0`.
+Under explicit `always`/`on@0`, small boards can still be slower from one-time
+engine initialization (for example
 `board_00000` solo 1.18 -> 1.63 s, and an anomalous 14.4 s run under concurrent
 GPU load that did not reproduce); `gpu_search.ms` is diagnostic and includes
 initialization and contention. After syncing main (PathFinder present
@@ -1081,10 +1088,71 @@ fallbacks on `0599`), and flag-off SES matched `main` on `two_pin` and D2
 to CPU with reasons `present_congestion`/`coarse_guidance`, and router tests
 assert the CPU routing identity for each.
 
-`gpu_search` reports `uploads` and fallback `reasons`; the
-[performance notes](performance-notes.md#gpu-hybrid-search) explain the
-mechanism (single-engine serialization, path tie order, GPU work budget,
-upload reuse) and why the feature stays opt-in and off by default.
+#### Auto policy (default) validation
+
+On the current-main binary (`rurouting-final-580a8fd`), a paired direct-CLI
+pass over the 247-board base (D2 128, D3-A 99, D3-B 10 and D3-C 10, the last
+being the nine non-`0496` boards plus `0496`) compared off against prune on at
+explicit `always`@400k. Every board's SES was byte-identical (247/247; `0496`
+sha256 `ae8eb900...` identical) and `0496` also matched DRC JSON. CPU A* nodes:
+
+| Split | Boards | Boards with attempts | Nodes off | Nodes on@400k | Saved |
+|-------|-------:|---------------------:|----------:|--------------:|------:|
+| D2 | 128 | 120 | 563.4M | 290.2M | 48.5% |
+| D3-A | 99 | 11 | 197.3M | 136.7M | 30.7% |
+| D3-B | 10 | 5 | 76.0M | 57.4M | 24.5% |
+| D3-C (9) | 9 | 9 | 168.6M | 120.9M | 28.3% |
+| `0496` | 1 | 1 | 901.4M | 603.9M | 33.0% |
+
+The `auto` board gate (`states >= 2,500,000 || connections >= 40`) was chosen
+from these rows and a threshold sweep: all 128 D2 boards pass (minimum 2.594M
+layer-cells; 48.5% node savings), all D3-C boards pass (the 79-92 connection
+arm covers `0473`/`0400`/`0423` at 1.0-2.3M states), `0496` and `0083` pass by
+size, and only six low-value D3-A boards (`0035`, `0051`, `0077`, `0085`,
+`0086`, `0091`; 1.66M of 697.5M saved nodes, 0.24%, for eight attempts) fail
+the gate. It therefore covers 157 of the 247 boards (128 D2, 12 D3-A, 7
+D3-B, 9 non-`0496` D3-C and `0496`), 140 with attempts, i.e. 695.9M of the
+697.5M saved nodes. A D2 12-board `gpu_search_min_nodes` sweep measured CPU
+seconds off 43.13 -> 400k 32.74 -> 1M 37.78 -> 2M 41.55 -> 4M 42.61, so the
+gate keeps 400k. An independent clean alternating 25-board sample (9 D2, 6
+D3-A, 5 D3-B, 5 D3-C) measured CPU seconds 202.69 -> 171.54 (-15.4%) and wall
+188.26 -> 155.09 s, with SES identical 25/25; D2 alone was -16.7% CPU despite
+one GPU-wait wall outlier. Under explicit `always`, small boards can still pay
+one-time engine initialization (see path-mode samples above; `auto` skips
+those boards before initialization). `0496` scored prune runs (independent
+runs, merged binary) stayed Clean Pass with identical DRC 0, WL 631.113 mm and
+90 vias, SES `ae8eb900...`; wall 757.86 s vs 747.9 s off at host load 10-12
+(775 s vs 1025 s in the independent on-only scored run).
+
+An auto-default direct-CLI rerun on the merged branch (HEAD `2f4771d`, release
+`rurouting-gpu-auto-2f4771d`, sha256 `b3671d2a...`) over the same 247 boards
+was SES-byte-identical to both off and always-on for 247/247; an independent
+gpu-profiler run agreed on the 246-board non-`0496` base (246/246 SES,
+attempts and nodes identical, 0 exit diffs). Auto-default nodes were 290.22M
+(D2, 323 attempts/174 prunes), 139.06M (D3-A, 62/57), 57.46M (D3-B, 35/30),
+120.94M (D3-C-9, 92/70, 2 `budget` fallbacks) and 602.54M (`0496`,
+491 attempts/451 fields/387 prunes/40 fallbacks, matching the independent
+scored prune run; the paired always-on run's 603.94M/41 fallbacks differed by
+one budget-boundary fallback with identical SES): base 607.68M vs 1005.26M
+off (-39.55%) and 605.21M always-on (+2.47M), 247-board total 1210.22M vs
+1906.70M off (-36.5%) and 1209.16M always (+0.09%). The six excluded D3-A
+boards made 0 attempts. The +2.47M nodes vs always come from the gate being
+evaluated per route attempt/grid: coarse or retry grids below the threshold
+are skipped, so `0024` (auto 1 attempt/3.556M nodes vs always 5/2.855M) and
+D3-B `0004` (9 attempts/16.018M vs 11/15.913M) offload only their refined
+grid and report `auto_skipped` in merged `reasons` alongside enabled attempts;
+SES stayed identical for both. Four D3-A boards (`0003`, `0061`, `0074`,
+`0094`) exit 1 under the merged main because the default SES verification
+(PR #79) reports a non-ASCII placement-image mismatch; the same exits occur
+with `verify_ses=false` disabled (exit 0, identical SES) and with the
+pre-GPU verify-default binary, so they are not caused by GPU search.
+
+`gpu_search` reports `uploads`, fallback `reasons` and the effective `policy`
+(boards skipped by `auto` report `auto_skipped` and are not counted as
+fallbacks); the [performance notes](performance-notes.md#gpu-hybrid-search)
+explain the mechanism (single-engine serialization, path tie order, GPU work
+budget, upload reuse) and why `auto` gates small boards while `path` mode
+remains experimental.
 
 The v0.2.5 rerun (main after issues #40-#48; v0.3.0 keeps routing defaults and
 SES geometry unchanged) finished D2 128/128, D3-A 99/99, D3-B 10/10 and D3-C

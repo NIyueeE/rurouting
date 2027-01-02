@@ -29,7 +29,7 @@ scaffold and kept its lint policy and release pipeline.
 | `src/grid.rs` | adaptive routing grid, corridor rasterization and per-class obstacle maps |
 | `src/gpu.rs` | `wgpu` adapter selection, tile/job encoding, dispatch and CPU fallback for obstacle maps |
 | `src/gpu.wgsl` | exact 64-bit WGSL compute kernels for GPU obstacle rasterization |
-| `src/gpu_search.rs` | opt-in GPU hybrid search: exact reverse cost-to-go field, prune-mode CPU A* bound (default) and experimental path extraction, fallback reasons, process-wide engine cache and structured counters |
+| `src/gpu_search.rs` | auto-gated (default) GPU hybrid search: exact reverse cost-to-go field, prune-mode CPU A* bound (default) and experimental path extraction, policy/auto gate, fallback reasons, process-wide engine cache and structured counters |
 | `src/gpu_search.wgsl` | WGSL compute kernels for the GPU reverse search field |
 | `src/gcell.rs` | opt-in coarse G-Cell global planner: adaptive coarse grid, conservative capacity from initial maps, terminal/plane mapping, deterministic PathFinder-style negotiation and soft per-connection corridor guides consumed by the detailed A* |
 | `src/router.rs` | angle-restricted radix-heap A* router with reachability pruning, pin-escape preflight, configurable pad-escape neckdown, geometry-based BGA escape/fanout, differential-pair width/coupling guide/meander integration, cycle/stagnation stops, graceful stop, pass-level global-best snapshot callbacks, adaptive grid refinement, via transitions and DFM, rip-up/reroute, optimizer, optional octilinear style cleanup on serialized snapshots, opt-in GPU hybrid-search handoff and rayon worker pool |

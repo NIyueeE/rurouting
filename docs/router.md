@@ -768,10 +768,11 @@ reports the last actual GPU attempt or failure plus
 `retained_jobs`/`max_retained_jobs` and config-size limits. The signed
 ±2^29 board-unit range remains a fixed safety invariant.
 
-By default only base map rasterization runs on the GPU; A*, rip-up/reroute,
-optimization, DRC and SES writing remain exact CPU code. The opt-in GPU hybrid
-search below moves only the A* cost-field computation to the GPU while keeping the
-CPU search as the exact fallback and validator. The feature needs no CUDA toolkit;
+By default base map rasterization and the gated GPU hybrid search below run on
+the GPU; A*, rip-up/reroute, optimization, DRC and SES writing remain exact CPU
+code. The GPU hybrid search moves only the A* cost-field computation to the GPU
+and prunes the continuing CPU A* with the exact field bound, keeping the CPU
+search as the exact fallback and validator. The feature needs no CUDA toolkit;
 one adapter is selected per route and work is not split across multiple GPUs.
 It is compile-checked for
 `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-musl`; runtime validation
@@ -779,20 +780,32 @@ used Linux Vulkan on the RTX 2060 host.
 
 ## GPU hybrid search
 
-GPU hybrid search is an opt-in Stage 2 path for expensive A* searches; CPU A*
-remains the default and the only fallback. Enable it with
-`--router.gpu.search_enabled true` (MCP `gpu_search_enabled: true`) in a build
+GPU hybrid search is the default-on Stage 2 path for expensive A* searches,
+gated by `--router.gpu.search_policy` (MCP `gpu_search_policy`): `auto`
+(default), `always` or `off`. `auto` enables the GPU field only on boards with
+at least 2,500,000 grid layer-cells (`grid.cells() * layers`) or 40
+connections, so small boards skip it before engine initialization; `always`
+attempts every search above `gpu_search_min_nodes`; `off` disables it. The
+master switch `--router.gpu.search_enabled` (MCP `gpu_search_enabled`) defaults
+to true: `false` forces off, and an explicit `true` without a search policy
+keeps the legacy meaning `always`; contradictory explicit pairs
+(`search_enabled=false` with `auto`/`always`, or `search_enabled=true` with
+`off`) are rejected by CLI/MCP validation. The search also requires a build
 with the `gpu` feature and GPU map rasterization enabled (`gpu_enabled=true`, a
-policy other than `off`); the option defaults to off and flag-off routing is
-unchanged. A search first runs normal CPU A* and can switch to the GPU field
-once it has expanded `gpu_search_min_nodes` nodes (default 400000). The
-threshold counts CPU pops, so short searches, and failed searches that
-reachability pruning already decides on the CPU, finish without touching the
-GPU or initializing `wgpu` search resources. The first attempt pays one-time
-engine and shader initialization, so on small boards the default threshold can
-be slower than CPU A*; `gpu_search_min_nodes` (0 exercises small boards and
-tests) tunes when searches offload. `--router.gpu.search_mode` (MCP
-`gpu_search_mode`) selects `prune` (default) or `path` (experimental).
+policy other than `off`). A search first runs normal CPU A* and can switch to
+the GPU field once it has expanded `gpu_search_min_nodes` nodes (default
+400000). The threshold counts CPU pops, so short searches, and failed searches
+that reachability pruning already decides on the CPU, finish without touching
+the GPU; on an `auto`-skipped board no `wgpu` search resources are initialized.
+The first attempt pays one-time engine and shader initialization, which is why
+`auto` gates small boards; `gpu_search_min_nodes` (0 exercises small boards
+and tests) tunes when searches offload, and the benchmark sweep keeps it at
+400000 because higher thresholds lose most of the node savings.
+`--router.gpu.search_mode` (MCP `gpu_search_mode`) selects `prune` (default)
+or `path` (experimental). With `auto`, every board that does not pass the gate
+is skipped; explicit `always` (including the legacy `search_enabled=true`)
+reproduces the pre-policy behavior. Path mode stays experimental under every
+policy.
 
 ### Prune mode (default)
 
@@ -826,7 +839,7 @@ direction/via order and re-validates every transition against the CPU rules
 (`path_cost`) before accepting it. The path is optimal for that search, but
 the fixed tie order can differ from CPU A*; measured paired runs changed
 negotiation passes and route cost (see
-[benchmarks](benchmarks.md#opt-in-gpu-hybrid-search)).
+[benchmarks](benchmarks.md#gpu-hybrid-search)).
 
 Every unsupported or inconclusive case falls back to the CPU A* loop, which
 keeps its heap and state and continues normally: plane targets
@@ -842,10 +855,21 @@ budget (`budget`), a path or bound that fails validation (`path_invalid`),
 device/readback failures (`device_error`) and cancellation (`cancelled`).
 Each search records its first fallback reason once in `gpu_search.reasons`; a
 search that falls back and later succeeds on the CPU still reports `fallbacks`
-and that reason. When GPU search is requested but effectively disabled,
-`enabled` is false and `reasons` explains why: `gpu_feature_missing` (built
-without `gpu`), `gpu_disabled` (`gpu_enabled=false`), `gpu_policy_off` or
-`gpu_search_disabled`. With G-Cell enabled, most guided searches fall back
+and that reason. When GPU search is effectively disabled,
+`enabled` is false and `reasons` explains why with one of:
+`gpu_feature_missing` (built without `gpu`), `gpu_disabled`
+(`gpu_enabled=false`), `gpu_policy_off` (`gpu_policy=off`) or `auto_skipped`
+(the `auto` board gate excluded it); `gpu_search_disabled` remains as a
+defensive fallback. An `auto` skip is reported in `reasons` but is not a
+fallback and does not increment `fallbacks`. The reason priority is feature,
+then `gpu_enabled`, then GPU map policy, then the `auto` gate. The gate is
+evaluated per route attempt/grid: when a route tries several refinement or
+retry grid levels, coarse levels below the threshold are skipped
+(`auto_skipped`) while larger levels attempt the field, so merged
+`routing.gpu_search` stats can report `auto_skipped` in `reasons` together
+with `enabled=true` and attempts (for example `0024` and D3-B `0004`);
+routing and SES are unaffected and the skipped levels simply do less GPU
+work. With G-Cell enabled, most guided searches fall back
 (`coarse_guidance`) while unguided searches can still prune; with
 `present_congestion` enabled, soft searches fall back (`present_congestion`)
 while hard searches still prune. On `0473` with G-Cell, present congestion and
@@ -853,9 +877,12 @@ GPU search all enabled, 102 of 164 attempts fell back and 53 pruned, with SES
 identical to the CPU run; on `0546` with present congestion, 6 of 669 attempts
 fell back and 655 pruned.
 
-`routing.gpu_search` reports `enabled`, `searches`, `fields`, `pruned`,
-`routes`, `uploads`, `fallbacks`, `ms` and per-reason `reasons` counts.
-`fields` counts completed exact fields (a route bound in prune mode, an
+`routing.gpu_search` reports `enabled`, `policy`, `searches`, `fields`,
+`pruned`, `routes`, `uploads`, `fallbacks`, `ms` and per-reason `reasons`
+counts. `enabled` is true only when the resolved policy created a search
+runtime (an eligible `auto` board, or `always`, with the `gpu` feature and GPU
+map rasterization enabled); `policy` is the resolved policy (`auto`, `always`
+or `off`). `fields` counts completed exact fields (a route bound in prune mode, an
 extracted path or proven unreachable in path mode); `pruned` counts prune-mode
 hand-offs whose bound was given to CPU A* (a hand-off count: the search can
 still end without a route under a step or time budget); `routes` counts paths
@@ -867,9 +894,12 @@ is separately bounded by four times the remaining CPU step budget
 (`remaining_steps * 4` frontier entries), because a frontier entry and a CPU
 pop are different units. Exceeding it falls back with reason `budget`, and CPU
 A* continues with its original remaining step budget. The CLI prints one
-`gpu search: enabled=..., mode=..., N attempt(s), F field(s), P prune(s),
-R path(s), U upload(s), B fallback(s), T ms reasons [...]` line when GPU
-search is enabled or has attempts or reasons.
+`gpu search: enabled=..., policy=..., mode=..., N attempt(s), F field(s),
+P prune(s), R path(s), U upload(s), B fallback(s), T ms reasons [...]` line
+when GPU search has attempts, is effectively enabled under a non-`auto`
+policy, or records an unavailable reason. The default `auto` policy stays
+quiet when it skipped the board or made no attempt, so default runs of small
+boards print no GPU search line.
 
 The search engine is process-wide per device selection (`backend` +
 `adapter`), created lazily on the first GPU attempt and reused by later
@@ -886,9 +916,9 @@ maps) assigns a new snapshot id, so those maps re-upload.
 `memory_estimate_bytes` includes a `gpu_search` breakdown for the work
 buffers, up to three class map snapshots, history, the prune field held per
 active worker in prune mode (4 bytes per layer-cell per worker) and an
-auxiliary margin when GPU search is enabled and the GPU stays eligible; it is
-a preflight estimate, not an enforced limit, and excludes one-time
-pipeline/shader memory. `gpu_search.ms` is wall-clock time in GPU attempts; it
+auxiliary margin when GPU search is enabled and the GPU stays eligible (for
+`auto`, the board must pass the size/density gate); it is a preflight
+estimate, not an enforced limit, and excludes one-time pipeline/shader memory. `gpu_search.ms` is wall-clock time in GPU attempts; it
 includes one-time engine initialization and shader compilation on the first
 attempt and any wait on the engine mutex, so it is diagnostic rather than
 deterministic work.
@@ -1337,14 +1367,17 @@ legalization in VLSI, adapted to PCB clearances and a KiCad-native flow.
   DRC and SES are CPU code, planes are applied on the CPU after GPU
   rasterization, and CPU/rayon is the fallback when the feature, adapter or GPU
   limits are unavailable. There is no CUDA/OpenCL backend or multi-GPU split.
-  The opt-in GPU hybrid search (`--router.gpu.search_enabled`, default off)
-  computes an exact reverse cost-to-go field for searches above
-  `gpu_search_min_nodes`; the default `prune` mode keeps the CPU A* path and
-  tie order, while `path` extraction is experimental because its fixed tie
-  order changed negotiation on `0599`/`0496`. Small boards can pay one-time
-  engine initialization, a single engine mutex serializes concurrent GPU
-  fields, and plane targets, guides, coarse G-Cell guidance and present
-  congestion fall back to CPU.
+  GPU hybrid search defaults on through `--router.gpu.search_policy=auto`
+  (`--router.gpu.search_enabled` is the master switch, default true). `auto`
+  computes the exact reverse cost-to-go field only on boards with at least
+  2,500,000 grid layer-cells or 40 connections; `always` attempts every search
+  above `gpu_search_min_nodes` and `off` disables it. The default `prune` mode
+  keeps the CPU A* path and tie order, while `path` extraction is experimental
+  because its fixed tie order changed negotiation on `0599`/`0496`. `auto`
+  skips small boards before the one-time engine initialization; under
+  `always` small boards can pay that cost, a single engine mutex serializes
+  concurrent GPU fields, and plane targets, guides, coarse G-Cell guidance and
+  present congestion fall back to CPU.
 - Coarse G-Cell guidance is opt-in and experimental. It adds only a finite
   corridor penalty: there is no coarse layer preference, via-capacity resource,
   mixed-width demand weighting, plan cache across retries or mid-run

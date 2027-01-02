@@ -105,6 +105,7 @@ struct Cli {
     gpu_auto_min_elements: Option<u32>,
     gpu_auto_max_elements: Option<u32>,
     gpu_search_enabled: Option<bool>,
+    gpu_search_policy: Option<String>,
     gpu_search_min_nodes: Option<u64>,
     gpu_search_mode: Option<String>,
     octilinear_style: Option<bool>,
@@ -308,6 +309,16 @@ pub fn run(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
+    let (gpu_search_enabled, gpu_search_policy) = match crate::gpu_search::resolve_policy(
+        cli.gpu_search_enabled,
+        cli.gpu_search_policy.as_deref(),
+    ) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            eprintln!("rurouting: {error}");
+            return ExitCode::from(2);
+        }
+    };
     let config = RouteConfig {
         max_passes: cli.max_passes.unwrap_or(10),
         max_ripups: cli.max_ripups.unwrap_or(200),
@@ -411,7 +422,8 @@ pub fn run(args: &[String]) -> ExitCode {
         gpu_auto_max_elements: cli
             .gpu_auto_max_elements
             .unwrap_or(crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS),
-        gpu_search_enabled: cli.gpu_search_enabled.unwrap_or(false),
+        gpu_search_enabled,
+        gpu_search_policy: gpu_search_policy.as_str().to_string(),
         gpu_search_min_nodes: cli
             .gpu_search_min_nodes
             .unwrap_or(crate::gpu_search::DEFAULT_GPU_SEARCH_MIN_NODES),
@@ -936,10 +948,17 @@ pub fn run(args: &[String]) -> ExitCode {
         if neckdown > 0 {
             println!("neckdown: {neckdown} trace(s) keep a reduced pad-escape width");
         }
-        if stats.gpu_search.enabled
-            || stats.gpu_search.searches > 0
-            || !stats.gpu_search.reasons.is_empty()
-        {
+        // The default `auto` policy stays quiet when it did not attempt
+        // anything (skipped small boards or unavailable GPU); explicit
+        // `always` keeps the historical diagnostic line even with 0 attempts.
+        let show_gpu_search = if stats.gpu_search.policy == "auto" {
+            stats.gpu_search.searches > 0
+        } else {
+            stats.gpu_search.enabled
+                || stats.gpu_search.searches > 0
+                || !stats.gpu_search.reasons.is_empty()
+        };
+        if show_gpu_search {
             let reasons = if stats.gpu_search.reasons.is_empty() {
                 String::new()
             } else {
@@ -952,8 +971,9 @@ pub fn run(args: &[String]) -> ExitCode {
                 format!(" [{}]", list.join(", "))
             };
             println!(
-                "gpu search: enabled={}, mode={}, {} attempt(s), {} field(s), {} prune(s), {} path(s), {} upload(s), {} fallback(s), {} ms{}",
+                "gpu search: enabled={}, policy={}, mode={}, {} attempt(s), {} field(s), {} prune(s), {} path(s), {} upload(s), {} fallback(s), {} ms{}",
                 stats.gpu_search.enabled,
+                stats.gpu_search.policy,
                 router_options.gpu_search_mode.as_str(),
                 stats.gpu_search.searches,
                 stats.gpu_search.fields,
@@ -1963,6 +1983,9 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.gpu_search_enabled =
                         Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "router.gpu.search_policy" => {
+                    cli.gpu_search_policy = Some(take_value(args, &mut index, inline, name)?);
+                }
                 "router.gpu.search_min_nodes" => {
                     cli.gpu_search_min_nodes =
                         Some(parse_u64(&take_value(args, &mut index, inline, name)?)?);
@@ -2481,7 +2504,8 @@ OPTIONS:
   --router.gpu.backend <auto|vulkan|dx12>   GPU backend selection (default auto)
   --router.gpu.max_elements <n>             maximum GPU layer-cells (default 40000000)
   --router.gpu.max_tiles <n>                maximum GPU work tiles per rasterization (default 4000000)
-  --router.gpu.search_enabled <true|false>  opt-in hybrid search: CPU A* up to search_min_nodes, then an exact GPU reverse field (default false; requires the gpu feature and gpu enabled)
+  --router.gpu.search_enabled <true|false>  master switch for GPU hybrid search (default true; false forces off; an explicit true without a policy means always; requires the gpu feature and gpu enabled)
+  --router.gpu.search_policy <auto|always|off>  GPU search policy: auto (default) attempts the exact GPU reverse field only on boards with >= 2500000 layer-cells or >= 40 connections; always attempts every search above search_min_nodes; off disables it
   --router.gpu.search_min_nodes <n>         CPU A* node threshold before the GPU field may take over (default 400000)
   --router.gpu.search_mode <prune|path>     GPU search mode: prune continues CPU A* with the exact CPU path (default); path extracts a path from the field (experimental, tie order can differ)
   --gui.enabled=false         accepted; the GUI is not supported

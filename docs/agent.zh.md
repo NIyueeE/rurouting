@@ -938,7 +938,7 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
 | `placement_enabled` | `false` |
 | `verify_ses` | `auto` |
 | 自适应网格细化 | 最多 2 层更细网格 |
-| GPU 混合搜索(`gpu_search_enabled`、`gpu_search_min_nodes`、`gpu_search_mode`) | 关闭，400000 个节点，`prune` |
+| GPU 混合搜索(`gpu_search_policy`、`gpu_search_enabled`、`gpu_search_min_nodes`、`gpu_search_mode`) | `auto`(`states >= 2.5M` 或 `connections >= 40`)，400000 个节点，`prune` |
 
 `layout_profile`、`/layout-feedback`、`review` 与 `inspect` 的
 `layout_score.time_budget_ms` 默认为 `900000`。缺少钻孔数据时在 BoardProfile

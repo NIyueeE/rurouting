@@ -133,8 +133,13 @@ pub struct RouteConfig {
     pub gpu_auto_min_elements: u32,
     /// Upper bound of the auto-policy element window in layer-cells.
     pub gpu_auto_max_elements: u32,
-    /// Use the opt-in GPU hybrid search when built with the gpu feature.
+    /// Master switch for the GPU hybrid search when built with the gpu
+    /// feature. An explicit `true` without a policy keeps the legacy meaning
+    /// `always`; the option boundary resolves the pair before routing.
     pub gpu_search_enabled: bool,
+    /// GPU search scheduling policy: `auto` (default board gate), `always`
+    /// or `off`.
+    pub gpu_search_policy: String,
     /// CPU A* node threshold before a search may switch to the GPU field.
     pub gpu_search_min_nodes: u64,
     /// GPU hybrid search mode: `prune` (default) or `path`.
@@ -329,7 +334,8 @@ impl Default for RouteConfig {
             gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
             gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
             gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
-            gpu_search_enabled: false,
+            gpu_search_enabled: true,
+            gpu_search_policy: crate::gpu_search::DEFAULT_GPU_SEARCH_POLICY.to_string(),
             gpu_search_min_nodes: crate::gpu_search::DEFAULT_GPU_SEARCH_MIN_NODES,
             gpu_search_mode: "prune".to_string(),
             copper_to_edge_um: DEFAULT_COPPER_TO_EDGE_UM,
@@ -530,6 +536,7 @@ impl RouteConfig {
             return Err("gpu_max_tiles must be at least 1".to_string());
         }
         crate::grid::GpuPolicy::parse(&self.gpu_policy)?;
+        crate::gpu_search::GpuSearchPolicy::parse(&self.gpu_search_policy)?;
         crate::gpu_search::GpuSearchMode::parse(&self.gpu_search_mode)?;
         if self.gpu_auto_max_elements == 0 {
             return Err("gpu_auto_max_elements must be at least 1".to_string());
@@ -696,6 +703,15 @@ impl RouteConfig {
     )]
     #[must_use]
     pub fn to_router_options(&self, board: &Board) -> RouterOptions {
+        let parsed_policy = crate::gpu_search::GpuSearchPolicy::parse(&self.gpu_search_policy)
+            .unwrap_or(crate::gpu_search::GpuSearchPolicy::Auto);
+        // The engine boundary also honors a bare master switch: `false`
+        // forces off and `policy=off` implies `enabled=false`.
+        let (gpu_search_enabled, gpu_search_policy) = if self.gpu_search_enabled {
+            (parsed_policy.is_enabled(), parsed_policy)
+        } else {
+            (false, crate::gpu_search::GpuSearchPolicy::Off)
+        };
         let units_per_micrometer = board.resolution.units_per_micrometer();
         let pitch = self
             .grid_pitch_um
@@ -769,7 +785,8 @@ impl RouteConfig {
             present_congestion_weight: self.present_congestion_weight,
             present_congestion_history_step: self.present_congestion_history_step,
             reachability_budget_cells: self.reachability_budget_cells,
-            gpu_search_enabled: self.gpu_search_enabled,
+            gpu_search_enabled,
+            gpu_search_policy,
             gpu_search_min_nodes: self.gpu_search_min_nodes,
             gpu_search_mode: crate::gpu_search::GpuSearchMode::parse(&self.gpu_search_mode)
                 .unwrap_or_default(),
@@ -1327,8 +1344,11 @@ pub fn estimate_routing_memory_breakdown(
         .saturating_mul(cells)
         .saturating_mul(16);
     let gpu_search_bytes = if options.gpu_search_enabled
+        && options.gpu_search_policy.is_enabled()
         && options.map.gpu
         && options.map.effective_gpu_policy() != crate::grid::GpuPolicy::Off
+        && (options.gpu_search_policy != crate::gpu_search::GpuSearchPolicy::Auto
+            || crate::router::gpu_search_auto_eligible(board, options, grid.cells()))
     {
         // Work buffers (dist: 4 bytes/state, two frontiers: 2 * 2 words each)
         // plus up to three class map snapshots, the history buffer and a small

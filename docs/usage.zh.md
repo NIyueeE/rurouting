@@ -484,13 +484,21 @@ rurouting profile -de <design.dsn> [options]
 - `--router.gpu.backend <auto|vulkan|dx12>`:GPU 后端选择(默认 auto)。
 - `--router.gpu.max_elements <n>` 与 `--router.gpu.max_tiles <n>`:GPU
   层单元数与工作瓦片数上限(默认 40000000 与 4000000)。
-- `--router.gpu.search_enabled <true|false>`:对长 A* 搜索启用可选的 GPU 混合
-  搜索(默认 false)。先用 CPU A* 运行到 `gpu_search_min_nodes`,再在共享
-  GPU 设备上计算精确反向 cost-to-go 场并提取路径;所有不支持或无效情形都会
-  回退 CPU A*。需要 `gpu` feature 且启用 GPU 建图(`gpu_enabled=true`,
-  `gpu_policy` 不为 `off`)。
+- `--router.gpu.search_enabled <true|false>`:GPU 混合搜索总开关(默认 true)。
+  `false` 强制关闭策略;未同时指定 `--router.gpu.search_policy` 的显式 `true`
+  保持旧含义 `always`。该搜索需要 `gpu` feature 且启用 GPU 建图
+  (`gpu_enabled=true`,`gpu_policy` 不为 `off`)。
+- `--router.gpu.search_policy <auto|always|off>`:GPU 混合搜索调度策略(默认
+  `auto`)。`auto` 只对网格层单元数至少 2500000 或连接数至少 40 的板运行精确
+  GPU 反向 cost-to-go 场,小板在初始化引擎前即被跳过;闸门按每次路由尝试/网格
+  评估,因此低于阈值的细化或重试层也会被跳过(合并统计可能在已启用尝试旁报告
+  `auto_skipped`)。`always` 对超过 `gpu_search_min_nodes` 的每次搜索都尝试;
+  `off` 关闭。矛盾的显式组合
+  (`search_enabled=false` 配 `auto`/`always`,或 `search_enabled=true` 配
+  `off`)以退出码 2 拒绝。生效的当前拥塞代价与粗粒度 G-Cell 引导在所有策略下
+  (含 `auto`)都回退 CPU A*。
 - `--router.gpu.search_min_nodes <n>`:搜索可切换到 GPU 场之前的 CPU A* 节点
-  阈值(默认 400000)。
+  阈值(默认 400000;`auto` 策略保持 400000,因为更高阈值会损失大部分节点节省)。
 - `--router.gpu.search_mode <prune|path>`:GPU 搜索交接模式(默认
   `prune`):`prune` 把精确 cost-to-go 场与最优界交给继续运行的 CPU A*,后者保留
   启发式、平局顺序与父指针,因此保持 CPU 路径;`path` 从场中提取路径(实验性;
@@ -549,9 +557,11 @@ rurouting profile -de <design.dsn> [options]
 找到可行的中间层。显式 `--router.grid_pitch_um` 会禁用自动细网格重试,但仍
 保留同网格顺序重试。启用可选 octilinear 清理且结果有改写
 时会打印 `style: N trace(s) rewritten with octilinear segments`。
-GPU 混合搜索已启用、有尝试或记录了禁用/跳过原因时,CLI 会打印一行有界的
-`gpu search: enabled=..., mode=..., N attempt(s), F field(s), P prune(s),
-R path(s), U upload(s), B fallback(s), T ms reasons [...]`;关闭时不会打印。
+GPU 混合搜索有尝试、在显式 `always` 策略下实际启用或记录了不可用原因时,
+CLI 会打印一行有界的 `gpu search: enabled=..., policy=..., mode=...,
+N attempt(s), F field(s), P prune(s), R path(s), U upload(s), B fallback(s),
+T ms reasons [...]`;默认 `auto` 策略在跳过板或没有尝试时不打印,`off`/
+`search_enabled=false` 运行也不打印。
 不符合当前角度规则的固定输入走线会打印 `fixed copper:` 警告;DSN 缺少钻孔
 数据时会打印 `via drill data is missing` 警告。固定铜映射转换会打印
 `fixed copper: ...`;未知或无法转换的键会打印警告。`-drc` 写出的 JSON 报告
@@ -818,7 +828,8 @@ route 参数名,未知字段和不支持的 schema 版本会被拒绝,凭据不�
   "gpu_min_builds": 8,
   "gpu_auto_min_elements": 1000000,
   "gpu_auto_max_elements": 20000000,
-  "gpu_search_enabled": false,
+  "gpu_search_enabled": true,
+  "gpu_search_policy": "auto",
   "gpu_search_min_nodes": 400000,
   "gpu_search_mode": "prune",
   "optimizer_enabled": true,
@@ -1034,14 +1045,16 @@ pass 状态,优化器会在这个保留状态上运行。
 `gpu_selected_adapter`/`gpu_selected_backend`/`gpu_device_type`/`gpu_driver`,
 真实 GPU 尝试失败时的 `gpu_fallback_reason`,以及 auto 策略把建图留在 CPU 时的
 `gpu_policy_skips`/`gpu_policy_reason`。`requested_options` 回显
-`gpu_search_enabled`、`gpu_search_min_nodes` 与 `gpu_search_mode`;
-`effective_options.gpu_search_enabled` 仅在实际启用 GPU 搜索时为 true,
-`routing.gpu_search` 报告 `enabled`、`searches`、`fields`、`pruned`、`routes`、
-`uploads`、`fallbacks`、`ms` 与按原因统计的 `reasons`(见
-[GPU 混合搜索](router.zh.md#gpu-混合搜索))。`routing.nodes` 与 `search_steps`
+`gpu_search_enabled`、`gpu_search_policy`、`gpu_search_min_nodes` 与
+`gpu_search_mode`;`effective_options` 回显解析后的 `gpu_search_policy` 与
+`gpu_search_enabled`(仅在实际启用 GPU 搜索时为 true),`routing.gpu_search`
+报告 `enabled`、`policy`、`searches`、`fields`、`pruned`、`routes`、`uploads`、
+`fallbacks`、`ms` 与按原因统计的 `reasons`(见
+[GPU 混合搜索](router.zh.md#gpu-混合搜索))。被 `auto` 跳过的板在 `reasons` 中
+报告 `auto_skipped`,且不计入 `fallbacks`。`routing.nodes` 与 `search_steps`
 只统计 CPU 弹出。`memory_estimate_bytes` 给出预检内存估算的分项,其中
 `gpu_search` 为 GPU 混合搜索占用的设备缓冲与 prune 模式下每 worker 的 prune 场
-(禁用时为 0);其 `portfolio` 字段为每个额外选中变体预留 8 MiB 用于保留的冠军铜
+(禁用或被 `auto` 闸门排除时为 0);其 `portfolio` 字段为每个额外选中变体预留 8 MiB 用于保留的冠军铜
 (顺序竞赛同时只保留一套障碍图与搜索缓冲,因此 `maps`、`history`、`worker_search`
 与 `gpu_search` 不会倍增),`portfolio_variants` 报告选中的变体数。准入仍会拒绝
 估算超过其生效 `memory_budget_mb` 的作业;请降低 `portfolio_max_variants` 或提高

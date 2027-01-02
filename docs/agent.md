@@ -1126,7 +1126,7 @@ Route defaults are unchanged by the agent layer:
 | `placement_enabled` | `false` |
 | `verify_ses` | `auto` |
 | adaptive grid refinement | up to 2 finer levels |
-| GPU hybrid search (`gpu_search_enabled`, `gpu_search_min_nodes`, `gpu_search_mode`) | off, 400000 nodes, `prune` |
+| GPU hybrid search (`gpu_search_policy`, `gpu_search_enabled`, `gpu_search_min_nodes`, `gpu_search_mode`) | `auto` (`states >= 2.5M` or `connections >= 40`), 400000 nodes, `prune` |
 
 `layout_score.time_budget_ms` defaults to `900000` for `layout_profile`,
 `/layout-feedback`, `review` and `inspect`. Missing drill data appears as a

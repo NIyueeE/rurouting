@@ -180,7 +180,7 @@ the GPU win (for example `0004` 21.02 -> 16.63 s and `0024` 14.69 -> 13.72 s).
 ## GPU hybrid search
 
 Stage 2 GPU search is measured in
-[benchmarks](benchmarks.md#opt-in-gpu-hybrid-search); this section explains the
+[benchmarks](benchmarks.md#gpu-hybrid-search); this section explains the
 mechanism and why the mode split matters. Once a search passes the CPU prefix
 (`gpu_search_min_nodes`, default 400000 pops), the exact reverse cost-to-go
 field replaces the rest of that search's A* work. In prune mode (default) the
@@ -207,13 +207,44 @@ example `board_00000` solo 1.18 -> 1.63 s); an anomalous 14.4 s run under
 concurrent GPU load did not reproduce, so `gpu_search.ms` and wall times are
 diagnostic under load.
 
+The search is now default-on through `gpu_search_policy=auto`. The gate enables
+the field only on boards with at least 2,500,000 grid layer-cells or 40
+connections, which bounds the one-time engine/shader initialization and the
+single-engine serialization cost to boards large or dense enough to amortize
+them. It matches the measured benefit: all 128 D2 boards pass (minimum 2.594M
+layer-cells; D2 saves 48.5% of nodes), all nine D3-C boards and `0496` pass
+(D3-C `0473`/`0400`/`0423` pass via their 79-92 connections despite smaller
+grids), and D3-A `0083`/`0024`/`0071` pass by size. The six excluded D3-A
+boards (`0035`, `0051`, `0077`, `0085`, `0086`, `0091`) together saved 1.66M of
+697.5M nodes (0.24%) at the cost of eight attempts and engine initialization.
+The gate therefore covers 157 of the 247 boards (140 with attempts), i.e.
+695.9M of the 697.5M saved nodes; always-on prune runs were 247/247
+SES-byte-identical to off with total A* nodes 1906.7M -> 1209.1M (-36.6%), and
+the auto-default run was 247/247 SES-identical too with base nodes 607.68M vs
+1005.26M off (-39.55%) and 247-board total 1210.22M vs 1906.70M off (-36.5%,
++0.09% vs always). The extra 2.47M nodes vs always come from evaluating the
+gate per route attempt/grid: coarse or retry grids below the threshold are
+skipped, so `0024` and D3-B `0004` offload only their refined grid and report
+`auto_skipped` alongside enabled attempts in merged stats; their SES stays
+identical. A
+clean alternating 25-board CPU sample also measured a net CPU reduction
+(202.69 -> 171.54 CPU-seconds, D2 -16.7% despite one GPU-wait wall outlier),
+and a D2 12-board threshold sweep showed 400k best for CPU time (43.13 ->
+32.74 s; 1M 37.78 s, 2M 41.55 s, 4M 42.61 s), so `auto` keeps
+`gpu_search_min_nodes=400000`. `always` and the legacy `search_enabled=true`
+remain for A/B runs, and `off`/`search_enabled=false` restore the flag-off
+path exactly. Host-load-dependent wall times are recorded in
+[benchmarks](benchmarks.md#gpu-hybrid-search); the deterministic evidence is
+SES/DRC identity and CPU node counts.
+
 Wall time depends on the CPU prefix, how many searches cross the threshold and
 concurrency. The shared per-selection engine mutex serializes GPU attempts from
 parallel optimizer/route batches; each attempt includes upload time on cache
 misses, and the first attempt includes one-time engine/shader initialization
 (about 0.2-0.5 s typical, more under load; `gpu_search.ms` includes those
-waits). On small boards the default threshold can therefore be slower than CPU
-A*: in path-mode samples `board_00000` took 1.74 -> 4.44 s (2 fields),
+waits). Under explicit `always` (or the legacy `search_enabled=true`), small boards
+can therefore be slower than CPU A*; `auto` skips them before initialization.
+In path-mode samples `board_00000` took 1.74 -> 4.44 s (2 fields),
 `0001_maytal` 2.06 -> 2.84 s and `board_00003` 1.30 -> 1.36 s with identical
 SES, while `0024_memsarray` improved 14.57 -> 13.05 s (5 fields) and
 `0004_MOD` 19.41 -> 18.47 s (11 fields); `min_nodes=0` offloads many searches
@@ -228,8 +259,9 @@ parallel workers can hold one field each; the preflight
 `memory_estimate_bytes.gpu_search` includes that per-worker cost, the work
 buffers, up to three class map snapshots, history and an auxiliary margin.
 Engine buffers remain resident for the process; one-time pipeline/shader memory
-is not in the estimate. The feature stays opt-in and off by default: prune mode
-is the quality-preserving choice and path mode remains experimental.
+is not in the estimate. The default is therefore `prune` under `auto`:
+prune preserves CPU routing exactly, and `path` mode remains experimental
+under every policy.
 
 ## Multi-pin branches attach to the nearest connected pad
 

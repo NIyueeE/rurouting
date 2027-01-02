@@ -23,7 +23,8 @@ use crate::diff_pair::{
 use crate::drc;
 use crate::geom::{BBox, Point, Shape, point_segment_within, segments_within};
 use crate::gpu_search::{
-    AttemptOutcome, AttemptRequest, GpuMapRef, GpuSearchMode, GpuSearchRuntime, GpuSearchStats,
+    AttemptOutcome, AttemptRequest, GpuMapRef, GpuSearchMode, GpuSearchPolicy, GpuSearchRuntime,
+    GpuSearchStats,
 };
 use crate::grid::{
     EDGE_BLOCK, GpuStatus, GridPitchReason, HARD_BLOCK, MapOptions, MapSet, ObstacleMap,
@@ -524,8 +525,11 @@ pub struct RouterOptions {
     pub present_congestion_history_step: u32,
     /// Reverse-reachability pruning budget in cells; 0 disables pruning.
     pub reachability_budget_cells: usize,
-    /// Use the opt-in GPU hybrid search for searches above the node threshold.
+    /// Master switch for the GPU hybrid search.
     pub gpu_search_enabled: bool,
+    /// GPU search scheduling policy: `auto` (default board gate), `always`
+    /// or `off`.
+    pub gpu_search_policy: GpuSearchPolicy,
     /// CPU A* node threshold before a search may switch to the GPU field.
     pub gpu_search_min_nodes: u64,
     /// GPU search hand-off strategy: `prune` (default, exact CPU path) or
@@ -631,7 +635,8 @@ impl Default for RouterOptions {
             present_congestion_weight: 8,
             present_congestion_history_step: 0,
             reachability_budget_cells: 100_000,
-            gpu_search_enabled: false,
+            gpu_search_enabled: true,
+            gpu_search_policy: GpuSearchPolicy::Auto,
             gpu_search_min_nodes: crate::gpu_search::DEFAULT_GPU_SEARCH_MIN_NODES,
             gpu_search_mode: GpuSearchMode::Prune,
             optimizer_via_penalty_pitches: 10,
@@ -1758,6 +1763,33 @@ fn unrouted_entry(board: &Board, connection: &Connection) -> Unrouted {
     }
 }
 
+/// Layer-cell state count used by the `auto` GPU search gate.
+fn gpu_search_states(grid: &crate::grid::Grid, board: &Board) -> u64 {
+    u64::try_from(grid.cells())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(u64::try_from(board.layers.len().max(1)).unwrap_or(u64::MAX))
+}
+
+/// Returns whether the `auto` GPU search policy enables the GPU field for this
+/// board, used by the engine's preflight memory estimate. `cells` is the grid
+/// cell count of one layer (`grid.cells()`).
+#[must_use]
+pub(crate) fn gpu_search_auto_eligible(
+    board: &Board,
+    options: &RouterOptions,
+    cells: usize,
+) -> bool {
+    let states = u64::try_from(cells)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(u64::try_from(board.layers.len().max(1)).unwrap_or(u64::MAX));
+    if crate::gpu_search::auto_eligible(states, 0) {
+        return true;
+    }
+    let pin_pads = board.pin_pads();
+    let connections = build_connections(board, &pin_pads, options);
+    crate::gpu_search::auto_eligible(states, connections.len())
+}
+
 fn stopped_before_maps(
     board: &Board,
     options: &RouterOptions,
@@ -1769,7 +1801,13 @@ fn stopped_before_maps(
         .iter()
         .map(|connection| unrouted_entry(board, connection))
         .collect();
-    let (_, grid_pitch_reason) = build_grid_with_reason(board, &options.map);
+    let (grid, grid_pitch_reason) = build_grid_with_reason(board, &options.map);
+    let gpu_search = crate::gpu_search::disabled_stats(
+        &options.map,
+        options.gpu_search_enabled,
+        options.gpu_search_policy,
+        crate::gpu_search::auto_eligible(gpu_search_states(&grid, board), connections.len()),
+    );
     RoutingResult {
         traces: Vec::new(),
         vias: Vec::new(),
@@ -1816,7 +1854,7 @@ fn stopped_before_maps(
                     .then(|| "routing stopped before GPU obstacle-map construction".to_string()),
                 ..GpuStatus::default()
             },
-            gpu_search: crate::gpu_search::disabled_stats(&options.map, options.gpu_search_enabled),
+            gpu_search,
             grid_refinements: 0,
             grid_refinement_attempts: 0,
             grid_refinement_skipped: 0,
@@ -1976,10 +2014,24 @@ fn route_board_once(
     let via_links = build_via_links(board);
     let planes_by_net = plane_indices_by_net(board);
     let threads = effective_threads(options).min(connections.len().max(1));
+    control.report(
+        RoutePhase::Grid,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(connections.len()),
+    );
+    let (grid, grid_pitch_reason) = build_grid_with_reason(board, &options.map);
+    let search_state_count = gpu_search_states(&grid, board);
     let gpu_search = crate::gpu_search::runtime_for(
         &options.map,
         options.gpu_search_enabled,
+        options.gpu_search_policy,
         options.gpu_search_min_nodes,
+        search_state_count,
+        connections.len(),
     );
     let workers = (threads > 1)
         .then(|| {
@@ -1992,16 +2044,6 @@ fn route_board_once(
             )
         })
         .flatten();
-    control.report(
-        RoutePhase::Grid,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some(connections.len()),
-    );
-    let (grid, grid_pitch_reason) = build_grid_with_reason(board, &options.map);
     // Geometry-based BGA escape: only arrays detected from pad geometry (or
     // every dense single-layer pad group under the forced `on` policy).
     let bga_mode = options.bga_escape;
@@ -2539,7 +2581,14 @@ fn route_board_once(
         gpu_maps,
         gpu_status,
         gpu_search: gpu_search.as_ref().map_or_else(
-            || crate::gpu_search::disabled_stats(&options.map, options.gpu_search_enabled),
+            || {
+                crate::gpu_search::disabled_stats(
+                    &options.map,
+                    options.gpu_search_enabled,
+                    options.gpu_search_policy,
+                    crate::gpu_search::auto_eligible(search_state_count, connections.len()),
+                )
+            },
             |runtime| runtime.snapshot(),
         ),
         grid_refinements: 0,
@@ -11296,19 +11345,19 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        AngleRestriction, Connection, ConnectionTarget, GpuSearchMode, LaneGuide, LayerBias,
-        OptimizerContext, OptimizerSummary, OscillationPattern, ParallelWorkers, RipupArgs,
-        RoundGuardCounters, RoundStats, RoundStopReason, RouteControl, RouteCopper, RouteEnv,
-        RoutePhase, RouteProgress, RouteSnapshot, RouteStatus, RouterOptions, RoutingResult,
-        Searcher, WIDE_CROSSING_BUS_LINKS, WindowOrder, adopt_best_pass, assign_bus_layer_biases,
-        attach_source_states, build_connections, build_maps, build_pin_states, build_via_links,
-        connection_indices_by_net, connection_priority, create_teardrops, direct_lengths,
-        fanout_offsets, non_compliant_fixed_trace_count, octilinear, pin_center,
-        plan_dense_bus_lane_guides, plan_dense_bus_via_guides, plane_indices_by_net,
-        repair_unrouted_dense_bus, repair_unrouted_window, repair_unrouted_window_alternates,
-        round_guard_reason, round_state_seen, route_board, route_board_with_control,
-        route_conflicts, route_connection_with_attach, route_exceeds_detour_threshold,
-        route_state_hash, via_links_for_class, window_trial_orders,
+        AngleRestriction, Connection, ConnectionTarget, GpuSearchMode, GpuSearchPolicy, LaneGuide,
+        LayerBias, OptimizerContext, OptimizerSummary, OscillationPattern, ParallelWorkers,
+        RipupArgs, RoundGuardCounters, RoundStats, RoundStopReason, RouteControl, RouteCopper,
+        RouteEnv, RoutePhase, RouteProgress, RouteSnapshot, RouteStatus, RouterOptions,
+        RoutingResult, Searcher, WIDE_CROSSING_BUS_LINKS, WindowOrder, adopt_best_pass,
+        assign_bus_layer_biases, attach_source_states, build_connections, build_maps,
+        build_pin_states, build_via_links, connection_indices_by_net, connection_priority,
+        create_teardrops, direct_lengths, fanout_offsets, non_compliant_fixed_trace_count,
+        octilinear, pin_center, plan_dense_bus_lane_guides, plan_dense_bus_via_guides,
+        plane_indices_by_net, repair_unrouted_dense_bus, repair_unrouted_window,
+        repair_unrouted_window_alternates, round_guard_reason, round_state_seen, route_board,
+        route_board_with_control, route_conflicts, route_connection_with_attach,
+        route_exceeds_detour_threshold, route_state_hash, via_links_for_class, window_trial_orders,
     };
     use crate::grid::{MapSet, ObstacleMap, net_value};
 
@@ -16639,6 +16688,8 @@ mod tests {
         }
     }
 
+    /// Options for forced-attempt GPU tests: explicit `always` reproduces the
+    /// pre-policy behavior. Default/auto-policy tests override the policy.
     fn gpu_route_options(map: crate::grid::MapOptions) -> RouterOptions {
         RouterOptions {
             map,
@@ -16646,8 +16697,33 @@ mod tests {
             max_threads: 1,
             negotiation_rounds: 1,
             max_grid_refinements: 0,
+            gpu_search_policy: GpuSearchPolicy::Always,
             ..RouterOptions::default()
         }
+    }
+
+    /// Expands the outline and layer count so `board` passes the `auto` gate
+    /// (120 mm x 120 mm at 100 um pitch on two layers = 2.88M states).
+    fn make_auto_eligible(board: &mut Board) {
+        if board.layers.len() < 2 {
+            board.layers.push(Layer {
+                name: "B.Cu".to_string(),
+                signal: true,
+            });
+        }
+        board.outlines = vec![vec![
+            Point::new(0, 0),
+            Point::new(120_000, 0),
+            Point::new(120_000, 120_000),
+            Point::new(0, 120_000),
+        ]];
+    }
+
+    /// A two-pin board whose grid passes the `auto` gate.
+    fn auto_eligible_board() -> Board {
+        let mut board = two_pin_board();
+        make_auto_eligible(&mut board);
+        board
     }
 
     #[cfg(feature = "gpu")]
@@ -16799,8 +16875,15 @@ mod tests {
             crate::gpu_search::path_cost(&request, path)
                 .unwrap_or_else(|| panic!("CPU path failed forward cost validation"))
         });
-        let runtime = crate::gpu_search::runtime_for(&gpu_runtime_options(), true, 0)
-            .unwrap_or_else(|| panic!("GPU search runtime missing under the gpu feature"));
+        let runtime = crate::gpu_search::runtime_for(
+            &gpu_runtime_options(),
+            true,
+            GpuSearchPolicy::Always,
+            0,
+            u64::MAX,
+            0,
+        )
+        .unwrap_or_else(|| panic!("GPU search runtime missing under the gpu feature"));
         let outcome = crate::gpu_search::attempt(&runtime, &request);
         let stats = runtime.snapshot();
         if stats.fallbacks > 0
@@ -16855,8 +16938,15 @@ mod tests {
         // consistent with the CPU path.
         let mut prune_request = case.request(map_ref);
         prune_request.mode = crate::gpu_search::GpuSearchMode::Prune;
-        let prune_runtime = crate::gpu_search::runtime_for(&gpu_runtime_options(), true, 0)
-            .unwrap_or_else(|| panic!("GPU search runtime missing under the gpu feature"));
+        let prune_runtime = crate::gpu_search::runtime_for(
+            &gpu_runtime_options(),
+            true,
+            GpuSearchPolicy::Always,
+            0,
+            u64::MAX,
+            0,
+        )
+        .unwrap_or_else(|| panic!("GPU search runtime missing under the gpu feature"));
         let prune_outcome = crate::gpu_search::attempt(&prune_runtime, &prune_request);
         let prune_stats = prune_runtime.snapshot();
         match prune_outcome {
@@ -17183,8 +17273,15 @@ mod tests {
         let s = pin_state(&maps.grid, 0, 3_000, 5_000);
         let t = pin_state(&maps.grid, 0, 17_000, 5_000);
         let case = GpuCase::new(&board, &maps, links, vec![s], vec![t]);
-        let runtime = crate::gpu_search::runtime_for(&gpu_runtime_options(), true, 0)
-            .unwrap_or_else(|| panic!("GPU search runtime missing"));
+        let runtime = crate::gpu_search::runtime_for(
+            &gpu_runtime_options(),
+            true,
+            GpuSearchPolicy::Always,
+            0,
+            u64::MAX,
+            0,
+        )
+        .unwrap_or_else(|| panic!("GPU search runtime missing"));
         let request = case.request(case.map_ref(&maps));
         let first = crate::gpu_search::attempt(&runtime, &request);
         let second = crate::gpu_search::attempt(&runtime, &request);
@@ -17245,8 +17342,15 @@ mod tests {
         let _ = run_gpu_parity(&case, &maps);
         // Overlap: a source that is also a target is the zero-cost path [state].
         let overlap = GpuCase::new(&board, &maps, links, vec![s], vec![s]);
-        let runtime = crate::gpu_search::runtime_for(&gpu_runtime_options(), true, 0)
-            .unwrap_or_else(|| panic!("GPU search runtime missing"));
+        let runtime = crate::gpu_search::runtime_for(
+            &gpu_runtime_options(),
+            true,
+            GpuSearchPolicy::Always,
+            0,
+            u64::MAX,
+            0,
+        )
+        .unwrap_or_else(|| panic!("GPU search runtime missing"));
         let request = overlap.request(overlap.map_ref(&maps));
         match crate::gpu_search::attempt(&runtime, &request) {
             crate::gpu_search::AttemptOutcome::Found(path) => {
@@ -17274,8 +17378,15 @@ mod tests {
         let links = super::via_links_for_class(&links, 0);
         let s = pin_state(&maps.grid, 0, 3_000, 5_000);
         let t = pin_state(&maps.grid, 0, 17_000, 5_000);
-        let runtime = crate::gpu_search::runtime_for(&gpu_runtime_options(), true, 0)
-            .unwrap_or_else(|| panic!("GPU search runtime missing"));
+        let runtime = crate::gpu_search::runtime_for(
+            &gpu_runtime_options(),
+            true,
+            GpuSearchPolicy::Always,
+            0,
+            u64::MAX,
+            0,
+        )
+        .unwrap_or_else(|| panic!("GPU search runtime missing"));
         let valid = GpuCase::new(&board, &maps, links, vec![s], vec![t]);
         let padded = GpuCase::new(
             &board,
@@ -17310,8 +17421,15 @@ mod tests {
         let links = super::via_links_for_class(&links, 0);
         let s = pin_state(&maps.grid, 0, 3_000, 5_000);
         let t = pin_state(&maps.grid, 0, 17_000, 5_000);
-        let runtime = crate::gpu_search::runtime_for(&gpu_runtime_options(), true, 0)
-            .unwrap_or_else(|| panic!("GPU search runtime missing"));
+        let runtime = crate::gpu_search::runtime_for(
+            &gpu_runtime_options(),
+            true,
+            GpuSearchPolicy::Always,
+            0,
+            u64::MAX,
+            0,
+        )
+        .unwrap_or_else(|| panic!("GPU search runtime missing"));
         let mut case = GpuCase::new(&board, &maps, links, vec![s], vec![t]);
         case.via_cost = 0;
         expect_gpu_fallback(&runtime, &case, &maps, "zero_cost_via");
@@ -17349,8 +17467,9 @@ mod tests {
         let case = GpuCase::new(&board, &maps, links, vec![s], vec![t]);
         let mut options = gpu_runtime_options();
         options.gpu_adapter = Some("rurouting-no-such-adapter-xyz".to_string());
-        let runtime = crate::gpu_search::runtime_for(&options, true, 0)
-            .unwrap_or_else(|| panic!("GPU search runtime missing"));
+        let runtime =
+            crate::gpu_search::runtime_for(&options, true, GpuSearchPolicy::Always, 0, u64::MAX, 0)
+                .unwrap_or_else(|| panic!("GPU search runtime missing"));
         let request = case.request(case.map_ref(&maps));
         let outcome = crate::gpu_search::attempt(&runtime, &request);
         assert!(matches!(
@@ -17393,21 +17512,162 @@ mod tests {
             crate::engine::estimate_routing_memory_breakdown(&board, &off, 4).gpu_search_bytes,
             0
         );
+        // The `auto` gate drops the GPU search estimate for small boards and
+        // keeps it for boards that pass the size gate.
+        let mut auto = prune.clone();
+        auto.gpu_search_policy = GpuSearchPolicy::Auto;
+        assert_eq!(
+            crate::engine::estimate_routing_memory_breakdown(&board, &auto, 4).gpu_search_bytes,
+            0,
+            "small boards fail the auto gate"
+        );
+        let eligible = auto_eligible_board();
+        let auto_eligible = crate::engine::estimate_routing_memory_breakdown(&eligible, &auto, 4);
+        let always_eligible =
+            crate::engine::estimate_routing_memory_breakdown(&eligible, &prune, 4);
+        assert!(auto_eligible.gpu_search_bytes > 0);
+        assert_eq!(
+            auto_eligible.gpu_search_bytes, always_eligible.gpu_search_bytes,
+            "an auto-eligible board reserves the same GPU search memory as always"
+        );
     }
 
     #[test]
-    fn gpu_search_is_off_by_default() {
+    fn gpu_search_default_auto_skips_small_boards_without_changing_cpu_output() {
         let board = two_pin_board();
-        let options = gpu_route_options(gpu_runtime_options());
+        let baseline_options = gpu_route_options(crate::grid::MapOptions {
+            pitch: Some(100),
+            gpu: false,
+            ..crate::grid::MapOptions::default()
+        });
+        let baseline = route_board(&board, &baseline_options);
+        let options = RouterOptions {
+            gpu_search_enabled: true,
+            gpu_search_policy: GpuSearchPolicy::Auto,
+            gpu_search_min_nodes: 0,
+            ..gpu_route_options(gpu_runtime_options())
+        };
         let result = route_board(&board, &options);
         assert_eq!(result.stats.routed, 1);
+        assert_eq!(result.traces, baseline.traces);
+        assert_eq!(result.vias, baseline.vias);
+        assert_eq!(result.stats.nodes, baseline.stats.nodes);
+        assert_eq!(result.stats.gpu_search.policy, "auto");
         assert!(!result.stats.gpu_search.enabled);
         assert_eq!(result.stats.gpu_search.searches, 0);
-        assert!(result.stats.gpu_search.reasons.is_empty());
+        assert_eq!(result.stats.gpu_search.fallbacks, 0);
+        let expected = if cfg!(feature = "gpu") {
+            "auto_skipped"
+        } else {
+            "gpu_feature_missing"
+        };
+        assert_eq!(
+            result.stats.gpu_search.reasons.len(),
+            1,
+            "reasons: {:?}",
+            result.stats.gpu_search.reasons
+        );
+        assert!(
+            result.stats.gpu_search.reasons.contains_key(expected),
+            "reasons: {:?}",
+            result.stats.gpu_search.reasons
+        );
+    }
+
+    #[test]
+    fn gpu_search_explicit_off_is_quiet_and_matches_cpu() {
+        let board = detour_board();
+        let baseline_options = gpu_route_options(crate::grid::MapOptions {
+            pitch: Some(100),
+            gpu: false,
+            ..crate::grid::MapOptions::default()
+        });
+        let baseline = route_board(&board, &baseline_options);
+        let options = RouterOptions {
+            gpu_search_enabled: false,
+            gpu_search_policy: GpuSearchPolicy::Off,
+            gpu_search_min_nodes: 0,
+            ..gpu_route_options(gpu_runtime_options())
+        };
+        let result = route_board(&board, &options);
+        assert_eq!(result.traces, baseline.traces);
+        assert_eq!(result.vias, baseline.vias);
+        assert_eq!(result.stats.nodes, baseline.stats.nodes);
         assert_eq!(
             result.stats.gpu_search,
             crate::gpu_search::GpuSearchStats::default()
         );
+        assert_eq!(result.stats.gpu_search.policy, "off");
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_auto_eligible_board_attempts_and_matches_cpu() {
+        let board = auto_eligible_board();
+        let baseline_options = RouterOptions {
+            gpu_search_enabled: false,
+            gpu_search_policy: GpuSearchPolicy::Off,
+            ..gpu_route_options(crate::grid::MapOptions {
+                pitch: Some(100),
+                gpu: true,
+                ..crate::grid::MapOptions::default()
+            })
+        };
+        let baseline = route_board(&board, &baseline_options);
+        let options = RouterOptions {
+            gpu_search_enabled: true,
+            gpu_search_policy: GpuSearchPolicy::Auto,
+            gpu_search_min_nodes: 0,
+            ..baseline_options.clone()
+        };
+        let first = route_board(&board, &options);
+        let second = route_board(&board, &options);
+        assert_eq!(first.status, RouteStatus::Completed);
+        assert_eq!(first.stats.routed, baseline.stats.routed);
+        assert_eq!(
+            first.traces, baseline.traces,
+            "auto prune must keep CPU routes"
+        );
+        assert_eq!(first.vias, baseline.vias);
+        assert_eq!(first.traces, second.traces);
+        assert_eq!(first.vias, second.vias);
+        let stats = &first.stats.gpu_search;
+        assert!(
+            stats.enabled,
+            "eligible board must enable GPU search: {stats:?}"
+        );
+        assert_eq!(stats.policy, "auto");
+        assert!(stats.searches > 0, "eligible board must ask the GPU path");
+        let repeat = &second.stats.gpu_search;
+        assert_eq!(
+            (
+                stats.searches,
+                stats.fields,
+                stats.pruned,
+                stats.routes,
+                stats.uploads,
+                stats.fallbacks,
+                &stats.reasons,
+            ),
+            (
+                repeat.searches,
+                repeat.fields,
+                repeat.pruned,
+                repeat.routes,
+                repeat.uploads,
+                repeat.fallbacks,
+                &repeat.reasons,
+            ),
+            "auto runs must report deterministic counters"
+        );
+        if stats.fields > 0 {
+            assert!(stats.pruned >= 1);
+            assert_eq!(stats.routes, 0);
+            assert_eq!(first.traces, baseline.traces);
+            assert!(first.stats.nodes <= baseline.stats.nodes);
+        } else {
+            assert!(!stats.reasons.is_empty());
+        }
     }
 
     #[test]
@@ -17746,6 +18006,7 @@ mod tests {
         let baseline = route_board(&board, &base);
         let on = RouterOptions {
             gpu_search_enabled: true,
+            gpu_search_policy: GpuSearchPolicy::Always,
             gpu_search_min_nodes: 0,
             ..base.clone()
         };
@@ -17795,8 +18056,15 @@ mod tests {
                 &via_links,
             )
             .unwrap_or_else(|| panic!("CPU soft present path missing"));
-        let runtime = crate::gpu_search::runtime_for(&gpu_runtime_options(), true, 0)
-            .unwrap_or_else(|| panic!("GPU search runtime missing"));
+        let runtime = crate::gpu_search::runtime_for(
+            &gpu_runtime_options(),
+            true,
+            GpuSearchPolicy::Always,
+            0,
+            u64::MAX,
+            0,
+        )
+        .unwrap_or_else(|| panic!("GPU search runtime missing"));
         let mut searcher = Searcher::new(maps.grid, 1);
         searcher.reachability_budget = 100_000;
         searcher.present_weight = 20;
@@ -17852,6 +18120,7 @@ mod tests {
         let baseline = route_board(&board, &base);
         let on = RouterOptions {
             gpu_search_enabled: true,
+            gpu_search_policy: GpuSearchPolicy::Always,
             gpu_search_min_nodes: 0,
             ..base.clone()
         };
@@ -17885,6 +18154,188 @@ mod tests {
                 > 0,
             "coarse-guided searches must record the fallback: {:?}",
             result.stats.gpu_search.reasons
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_auto_present_congestion_keeps_cpu_routing() {
+        let mut board = present_feedback_board();
+        make_auto_eligible(&mut board);
+        let base = RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: true,
+                pitch: Some(100),
+                present_congestion: true,
+                ..crate::grid::MapOptions::default()
+            },
+            optimizer: false,
+            max_threads: 1,
+            negotiation_rounds: 2,
+            max_passes: 2,
+            history_band_pitches: 12,
+            gpu_search_enabled: false,
+            ..RouterOptions::default()
+        };
+        let baseline = route_board(&board, &base);
+        let on = RouterOptions {
+            gpu_search_enabled: true,
+            gpu_search_policy: GpuSearchPolicy::Auto,
+            gpu_search_min_nodes: 0,
+            ..base.clone()
+        };
+        let result = route_board(&board, &on);
+        assert_eq!(
+            result.traces, baseline.traces,
+            "auto present-congestion routing must keep CPU traces"
+        );
+        assert_eq!(result.vias, baseline.vias);
+        assert_eq!(result.stats.routed, baseline.stats.routed);
+        assert!(
+            result.stats.nodes <= baseline.stats.nodes,
+            "hard searches may prune but the present board must not add nodes"
+        );
+        assert_eq!(
+            result.stats.present_congestion_history_cells,
+            baseline.stats.present_congestion_history_cells,
+            "present overuse feedback must match the CPU run"
+        );
+        let stats = &result.stats.gpu_search;
+        assert_eq!(stats.policy, "auto");
+        assert!(
+            stats.enabled,
+            "eligible present-congestion board must be eligible"
+        );
+        assert!(
+            stats.searches > 0,
+            "eligible searches must ask the GPU path"
+        );
+        // This board's crossing searches are hard searches (pruned); the
+        // soft present-cost fallback is covered by
+        // gpu_search_auto_falls_back_when_present_congestion_is_active.
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_auto_falls_back_when_present_congestion_is_active() {
+        let board = present_search_board();
+        let maps = present_search_maps(&board);
+        let map = maps.for_class(0);
+        let width = maps.grid.width;
+        let cell_at = |x: usize, y: usize| y * width + x;
+        let class_via_links = build_via_links(&board);
+        let via_links = via_links_for_class(&class_via_links, 0).to_vec();
+        let sources = [cell_at(3, 10)];
+        let targets = [cell_at(17, 10)];
+        let mut cpu = Searcher::new(maps.grid, 1);
+        cpu.reachability_budget = 100_000;
+        cpu.present_weight = 20;
+        let cpu_path = cpu
+            .find_path(
+                map,
+                &board,
+                0,
+                &sources,
+                &targets,
+                &[],
+                &[],
+                true,
+                &via_links,
+            )
+            .unwrap_or_else(|| panic!("CPU soft present path missing"));
+        // Build the runtime through the auto policy with an eligible state
+        // count so the fallback is exercised on an auto-created runtime.
+        let runtime = crate::gpu_search::runtime_for(
+            &gpu_runtime_options(),
+            true,
+            GpuSearchPolicy::Auto,
+            0,
+            u64::MAX,
+            0,
+        )
+        .unwrap_or_else(|| panic!("auto GPU search runtime missing"));
+        assert_eq!(runtime.snapshot().policy, "auto");
+        let mut searcher = Searcher::new(maps.grid, 1);
+        searcher.reachability_budget = 100_000;
+        searcher.present_weight = 20;
+        searcher.gpu = Some(runtime.clone());
+        searcher.gpu_mode = GpuSearchMode::Prune;
+        searcher.gpu_map = Some(crate::gpu_search::GpuMapRef {
+            snapshot_id: maps.snapshot_id,
+            snapshot_version: maps.snapshot_version,
+            class: 0,
+        });
+        let gpu_path = searcher
+            .find_path(
+                map,
+                &board,
+                0,
+                &sources,
+                &targets,
+                &[],
+                &[],
+                true,
+                &via_links,
+            )
+            .unwrap_or_else(|| panic!("auto GPU-enabled soft present path missing"));
+        assert_eq!(
+            gpu_path, cpu_path,
+            "auto present fallback must keep the CPU route"
+        );
+        let stats = runtime.snapshot();
+        assert_eq!(stats.policy, "auto");
+        assert!(stats.searches > 0, "soft search must ask the GPU path");
+        assert_eq!(
+            stats.fields, 0,
+            "no GPU field may be built while present cost is active"
+        );
+        assert!(stats.fallbacks > 0);
+        assert!(
+            stats
+                .reasons
+                .get("present_congestion")
+                .copied()
+                .unwrap_or(0)
+                > 0,
+            "present-congestion search must record its fallback: {:?}",
+            stats.reasons
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_auto_coarse_guidance_falls_back_to_cpu() {
+        let board = auto_eligible_board();
+        let mut base = gcell_test_options(true);
+        base.map.gpu = true;
+        base.gpu_search_enabled = false;
+        let baseline = route_board(&board, &base);
+        let on = RouterOptions {
+            gpu_search_enabled: true,
+            gpu_search_policy: GpuSearchPolicy::Auto,
+            gpu_search_min_nodes: 0,
+            ..base.clone()
+        };
+        let result = route_board(&board, &on);
+        assert_eq!(
+            result.traces, baseline.traces,
+            "auto coarse-guidance fallback must keep CPU traces"
+        );
+        assert_eq!(result.vias, baseline.vias);
+        assert_eq!(result.stats.routed, baseline.stats.routed);
+        assert_eq!(result.stats.nodes, baseline.stats.nodes);
+        let stats = &result.stats.gpu_search;
+        assert_eq!(stats.policy, "auto");
+        assert!(stats.enabled, "eligible guided board must be eligible");
+        assert!(
+            stats.searches > 0,
+            "eligible guided searches must ask the GPU path"
+        );
+        assert!(stats.fallbacks > 0);
+        assert!(
+            stats.reasons.get("coarse_guidance").copied().unwrap_or(0) > 0,
+            "reasons: {:?}",
+            stats.reasons
         );
     }
 

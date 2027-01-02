@@ -827,14 +827,18 @@ auto 策略让单次建图的板留在 CPU,并把 GPU 使用限制在有利尺�
 重建的板上;`--router.gpu.min_builds`、`gpu_auto_min_elements` 与
 `gpu_auto_max_elements` 可覆盖这些阈值。
 
-### 可选的 GPU 混合搜索
+### GPU 混合搜索
 
-`--router.gpu.search_enabled true`(MCP `gpu_search_enabled: true`)启用 Stage 2
-GPU 混合搜索;该功能默认关闭,关闭时布线路径不变。`gpu_search_mode` 选择
-`prune`(默认)或 `path`(实验性)。下面的配对运行使用 RTX 2060 验证宿主(负载
+GPU 混合搜索通过 `gpu_search_policy=auto` 默认启用,只对网格层单元数至少
+2,500,000 或连接数至少 40 的板运行精确 GPU cost-to-go 场。
+`--router.gpu.search_enabled true`(MCP `gpu_search_enabled: true`)或
+`--router.gpu.search_policy=always` 选择 `always`(超过 `gpu_search_min_nodes`
+的每次搜索);`--router.gpu.search_enabled=false` 或 `search_policy=off` 关闭搜索
+并恢复 flag-off 路由。`gpu_search_mode` 选择 `prune`(默认)或 `path`(实验性)。
+下面的配对运行使用 RTX 2060 验证宿主(负载
 约 20-40、基准输入 DSN + `.kicad_pro` + `.kicad_pcb`、默认线程、
 `--router.gpu.enabled=true --router.gpu.search_enabled=true
---router.gpu.search_min_nodes=400000`);表格为 path 模式。线长与过孔来自
+--router.gpu.search_min_nodes=400000`),即显式 `always`;表格为 path 模式。线长与过孔来自
 SES;每种模式只运行一次,墙钟时间只具方向性且受负载影响。这些板上 flag-off 运行与
 `main` 基线逐字节一致(SES、布线统计与 DRC JSON)。
 
@@ -878,7 +882,8 @@ flag-off 逐字节一致(491 次尝试/450 个场/386 次 prune/469 次上传/41
 [`budget`:33、`lane_guide`:8];墙钟 725.2 s 对 flag-off 的 747.9 s;两者内部 DRC
 均为 96,因为该输入本身内部非干净)。独立 D2/D3 样本(`board_00000`、
 `board_00003`、`0024_memsarray`、`0001_maytal`、`0004_MOD`)在 `on@400k` 与
-`on@0` 下也 SES 一致且 DRC 为 0。小板仍可能因一次性引擎初始化而更慢(例如
+`on@0` 下也 SES 一致且 DRC 为 0。在显式 `always`/`on@0` 下,小板仍可能因一次性
+引擎初始化而更慢(例如
 `board_00000` 单独运行 1.18 -> 1.63 s;并发 GPU 负载下的 14.4 s 异常未复现);
 `gpu_search.ms` 只作诊断,包含初始化与争用等待。同步 main(PathFinder 当前
 拥塞 + SES 校验器 + G-Cell + PathFinder 后续修正)后,合并二进制在
@@ -888,9 +893,62 @@ SES 在 `two_pin` 与 D2 `board_00000` 上与 `main` 一致。当前拥塞与 G-
 搜索以 `present_congestion`/`coarse_guidance` 原因回退 CPU,路由器测试断言各自的
 CPU 路由一致性。
 
-`gpu_search` 报告 `uploads` 与回退 `reasons`;[性能说明](performance-notes.zh.md#gpu-混合搜索)
-解释机制(单引擎串行化、路径平局顺序、GPU 工作预算、上传复用)以及该功能为何保持
-可选且默认关闭。
+#### auto 策略(默认)验证
+
+在当前 main 二进制(`rurouting-final-580a8fd`)上,对 247 板基础集(D2 128、
+D3-A 99、D3-B 10 与 D3-C 10,其中 D3-C 为 9 块非 `0496` 板加 `0496`)做了配对
+直接 CLI 对比:关闭 对 显式 `always`@400k 的 prune。所有板的 SES 逐字节
+一致(247/247;`0496` 的 sha256 `ae8eb900...` 相同),`0496` 的 DRC JSON 也一致。
+CPU A* 节点数:
+
+| split | 板数 | 有尝试的板 | 关闭节点 | on@400k 节点 | 节省 |
+|-------|-----:|-----------:|---------:|-------------:|-----:|
+| D2 | 128 | 120 | 563.4M | 290.2M | 48.5% |
+| D3-A | 99 | 11 | 197.3M | 136.7M | 30.7% |
+| D3-B | 10 | 5 | 76.0M | 57.4M | 24.5% |
+| D3-C(9) | 9 | 9 | 168.6M | 120.9M | 28.3% |
+| `0496` | 1 | 1 | 901.4M | 603.9M | 33.0% |
+
+`auto` 板级闸门(`states >= 2,500,000 || connections >= 40`)由这些行与阈值扫描
+选出:全部 128 块 D2 板通过(最小 2.594M 层单元;节省 48.5% 节点),全部 D3-C 板
+通过(79-92 条连接这一分支覆盖 1.0-2.3M 层单元的 `0473`/`0400`/`0423`),`0496` 与
+`0083` 按尺寸通过;只有 6 块低价值 D3-A 板(`0035`、`0051`、`0077`、`0085`、
+`0086`、`0091`;697.5M 节省节点中的 1.66M,即 0.24%,对应 8 次尝试)未通过。
+因此闸门覆盖 247 块中的 157 块(128 D2、12 D3-A、7 D3-B、9 块非 `0496`
+D3-C 与 `0496`),其中 140 块有尝试,即 697.5M 节省中的 695.9M。D2 12 板
+`gpu_search_min_nodes` 扫描测得 CPU 秒数:关闭 43.13 -> 400k 32.74 -> 1M 37.78
+-> 2M 41.55 -> 4M 42.61,因此闸门保持 400k。独立的干净交替 25 板样本(9 块 D2、
+6 块 D3-A、5 块 D3-B、5 块 D3-C)测得 CPU 秒数 202.69 -> 171.54(-15.4%)、墙钟
+188.26 -> 155.09 s,SES 一致 25/25;D2 在有一个 GPU 等待墙钟离群的情况下 CPU 仍
+为 -16.7%。在显式 `always` 下小板仍可能支付一次性引擎初始化(见上方 path 模式
+样本;`auto` 在初始化前跳过这些板)。`0496` 的 prune 计分运行(独立运行、合并后
+二进制)保持 Clean Pass,DRC 0、WL 631.113 mm 与 90 个过孔一致,SES
+`ae8eb900...`;主机负载 10-12 时墙钟 757.86 s 对关闭的 747.9 s(独立 on-only
+计分运行中为 775 s 对 1025 s)。
+
+在合并后的分支(HEAD `2f4771d`,发布二进制 `rurouting-gpu-auto-2f4771d`,sha256
+`b3671d2a...`)上用默认 `auto` 直接 CLI 重跑了同一 247 板:247/247 的 SES 与关闭及
+always-on 均逐字节一致;独立的 gpu-profiler 运行在 246 块非 `0496` 基础集上
+(246/246 SES、尝试与节点一致,0 次退出差异)得出同样结论。auto 默认节点为
+290.22M(D2,323 次尝试/174 次 prune)、139.06M(D3-A,62/57)、57.46M(D3-B,
+35/30)、120.94M(D3-C-9,92/70,2 次 `budget` 回退)与 602.54M(`0496`,
+491 次尝试/451 个场/387 次 prune/40 次回退,与独立计分 prune 运行一致;配对
+always-on 的 603.94M/41 次回退仅差一次预算边界回退,SES 相同):基础集 607.68M
+对关闭 1005.26M(-39.55%)、对 always-on 605.21M(+2.47M);247 板总计 1210.22M
+对关闭 1906.70M(-36.5%)、对 always 1209.16M(+0.09%)。6 块被排除的 D3-A 板
+尝试数为 0。相对 always 多出的 2.47M 节点来自闸门按每次路由尝试/网格评估:
+低于阈值的粗网格或重试网格被跳过,因此 `0024`(auto 1 次尝试/3.556M 节点,
+对 always 5 次/2.855M)与 D3-B `0004`(9 次/16.018M 对 11 次/15.913M)只在细化
+网格上卸载,并在合并后的 `reasons` 中与已启用尝试一起报告 `auto_skipped`;两者
+SES 均保持不变。四块 D3-A 板(`0003`、`0061`、`0074`、`0094`)在合并后的 main
+上退出码为 1,因为默认 SES 校验(PR #79)报告非 ASCII 放置图像不匹配;禁用校验
+(`verify_ses=false`,退出 0,SES 相同)以及 GPU 之前 verify-default 二进制同样
+复现,因此不是 GPU 搜索导致的。
+
+`gpu_search` 报告 `uploads`、回退 `reasons` 与生效的 `policy`(被 `auto` 跳过的板
+报告 `auto_skipped`,且不计入 `fallbacks`);[性能说明](performance-notes.zh.md#gpu-混合搜索)
+解释机制(单引擎串行化、路径平局顺序、GPU 工作预算、上传复用),以及 `auto` 为何对
+小板设闸门、`path` 模式为何仍为实验性。
 
 `v0.2.5` 重跑(包含 issue #40-#48 的 main;`v0.3.0` 未改变布线默认值与
 SES 几何)结果为 D2 128/128、D3-A 99/99、

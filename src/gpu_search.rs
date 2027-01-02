@@ -61,6 +61,87 @@ impl GpuSearchMode {
         }
     }
 }
+
+/// Default search scheduling policy.
+pub(crate) const DEFAULT_GPU_SEARCH_POLICY: &str = "auto";
+/// Board gate for the `auto` policy: grid layer-cells at or above this count
+/// amortize GPU engine initialization and field work.
+pub(crate) const AUTO_GPU_SEARCH_MIN_STATES: u64 = 2_500_000;
+/// Board gate for the `auto` policy: dense multi-connection boards are
+/// eligible even when their grid has fewer layer-cells.
+pub(crate) const AUTO_GPU_SEARCH_MIN_CONNECTIONS: usize = 40;
+
+/// Scheduling policy for the GPU hybrid search.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GpuSearchPolicy {
+    /// Use the GPU field only on boards large or dense enough to amortize
+    /// engine initialization (`states >= 2.5M` or `connections >= 40`).
+    #[default]
+    Auto,
+    /// Attempt the GPU field on every search above `gpu_search_min_nodes`.
+    Always,
+    /// Never use the GPU field.
+    Off,
+}
+
+impl GpuSearchPolicy {
+    /// Parses a configured policy name (`auto`, `always` or `off`).
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "always" => Ok(Self::Always),
+            "off" => Ok(Self::Off),
+            _ => Err("gpu_search_policy must be auto, always or off".to_string()),
+        }
+    }
+
+    /// Returns the stable lower-case option value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Off => "off",
+        }
+    }
+
+    /// Returns whether the policy permits any GPU search.
+    #[must_use]
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Resolves the user-facing search switch and policy into the effective
+/// master switch and policy. Explicit `gpu_search_enabled` keeps its legacy
+/// meaning (`true` = always, `false` = off); an explicit `gpu_search_policy`
+/// selects the policy. Contradictory explicit combinations are rejected.
+pub(crate) fn resolve_policy(
+    enabled: Option<bool>,
+    policy: Option<&str>,
+) -> Result<(bool, GpuSearchPolicy), String> {
+    match (enabled, policy) {
+        (Some(false), Some(value)) if value != "off" => Err(format!(
+            "gpu_search_enabled=false conflicts with gpu_search_policy={value}"
+        )),
+        (Some(true), Some("off")) => {
+            Err("gpu_search_enabled=true conflicts with gpu_search_policy=off".to_string())
+        }
+        (_, Some(value)) => {
+            let parsed = GpuSearchPolicy::parse(value)?;
+            Ok((parsed.is_enabled(), parsed))
+        }
+        (Some(true), None) => Ok((true, GpuSearchPolicy::Always)),
+        (Some(false), None) => Ok((false, GpuSearchPolicy::Off)),
+        (None, None) => Ok((true, GpuSearchPolicy::Auto)),
+    }
+}
+
+/// Returns whether a board passes the `auto` policy gate.
+#[must_use]
+pub(crate) fn auto_eligible(states: u64, connections: usize) -> bool {
+    states >= AUTO_GPU_SEARCH_MIN_STATES || connections >= AUTO_GPU_SEARCH_MIN_CONNECTIONS
+}
 /// SPFA rounds encoded per submit; tuned for the RTX 2060 in the prototype.
 #[cfg(feature = "gpu")]
 pub(crate) const GPU_SEARCH_ROUNDS_PER_BATCH: u32 = 32;
@@ -114,10 +195,12 @@ fn to_u64(value: usize) -> u64 {
 }
 
 /// Structured GPU hybrid search counters reported with routing results.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuSearchStats {
     /// GPU hybrid search is effectively enabled for this run.
     pub enabled: bool,
+    /// Requested scheduling policy for this run (`auto`, `always` or `off`).
+    pub policy: String,
     /// Searches that crossed the node threshold and asked the GPU path.
     pub searches: usize,
     /// Exact fields completed (found route or proven unreachable).
@@ -138,12 +221,30 @@ pub struct GpuSearchStats {
     pub reasons: BTreeMap<String, u32>,
 }
 
+impl Default for GpuSearchStats {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            policy: GpuSearchPolicy::Off.as_str().to_string(),
+            searches: 0,
+            fields: 0,
+            routes: 0,
+            pruned: 0,
+            uploads: 0,
+            fallbacks: 0,
+            ms: 0,
+            reasons: BTreeMap::new(),
+        }
+    }
+}
+
 impl GpuSearchStats {
     /// Serializes the counters for structured results and diagnostics.
     #[must_use]
     pub fn to_json(&self) -> Value {
         json!({
             "enabled": self.enabled,
+            "policy": self.policy,
             "searches": self.searches,
             "fields": self.fields,
             "pruned": self.pruned,
@@ -158,6 +259,9 @@ impl GpuSearchStats {
     /// Sums another attempt's counters into this one.
     pub(crate) fn merge(&mut self, other: &Self) {
         self.enabled |= other.enabled;
+        if self.policy.is_empty() || self.policy == GpuSearchPolicy::Off.as_str() {
+            self.policy.clone_from(&other.policy);
+        }
         self.searches = self.searches.saturating_add(other.searches);
         self.fields = self.fields.saturating_add(other.fields);
         self.pruned = self.pruned.saturating_add(other.pruned);
@@ -350,26 +454,34 @@ impl GpuSearchRuntime {
 /// enabled, or returns `None` when the CPU A* path is the only path.
 pub(crate) fn runtime_for(
     map_options: &MapOptions,
-    requested: bool,
+    enabled: bool,
+    policy: GpuSearchPolicy,
     min_nodes: u64,
+    states: u64,
+    connections: usize,
 ) -> Option<Arc<GpuSearchRuntime>> {
-    if !requested || !map_options.gpu {
+    if !enabled || !policy.is_enabled() || !map_options.gpu {
         return None;
     }
     if map_options.effective_gpu_policy() == crate::grid::GpuPolicy::Off {
         return None;
     }
+    if policy == GpuSearchPolicy::Auto && !auto_eligible(states, connections) {
+        return None;
+    }
     #[cfg(not(feature = "gpu"))]
     {
-        let _ = (map_options, min_nodes);
+        let _ = (map_options, min_nodes, states, connections);
         return None;
     }
     #[cfg(feature = "gpu")]
     {
+        let _ = (states, connections);
         Some(Arc::new(GpuSearchRuntime {
             min_nodes,
             stats: Mutex::new(GpuSearchStats {
                 enabled: true,
+                policy: policy.as_str().to_string(),
                 ..GpuSearchStats::default()
             }),
             micros: Mutex::new(0),
@@ -378,12 +490,26 @@ pub(crate) fn runtime_for(
     }
 }
 
-/// Counters for a run where GPU search was requested but is effectively
-/// disabled, so structured results still explain why nothing was attempted.
+/// Counters for a run where GPU search is effectively disabled, so structured
+/// results still explain why nothing was attempted. `enabled` is the master
+/// switch and `auto_eligible` the board gate result for the `auto` policy.
 #[must_use]
-pub(crate) fn disabled_stats(map_options: &MapOptions, requested: bool) -> GpuSearchStats {
-    let mut stats = GpuSearchStats::default();
-    if !requested {
+pub(crate) fn disabled_stats(
+    map_options: &MapOptions,
+    enabled: bool,
+    policy: GpuSearchPolicy,
+    auto_eligible: bool,
+) -> GpuSearchStats {
+    let effective = if enabled {
+        policy
+    } else {
+        GpuSearchPolicy::Off
+    };
+    let mut stats = GpuSearchStats {
+        policy: effective.as_str().to_string(),
+        ..GpuSearchStats::default()
+    };
+    if effective == GpuSearchPolicy::Off {
         return stats;
     }
     let reason = if !cfg!(feature = "gpu") {
@@ -392,6 +518,8 @@ pub(crate) fn disabled_stats(map_options: &MapOptions, requested: bool) -> GpuSe
         "gpu_disabled"
     } else if map_options.effective_gpu_policy() == crate::grid::GpuPolicy::Off {
         "gpu_policy_off"
+    } else if effective == GpuSearchPolicy::Auto && !auto_eligible {
+        "auto_skipped"
     } else {
         "gpu_search_disabled"
     };
@@ -1676,26 +1804,114 @@ mod tests {
             gpu: false,
             ..MapOptions::default()
         };
-        let stats = disabled_stats(&off, true);
+        let stats = disabled_stats(&off, true, GpuSearchPolicy::Always, false);
         assert!(!stats.enabled);
+        assert_eq!(stats.policy, "always");
         let expected = if cfg!(feature = "gpu") {
             "gpu_disabled"
         } else {
             "gpu_feature_missing"
         };
         assert!(stats.reasons.contains_key(expected));
-        let quiet = disabled_stats(&off, false);
+        let quiet = disabled_stats(&off, false, GpuSearchPolicy::Auto, false);
         assert!(quiet.reasons.is_empty());
+        assert!(!quiet.enabled);
+        assert_eq!(quiet.policy, "off");
         let policy_off = MapOptions {
             gpu: cfg!(feature = "gpu"),
             gpu_policy: crate::grid::GpuPolicy::Off,
             ..MapOptions::default()
         };
-        let stats = disabled_stats(&policy_off, true);
+        let stats = disabled_stats(&policy_off, true, GpuSearchPolicy::Always, false);
         if cfg!(feature = "gpu") {
             assert!(stats.reasons.contains_key("gpu_policy_off"));
         } else {
             assert!(stats.reasons.contains_key("gpu_feature_missing"));
+        }
+        // Auto skips a board that fails the size/density gate with its own
+        // reason; fallbacks stay zero and the effective policy stays "auto".
+        let enabled = MapOptions {
+            gpu: cfg!(feature = "gpu"),
+            ..MapOptions::default()
+        };
+        let stats = disabled_stats(&enabled, true, GpuSearchPolicy::Auto, false);
+        assert!(!stats.enabled);
+        assert_eq!(stats.policy, "auto");
+        assert_eq!(stats.fallbacks, 0);
+        let expected = if cfg!(feature = "gpu") {
+            "auto_skipped"
+        } else {
+            "gpu_feature_missing"
+        };
+        assert!(stats.reasons.contains_key(expected));
+    }
+
+    #[test]
+    fn auto_policy_gate_and_resolution() {
+        assert!(auto_eligible(2_500_000, 0));
+        assert!(auto_eligible(0, 40));
+        assert!(!auto_eligible(2_499_999, 39));
+        assert_eq!(GpuSearchPolicy::default(), GpuSearchPolicy::Auto);
+        assert_eq!(
+            resolve_policy(None, None),
+            Ok((true, GpuSearchPolicy::Auto))
+        );
+        assert_eq!(
+            resolve_policy(None, Some("always")),
+            Ok((true, GpuSearchPolicy::Always))
+        );
+        assert_eq!(
+            resolve_policy(None, Some("off")),
+            Ok((false, GpuSearchPolicy::Off))
+        );
+        // Explicit legacy switches keep their meaning.
+        assert_eq!(
+            resolve_policy(Some(true), None),
+            Ok((true, GpuSearchPolicy::Always))
+        );
+        assert_eq!(
+            resolve_policy(Some(false), None),
+            Ok((false, GpuSearchPolicy::Off))
+        );
+        assert_eq!(
+            resolve_policy(Some(true), Some("auto")),
+            Ok((true, GpuSearchPolicy::Auto))
+        );
+        assert_eq!(
+            resolve_policy(Some(false), Some("off")),
+            Ok((false, GpuSearchPolicy::Off))
+        );
+        assert!(resolve_policy(Some(false), Some("always")).is_err());
+        assert!(resolve_policy(Some(false), Some("auto")).is_err());
+        assert!(resolve_policy(Some(true), Some("off")).is_err());
+        assert!(resolve_policy(None, Some("sometimes")).is_err());
+    }
+
+    #[test]
+    fn runtime_for_honors_policy_and_auto_gate() {
+        let options = MapOptions::default();
+        assert!(runtime_for(&options, false, GpuSearchPolicy::Always, 0, u64::MAX, 100).is_none());
+        assert!(runtime_for(&options, true, GpuSearchPolicy::Off, 0, u64::MAX, 100).is_none());
+        assert!(
+            runtime_for(
+                &options,
+                true,
+                GpuSearchPolicy::Auto,
+                0,
+                AUTO_GPU_SEARCH_MIN_STATES - 1,
+                39
+            )
+            .is_none()
+        );
+        if cfg!(feature = "gpu") {
+            let always = runtime_for(&options, true, GpuSearchPolicy::Always, 0, 0, 0)
+                .unwrap_or_else(|| panic!("always runtime missing"));
+            assert_eq!(always.snapshot().policy, "always");
+            let auto = runtime_for(&options, true, GpuSearchPolicy::Auto, 0, u64::MAX, 0)
+                .unwrap_or_else(|| panic!("auto runtime missing"));
+            assert_eq!(auto.snapshot().policy, "auto");
+        } else {
+            assert!(runtime_for(&options, true, GpuSearchPolicy::Always, 0, u64::MAX, 0).is_none());
         }
     }
 
@@ -1703,7 +1919,7 @@ mod tests {
     #[cfg(feature = "gpu")]
     fn snapshot_and_record_do_not_deadlock() {
         let options = MapOptions::default();
-        let Some(runtime) = runtime_for(&options, true, 0) else {
+        let Some(runtime) = runtime_for(&options, true, GpuSearchPolicy::Always, 0, 0, 0) else {
             return;
         };
         std::thread::scope(|scope| {

@@ -554,25 +554,33 @@ CLI `gpu:` 统计报告结果中保留的映射数。诊断会记录
 `retained_jobs`/`max_retained_jobs` 与配置大小限制。±2^29 板级单位范围仍是
 固定安全不变量。
 
-默认只有基础障碍图栅格化在 GPU 上执行;A*、拆线重布、优化器、DRC 和 SES 写出仍为
-精确 CPU 代码。下方可选的 GPU 混合搜索只把 A* 代价场计算移到 GPU,CPU 搜索仍作为
-精确回退与校验器。该 feature 不依赖 CUDA toolkit;每次路由选择一个适配器,
+默认由 GPU 执行基础障碍图栅格化与下方受闸门控制的 GPU 混合搜索;A*、拆线重布、
+优化器、DRC 和 SES 写出仍为精确 CPU 代码。GPU 混合搜索只把 A* 代价场计算移到
+GPU,并用精确场界剪枝继续运行的 CPU A*,CPU 搜索仍作为精确回退与校验器。该 feature 不依赖 CUDA toolkit;每次路由选择一个适配器,
 不会把工作拆分到多个 GPU。已对
 `x86_64-pc-windows-msvc` 与 `x86_64-unknown-linux-musl` 做交叉编译检查;
 运行时验证使用 RTX 2060 宿主机上的 Linux Vulkan。
 
 ## GPU 混合搜索
 
-GPU 混合搜索是面向高开销 A* 搜索的可选 Stage 2 路径;CPU A* 仍是默认路径与唯一
-回退。在带 `gpu` feature 的构建中,同时启用 GPU 建图(`gpu_enabled=true` 且策略
-不为 `off`)后,用 `--router.gpu.search_enabled true`(MCP
-`gpu_search_enabled: true`)开启;该选项默认关闭,关闭时路径不变。一次搜索先运行
-普通 CPU A*,在弹出 `gpu_search_min_nodes` 个节点(默认 400000)之前不会切换。
-阈值按 CPU 弹出数计,因此短搜索以及可达性剪枝已在 CPU 上判定的失败搜索会直接在
-CPU 完成,不会接触 GPU 或初始化 `wgpu` 搜索资源。首次尝试支付一次性引擎与 shader
-初始化成本,因此在小板上默认阈值可能慢于 CPU A*;`gpu_search_min_nodes`(0 用于
-小板与测试)可调整卸载时机。`--router.gpu.search_mode`(MCP `gpu_search_mode`)
-选择 `prune`(默认)或 `path`(实验性)。
+GPU 混合搜索是面向高开销 A* 搜索的默认启用 Stage 2 路径,由
+`--router.gpu.search_policy`(MCP `gpu_search_policy`)控制:`auto`(默认)、
+`always` 或 `off`。`auto` 只对网格层单元数(`grid.cells() * layers`)至少
+2,500,000 或连接数至少 40 的板启用 GPU 场,因此小板在初始化引擎前即被跳过;
+`always` 对超过 `gpu_search_min_nodes` 的每次搜索都尝试;`off` 关闭。独立总开关
+`--router.gpu.search_enabled`(MCP `gpu_search_enabled`)默认 true:`false` 强制
+关闭,未同时指定搜索策略的显式 `true` 保持旧含义 `always`;矛盾的显式组合
+(`search_enabled=false` 配 `auto`/`always`,或 `search_enabled=true` 配 `off`)
+由 CLI/MCP 校验拒绝。该搜索还需要带 `gpu` feature 的构建且启用 GPU 建图
+(`gpu_enabled=true`,策略不为 `off`)。一次搜索先运行普通 CPU A*,在弹出
+`gpu_search_min_nodes` 个节点(默认 400000)之前不会切换。阈值按 CPU 弹出数计,
+因此短搜索以及可达性剪枝已在 CPU 上判定的失败搜索会直接在 CPU 完成,不会接触
+GPU;被 `auto` 跳过的板不会初始化 `wgpu` 搜索资源。首次尝试支付一次性引擎与
+shader 初始化成本,这正是 `auto` 对小板设闸门的原因;`gpu_search_min_nodes`
+(0 用于小板与测试)可调整卸载时机,基准扫描保持 400000,因为更高阈值会损失大部分
+节点节省。`--router.gpu.search_mode`(MCP `gpu_search_mode`)选择 `prune`(默认)
+或 `path`(实验性)。在 `auto` 下,未通过闸门的板都会被跳过;显式 `always`(包括旧
+`search_enabled=true`)复现策略引入前的行为。`path` 模式在所有策略下仍为实验性。
 
 ### Prune 模式(默认)
 
@@ -595,7 +603,7 @@ cost-to-go 场(`src/gpu_search.wgsl`)。该场建模 CPU 搜索图的硬/软可�
 `gpu_search_mode=path` 按固定方向/过孔顺序从场中提取完整路径,并在接受前用 CPU
 规则(`path_cost`)重新校验每条转移。该路径对该搜索最优,但固定平局顺序可能与 CPU
 A* 不同;配对实测运行改变了协商 pass 与布线代价(见
-[基准](benchmarks.zh.md#可选的-gpu-混合搜索))。
+[基准](benchmarks.zh.md#gpu-混合搜索))。
 
 所有不支持或无法定论的情形都会回退到 CPU A* 循环,保留其堆与状态并正常继续:
 平面目标(`plane_targets`)、lane/via 引导(`lane_guide`、`via_guide`)、G-Cell 粗
@@ -607,16 +615,26 @@ A* 不同;配对实测运行改变了协商 pass 与布线代价(见
 饱和值(`cost_overflow`)、超出 GPU 工作预算(`budget`)、路径或界未通过校验
 (`path_invalid`)、设备/回读失败(`device_error`)以及取消(`cancelled`)。每次搜索
 的首个回退原因在 `gpu_search.reasons` 中记一次;回退后又在 CPU 上成功的搜索仍
-报告 `fallbacks` 与该原因。请求了 GPU 搜索但实际被禁用时,`enabled` 为 false,
-`reasons` 给出原因:`gpu_feature_missing`(构建未带 `gpu`)、`gpu_disabled`
-(`gpu_enabled=false`)、`gpu_policy_off` 或 `gpu_search_disabled`。启用 G-Cell 时,多数受引导搜索会回退
+报告 `fallbacks` 与该原因。实际被禁用时,`enabled` 为 false,
+`reasons` 给出原因之一:`gpu_feature_missing`(构建未带 `gpu`)、`gpu_disabled`
+(`gpu_enabled=false`)、`gpu_policy_off`(`gpu_policy=off`)或 `auto_skipped`
+(`auto` 板级闸门排除);`gpu_search_disabled` 作为防御性回退保留。`auto` 跳过会
+记入 `reasons`,但不是回退,不计入 `fallbacks`。原因优先级依次为 feature、
+`gpu_enabled`、GPU 建图策略、`auto` 闸门。闸门按每次路由尝试/网格评估:一条
+路由尝试多个细化或重试网格层时,低于阈值的粗层被跳过(`auto_skipped`),更大的
+层则尝试 GPU 场,因此合并后的 `routing.gpu_search` 统计可在 `enabled=true` 且有
+尝试的同时于 `reasons` 中报告 `auto_skipped`(例如 `0024` 与 D3-B `0004`);
+路由与 SES 不受影响,被跳过的层只是少做 GPU 工作。启用 G-Cell 时,多数受引导搜索会回退
 (`coarse_guidance`),未受引导搜索仍可 prune;启用 `present_congestion` 时,软搜索
 回退(`present_congestion`),硬搜索仍可 prune。在同时启用 G-Cell、当前拥塞与 GPU
 搜索的 `0473` 上,164 次尝试中 102 次回退、53 次 prune,且 SES 与 CPU 运行一致;
 在启用当前拥塞的 `0546` 上,669 次尝试中 6 次回退、655 次 prune。
 
-`routing.gpu_search` 报告 `enabled`、`searches`、`fields`、`pruned`、`routes`、
-`uploads`、`fallbacks`、`ms` 与按原因统计的 `reasons`。`fields` 统计完成的精确场
+`routing.gpu_search` 报告 `enabled`、`policy`、`searches`、`fields`、`pruned`、
+`routes`、`uploads`、`fallbacks`、`ms` 与按原因统计的 `reasons`。`enabled` 仅在
+解析后的策略创建了搜索运行时(带 `gpu` feature、GPU 建图启用且板通过 `auto`
+闸门或策略为 `always`)时为 true;`policy` 为解析后的策略(`auto`、`always` 或
+`off`)。`fields` 统计完成的精确场
 (prune 模式的路由界、path 模式的提取路径或已证明不可达);`pruned` 统计把界交给
 继续 CPU A* 的 prune 交接次数(交接计数:受步数或时间预算影响,搜索仍可能无路径
 结束);`routes` 统计 path 提取或重叠捷径返回的路径;`uploads` 统计地图快照与
@@ -624,9 +642,10 @@ A* 不同;配对实测运行改变了协商 pass 与布线代价(见
 检查前已计数),GPU 场工作量体现在 `gpu_search` 而非 `nodes`。`max_steps` 限制 CPU
 弹出;GPU 工作量另按剩余 CPU 步数预算的 4 倍(`remaining_steps * 4` 个前沿项)
 限制,因为前沿项与 CPU 弹出不是同一单位。超出时以 `budget` 原因回退,CPU A* 按
-原有剩余步数预算继续。当 GPU 搜索已启用或有尝试/原因时,CLI 打印一行
-`gpu search: enabled=..., mode=..., N attempt(s), F field(s), P prune(s),
-R path(s), U upload(s), B fallback(s), T ms reasons [...]`。
+原有剩余步数预算继续。当 GPU 搜索有尝试、在非 `auto` 策略下实际启用或记录了不可用原因时,CLI 打印一行
+`gpu search: enabled=..., policy=..., mode=..., N attempt(s), F field(s),
+P prune(s), R path(s), U upload(s), B fallback(s), T ms reasons [...]`。默认
+`auto` 策略在跳过板或没有尝试时保持安静,因此小板的默认运行不打印 GPU 搜索行。
 
 搜索引擎按设备选择(`backend` + `adapter`)进程级共享,在首次 GPU 尝试时惰性
 创建,并被后续尝试、细化层与顺序重试复用。它保存已编译 pipeline、按 `MapSet`
@@ -635,9 +654,10 @@ R path(s), U upload(s), B fallback(s), T ms reasons [...]`。
 互斥锁,因此并发 worker 与同一服务器上的并发路由的 GPU 场会串行执行;尝试前后的
 CPU A* 不被阻塞。地图快照与历史的上传计入 `uploads`,在快照 id/版本和历史值未变
 时跳过;`MapSet::clone`(修复、试验与软重试地图)会分配新的快照 id,因此这些地图
-会重新上传。GPU 搜索已启用且 GPU 仍可用时,`memory_estimate_bytes` 包含
-`gpu_search` 分项,覆盖工作缓冲、最多三个网类地图快照、历史、prune 模式下每个活跃
-worker 持有的 prune 场(每 worker 每层单元 4 字节)与辅助余量;它是预检估算而非
+会重新上传。GPU 搜索已启用且 GPU 仍可用时(对 `auto` 还须板通过尺寸/密度闸门),
+`memory_estimate_bytes` 包含 `gpu_search` 分项,覆盖工作缓冲、最多三个网类地图
+快照、历史、prune 模式下每个活跃 worker 持有的 prune 场(每 worker 每层单元 4
+字节)与辅助余量;它是预检估算而非
 强制限制,不含一次性 pipeline/shader 内存。`gpu_search.ms` 是 GPU 尝试的墙钟时间,
 首次尝试包含一次性引擎初始化与 shader 编译,以及等待引擎互斥锁的时间,因此只作
 诊断,不代表确定性工作量。
@@ -965,11 +985,13 @@ KiCad 原生流程。
   `auto` 建图策略(早期建图与窗口外映射留在 CPU;`always` 恢复无条件尝试)。
   A*、拆线重布、优化器、DRC 与 SES 仍为 CPU 代码,平面在 GPU 栅格化之后由
   CPU 应用;feature、适配器或 GPU 限制不可用时回退 CPU/rayon。当前不支持
-  CUDA/OpenCL 后端或多 GPU 拆分。可选 GPU 混合搜索
-  (`--router.gpu.search_enabled`,默认关闭)会为超过 `gpu_search_min_nodes`
-  的搜索计算精确反向 cost-to-go 场;默认 `prune` 模式保持 CPU A* 路径与平局
-  顺序,`path` 提取为实验性,因为其固定平局顺序曾改变 `0599`/`0496` 的协商
-  结果。小板可能承担一次性引擎初始化开销,单个引擎互斥锁会串行化并发 GPU
+  CUDA/OpenCL 后端或多 GPU 拆分。GPU 混合搜索通过
+  `--router.gpu.search_policy=auto` 默认启用(`--router.gpu.search_enabled` 是总
+  开关,默认 true):`auto` 只对网格层单元数至少 2,500,000 或连接数至少 40 的板
+  计算精确反向 cost-to-go 场;`always` 尝试超过 `gpu_search_min_nodes` 的每次搜索,
+  `off` 关闭。默认 `prune` 模式保持 CPU A* 路径与平局顺序,`path` 提取为实验性,
+  因为其固定平局顺序曾改变 `0599`/`0496` 的协商结果。`auto` 在一次性引擎初始化
+  前跳过小板;在 `always` 下小板可能承担该开销,单个引擎互斥锁会串行化并发 GPU
   场;平面目标、引导、粗粒度 G-Cell 引导与当前拥塞搜索会回退 CPU。
 - 粗粒度 G-Cell 引导为可选实验特性,只增加有限的走廊惩罚:没有粗层偏好、过孔
   容量资源、混合线宽需求加权、跨重试的计划缓存或运行中重规划,且在宽网类板上

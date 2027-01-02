@@ -215,6 +215,53 @@ record the state at the time of those changes.
   `t21_*`, `/tmp/pf_fix`, `reference/scratch/runs/t21_d3c_present_only`.
 
 - Portfolio auto policy promoted to default (2027-01-02, branch `feat/portfolio-auto`, PR #83; unreleased after v0.4.0). `--router.portfolio.enabled` now defaults to true with the auto policy (`--router.portfolio.auto` default true): the baseline always runs first and G-Cell runs only on structurally hard boards selected from connections, pads, fine-grid area, passes and dense-bus crossing links (GPU-invariant; reported A* nodes are not used), skipping D2/easy/small, wide crossing dense-bus, high-pin-count (>=250 pads), over-worked medium and excessive-pass large boards. Small boards with >=15 baseline passes lift only the candidate's shared G-Cell small-board thresholds (`min_connections`/`min_grid_cells=0`; 0048/0050/0051 recovered; 11-pass 0024 skipped); the structural part calls shared `gcell_auto_gate` after PR #80. Evidence: always vs off complete on D2 (mean WL +1.1%, time +56%), D3-B (+90%) and D3-C (+310%) and partial on D3-A (80/99); auto D3-B 10/10 clean and +13% time, D3-C wins 0400/0423/0473 kept and 0448 baseline, D3-A hard subset 0048/0050/0051/0083 G-Cell wins with 0049 baseline, 28-board D2 auto sample all skipped with byte-identical SES. Full auto 246 (`0496` row reused; wide-bus + 38-pass gates keep baseline) and D* refresh run after merge. G-Cell remains opt-in; always mode remains available via `portfolio_auto=false`.
+- GPU search auto policy/default (task-17, unreleased): `feat/gpu-search-auto`
+  (base main `54dfda8`, merged main `75ab193`) promotes GPU hybrid search to default-on through
+  `--router.gpu.search_policy <auto|always|off>` (MCP `gpu_search_policy`,
+  default `auto`) with `gpu_search_enabled` as the master switch default true
+  (`false` forces off; explicit `true` without a policy keeps legacy `always`;
+  contradictory explicit pairs are rejected at the input boundary). `auto`
+  enables the exact prune field only on boards with
+  `grid.cells() * layers >= 2,500,000` or `connections >= 40`; `prune` remains
+  default and `path` experimental; the per-search threshold stays
+  `gpu_search_min_nodes=400000` (D2 12-board CPU sweep: off 43.13 -> 400k
+  32.74 -> 1M 37.78 -> 2M 41.55 -> 4M 42.61). `auto` skips small boards before
+  engine init, records `auto_skipped` as a skip reason (not a fallback;
+  `fallbacks` unchanged), reports `gpu_feature_missing`/`gpu_disabled`/
+  `gpu_policy_off` when unavailable, echoes requested/effective
+  `gpu_search_policy` + effective `gpu_search_enabled`, adds `policy` to
+  `routing.gpu_search` and the CLI `gpu search:` line, and keeps the CLI line
+  quiet under `auto` with zero attempts (explicit `always` keeps it). The
+  preflight `memory_estimate_bytes.gpu_search` now applies the auto gate.
+  Full base 247 + `0496` paired prune-on@400k vs off on the current-main
+  binary: 247/247 SES byte-identical, total A* nodes 1906.7M -> 1209.1M
+  (-36.6%); the auto gate covers 156 eligible base boards (139 attempts;
+  518 attempts/516 fields) + `0496` (491/450), 695.9M of 697.5M saved nodes
+  (excludes D3-A 0035/0051/0077/0085/0086/0091: 1.66M, 0.24%); auto-default
+  base nodes 606.9M vs 1005.3M off (-39.6%). Clean alternating 25-board
+  sample: CPU 202.69 -> 171.54 s (-15.4%), wall 188.26 -> 155.09 s, SES 25/25.
+  `0496` scored prune: Clean Pass, DRC 0, WL 631.113/90 vias identical, SES
+  `ae8eb900...`, 757.86 s vs 747.9 s off (load 10-12; independent on-only run
+  775 vs 1025 s). Present-congestion and coarse G-Cell searches still fall
+  back under `auto` (auto+present and auto+G-Cell tests added). Evidence:
+  `reference/scratch/gpu_auto/` (paired rows, sweep, analysis),
+  `reference/scratch/gpu_search/review/AUTO_GATE_REPORT.md` and
+  `auto_analysis/clean_pairs/`. Auto-default validation on this branch (release
+  `rurouting-gpu-auto-2f4771d`, sha256 `b3671d2a...`): 247/247 SES identical
+  to off and always-on; base 246 nodes 607.68M vs 1005.26M off (-39.55%), with
+  `0496` 1210.22M vs 1906.70M off (-36.5%, +0.09% vs always); attempts 512
+  base + 491 `0496`, `auto_skipped` from per-attempt gating on `0024`/`0004`
+  (coarse/retry grids skipped, SES identical); `0496` auto row 602.54M /
+  491-451-387-40 matches the scored prune run. Independent gpu-profiler
+  validation agreed: full base 246/246 SES/nodes/attempts (nodes 607.68M,
+  attempts 512, fields 510, fallbacks 2, auto_skipped 6), flag-off full base
+  246/246 SES+nodes identical to default with no GPU line, present/G-Cell
+  fallbacks under auto, D* spots `00090`/`0083`/`0473` reproduce always-on
+  nodes; report `review/AUTO_GATE_REPORT.md` §8. Note PR #79's default SES
+  verification exits 1 on D3-A `0003`/`0061`/`0074`/`0094` from a non-ASCII
+  placement-image encoding round-trip (reproduced with flag-off and the
+  verify-default binary; drc-verifier follow-up), not GPU.
+
 - Phase 2 rule-based roadmap increment integrated (2027-01-02, feature merges
   through `580a8fd`, unreleased after v0.4.0; PRs #69-#77). Merged: multi-pin A* attach,
   auto GPU map policy, parallel optimizer and 100k reachability, opt-in
@@ -222,8 +269,8 @@ record the state at the time of those changes.
   opt-in G-Cell corridor guidance (plus the shared optimizer single-cell
   guard), opt-in GPU hybrid search (prune default; path experimental) and
   opt-in portfolio racing (`baseline`/`gcell`). All new stages except the
-  attach/optimizer/runtime fixes and the default-on SES verification (first
-  bullet) default to off; default routing, SES and DRC are unchanged. Combined
+  attach/optimizer/runtime fixes and the default-on SES verification and GPU search auto policy (first two
+  bullets) default to off; default routing, SES and DRC are unchanged. Combined
   default validation: D2 128/128, D3-A 99/99, D3-B
   10/10, D3-C 10/10 and `0496` 83/83 are field/SES/node-identical to the
   post-attach combined baseline with 0 DRC/unconnected; D* 128/128, 99/99,
@@ -279,7 +326,8 @@ record the state at the time of those changes.
   flag-off SES matched `main` on `two_pin` and D2 `board_00000`; prune flag-on/off
   SES and DRC JSON stayed byte-identical on `0626`/`0473`/`0599`/`0083` (nodes
   22.57M/12.52M/25.83M/36.08M; 2 `budget` fallbacks on `0599`); present and
-  coarse fallback tests pass. Default stays off.
+  coarse fallback tests pass. Default stayed off at task-14; superseded by
+  the task-17 auto policy bullet above.
   Evidence directories: `reference/scratch/gpu_search/review/` (gpu-profiler)
   and `reference/scratch/gpu_search/measure/` (gpu-astar).
 
