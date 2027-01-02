@@ -118,8 +118,21 @@ record the state at the time of those changes.
   back under `auto` (auto+present and auto+G-Cell tests added). Evidence:
   `reference/scratch/gpu_auto/` (paired rows, sweep, analysis),
   `reference/scratch/gpu_search/review/AUTO_GATE_REPORT.md` and
-  `auto_analysis/clean_pairs/`. Auto-default full-base and D* validation is
-  pending (gpu-profiler re-wake / lead).
+  `auto_analysis/clean_pairs/`. Auto-default validation on this branch (release
+  `rurouting-gpu-auto-2f4771d`, sha256 `b3671d2a...`): 247/247 SES identical
+  to off and always-on; base 246 nodes 607.68M vs 1005.26M off (-39.55%), with
+  `0496` 1210.22M vs 1906.70M off (-36.5%, +0.09% vs always); attempts 512
+  base + 491 `0496`, `auto_skipped` from per-attempt gating on `0024`/`0004`
+  (coarse/retry grids skipped, SES identical); `0496` auto row 602.54M /
+  491-451-387-40 matches the scored prune run. Independent gpu-profiler
+  validation agreed: full base 246/246 SES/nodes/attempts (nodes 607.68M,
+  attempts 512, fields 510, fallbacks 2, auto_skipped 6), flag-off full base
+  246/246 SES+nodes identical to default with no GPU line, present/G-Cell
+  fallbacks under auto, D* spots `00090`/`0083`/`0473` reproduce always-on
+  nodes; report `review/AUTO_GATE_REPORT.md` §8. Note PR #79's default SES
+  verification exits 1 on D3-A `0003`/`0061`/`0074`/`0094` from a non-ASCII
+  placement-image encoding round-trip (reproduced with flag-off and the
+  verify-default binary; drc-verifier follow-up), not GPU.
 
 - Phase 2 rule-based roadmap increment integrated (2027-01-02, feature merges
   through `580a8fd`, unreleased after v0.4.0; PRs #69-#77). Merged: multi-pin A* attach,

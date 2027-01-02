@@ -988,7 +988,8 @@ assert the CPU routing identity for each.
 #### Auto policy (default) validation
 
 On the current-main binary (`rurouting-final-580a8fd`), a paired direct-CLI
-pass over all 247 base boards plus `0496` compared off against prune on at
+pass over the 247-board base (D2 128, D3-A 99, D3-B 10 and D3-C 10, the last
+being the nine non-`0496` boards plus `0496`) compared off against prune on at
 explicit `always`@400k. Every board's SES was byte-identical (247/247; `0496`
 sha256 `ae8eb900...` identical) and `0496` also matched DRC JSON. CPU A* nodes:
 
@@ -1006,10 +1007,9 @@ layer-cells; 48.5% node savings), all D3-C boards pass (the 79-92 connection
 arm covers `0473`/`0400`/`0423` at 1.0-2.3M states), `0496` and `0083` pass by
 size, and only six low-value D3-A boards (`0035`, `0051`, `0077`, `0085`,
 `0086`, `0091`; 1.66M of 697.5M saved nodes, 0.24%, for eight attempts) fail
-the gate. It therefore covers all 156 eligible base boards (139 with attempts;
-518 attempts/516 fields) plus `0496` (491 attempts/450 fields), i.e. 695.9M of
-the 697.5M saved nodes; the resulting auto-default base node total is 606.9M
-vs 1005.3M off (-39.6%). A D2 12-board `gpu_search_min_nodes` sweep measured CPU
+the gate. It therefore covers 157 of the 247 boards (128 D2, 12 D3-A, 7
+D3-B, 9 non-`0496` D3-C and `0496`), 140 with attempts, i.e. 695.9M of the
+697.5M saved nodes. A D2 12-board `gpu_search_min_nodes` sweep measured CPU
 seconds off 43.13 -> 400k 32.74 -> 1M 37.78 -> 2M 41.55 -> 4M 42.61, so the
 gate keeps 400k. An independent clean alternating 25-board sample (9 D2, 6
 D3-A, 5 D3-B, 5 D3-C) measured CPU seconds 202.69 -> 171.54 (-15.4%) and wall
@@ -1020,6 +1020,29 @@ those boards before initialization). `0496` scored prune runs (independent
 runs, merged binary) stayed Clean Pass with identical DRC 0, WL 631.113 mm and
 90 vias, SES `ae8eb900...`; wall 757.86 s vs 747.9 s off at host load 10-12
 (775 s vs 1025 s in the independent on-only scored run).
+
+An auto-default direct-CLI rerun on the merged branch (HEAD `2f4771d`, release
+`rurouting-gpu-auto-2f4771d`, sha256 `b3671d2a...`) over the same 247 boards
+was SES-byte-identical to both off and always-on for 247/247; an independent
+gpu-profiler run agreed on the 246-board non-`0496` base (246/246 SES,
+attempts and nodes identical, 0 exit diffs). Auto-default nodes were 290.22M
+(D2, 323 attempts/174 prunes), 139.06M (D3-A, 62/57), 57.46M (D3-B, 35/30),
+120.94M (D3-C-9, 92/70, 2 `budget` fallbacks) and 602.54M (`0496`,
+491 attempts/451 fields/387 prunes/40 fallbacks, matching the independent
+scored prune run; the paired always-on run's 603.94M/41 fallbacks differed by
+one budget-boundary fallback with identical SES): base 607.68M vs 1005.26M
+off (-39.55%) and 605.21M always-on (+2.47M), 247-board total 1210.22M vs
+1906.70M off (-36.5%) and 1209.16M always (+0.09%). The six excluded D3-A
+boards made 0 attempts. The +2.47M nodes vs always come from the gate being
+evaluated per route attempt/grid: coarse or retry grids below the threshold
+are skipped, so `0024` (auto 1 attempt/3.556M nodes vs always 5/2.855M) and
+D3-B `0004` (9 attempts/16.018M vs 11/15.913M) offload only their refined
+grid and report `auto_skipped` in merged `reasons` alongside enabled attempts;
+SES stayed identical for both. Four D3-A boards (`0003`, `0061`, `0074`,
+`0094`) exit 1 under the merged main because the default SES verification
+(PR #79) reports a non-ASCII placement-image mismatch; the same exits occur
+with `verify_ses=false` disabled (exit 0, identical SES) and with the
+pre-GPU verify-default binary, so they are not caused by GPU search.
 
 `gpu_search` reports `uploads`, fallback `reasons` and the effective `policy`
 (boards skipped by `auto` report `auto_skipped` and are not counted as

@@ -494,8 +494,11 @@ rurouting profile -de <design.dsn> [options]
 - `--router.gpu.search_policy <auto|always|off>`: GPU hybrid search scheduling
   policy (default `auto`). `auto` runs the exact GPU reverse cost-to-go field
   only on boards with at least 2500000 grid layer-cells or 40 connections, so
-  small boards are skipped before engine initialization; `always` attempts
-  every search above `gpu_search_min_nodes`; `off` disables it. Contradictory
+  small boards are skipped before engine initialization; the gate is evaluated
+  per route attempt/grid, so refined or retried levels below the threshold are
+  skipped too (merged stats may report `auto_skipped` next to enabled
+  attempts). `always` attempts every search above `gpu_search_min_nodes`;
+  `off` disables it. Contradictory
   explicit combinations (`search_enabled=false` with `auto`/`always`, or
   `search_enabled=true` with `off`) exit with code 2. Active
   present-congestion cost and coarse G-Cell guidance always fall back to CPU

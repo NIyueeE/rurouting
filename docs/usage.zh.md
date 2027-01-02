@@ -420,8 +420,10 @@ rurouting profile -de <design.dsn> [options]
   (`gpu_enabled=true`,`gpu_policy` 不为 `off`)。
 - `--router.gpu.search_policy <auto|always|off>`:GPU 混合搜索调度策略(默认
   `auto`)。`auto` 只对网格层单元数至少 2500000 或连接数至少 40 的板运行精确
-  GPU 反向 cost-to-go 场,小板在初始化引擎前即被跳过;`always` 对超过
-  `gpu_search_min_nodes` 的每次搜索都尝试;`off` 关闭。矛盾的显式组合
+  GPU 反向 cost-to-go 场,小板在初始化引擎前即被跳过;闸门按每次路由尝试/网格
+  评估,因此低于阈值的细化或重试层也会被跳过(合并统计可能在已启用尝试旁报告
+  `auto_skipped`)。`always` 对超过 `gpu_search_min_nodes` 的每次搜索都尝试;
+  `off` 关闭。矛盾的显式组合
   (`search_enabled=false` 配 `auto`/`always`,或 `search_enabled=true` 配
   `off`)以退出码 2 拒绝。生效的当前拥塞代价与粗粒度 G-Cell 引导在所有策略下
   (含 `auto`)都回退 CPU A*。

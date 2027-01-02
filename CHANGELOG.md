@@ -241,18 +241,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   options echo `gpu_search_policy` and the effective `gpu_search_enabled`, and
   the CLI `gpu search:` line includes `policy=` and stays quiet under `auto`
   when there were no attempts (explicit `always` keeps the old diagnostic
-  line). `path` mode remains experimental. On the base 247 plus `0496`,
-  paired always-on prune runs at 400k kept SES byte-identical on 247/247
-  (`0496` sha256 `ae8eb900...`) with total A* nodes 1906.7M -> 1209.1M
-  (-36.6%); the auto gate covers all 156 eligible base boards (139 with
-  attempts; 518 attempts/516 fields) plus `0496`, i.e. 695.9M of the 697.5M
-  saved nodes, excluding only six low-value D3-A boards (1.66M nodes, 0.24%);
-  the auto-default base node total is 606.9M vs 1005.3M off. A clean alternating 25-board sample measured CPU seconds
-  202.69 -> 171.54 (-15.4%) and wall 188.26 -> 155.09 s; a D2 threshold sweep
-  kept 400k best (43.13 -> 32.74 CPU-s). `0496` prune scored runs stayed Clean
-  Pass with identical DRC 0/WL 631.113 mm/90 vias in 757.86 s vs 747.9 s off
-  under load. Present-congestion and coarse G-Cell searches still fall back to
-  CPU under `auto` (tests assert fallback reasons and routing identity).
+  line). `path` mode remains experimental. On the 247-board base (D2 128,
+  D3-A 99, D3-B 10, D3-C 10 including `0496`), paired always-on prune runs at
+  400k kept SES byte-identical on 247/247 (`0496` sha256 `ae8eb900...`) with
+  total A* nodes 1906.7M -> 1209.1M (-36.6%); the auto gate covers 157 of the
+  247 boards (140 with attempts), i.e. 695.9M of the 697.5M saved nodes,
+  excluding only six low-value D3-A boards (1.66M nodes, 0.24%). An
+  auto-default rerun on this branch was SES-identical 247/247 to both off and
+  always-on: base nodes 607.68M vs 1005.26M off (-39.55%), and with `0496`
+  1210.22M vs 1906.70M off (-36.5%, +0.09% vs always). Because the gate is
+  evaluated per route attempt/grid, coarse refinement/retry grids below the
+  threshold are skipped, so `0024` and D3-B `0004` offload only their refined
+  grid and report `auto_skipped` in merged reasons alongside enabled attempts
+  (SES identical); the six excluded boards make 0 attempts. A clean
+  alternating 25-board sample measured CPU seconds 202.69 -> 171.54 (-15.4%)
+  and wall 188.26 -> 155.09 s; a D2 threshold sweep kept 400k best
+  (43.13 -> 32.74 CPU-s). `0496` prune scored runs stayed Clean Pass with
+  identical DRC 0/WL 631.113 mm/90 vias in 757.86 s vs 747.9 s off under
+  load. Present-congestion and coarse G-Cell searches still fall back to CPU
+  under `auto` (tests assert fallback reasons and routing identity);
+  independent gpu-profiler validation agreed (base 246/246 SES/nodes, 0496
+  auto row matching the scored prune run).
 ### Changed
 
 - SES verification now defaults to `auto` for routed runs (`--verify_ses

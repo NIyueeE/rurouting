@@ -517,7 +517,11 @@ A* 不同;配对实测运行改变了协商 pass 与布线代价(见
 (`gpu_enabled=false`)、`gpu_policy_off`(`gpu_policy=off`)或 `auto_skipped`
 (`auto` 板级闸门排除);`gpu_search_disabled` 作为防御性回退保留。`auto` 跳过会
 记入 `reasons`,但不是回退,不计入 `fallbacks`。原因优先级依次为 feature、
-`gpu_enabled`、GPU 建图策略、`auto` 闸门。启用 G-Cell 时,多数受引导搜索会回退
+`gpu_enabled`、GPU 建图策略、`auto` 闸门。闸门按每次路由尝试/网格评估:一条
+路由尝试多个细化或重试网格层时,低于阈值的粗层被跳过(`auto_skipped`),更大的
+层则尝试 GPU 场,因此合并后的 `routing.gpu_search` 统计可在 `enabled=true` 且有
+尝试的同时于 `reasons` 中报告 `auto_skipped`(例如 `0024` 与 D3-B `0004`);
+路由与 SES 不受影响,被跳过的层只是少做 GPU 工作。启用 G-Cell 时,多数受引导搜索会回退
 (`coarse_guidance`),未受引导搜索仍可 prune;启用 `present_congestion` 时,软搜索
 回退(`present_congestion`),硬搜索仍可 prune。在同时启用 G-Cell、当前拥塞与 GPU
 搜索的 `0473` 上,164 次尝试中 102 次回退、53 次 prune,且 SES 与 CPU 运行一致;

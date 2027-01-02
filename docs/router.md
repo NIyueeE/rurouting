@@ -718,7 +718,14 @@ and that reason. When GPU search is effectively disabled,
 (the `auto` board gate excluded it); `gpu_search_disabled` remains as a
 defensive fallback. An `auto` skip is reported in `reasons` but is not a
 fallback and does not increment `fallbacks`. The reason priority is feature,
-then `gpu_enabled`, then GPU map policy, then the `auto` gate. With G-Cell enabled, most guided searches fall back
+then `gpu_enabled`, then GPU map policy, then the `auto` gate. The gate is
+evaluated per route attempt/grid: when a route tries several refinement or
+retry grid levels, coarse levels below the threshold are skipped
+(`auto_skipped`) while larger levels attempt the field, so merged
+`routing.gpu_search` stats can report `auto_skipped` in `reasons` together
+with `enabled=true` and attempts (for example `0024` and D3-B `0004`);
+routing and SES are unaffected and the skipped levels simply do less GPU
+work. With G-Cell enabled, most guided searches fall back
 (`coarse_guidance`) while unguided searches can still prune; with
 `present_congestion` enabled, soft searches fall back (`present_congestion`)
 while hard searches still prune. On `0473` with G-Cell, present congestion and

@@ -185,10 +185,16 @@ layer-cells; D2 saves 48.5% of nodes), all nine D3-C boards and `0496` pass
 grids), and D3-A `0083`/`0024`/`0071` pass by size. The six excluded D3-A
 boards (`0035`, `0051`, `0077`, `0085`, `0086`, `0091`) together saved 1.66M of
 697.5M nodes (0.24%) at the cost of eight attempts and engine initialization.
-The gate therefore covers all 156 eligible base boards (139 with attempts)
-plus `0496`, i.e. 695.9M of the 697.5M saved nodes (base auto nodes 606.9M vs
-1005.3M off); full base 247 always-on prune runs were 247/247
-SES-byte-identical to off with total A* nodes 1906.7M -> 1209.1M (-36.6%). A
+The gate therefore covers 157 of the 247 boards (140 with attempts), i.e.
+695.9M of the 697.5M saved nodes; always-on prune runs were 247/247
+SES-byte-identical to off with total A* nodes 1906.7M -> 1209.1M (-36.6%), and
+the auto-default run was 247/247 SES-identical too with base nodes 607.68M vs
+1005.26M off (-39.55%) and 247-board total 1210.22M vs 1906.70M off (-36.5%,
++0.09% vs always). The extra 2.47M nodes vs always come from evaluating the
+gate per route attempt/grid: coarse or retry grids below the threshold are
+skipped, so `0024` and D3-B `0004` offload only their refined grid and report
+`auto_skipped` alongside enabled attempts in merged stats; their SES stays
+identical. A
 clean alternating 25-board CPU sample also measured a net CPU reduction
 (202.69 -> 171.54 CPU-seconds, D2 -16.7% despite one GPU-wait wall outlier),
 and a D2 12-board threshold sweep showed 400k best for CPU time (43.13 ->
