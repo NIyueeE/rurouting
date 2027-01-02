@@ -16,6 +16,7 @@ use crate::placement::{
 };
 use crate::router;
 use crate::ses;
+use crate::verify;
 
 #[derive(Debug, Default)]
 struct Cli {
@@ -51,6 +52,9 @@ struct Cli {
     foreign_net_penalty: Option<u32>,
     history_step: Option<u32>,
     history_band_pitches: Option<u32>,
+    present_congestion: Option<bool>,
+    present_congestion_weight: Option<u32>,
+    present_congestion_history_step: Option<u32>,
     reachability_budget_cells: Option<usize>,
     optimizer_via_penalty_pitches: Option<u32>,
     optimizer_detour_threshold_percent: Option<f64>,
@@ -99,6 +103,9 @@ struct Cli {
     checkpoint_drc: Option<bool>,
     checkpoint_output: Option<PathBuf>,
     checkpoint_drc_output: Option<PathBuf>,
+    verify_ses: Option<bool>,
+    ses: Option<PathBuf>,
+    ses_report: Option<PathBuf>,
     placement: Option<bool>,
     placement_fixed_components: Vec<String>,
     placement_movable_components: Vec<String>,
@@ -273,6 +280,9 @@ pub fn run(args: &[String]) -> ExitCode {
         foreign_net_penalty: cli.foreign_net_penalty.unwrap_or(200),
         history_step: cli.history_step.unwrap_or(10),
         history_band_pitches: cli.history_band_pitches.unwrap_or(8),
+        present_congestion: cli.present_congestion.unwrap_or(false),
+        present_congestion_weight: cli.present_congestion_weight.unwrap_or(8),
+        present_congestion_history_step: cli.present_congestion_history_step.unwrap_or(10),
         reachability_budget_cells: cli.reachability_budget_cells.unwrap_or(100_000),
         optimizer_via_penalty_pitches: cli.optimizer_via_penalty_pitches.unwrap_or(10),
         optimizer_detour_threshold_percent: cli.optimizer_detour_threshold_percent.unwrap_or(50.0),
@@ -363,7 +373,10 @@ pub fn run(args: &[String]) -> ExitCode {
             || cli.adjusted_dsn.is_some()
             || cli.adjusted_pcb.is_some()
             || cli.checkpoint_output.is_some()
-            || cli.checkpoint_drc_output.is_some();
+            || cli.checkpoint_drc_output.is_some()
+            || cli.ses.is_some()
+            || cli.ses_report.is_some()
+            || cli.verify_ses == Some(true);
         if output_requested {
             eprintln!(
                 "rurouting: profile prints a short summary to stdout and does not write route, DRC or placement outputs"
@@ -377,6 +390,49 @@ pub fn run(args: &[String]) -> ExitCode {
         );
         println!("{}", profile_summary(&profile));
         return ExitCode::SUCCESS;
+    }
+    let verify_requested = cli.verify_ses.unwrap_or(false);
+    if cli.ses.is_some() {
+        if cli.output.is_some() {
+            eprintln!("rurouting: --ses verifies an existing SES and cannot be combined with -do");
+            return ExitCode::from(2);
+        }
+        if verify_requested {
+            eprintln!(
+                "rurouting: --ses verifies an existing SES; do not combine it with --verify_ses true"
+            );
+            return ExitCode::from(2);
+        }
+        if cli.placement_report.is_some()
+            || cli.adjusted_dsn.is_some()
+            || cli.adjusted_pcb.is_some()
+            || cli.checkpoint_output.is_some()
+            || cli.checkpoint_drc_output.is_some()
+            || config.checkpoint_on_best
+            || config.checkpoint_interval_ms > 0
+        {
+            eprintln!(
+                "rurouting: --ses is verification-only and cannot be combined with placement or checkpoint outputs"
+            );
+            return ExitCode::from(2);
+        }
+    } else if cli.ses_report.is_some() && !verify_requested {
+        eprintln!("rurouting: --ses_report requires --ses <file> or --verify_ses true");
+        return ExitCode::from(2);
+    }
+    if let Some(ses_path) = cli.ses.as_deref() {
+        return run_ses_verification(
+            &board,
+            &session_name,
+            &config,
+            &loaded.diagnostics,
+            &loaded.fixed_copper,
+            &SesVerificationPaths {
+                ses: ses_path,
+                report: cli.ses_report.as_deref(),
+                drc: cli.drc.as_deref(),
+            },
+        );
     }
     let placement_outputs_requested =
         cli.placement_report.is_some() || cli.adjusted_dsn.is_some() || cli.adjusted_pcb.is_some();
@@ -479,7 +535,8 @@ pub fn run(args: &[String]) -> ExitCode {
         && (cli.output.is_some()
             || checkpoint_writer.is_some()
             || config.placement.enabled
-            || placement_outputs_requested)
+            || placement_outputs_requested
+            || verify_requested)
     {
         let control = router::RouteControl::unlimited().with_snapshot_sink(checkpoint_sink);
         Some(placement::search_and_route(
@@ -549,6 +606,12 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         if let Some(reason) = &stats.negotiation_stopped {
             println!("negotiation: stopped early by {reason}");
+        }
+        if stats.present_congestion {
+            println!(
+                "present congestion: enabled ({} overuse history cell deposit(s))",
+                stats.present_congestion_history_cells
+            );
         }
         for round in &stats.rounds {
             if round.end_routed != round.best_routed
@@ -701,15 +764,21 @@ pub fn run(args: &[String]) -> ExitCode {
         println!("adjusted pcb: {}", path.display());
     }
     let mut final_report = None;
+    let ses_text = if cli.output.is_some() || verify_requested {
+        Some(ses::write_ses(&board, traces, vias, &session_name))
+    } else {
+        None
+    };
     if let Some(output) = cli.output.as_deref() {
-        let ses_text = ses::write_ses(&board, traces, vias, &session_name);
-        if let Err(error) = crate::checkpoint::write_bytes_atomic(output, ses_text.as_bytes()) {
+        let text = ses_text.as_deref().unwrap_or_default();
+        if let Err(error) = crate::checkpoint::write_bytes_atomic(output, text.as_bytes()) {
             eprintln!("rurouting: cannot write {}: {error}", output.display());
             return ExitCode::from(1);
         }
         println!("wrote {}", output.display());
     }
-    if let Some(report_path) = cli.drc.as_deref() {
+    let mut memory_report = None;
+    if cli.drc.is_some() || verify_requested {
         let mut report = drc::check_board_with_options(
             &board,
             traces,
@@ -722,8 +791,96 @@ pub fn run(args: &[String]) -> ExitCode {
             &router_options.ignore_net_classes,
             &router_options.routing_intent,
         );
+        memory_report = Some(report);
+    }
+    let mut verification_diagnostics: Vec<crate::model::Diagnostic> = Vec::new();
+    let mut verification_json: Option<Value> = None;
+    if verify_requested {
+        let Some(report) = memory_report.as_ref() else {
+            eprintln!(
+                "rurouting: internal error: in-memory DRC report missing for SES verification"
+            );
+            return ExitCode::from(1);
+        };
+        let ses_source = if let Some(output) = cli.output.as_deref() {
+            match std::fs::read_to_string(output) {
+                Ok(text) => text,
+                Err(error) => {
+                    eprintln!("rurouting: cannot read back {}: {error}", output.display());
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            ses_text.clone().unwrap_or_default()
+        };
+        let loaded_original = match engine::load_design_with_fixed_copper(
+            &cli.design_files,
+            &config.fixed_copper_nets,
+        ) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                eprintln!("rurouting: cannot reload original design for SES verification: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        let expected = verify::ExpectedRoute {
+            board: &board,
+            traces,
+            vias,
+            report,
+        };
+        let verification = match verify::verify_ses(
+            &loaded_original.board,
+            &session_name,
+            &config,
+            &ses_source,
+            Some(&expected),
+        ) {
+            Ok(verification) => verification,
+            Err(error) => {
+                eprintln!("rurouting: SES verification failed: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        let value = verification.to_json();
+        for diagnostic in verification.diagnostics() {
+            if diagnostic.severity == "info" {
+                println!("ses verification: {}", diagnostic.message);
+            } else {
+                eprintln!("warning: {}", diagnostic.message);
+            }
+        }
+        if let Some(items) = value["mismatches"].as_array() {
+            for entry in items.iter().take(20) {
+                eprintln!(
+                    "ses verification mismatch: [{}] {}: {}",
+                    entry["section"].as_str().unwrap_or("?"),
+                    entry["code"].as_str().unwrap_or("?"),
+                    entry["message"].as_str().unwrap_or("?")
+                );
+            }
+        }
+        if let Some(path) = cli.ses_report.as_deref() {
+            if let Err(error) = write_verification_report(path, &value) {
+                eprintln!("rurouting: cannot write {}: {error}", path.display());
+                return ExitCode::from(1);
+            }
+            println!("ses report: {}", path.display());
+        }
+        if !verification.verified() || !verification.drc_clean() {
+            exit_code = ExitCode::from(1);
+        }
+        verification_diagnostics = verification.diagnostics().to_vec();
+        verification_json = Some(value);
+    }
+    if let Some(report_path) = cli.drc.as_deref() {
+        let Some(report) = memory_report.as_ref() else {
+            eprintln!("rurouting: internal error: in-memory DRC report missing");
+            return ExitCode::from(1);
+        };
         let mut report_diagnostics = loaded.diagnostics.clone();
-        engine::append_drc_diagnostics(&board, &config, &report, &mut report_diagnostics);
+        engine::append_drc_diagnostics(&board, &config, report, &mut report_diagnostics);
+        report_diagnostics.extend(verification_diagnostics.iter().cloned());
         for diagnostic in &report_diagnostics {
             if diagnostic.code == "fixed_input_via_dfm" {
                 if diagnostic.severity == "warning" {
@@ -742,7 +899,14 @@ pub fn run(args: &[String]) -> ExitCode {
         };
         value["diagnostics"] = serde_json::json!(engine::diagnostics_json(&report_diagnostics));
         value["fixed_copper"] = engine::fixed_copper_json(&loaded.fixed_copper);
-        value["effective_options"] = engine::drc_effective_options_json(&board, &config);
+        let mut effective_options = engine::drc_effective_options_json(&board, &config);
+        if verify_requested && let Some(object) = effective_options.as_object_mut() {
+            object.insert("verify_ses".to_string(), serde_json::json!(true));
+        }
+        value["effective_options"] = effective_options;
+        if let Some(verification) = &verification_json {
+            value["ses_verification"] = verification.clone();
+        }
         let json = match serde_json::to_string_pretty(&value) {
             Ok(text) => format!("{text}\n"),
             Err(error) => {
@@ -764,7 +928,7 @@ pub fn run(args: &[String]) -> ExitCode {
         if !report.is_clean() {
             exit_code = ExitCode::from(1);
         }
-        final_report = Some(report);
+        final_report = Some(report.clone());
     }
     if let (Some(writer), Some(result)) = (&checkpoint_writer, &routing) {
         let status = match result.status {
@@ -809,8 +973,126 @@ pub fn run(args: &[String]) -> ExitCode {
         && cli.drc.is_none()
         && checkpoint_writer.is_none()
         && !config.placement.enabled
+        && !verify_requested
     {
         println!("no output requested; parsed the design only");
+    }
+    exit_code
+}
+
+fn write_verification_report(path: &std::path::Path, value: &Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|error| format!("serialize SES verification: {error}"))?;
+    crate::checkpoint::write_bytes_atomic(path, format!("{text}\n").as_bytes())
+}
+
+struct SesVerificationPaths<'a> {
+    ses: &'a std::path::Path,
+    report: Option<&'a std::path::Path>,
+    drc: Option<&'a std::path::Path>,
+}
+
+fn run_ses_verification(
+    board: &crate::model::Board,
+    session_name: &str,
+    config: &RouteConfig,
+    loaded_diagnostics: &[crate::model::Diagnostic],
+    fixed_copper: &crate::model::FixedCopperSummary,
+    paths: &SesVerificationPaths<'_>,
+) -> ExitCode {
+    let ses_text = match std::fs::read_to_string(paths.ses) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("rurouting: cannot read {}: {error}", paths.ses.display());
+            return ExitCode::from(1);
+        }
+    };
+    let verification = match verify::verify_ses(board, session_name, config, &ses_text, None) {
+        Ok(verification) => verification,
+        Err(error) => {
+            eprintln!("rurouting: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let value = verification.to_json();
+    for diagnostic in verification.diagnostics() {
+        if diagnostic.severity == "info" {
+            println!("ses verification: {}", diagnostic.message);
+        } else {
+            eprintln!("warning: {}", diagnostic.message);
+        }
+    }
+    if let Some(items) = value["mismatches"].as_array() {
+        for entry in items.iter().take(20) {
+            eprintln!(
+                "ses verification mismatch: [{}] {}: {}",
+                entry["section"].as_str().unwrap_or("?"),
+                entry["code"].as_str().unwrap_or("?"),
+                entry["message"].as_str().unwrap_or("?")
+            );
+        }
+    }
+    if let Some(path) = paths.report {
+        if let Err(error) = write_verification_report(path, &value) {
+            eprintln!("rurouting: cannot write {}: {error}", path.display());
+            return ExitCode::from(1);
+        }
+        println!("ses report: {}", path.display());
+    }
+    let mut exit_code = ExitCode::SUCCESS;
+    if let Some(report_path) = paths.drc {
+        let report = verification.report();
+        let mut diagnostics = loaded_diagnostics.to_vec();
+        engine::append_drc_diagnostics(board, config, report, &mut diagnostics);
+        diagnostics.extend(verification.diagnostics().iter().cloned());
+        for diagnostic in &diagnostics {
+            if diagnostic.code == "fixed_input_via_dfm" {
+                if diagnostic.severity == "warning" {
+                    eprintln!("warning: {}", diagnostic.message);
+                } else {
+                    println!("fixed input via dfm: {}", diagnostic.message);
+                }
+            }
+        }
+        let mut report_value = match serde_json::from_str::<Value>(&report.to_json()) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("rurouting: serialize DRC report: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        report_value["diagnostics"] = serde_json::json!(engine::diagnostics_json(&diagnostics));
+        report_value["fixed_copper"] = engine::fixed_copper_json(fixed_copper);
+        let mut effective_options = engine::drc_effective_options_json(board, config);
+        if let Some(object) = effective_options.as_object_mut() {
+            object.insert("verify_ses".to_string(), serde_json::json!(true));
+        }
+        report_value["effective_options"] = effective_options;
+        report_value["ses_verification"] = value.clone();
+        let json = match serde_json::to_string_pretty(&report_value) {
+            Ok(text) => format!("{text}\n"),
+            Err(error) => {
+                eprintln!("rurouting: serialize DRC report: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        if let Err(error) = crate::checkpoint::write_bytes_atomic(report_path, json.as_bytes()) {
+            eprintln!("rurouting: cannot write {}: {error}", report_path.display());
+            return ExitCode::from(1);
+        }
+        println!(
+            "drc: {} violation(s), {} fixed-input violation(s) across {} items (report: {})",
+            report.violations.len(),
+            report.fixed_input_violations.len(),
+            report.items_checked,
+            report_path.display()
+        );
+        if !report.is_clean() {
+            exit_code = ExitCode::from(1);
+        }
+    }
+    if !verification.verified() || !verification.drc_clean() {
+        exit_code = ExitCode::from(1);
     }
     exit_code
 }
@@ -978,6 +1260,17 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 "drc" => {
                     cli.drc = Some(PathBuf::from(take_value(args, &mut index, inline, name)?));
                 }
+                "verify_ses" | "verify-ses" => {
+                    cli.verify_ses =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "ses" => {
+                    cli.ses = Some(PathBuf::from(take_value(args, &mut index, inline, name)?));
+                }
+                "ses_report" | "ses-report" => {
+                    cli.ses_report =
+                        Some(PathBuf::from(take_value(args, &mut index, inline, name)?));
+                }
                 "router.autorouter.max_passes" => {
                     cli.max_passes = Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
                 }
@@ -1087,6 +1380,18 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 }
                 "router.autorouter.history_band_pitches" => {
                     cli.history_band_pitches =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.present_congestion" => {
+                    cli.present_congestion =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.present_congestion_weight" => {
+                    cli.present_congestion_weight =
+                        Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.autorouter.present_congestion_history_step" => {
+                    cli.present_congestion_history_step =
                         Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
                 }
                 "router.autorouter.reachability_budget_cells" => {
@@ -1501,6 +1806,8 @@ rurouting — headless Specctra DSN autorouter
 USAGE:
   rurouting -de <design> -do <output.ses> [options]
   rurouting -de <design> -drc <report.json> [options]
+  rurouting -de <design> --ses <route.ses> [--ses_report <report.json>] [options]
+                              verify an emitted SES against the design (no routing)
   rurouting profile -de <design> [options]
                               read-only BoardProfile + layout-score short summary
   rurouting mcp [--http <addr>]  MCP server (stdio or HTTP JSON-RPC)
@@ -1510,6 +1817,11 @@ OPTIONS:
   -de <file>[+<extra>...]     input DSN or KiCad JSON, plus .rules/.kicad_dru/.kicad_pro/.kicad_pcb
   -do <file>                  output Specctra SES
   -drc <file>                 write a JSON DRC report
+  --verify_ses <true|false>   after routing, re-read the serialized SES and run the
+                              independent exact DRC and in-memory comparison (default false)
+  --ses <file>                verify an existing SES against the design (verification-only;
+                              cannot be combined with -do, placement or checkpoint outputs)
+  --ses_report <file>         write the JSON SES verification report
   -mp, --router.autorouter.max_passes <n>   routing passes per round (default 10; 0 = unlimited)
   --router.autorouter.max_ripups <n>        rip-up ceiling per round (default 200; 0 = unlimited)
   --router.autorouter.pass_no_progress_limit <n>
@@ -1552,6 +1864,13 @@ OPTIONS:
   --router.autorouter.history_step <n>      history cost per failed connection (default 10)
   --router.autorouter.history_band_pitches <n>
                                             history corridor half-width in pitches (default 8)
+  --router.autorouter.present_congestion <true|false>
+                                            opt-in present-congestion cost for soft/rip-up
+                                            searches with overuse history feedback (default false)
+  --router.autorouter.present_congestion_weight <n>
+                                            step cost per present-congestion load unit (default 8)
+  --router.autorouter.present_congestion_history_step <n>
+                                            overuse history per failed-corridor cell (default 10; 0 = off)
   --router.autorouter.reachability_budget_cells <n>
                                             reverse-reachability pruning budget; 0 = off (default 100000)
   --router.optimizer.via_penalty_pitches <n>

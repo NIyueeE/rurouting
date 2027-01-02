@@ -57,6 +57,13 @@ D3-B* 10/10, D3-C* 10/10; fixed parts never moved).
   progress/cancellation (async route `/jobs` over HTTP); `drc` returns input
   diagnostics, fixed-copper counts and effective DRC scope, and separates
   fixed-input via DFM findings from blocking new-copper violations.
+- Opt-in independent SES verification: `--verify_ses true` re-reads the
+  serialized SES after routing, reloads the original design, reconstructs the
+  placement and fixed versus routed copper, reruns exact DRC and compares it
+  with the in-memory route; `--ses` verifies an existing session without
+  routing. MCP `route` accepts `verify_ses`/`ses_verification_output` and `drc`
+  accepts `ses`/`ses_text`; reports use `rurouting-ses-verification/1`, and
+  default routing/SES/DRC output is unchanged when the option is off.
 - DSN-routing agent workflow: read-only `rurouting-profile/1` BoardProfile
   (`inspect.layout`, `layout_profile`) with `rurouting-layout-score/1`
   completion-probability triage (`layout_score`), review decisions with

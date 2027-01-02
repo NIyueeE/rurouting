@@ -157,6 +157,30 @@ A* 源集合还会加入同一网络里已经通过已提交走线与连接 `fro
 最佳布通数。`--router.autorouter.priority_net_classes` 给出
 网类名列表(逗号分隔,大小写不敏感),这些网类在每一轮都先于其他网类布线。
 
+`--router.autorouter.present_congestion=true` 为精细 A* 启用可选的近似
+PathFinder 风格当前拥塞代价。启用后,每张障碍图额外携带逐层、逐单元的
+已布通铜负载(`u16`):每条新布通走线或过孔按与阻塞图相同的膨胀间距覆盖
+其净空足迹单元并累加负载,板材既有铜不计入;该表面只在选项开启时分配
+(每个网类每层单元 2 字节,计入布线内存估算)。当前拥塞代价只在软搜索/
+拆线重布中计费,且只作用于被异网占用的单元(阻塞值既非 `0` 也非当前网),
+因此本网铜与空单元免费;硬搜索仍只走合法单元,从不计当前拥塞代价。每个
+异网单元在步进代价上增加 `present_congestion_weight * min(load, 16)`,
+过孔换层对出发单元按同样规则计费。负载在一次搜索内固定,因此八向启发式
+保持一致、单调 `(f, g)` 堆不变量成立,全部使用饱和非负算术。这是软搜索/
+拆线路径中的近似当前代价协商,而非逐资源完整 PathFinder:不会临时共享异网
+单元,也不依赖最终合法化。
+
+一轮结束后仍有未布通连接时,除原有的走廊历史累加外,还会在失败连接走廊
+中、于该连接所属网类图上被异网铜占用的单元上,每轮每单元按排序后的确定
+顺序累加一次 `present_congestion_history_step`;本网铜、硬障碍与板边单元
+跳过。失败优先排序与最佳轮/合法结果保留不变。
+`present_congestion_weight=0` 保留反馈但关闭当前代价;
+`present_congestion_history_step=0` 只保留原走廊历史。默认值为关闭、
+权重 8、历史步进 10。GPU 混合搜索(单独分支)在当前拥塞代价生效
+时必须回退到 CPU 搜索
+(`soft && present_weight > 0 && !map.present.is_empty()`);G-Cell 粗引导
+与当前代价叠加或按同一判定回退。
+
 首轮开始前,布线器还会为密集元件总线规划层。两个各至少 8 个引脚且相对
 的元件构成总线:它们相对行之间的连接按行排序,两条连接若顺序相反则记为
 交叉。只要存在至少一处交叉,就对交叉图做二染色:一种颜色留在焊盘层,
@@ -424,7 +448,7 @@ A* 不同;配对实测运行改变了协商 pass 与布线代价(见
 
 所有不支持或无法定论的情形都会回退到 CPU A* 循环,保留其堆与状态并正常继续:
 平面目标(`plane_targets`)、lane/via 引导(`lane_guide`、`via_guide`)、G-Cell 粗
-引导(`coarse_guidance`)、PathFinder present 拥塞代价(`present_congestion`)、
+引导(`coarse_guidance`)、PathFinder present 拥塞代价(`present_congestion`,由 `Searcher::present_congestion_active` 检测)、
 零代价过孔(`zero_cost_via`)、空或过大的网格(`empty_grid`,超过 16M 层单元为
 `too_large`,超过 31 层为 `too_many_layers`)、形状不匹配(`map_shape`、
 `history_shape`)、缺失或不支持的设备(`device_unavailable`、
@@ -503,7 +527,36 @@ worker 持有的 prune 场(每 worker 每层单元 4 字节)与辅助余量;它�
 `src/ses.rs` 写出 placement、用到的过孔焊盘栈,以及每个网络的
 `network_out` 条目,其中包含 `wire` 路径和 `via`。已有保护铜带
 `(type protect)`;新布出的铜不带。坐标和宽度使用板级单位,并沿用输入文件的
-resolution。
+resolution。同一模块也解析该语法:`session`、`base_design`、布局元件与放置
+(含 `lock_type position`)、两个 resolution 作用域、`parser`、`library_out`
+焊盘栈以及带引号名称与 protect 标记的 `network_out` wire/via。SES 单位按声明的
+resolution 物理换算为板级单位;相同 resolution 缩放因子为 1。
+
+## 独立的 SES 校验
+
+`src/verify.rs` 实现 CLI `--verify_ses`/`--ses` 与 MCP
+`route.verify_ses`/`drc.ses`/`drc.ses_text` 背后的可选独立校验。它从源重新
+加载原始设计,重新解析序列化后的 SES,并用与布局搜索相同的姿态/焊盘变换应用
+SES 布局,重建布局调整后的板。SES 布局会与内存中的最终布局比较,因此布局搜索
+移动在往返一致时合法,不一致时报为不匹配;翻面只报告不重建。
+
+固定铜与布出铜通过把 SES wire/via 与重新加载板的已有铜一对一匹配来区分:
+wire 按网络、层、宽度与端点,via 按网络、焊盘栈与中心。先尝试包含 protect
+标记的精确匹配;随后仅按几何匹配以检测 protect 漂移且不重复计数。已匹配条目
+保留在板的固定铜中,不进入布出铜数组,因此即使原有铜未标 protect,精确 DRC
+引擎也只会看到它一次。未匹配的固定铜报告为缺失或改动,未匹配的 SES 铜作为新布
+铜进入 DRC;protect 标记、焊盘栈形状、resolution、`base_design` 与布局都以结构化
+不匹配报告。
+
+校验器使用与路由相同的已解析 `RouteConfig`(铜到板边、DFM、过孔钻孔映射、固定
+铜映射、忽略网类与布线意图)运行 `drc::check_board_with_options`,并以相同方式
+作用域处理被忽略网类。随后把 `violations`、`fixed_input_violations` 与
+`ignored_class_violations` 的完整违规多重集、分类计数、`items_checked` 与
+`fixed_input_dfm_findings` 与内存 DRC 报告比较。几何引擎是共享的精确
+`src/drc.rs` 实现,不是第二套 DRC;独立性来自重新加载设计与重新解析 SES,而不是
+复用路由状态。独立的 `--ses` 校验没有可比的内存路由,只报告结构与精确 DRC 检查。
+报告 schema 为 `rurouting-ses-verification/1`;CLI 与 MCP 接口见
+[使用指南](usage.zh.md#独立的-ses-校验)。
 
 ## 布局微调搜索
 
@@ -594,11 +647,17 @@ KiCad 原生流程。
 - 没有几何推挤式 shove:冲突通过拆线重布与优化器重布/拉直解决。fanout 使用
   启发式环形搜索,不是完整的 BGA 逃逸逻辑;teardrop 是加宽直线段,不是渐缩
   多边形。
-- 不支持初始 `.ses` 会话输入。`.kicad_dru` 会解析 `NetName`/`NetClass` 条件,
-  其他条件项保守地应用规则;`.kicad_pcb` 读取 setup 下限、铜皮间距下限与顶层
-  铜层 `gr_text` keepout,但不建模热焊盘、反焊盘拓扑、铜皮区域或封装内文字。
-  `.json` 读取器期望 Freerouting 的 `KiCad` JSON 模式,不是把 `.kicad_pcb`
-  改名为 `.json`。
+- 不支持以初始 `.ses` 会话作为布线输入;`.ses` 只作为校验输入接受。校验器共享
+  精确的 `src/drc.rs` 几何引擎,不实现第二套 DRC。它要求 `library_out` 与设计的
+  过孔焊盘栈一致,翻面只报告不重建;在 `--ses` 模式下,被改动的固定铜条目同时按
+  会话在原板上新增的铜处理(并报告为不匹配)。由于应用路由已解析的 DFM 默认值,
+  密集过孔区域可能产生 KiCad 默认 DRC 不检查的过孔钻孔间距发现(例如 0.4.0
+  `0496` 的 SES 在默认 250 um 钻孔间距下);这是 DFM 策略差异,不是 SES 漂移。
+  `.kicad_dru` 会解析
+  `NetName`/`NetClass` 条件,其他条件项保守地应用规则;`.kicad_pcb` 读取 setup
+  下限、铜皮间距下限与顶层铜层 `gr_text` keepout,但不建模热焊盘、反焊盘拓扑、
+  铜皮区域或封装内文字。`.json` 读取器期望 Freerouting 的 `KiCad` JSON 模式,
+  不是把 `.kicad_pcb` 改名为 `.json`。
 - 已有走线被视为固定铜;布线器不会优化已有走线。
 - 除非启用 `--router.placement.enabled`,否则器件布局固定。可选搜索只对现有
   布局做有界小范围细化,不移动锁定/固定器件,不翻面,仅在显式请求时旋转;
@@ -620,7 +679,11 @@ KiCad 原生流程。
   DRC 检查的精确圆角矩形边角。
 - 禁布区间距被简化为禁布形状加半个走线宽度。
 - 协商拥塞是基于网格单元历史代价的粗粒度启发式,不是完整的 PathFinder
-  按资源占用协商,因此高密度板仍可能留下未布通连接。单次搜索的
+  按资源占用协商,因此高密度板仍可能留下未布通连接。可选的
+  `present_congestion` 在软搜索/拆线中为异网单元增加非负当前代价近似,
+  并累加基于走廊的过度占用历史,但不允许临时共享异网单元、不建模逐资源
+  容量,硬搜索仍只走合法单元;更高的权重或历史步进可能用墙钟时间换取
+  拥塞规避。单次搜索的
   `max_steps` 上限也可能让大规模搜索提前放弃。反向可达性剪枝有 100000 单元
   预算,也没有跨连接缓存;更大的不连通分量仍会回退 A*。自适应细网格重试
   针对自适应默认间距做最多 `max_grid_refinements` 层(默认两层)尝试,且只在

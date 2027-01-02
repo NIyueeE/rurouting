@@ -111,12 +111,19 @@ subset.
    findings and board-edge findings are not.
    Check `drc.new_copper_violations` and
    `drc.fixed_input_clearance_violations` separately: routing with no new
-   copper violations can still leave fixed-input DRC for the layout owner. For long runs,
+   copper violations can still leave fixed-input DRC for the layout owner. For
+   a final round-trip gate, pass `verify_ses: true` (optionally with
+   `ses_verification_output` and `output`): the tool re-reads the serialized
+   SES, reloads the design, reruns exact DRC and compares it with the in-memory
+   route; `success` then also requires verification to pass. For long runs,
    use `job_submit` with the same options (and `artifacts: true` for an
    artifact job), poll `job_status`, and control it with `job_stop` or
    `job_cancel`.
 6. **Confirm.** Call `drc` only when a standalone clearance check is needed;
-   `drc` does not route.
+   `drc` does not route. To verify an already emitted SES independently, pass
+   `ses` (path) or `ses_text` (inline): the DRC fields then describe the design
+   plus SES copper and `ses_verification` reports structural, placement,
+   fixed/routed-copper and DRC checks without an in-memory route comparison.
 7. **Summarize and deliver.** Call `review` again with `route_result` and/or
    `drc_result` to get `route_summary`/`drc_summary`. Report the outcome and
    hand back SES, DRC, profile and review artifacts from explicit paths; for a
@@ -179,7 +186,8 @@ routes 83/83 with clean DRC, so treat the score as triage rather than a verdict.
 ## Explicit artifacts
 
 - Omitted output paths write nothing. Use explicit paths:
-  - `route`: `output` (SES), `drc_output`, `manifest_output`.
+  - `route`: `output` (SES), `drc_output`, `manifest_output`; optional
+    `ses_verification_output` with `verify_ses: true`.
   - `layout_profile`: `output`, `manifest_output`.
   - `review`: `output`, `profile_output`, `manifest_output`.
   - `drc`: `output`, `manifest_output`.

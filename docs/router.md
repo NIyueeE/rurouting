@@ -218,6 +218,39 @@ reports `"stagnation"` with the rounds used and best routed count.
 `--router.autorouter.priority_net_classes` lists net class names, matched
 case-insensitively, that are routed before other classes in every round.
 
+`--router.autorouter.present_congestion=true` enables an opt-in, approximate
+PathFinder-style present-congestion price for the detailed A*. Each obstacle
+map then carries a per-layer, per-cell routed-copper load (`u16`): a routed
+trace or via increments the cells of its inflated clearance footprint (the
+same footprint used for the blocked map), while static board copper is not
+counted. The load surface is allocated only while the option is on (two bytes
+per layer-cell per net class; the routing memory estimate includes it).
+Present cost is charged only in soft/rip-up searches and only on
+foreign-occupied cells (`blocked` value neither `0` nor the searching net), so
+own-net copper and open cells stay free; hard search keeps legal-only routing
+and never charges present cost. Each foreign cell adds
+`present_congestion_weight * min(load, 16)` to the step cost, and a via
+transition charges the same for its departing cell. The load is fixed for the
+duration of one search, so the octile heuristic stays consistent and the
+monotone `(f, g)` heap invariant holds, with saturating non-negative
+arithmetic. This is an approximate present-cost negotiation in soft/rip-up
+paths, not full per-resource PathFinder: foreign cells are never shared
+temporarily and the router never relies on final legalization.
+
+After a round leaves connections unrouted, the corridor history deposit is
+joined by overuse feedback: failed-connection corridor cells that carry
+foreign routed copper on the connection's class map receive
+`present_congestion_history_step` once per cell per round in sorted
+deterministic order; own-net copper, hard blocks and board-edge cells are
+skipped. Failed-first ordering and best-round/legal-result retention are
+unchanged. `present_congestion_weight=0` keeps the feedback while disabling
+the present price; `present_congestion_history_step=0` keeps the price with
+the original corridor history only. Defaults are off, weight 8 and history
+step 10. The GPU hybrid search (separate branch) must fall
+back to the CPU search while present cost is active
+(`soft && present_weight > 0 && !map.present.is_empty()`); coarse G-Cell
+guidance stacks with present cost or falls back by the same predicate.
+
 Before the first round, the router also plans layers for dense-component
 buses. Two components with at least eight pins that face each other form a
 bus: the connections between their facing rows are ordered along the row, and
@@ -589,7 +622,7 @@ Every unsupported or inconclusive case falls back to the CPU A* loop, which
 keeps its heap and state and continues normally: plane targets
 (`plane_targets`), lane and via guides (`lane_guide`, `via_guide`), coarse
 G-Cell guidance (`coarse_guidance`), PathFinder present-congestion costs
-(`present_congestion`), zero-cost vias (`zero_cost_via`), empty or oversized
+(`present_congestion`, detected from `Searcher::present_congestion_active`), zero-cost vias (`zero_cost_via`), empty or oversized
 grids (`empty_grid`, `too_large` above 16M layer-cells, `too_many_layers`
 above 31), shape mismatches (`map_shape`, `history_shape`), missing or
 unsupported devices (`device_unavailable`, `engine_init_failed`), a frontier
@@ -695,7 +728,48 @@ clearance violations, as they are in a full DRC. Pass
 `src/ses.rs` writes the placement, the used via padstacks and one
 `network_out` net entry with `wire` paths and `via` entries. Existing protected
 copper carries `(type protect)`; newly routed copper does not. Coordinates and
-widths are in board units, using the resolution of the input file.
+widths are in board units, using the resolution of the input file. The same
+module also parses that grammar: `session`, `base_design`, placement
+components and places (including `lock_type position`), both resolution
+scopes, `parser`, `library_out` padstacks and `network_out` wires/vias with
+quoted names and protect markers. SES units are converted to board units
+physically from the declared resolution; identical resolutions scale by one.
+
+## Independent SES verification
+
+`src/verify.rs` implements the opt-in independent check behind CLI
+`--verify_ses`/`--ses` and MCP `route.verify_ses`/`drc.ses`/`drc.ses_text`.
+It reloads the original design from its source, re-parses the serialized SES
+and reconstructs the placement-adjusted board by applying the SES placement
+with the same pose/pad transform as placement search. The SES placement is
+compared with the in-memory post-placement board, so placement-search moves
+are legal when they round-trip and are reported as mismatches when they do
+not; side flips are reported and not reconstructed.
+
+Fixed and routed copper are separated by matching SES wires and vias
+one-to-one to the reloaded board's existing copper by net, layer, width and
+points (wires) or net, padstack and center (vias). An exact match including the
+protect marker is tried first; a geometry-only match then detects protect
+drift without double-counting. Matched entries stay in the board's fixed
+copper and are excluded from the routed arrays, so the exact DRC engine sees
+pre-existing copper once even when it is unprotected. Unmatched fixed copper is
+reported as missing or changed, unmatched SES copper is passed to DRC as newly
+routed copper, and protect markers, padstack shapes, resolution, `base_design`
+and placement are checked as structured mismatches.
+
+The verifier runs `drc::check_board_with_options` with the same resolved
+`RouteConfig` as the route (copper-to-edge, DFM, via drill mapping,
+fixed-copper map, ignored classes and routing intent) and scopes ignored
+classes the same way. It then compares the full violation multisets for
+`violations`, `fixed_input_violations` and `ignored_class_violations`, the
+category counts, `items_checked` and `fixed_input_dfm_findings` with the
+in-memory DRC report. The geometry engine is the shared exact `src/drc.rs`
+implementation, not a second DRC engine; independence comes from reloading
+the design and re-parsing the SES instead of reusing routing state. Standalone
+`--ses` verification has no in-memory route to compare and reports the
+structural and exact DRC checks only. The report schema is
+`rurouting-ses-verification/1`; see [Usage](usage.md#independent-ses-verification)
+for the CLI and MCP surface.
 
 ## Placement micro-adjustment search
 
@@ -819,7 +893,16 @@ legalization in VLSI, adapted to PCB clearances and a KiCad-native flow.
   the optimizer re-routes or straightens candidates. Fanout uses a heuristic
   ring search rather than full BGA escape logic, and teardrops are widened
   straight stubs rather than tapered polygons.
-- No initial `.ses` session input. `.kicad_dru` evaluates `NetName`/`NetClass`
+- No routing from an initial `.ses` session; `.ses` is accepted only as
+  verification input. The verifier shares the exact `src/drc.rs` geometry
+  engine and does not implement a second DRC. It expects `library_out` to match
+  the design's via padstacks, reports placement side flips without
+  reconstructing them, and in `--ses` mode treats a changed fixed-copper entry
+  as copper the session adds to the original board (reported as a mismatch as
+  well). Because it applies the route's resolved DFM defaults, dense via fields
+  can produce via-hole clearance findings (for example the 0.4.0 `0496` SES at
+  the default 250 um hole clearance) that KiCad's default DRC does not; that is
+  a DFM policy difference, not SES drift. `.kicad_dru` evaluates `NetName`/`NetClass`
   conditions and applies other condition terms conservatively; `.kicad_pcb`
   reads setup minima, zone clearance floors and top-level copper `gr_text`
   keepouts but not thermal relief, antipad topology, copper zones or footprint
@@ -857,7 +940,12 @@ legalization in VLSI, adapted to PCB clearances and a KiCad-native flow.
   width.
 - Negotiated congestion is a coarse grid-cell history heuristic, not a full
   PathFinder per-resource occupancy negotiation, so dense boards can still
-  leave connections unrouted. A per-search `max_steps` limit can also make a
+  leave connections unrouted. The opt-in `present_congestion` option adds a
+  non-negative present-cost approximation for foreign cells in soft/rip-up
+  searches and corridor-based overuse history, but it does not allow temporary
+  foreign-cell sharing, does not model per-resource capacity and keeps hard
+  search legal-only; higher weights or history steps can trade wall time for
+  congestion avoidance. A per-search `max_steps` limit can also make a
   large search give up early. Reverse reachability pruning has a 100,000-cell
   budget and no cross-connection cache; larger disconnected components still
   fall back to A*. Adaptive grid refinement uses up to `max_grid_refinements`

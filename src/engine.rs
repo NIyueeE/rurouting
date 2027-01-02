@@ -59,6 +59,14 @@ pub struct RouteConfig {
     pub history_step: u32,
     /// History corridor width in grid pitches on each side.
     pub history_band_pitches: u32,
+    /// Opt-in PathFinder-style present-congestion cost for soft/rip-up
+    /// searches, plus overuse history feedback in negotiation rounds.
+    pub present_congestion: bool,
+    /// Step cost per unit of present-congestion load in a soft search.
+    pub present_congestion_weight: u32,
+    /// Extra history deposited on present-congested corridor cells of failed
+    /// connections; 0 disables the feedback.
+    pub present_congestion_history_step: u32,
     /// Reverse-reachability pruning budget in cells; 0 disables pruning.
     pub reachability_budget_cells: usize,
     /// Optimizer weighted via penalty in grid pitches.
@@ -206,6 +214,9 @@ impl Default for RouteConfig {
             foreign_net_penalty: 200,
             history_step: 10,
             history_band_pitches: 8,
+            present_congestion: false,
+            present_congestion_weight: 8,
+            present_congestion_history_step: 10,
             reachability_budget_cells: 100_000,
             optimizer_via_penalty_pitches: 10,
             optimizer_detour_threshold_percent: 50.0,
@@ -499,6 +510,7 @@ impl RouteConfig {
                 gpu_min_builds: self.gpu_min_builds,
                 gpu_auto_min_elements: self.gpu_auto_min_elements,
                 gpu_auto_max_elements: self.gpu_auto_max_elements,
+                present_congestion: self.present_congestion,
             },
             optimizer: self.optimizer,
             optimizer_passes: self.optimizer_passes,
@@ -517,6 +529,8 @@ impl RouteConfig {
             foreign_net_penalty: self.foreign_net_penalty,
             history_step: self.history_step,
             history_band_pitches: self.history_band_pitches,
+            present_congestion_weight: self.present_congestion_weight,
+            present_congestion_history_step: self.present_congestion_history_step,
             reachability_budget_cells: self.reachability_budget_cells,
             gpu_search_enabled: self.gpu_search_enabled,
             gpu_search_min_nodes: self.gpu_search_min_nodes,
@@ -1019,10 +1033,11 @@ pub fn estimate_routing_memory_breakdown(
     let layers = u64::try_from(board.layers.len().max(1)).unwrap_or(u64::MAX);
     let classes = u64::try_from(board.classes.len().max(1)).unwrap_or(u64::MAX);
     let workers = u64::try_from(worker_threads.max(1)).unwrap_or(u64::MAX);
+    let present_bytes = if options.map.present_congestion { 2 } else { 0 };
     let map_bytes = classes
         .saturating_mul(layers)
         .saturating_mul(cells)
-        .saturating_mul(8);
+        .saturating_mul(8_u64.saturating_add(present_bytes));
     let history_bytes = cells.saturating_mul(4);
     let searcher_bytes = workers
         .saturating_mul(layers)

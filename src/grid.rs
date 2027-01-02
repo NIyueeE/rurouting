@@ -359,6 +359,10 @@ pub struct MapOptions {
     pub gpu_auto_min_elements: u32,
     /// Upper bound of the auto-policy element window in layer-cells.
     pub gpu_auto_max_elements: u32,
+    /// Maintain per-cell routed-copper occupancy counts so detailed searches
+    /// can charge a present-congestion cost. Off by default; when off the
+    /// obstacle maps allocate no occupancy surface and routing is unchanged.
+    pub present_congestion: bool,
 }
 
 impl Default for MapOptions {
@@ -380,6 +384,7 @@ impl Default for MapOptions {
             gpu_min_builds: DEFAULT_GPU_MIN_BUILDS,
             gpu_auto_min_elements: DEFAULT_GPU_AUTO_MIN_ELEMENTS,
             gpu_auto_max_elements: DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+            present_congestion: false,
         }
     }
 }
@@ -615,6 +620,12 @@ pub struct ObstacleMap {
     pub blocked: Vec<u32>,
     /// Via-center obstacle map, indexed the same way.
     pub via_blocked: Vec<u32>,
+    /// Present-congestion load of routed copper, indexed by
+    /// `layer * cells + cell`. Counts routed traces and vias whose clearance
+    /// footprint (the same inflated footprint used for the blocked map) covers
+    /// the cell. Static board copper is not counted, and the vector is empty unless
+    /// `MapOptions::present_congestion` is enabled.
+    pub present: Vec<u16>,
 }
 
 impl ObstacleMap {
@@ -624,7 +635,20 @@ impl ObstacleMap {
             grid,
             blocked: vec![0; size],
             via_blocked: vec![0; size],
+            present: Vec::new(),
         }
+    }
+
+    /// Allocates the present-congestion load surface.
+    fn enable_present(&mut self) {
+        self.present = vec![0; self.blocked.len()];
+    }
+
+    /// Returns the present-congestion load of a cell.
+    #[must_use]
+    pub fn present_load(&self, layer: usize, cell: usize) -> u32 {
+        let index = layer.saturating_mul(self.grid.cells()).saturating_add(cell);
+        u32::from(self.present.get(index).copied().unwrap_or(0))
     }
 
     /// Returns the raw trace-map value of a cell.
@@ -696,6 +720,19 @@ impl ObstacleMap {
             value,
             force,
         );
+    }
+
+    fn mark_present(&mut self, layer: usize, shape: &Shape, inflate: i64) {
+        let base = layer.saturating_mul(self.grid.cells());
+        let grid = &self.grid;
+        let present = &mut self.present;
+        let mut visit = |cell: usize| {
+            let index = base.saturating_add(cell);
+            if let Some(slot) = present.get_mut(index) {
+                *slot = slot.saturating_add(1);
+            }
+        };
+        visit_shape_cells(grid, shape, inflate, &mut visit);
     }
 
     fn mark_trace_preserve(&mut self, layer: usize, shape: &Shape, inflate: i64, value: u32) {
@@ -812,6 +849,12 @@ impl MapSet {
                 net_value(trace.net),
                 false,
             );
+            if !map.present.is_empty() {
+                let present_inflate = trace_clearance
+                    .saturating_add(width / 2)
+                    .saturating_add(self.grid.pitch);
+                map.mark_present(trace.layer, &shape, present_inflate);
+            }
         }
     }
 
@@ -854,6 +897,12 @@ impl MapSet {
                     net_value(via.net),
                     false,
                 );
+                if !map.present.is_empty() {
+                    let present_inflate = trace_clearance
+                        .saturating_add(width / 2)
+                        .saturating_add(self.grid.pitch);
+                    map.mark_present(*layer, &shape, present_inflate);
+                }
             }
         }
         self.mark_via_hole(board, via);
@@ -1084,6 +1133,11 @@ fn build_mapset_inner(board: &Board, options: &MapOptions, pool: Option<&ThreadP
         gpu_status.policy = effective_policy;
         record_gpu_attempt(&gpu_status);
         if let Some(mut maps) = maps {
+            if options.present_congestion {
+                for map in &mut maps {
+                    map.enable_present();
+                }
+            }
             if options.plane_as_obstacle {
                 for (class, map) in maps.iter_mut().enumerate() {
                     let class_via = class_via_radii.get(class).copied().unwrap_or(via_radius);
@@ -1112,6 +1166,9 @@ fn build_mapset_inner(board: &Board, options: &MapOptions, pool: Option<&ThreadP
     let build = |class: usize| {
         let class_via = class_via_radius(board, class, via_radius);
         let mut map = ObstacleMap::new(grid, layers);
+        if options.present_congestion {
+            map.enable_present();
+        }
         initialize_outline(&mut map, &inside);
         add_outline_clearance(&mut map, board, class, options, class_via);
         add_keepouts(&mut map, board, class, class_via);
@@ -1727,7 +1784,7 @@ fn round_to_i64(value: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use crate::geom::{Point, Shape};
-    use crate::model::{Board, Layer, Net, NetClass, Pad, PinKey, Resolution, Unit, ViaDef};
+    use crate::model::{Board, Layer, Net, NetClass, Pad, PinKey, Resolution, Trace, Unit, ViaDef};
 
     use super::{
         DEFAULT_ADAPTIVE_PITCH_DIVISOR, DEFAULT_ADAPTIVE_PITCH_MAX_UM,
@@ -2280,6 +2337,7 @@ mod tests {
             gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
             gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
             gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+            present_congestion: false,
         };
         let sequential = build_mapset(&board, &options);
         let pool = rayon::ThreadPoolBuilder::new()
@@ -2383,6 +2441,7 @@ mod tests {
                 gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                 gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                 gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                present_congestion: false,
             },
         );
         let grid = maps.grid;
@@ -2447,6 +2506,7 @@ mod tests {
                 gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                 gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                 gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                present_congestion: false,
             },
         );
         let cell = maps
@@ -2722,6 +2782,7 @@ mod tests {
                 gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
                 gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
                 gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                present_congestion: false,
             };
             let grid = super::build_grid(&board, &options);
             let layers = board.layers.len().max(1);
@@ -2767,5 +2828,117 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn present_board() -> Board {
+        let mut board = empty_board();
+        board.classes.push(NetClass {
+            name: "default".to_string(),
+            width: 100,
+            clearance: 100,
+            nets: vec![0, 1],
+            explicit_clearance: false,
+            use_via: None,
+            via_drill: None,
+        });
+        for name in ["A", "B"] {
+            board.nets.push(Net {
+                name: name.to_string(),
+                class: 0,
+                pins: Vec::new(),
+                fromto: Vec::new(),
+            });
+        }
+        board
+    }
+
+    #[test]
+    fn present_congestion_tracks_routed_copper_without_changing_blocks() -> Result<(), String> {
+        let mut board = present_board();
+        // Static (pre-existing) copper is a hard obstacle but not a routed
+        // copper load: present congestion only prices newly routed copper.
+        board.traces.push(Trace {
+            net: 1,
+            layer: 0,
+            width: 100,
+            points: vec![Point::new(1_000, 8_500), Point::new(9_000, 8_500)],
+            protected: false,
+        });
+        let off_options = MapOptions {
+            pitch: Some(100),
+            gpu: false,
+            present_congestion: false,
+            ..MapOptions::default()
+        };
+        let on_options = MapOptions {
+            present_congestion: true,
+            ..off_options.clone()
+        };
+        let mut off = build_mapset(&board, &off_options);
+        let mut on = build_mapset(&board, &on_options);
+        assert_eq!(off.for_class(0).present.len(), 0);
+        assert_eq!(on.for_class(0).present.len(), on.grid.cells());
+        assert!(
+            on.for_class(0).present.iter().all(|&load| load == 0),
+            "static board copper must not contribute present load"
+        );
+        assert_eq!(
+            on.for_class(0).blocked,
+            off.for_class(0).blocked,
+            "enabling the present surface must not change blocked cells"
+        );
+        let static_cell = on
+            .grid
+            .cell_of(Point::new(5_000, 8_500))
+            .ok_or("static trace cell missing")?;
+        assert_eq!(on.for_class(0).value(0, static_cell), net_value(1));
+        assert_eq!(on.for_class(0).present_load(0, static_cell), 0);
+
+        // Routed copper increments the load and leaves blocked/via_blocked
+        // semantics identical to a map built without the surface.
+        let routed = Trace {
+            net: 0,
+            layer: 0,
+            width: 100,
+            points: vec![Point::new(2_000, 5_000), Point::new(8_000, 5_000)],
+            protected: false,
+        };
+        off.add_trace(&board, &routed);
+        on.add_trace(&board, &routed);
+        assert_eq!(on.for_class(0).blocked, off.for_class(0).blocked);
+        assert_eq!(on.for_class(0).via_blocked, off.for_class(0).via_blocked);
+        let routed_cell = on
+            .grid
+            .cell_of(Point::new(5_000, 5_000))
+            .ok_or("routed trace cell missing")?;
+        let far_cell = on
+            .grid
+            .cell_of(Point::new(500, 500))
+            .ok_or("far cell missing")?;
+        assert!(on.for_class(0).present_load(0, routed_cell) > 0);
+        assert_eq!(on.for_class(0).present_load(0, far_cell), 0);
+
+        // A MapSet clone carries the exact load, and independent updates to
+        // the clone and the original stay consistent.
+        let mut clone = on.clone();
+        let before = on.for_class(0).present.clone();
+        assert_eq!(clone.for_class(0).present, before);
+        let second = Trace {
+            net: 1,
+            layer: 0,
+            width: 100,
+            points: vec![Point::new(2_000, 6_000), Point::new(8_000, 6_000)],
+            protected: false,
+        };
+        on.add_trace(&board, &second);
+        assert_eq!(clone.for_class(0).present, before);
+        clone.add_trace(&board, &second);
+        assert_eq!(
+            clone.for_class(0).present,
+            on.for_class(0).present,
+            "clone plus identical update must match the original load"
+        );
+        assert_eq!(clone.for_class(0).blocked, on.for_class(0).blocked);
+        Ok(())
     }
 }

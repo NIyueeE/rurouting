@@ -27,7 +27,7 @@ what is still open.
 - Remote: `https://github.com/NIyueeE/rurouting`; pushes to `main` run CI;
   releases are tag-driven.
 
-## Current state (2027-01-01)
+## Current state (2027-01-02)
 
 The bullets below are chronological. The first bullet records the current
 unreleased state after v0.4.0; the dense-bus/fan entries are authoritative for
@@ -50,11 +50,74 @@ record the state at the time of those changes.
   the 400000 trigger (`review/PRUNE_MODE_EVAL.md`). Path-mode paired runs
   documented `0599` (2x slower, WL/vias changed) and `0496` (78/83 vs 83/83,
   pitch 190 vs 140, internal router DRC 92 vs 96, both non-clean) regressions;
-  path mode is experimental. Full-board prune integration and flag-on/off
-  identity on the PR binary are the remaining verification; default stays off.
+  path mode is experimental. Full-board prune flag-on runs reproduce flag-off
+  SES and DRC JSON byte-for-byte on `0626`, `0473`, `0599`, `0083` and `0496`
+  (`0496` 83/83, 38 passes, pitch 140; nodes 901.44M -> ~603M; wall 724-725 s
+  vs 747.9 s off; 40-41 `budget`/`lane_guide` fallbacks with identical
+  routing); independent D2/D3 samples are SES-identical. Merged main `2760474`
+  (PathFinder present congestion + SES-DRC verifier) and wired
+  `present_congestion: self.present_congestion_active(map, soft)` in the hook
+  with fallback/identity tests (`gpu_search_falls_back_when_present_congestion_is_active`,
+  `gpu_search_keeps_present_congestion_routing`); G-Cell `coarse_guided =
+  self.coarse.is_some()` wiring and tests are the remaining sync after PR #74.
+  Default stays off.
   Evidence directories: `reference/scratch/gpu_search/review/` (gpu-profiler)
   and `reference/scratch/gpu_search/measure/` (gpu-astar).
 
+- Independent SES DRC verifier (unreleased, module 8): `src/ses.rs` now reads
+  the SES it writes (quoted names, resolution scopes, `library_out` padstacks,
+  protected/unprotected fixed wires and vias, locks and placement) and
+  `src/verify.rs` reloads the original design, reconstructs placement-search
+  moves from the SES placement, matches SES copper one-to-one against existing
+  board copper (fixed/new split, protect drift), reruns
+  `drc::check_board_with_options` with the route's resolved options and compares
+  placement, routed copper, padstacks, violation multisets/counts,
+  `items_checked` and `fixed_input_dfm_findings` with the in-memory route.
+  User surface: CLI `--verify_ses true`, `--ses <file>`, `--ses_report
+  <file>`; MCP `route.verify_ses`/`ses_verification_output` and
+  `drc.ses`/`drc.ses_text`; report schema `rurouting-ses-verification/1`.
+  Default routing, SES bytes, DRC JSON and MCP result shape are unchanged when
+  off. The exact DRC engine is shared (independence is from routing state and
+  the SES round-trip); standalone `--ses` has no in-memory comparison.
+  Validation (debug binary at `bed20fd` with `--router.gpu.enabled=false` for
+  the route runs): route-time verification agreed with the in-memory DRC with
+  0 mismatches on D2 synthetic `00000` (7 wires/2 vias), D3-A `0001` (3/0),
+  D3-B `0004` (38/38 routed, 56 wires/18 vias), D3-C `0473` (192/100) and
+  D* D2 `00000` placement search (2 moved components, 7/2); D2 `00000` SES
+  bytes were identical with the flag on/off and flag-off DRC JSON had no
+  `ses_verification`/`verify_ses` fields (the reviewer independently confirmed
+  `two_pin` SES and DRC JSON byte-identical to main `ecc8cc7`). Standalone
+  verification of the recorded 0.4.0 `0473` SES passed clean; the recorded
+  0.4.0 `0496` fan SES verified structurally (173 wires/90 vias, 0
+  mismatches) with 96 `hole_clearance` findings under the default 250 um DFM
+  (0 with hole clearances disabled), and the regression `0496` SES showed 95;
+  these are dense-via DFM policy findings that KiCad's default DRC does not
+  report, not round-trip drift. Tests: 10 verifier unit tests, 5 SES reader
+  tests, 3 new CLI tests, 3 new MCP tests; default and
+  `--no-default-features` test suites plus clippy are run before the PR.
+
+- Opt-in PathFinder-style present-congestion negotiation (2027-01-02, branch
+  `feat/pathfinder-present`, default off): `--router.autorouter.present_congestion`
+  keeps an optional per-layer/per-cell routed-copper load (`Vec<u16>`, same
+  clearance footprint as `blocked`; allocated only when enabled) on
+  `ObstacleMap`, charges `present_congestion_weight * min(load, 16)` (default
+  weight 8) only on foreign-occupied cells in soft/rip-up searches, and keeps
+  hard search legal-only without present cost. Failed-round overuse feedback
+  deposits `present_congestion_history_step` (default 10) once per foreign
+  present corridor cell per round; memory estimate adds 2 bytes/layer-cell/
+  class when enabled. GPU hybrid search (separate branch) must fall back to CPU
+  while `soft && present_weight > 0 && !map.present.is_empty()`. Weight-8 hard
+  D3-C slice (0473/0520/0546/0599/0626): flag-off fields match current main
+  (0473 1276.700736 mm / 100 vias / 419 tracks includes the optimizer-parallel
+  delta); flag-on keeps 5/5 Clean Pass, 0 unconnected/DRC, 0473 1276.900736 /
+  100 / 419 (harness 6.36 -> 8.99 s; back-to-back 6.37 vs 6.23 s), 0520/0546/
+  0599 geometry identical, 0626 1870.562525 / 118 / 570 vs 1866.594253 / 118 /
+  571 (back-to-back 11.83 vs 13.58 s). Weight 20 (original default) on 0473
+  caused 17 passes/3 rounds/337M nodes/164.9 s for 1237.891748 / 84 vias;
+  weight 20 with history step 0 still 19 passes/4 rounds/375M nodes/217 s,
+  while weight 0/history 10 and weight 8/4 stayed 1 pass/~6 s. Remaining
+  validation (0083, D2/D3-A/D3-B samples, 0496/dense, main-binary flag-off
+  comparison) pending; option remains opt-in/default-off.
 - Multi-pin A* attach (unreleased, after v0.4.0): main-round connections of
   MST-decomposed multi-pin nets add the pad cells of every pin in the
   connection's current connected component to the A* source set, so branches
@@ -579,11 +642,14 @@ that still need a home there:
   recommended first increments are diagnostics-only, then opt-in corridor
   guidance), full PathFinder present-congestion occupancy, copper-cell
   mid-trace attach, push-and-shove (currently a documented non-goal), CP-SAT or
-  local exact repair, portfolio racing, diff-pair packing/meander, and an SES
-  reader for an independent DSN-to-SES DRC check. Recommended next order after
-  multi-pin attach: G-Cell diagnostics/corridor first, then PathFinder present
-  congestion, then portfolio; keep every stage gated and rerun 247 base + D*
-  before defaulting. The audit has exact hook points and risk notes.
+  local exact repair, portfolio racing, and diff-pair packing/meander. The SES
+  reader and independent DSN-to-SES exact DRC verifier (module 8) are now
+  implemented opt-in (`--verify_ses`/`--ses`, MCP `route.verify_ses` and
+  `drc.ses`/`ses_text`); default routing/SES output is unchanged. Recommended
+  next order after multi-pin attach: G-Cell diagnostics/corridor first, then
+  PathFinder present congestion, then portfolio; keep every stage gated and
+  rerun 247 base + D* before defaulting. The audit has exact hook points and
+  risk notes.
 - GPU acceleration roadmap (2027-01-01): GPU map rasterization is exact but not
   a speedup at current sizes; optimizer A* is the hottest stage (D2 78%,
   `0520` 93%, `0599` 73%, `0083` 48%). Exact reverse reachability (stage 1) is
