@@ -128,7 +128,7 @@ struct Cli {
     checkpoint_drc: Option<bool>,
     checkpoint_output: Option<PathBuf>,
     checkpoint_drc_output: Option<PathBuf>,
-    verify_ses: Option<bool>,
+    verify_ses: Option<verify::VerifySesMode>,
     ses: Option<PathBuf>,
     ses_report: Option<PathBuf>,
     placement: Option<bool>,
@@ -265,6 +265,7 @@ pub fn run(args: &[String]) -> ExitCode {
         oscillation_detection: cli.oscillation_detection.unwrap_or(true),
         oscillation_round_limit: cli.oscillation_round_limit.unwrap_or(2),
         keep_best_pass: cli.keep_best_pass.unwrap_or(false),
+        verify_ses: cli.verify_ses.unwrap_or_default(),
         grid_pitch_um: cli.grid_pitch_um,
         max_grid_cells_per_layer: cli.max_grid_cells_per_layer.unwrap_or(4_000_000),
         max_grid_refinements: cli.max_grid_refinements.unwrap_or(2),
@@ -437,7 +438,7 @@ pub fn run(args: &[String]) -> ExitCode {
             || cli.checkpoint_drc_output.is_some()
             || cli.ses.is_some()
             || cli.ses_report.is_some()
-            || cli.verify_ses == Some(true);
+            || matches!(cli.verify_ses, Some(verify::VerifySesMode::Always));
         if output_requested {
             eprintln!(
                 "rurouting: profile prints a short summary to stdout and does not write route, DRC or placement outputs"
@@ -452,15 +453,21 @@ pub fn run(args: &[String]) -> ExitCode {
         println!("{}", profile_summary(&profile));
         return ExitCode::SUCCESS;
     }
-    let verify_requested = cli.verify_ses.unwrap_or(false);
+    let verify_mode = config.verify_ses;
     if cli.ses.is_some() {
         if cli.output.is_some() {
             eprintln!("rurouting: --ses verifies an existing SES and cannot be combined with -do");
             return ExitCode::from(2);
         }
-        if verify_requested {
+        if verify_mode == verify::VerifySesMode::Always {
             eprintln!(
-                "rurouting: --ses verifies an existing SES; do not combine it with --verify_ses true"
+                "rurouting: --ses verifies an existing SES; do not combine it with --verify_ses true/always"
+            );
+            return ExitCode::from(2);
+        }
+        if verify_mode == verify::VerifySesMode::Never {
+            eprintln!(
+                "rurouting: --ses verifies an existing SES; do not combine it with --verify_ses false/never"
             );
             return ExitCode::from(2);
         }
@@ -477,8 +484,10 @@ pub fn run(args: &[String]) -> ExitCode {
             );
             return ExitCode::from(2);
         }
-    } else if cli.ses_report.is_some() && !verify_requested {
-        eprintln!("rurouting: --ses_report requires --ses <file> or --verify_ses true");
+    } else if cli.ses_report.is_some() && verify_mode == verify::VerifySesMode::Never {
+        eprintln!(
+            "rurouting: --ses_report requires --ses <file> or an enabled verification (verify_ses is never)"
+        );
         return ExitCode::from(2);
     }
     if let Some(ses_path) = cli.ses.as_deref() {
@@ -592,13 +601,23 @@ pub fn run(args: &[String]) -> ExitCode {
     });
     let original_board = board.clone();
     let routing_started = std::time::Instant::now();
-    let outcome = if cli.routing_enabled.unwrap_or(true)
-        && (cli.output.is_some()
-            || checkpoint_writer.is_some()
-            || config.placement.enabled
-            || placement_outputs_requested
-            || verify_requested)
-    {
+    let routing_requested = cli.output.is_some()
+        || checkpoint_writer.is_some()
+        || config.placement.enabled
+        || placement_outputs_requested
+        || cli.ses_report.is_some()
+        || verify_mode == verify::VerifySesMode::Always;
+    let routing_ran = cli.routing_enabled.unwrap_or(true) && routing_requested;
+    let verify_runs = match verify_mode {
+        verify::VerifySesMode::Auto => routing_ran || cli.ses_report.is_some(),
+        verify::VerifySesMode::Always => true,
+        verify::VerifySesMode::Never => false,
+    };
+    let verification_reported = verify_runs
+        && (verify_mode == verify::VerifySesMode::Always
+            || cli.drc.is_some()
+            || cli.ses_report.is_some());
+    let outcome = if routing_ran {
         let control = router::RouteControl::unlimited().with_snapshot_sink(checkpoint_sink);
         Some(placement::search_and_route(
             &board,
@@ -910,7 +929,7 @@ pub fn run(args: &[String]) -> ExitCode {
         println!("adjusted pcb: {}", path.display());
     }
     let mut final_report = None;
-    let ses_text = if cli.output.is_some() || verify_requested {
+    let ses_text = if cli.output.is_some() || verify_runs {
         Some(ses::write_ses(&board, traces, vias, &session_name))
     } else {
         None
@@ -924,7 +943,7 @@ pub fn run(args: &[String]) -> ExitCode {
         println!("wrote {}", output.display());
     }
     let mut memory_report = None;
-    if cli.drc.is_some() || verify_requested {
+    if cli.drc.is_some() || verify_runs {
         let mut report = drc::check_board_with_options(
             &board,
             traces,
@@ -941,7 +960,7 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     let mut verification_diagnostics: Vec<crate::model::Diagnostic> = Vec::new();
     let mut verification_json: Option<Value> = None;
-    if verify_requested {
+    if verify_runs {
         let Some(report) = memory_report.as_ref() else {
             eprintln!(
                 "rurouting: internal error: in-memory DRC report missing for SES verification"
@@ -989,21 +1008,26 @@ pub fn run(args: &[String]) -> ExitCode {
             }
         };
         let value = verification.to_json();
-        for diagnostic in verification.diagnostics() {
-            if diagnostic.severity == "info" {
-                println!("ses verification: {}", diagnostic.message);
-            } else {
-                eprintln!("warning: {}", diagnostic.message);
+        let quiet = !verification_reported;
+        // A bare auto route stays silent when verification passes so default
+        // pure-route output is unchanged; failures are always reported.
+        if !quiet || !verification.verified() {
+            for diagnostic in verification.diagnostics() {
+                if diagnostic.severity == "info" {
+                    println!("ses verification: {}", diagnostic.message);
+                } else {
+                    eprintln!("warning: {}", diagnostic.message);
+                }
             }
-        }
-        if let Some(items) = value["mismatches"].as_array() {
-            for entry in items.iter().take(20) {
-                eprintln!(
-                    "ses verification mismatch: [{}] {}: {}",
-                    entry["section"].as_str().unwrap_or("?"),
-                    entry["code"].as_str().unwrap_or("?"),
-                    entry["message"].as_str().unwrap_or("?")
-                );
+            if let Some(items) = value["mismatches"].as_array() {
+                for entry in items.iter().take(20) {
+                    eprintln!(
+                        "ses verification mismatch: [{}] {}: {}",
+                        entry["section"].as_str().unwrap_or("?"),
+                        entry["code"].as_str().unwrap_or("?"),
+                        entry["message"].as_str().unwrap_or("?")
+                    );
+                }
             }
         }
         if let Some(path) = cli.ses_report.as_deref() {
@@ -1013,7 +1037,9 @@ pub fn run(args: &[String]) -> ExitCode {
             }
             println!("ses report: {}", path.display());
         }
-        if !verification.verified() || !verification.drc_clean() {
+        // Auto verification on a bare route does not gate on DRC findings;
+        // explicit modes and report/DRC requests keep the clean-DRC gate.
+        if !verification.verified() || (verification_reported && !verification.drc_clean()) {
             exit_code = ExitCode::from(1);
         }
         verification_diagnostics = verification.diagnostics().to_vec();
@@ -1046,8 +1072,12 @@ pub fn run(args: &[String]) -> ExitCode {
         value["diagnostics"] = serde_json::json!(engine::diagnostics_json(&report_diagnostics));
         value["fixed_copper"] = engine::fixed_copper_json(&loaded.fixed_copper);
         let mut effective_options = engine::drc_effective_options_json(&board, &config);
-        if verify_requested && let Some(object) = effective_options.as_object_mut() {
-            object.insert("verify_ses".to_string(), serde_json::json!(true));
+        if let Some(object) = effective_options.as_object_mut() {
+            object.insert(
+                "verify_ses".to_string(),
+                serde_json::json!(verify_mode.as_str()),
+            );
+            object.insert("verify_ses_ran".to_string(), serde_json::json!(verify_runs));
         }
         value["effective_options"] = effective_options;
         if let Some(verification) = &verification_json {
@@ -1119,7 +1149,7 @@ pub fn run(args: &[String]) -> ExitCode {
         && cli.drc.is_none()
         && checkpoint_writer.is_none()
         && !config.placement.enabled
-        && !verify_requested
+        && !verify_runs
     {
         println!("no output requested; parsed the design only");
     }
@@ -1211,7 +1241,8 @@ fn run_ses_verification(
         report_value["fixed_copper"] = engine::fixed_copper_json(fixed_copper);
         let mut effective_options = engine::drc_effective_options_json(board, config);
         if let Some(object) = effective_options.as_object_mut() {
-            object.insert("verify_ses".to_string(), serde_json::json!(true));
+            object.insert("verify_ses".to_string(), serde_json::json!("always"));
+            object.insert("verify_ses_ran".to_string(), serde_json::json!(true));
         }
         report_value["effective_options"] = effective_options;
         report_value["ses_verification"] = value.clone();
@@ -1407,8 +1438,9 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.drc = Some(PathBuf::from(take_value(args, &mut index, inline, name)?));
                 }
                 "verify_ses" | "verify-ses" => {
-                    cli.verify_ses =
-                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                    cli.verify_ses = Some(verify::VerifySesMode::parse(&take_value(
+                        args, &mut index, inline, name,
+                    )?)?);
                 }
                 "ses" => {
                     cli.ses = Some(PathBuf::from(take_value(args, &mut index, inline, name)?));
@@ -2063,11 +2095,18 @@ OPTIONS:
   -de <file>[+<extra>...]     input DSN or KiCad JSON, plus .rules/.kicad_dru/.kicad_pro/.kicad_pcb
   -do <file>                  output Specctra SES
   -drc <file>                 write a JSON DRC report
-  --verify_ses <true|false>   after routing, re-read the serialized SES and run the
-                              independent exact DRC and in-memory comparison (default false)
+  --verify_ses <auto|true|false>
+                              after routing, re-read the serialized SES and run the
+                              independent exact DRC and in-memory comparison (default
+                              auto: verify every routed run - a -drc or --ses_report
+                              request reports and gates on clean DRC, while a bare -do
+                              route verifies silently and gates only on verification
+                              failure; true/always forces routing and gates on DRC;
+                              false/never disables verification)
   --ses <file>                verify an existing SES against the design (verification-only;
                               cannot be combined with -do, placement or checkpoint outputs)
-  --ses_report <file>         write the JSON SES verification report
+  --ses_report <file>         write the JSON SES verification report (routes and verifies
+                              unless --ses is given; requires verification to be enabled)
   -mp, --router.autorouter.max_passes <n>   routing passes per round (default 10; 0 = unlimited)
   --router.autorouter.max_ripups <n>        rip-up ceiling per round (default 200; 0 = unlimited)
   --router.autorouter.pass_no_progress_limit <n>

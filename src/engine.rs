@@ -16,6 +16,7 @@ use crate::model::{Board, Diagnostic, FixedCopperSummary};
 use crate::placement::PlacementConfig;
 use crate::router::RouterOptions;
 use crate::specctra_rules;
+use crate::verify::VerifySesMode;
 
 /// Default copper-to-board-edge clearance in micrometres.
 pub const DEFAULT_COPPER_TO_EDGE_UM: f64 = 250.0;
@@ -50,6 +51,8 @@ pub struct RouteConfig {
     pub window_repair_alternates: bool,
     /// Keep and return the best pass of a round instead of its final pass.
     pub keep_best_pass: bool,
+    /// SES verification policy: `auto` (default), `always` or `never`.
+    pub verify_ses: VerifySesMode,
     /// Optional explicit grid pitch in micrometres.
     pub grid_pitch_um: Option<f64>,
     /// Maximum grid cells on one layer before automatic coarsening.
@@ -266,6 +269,7 @@ impl Default for RouteConfig {
             oscillation_round_limit: 2,
             window_repair_alternates: false,
             keep_best_pass: false,
+            verify_ses: VerifySesMode::Auto,
             grid_pitch_um: None,
             max_grid_cells_per_layer: DEFAULT_MAX_CELLS_PER_LAYER,
             max_grid_refinements: 2,
@@ -1092,6 +1096,8 @@ pub fn drc_effective_options_json(board: &Board, config: &RouteConfig) -> Value 
     let policy = FixedInputDfmPolicy::parse(&config.via_dfm_fixed_copper).unwrap_or_default();
     json!({
         "copper_to_edge_um": config.copper_to_edge_um,
+        "verify_ses": config.verify_ses.as_str(),
+        "verify_ses_ran": false,
         "via_in_pad": config.via_in_pad,
         "via_touching_pad": config.via_touching_pad,
         "hole_to_hole_clearance_um": config.hole_to_hole_clearance_um,

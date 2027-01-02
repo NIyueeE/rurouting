@@ -111,11 +111,13 @@ subset.
    findings and board-edge findings are not.
    Check `drc.new_copper_violations` and
    `drc.fixed_input_clearance_violations` separately: routing with no new
-   copper violations can still leave fixed-input DRC for the layout owner. For
-   a final round-trip gate, pass `verify_ses: true` (optionally with
-   `ses_verification_output` and `output`): the tool re-reads the serialized
-   SES, reloads the design, reruns exact DRC and compares it with the in-memory
-   route; `success` then also requires verification to pass. For long runs,
+   copper violations can still leave fixed-input DRC for the layout owner.
+   Verification is on by default (`verify_ses: auto`): the tool re-reads the
+   serialized SES, reloads the design, reruns exact DRC and compares it with
+   the in-memory route, and `success` requires verification to pass. Pass
+   `verify_ses: false` (or `"never"`) only to skip it deliberately;
+   `verify_ses: true`/`"always"` forces it even without route outputs, and
+   `ses_verification_output` writes the report. For long runs,
    use `job_submit` with the same options (and `artifacts: true` for an
    artifact job), poll `job_status`, and control it with `job_stop` or
    `job_cancel`.
@@ -187,7 +189,8 @@ routes 83/83 with clean DRC, so treat the score as triage rather than a verdict.
 
 - Omitted output paths write nothing. Use explicit paths:
   - `route`: `output` (SES), `drc_output`, `manifest_output`; optional
-    `ses_verification_output` with `verify_ses: true`.
+    `ses_verification_output` (verification is on by default; pass
+    `verify_ses: false` to disable it).
   - `layout_profile`: `output`, `manifest_output`.
   - `review`: `output`, `profile_output`, `manifest_output`.
   - `drc`: `output`, `manifest_output`.

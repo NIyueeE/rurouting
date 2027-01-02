@@ -848,8 +848,13 @@ physically from the declared resolution; identical resolutions scale by one.
 
 ## Independent SES verification
 
-`src/verify.rs` implements the opt-in independent check behind CLI
-`--verify_ses`/`--ses` and MCP `route.verify_ses`/`drc.ses`/`drc.ses_text`.
+`src/verify.rs` implements the independent check behind CLI
+`--verify_ses`/`--ses` and MCP `route.verify_ses`/`drc.ses`/`drc.ses_text`. It
+is on by default for routed runs (`verify_ses=auto`): MCP `route` reports the
+result and requires it to pass, `-drc`/`--ses_report` report and gate on clean
+DRC, and a bare CLI `-do` route verifies silently and fails only when
+verification itself fails. `--verify_ses false`/`never` disables it;
+`true`/`always` forces routing and reporting and gates on clean DRC.
 It reloads the original design from its source, re-parses the serialized SES
 and reconstructs the placement-adjusted board by applying the SES placement
 with the same pose/pad transform as placement search. The SES placement is
@@ -878,9 +883,14 @@ in-memory DRC report. The geometry engine is the shared exact `src/drc.rs`
 implementation, not a second DRC engine; independence comes from reloading
 the design and re-parsing the SES instead of reusing routing state. Standalone
 `--ses` verification has no in-memory route to compare and reports the
-structural and exact DRC checks only. The report schema is
-`rurouting-ses-verification/1`; see [Usage](usage.md#independent-ses-verification)
-for the CLI and MCP surface.
+structural and exact DRC checks only. The cost is the design reload, SES
+re-parse, comparison and a second exact DRC pass, not routing: on the release
+build standalone verification CPU is 0-13 ms across the D2, D3-A, D3-B, D3-C
+`0473` and `0496` samples (about 13 ms for `0473` and 10 ms for the `0496` fan
+SES); route-time auto-vs-never CPU deltas were within scheduler noise (-0.14 s
+to +12 ms), and default verification never changes emitted SES bytes or
+pure-route stdout/exit status. The report schema is `rurouting-ses-verification/1`; see
+[Usage](usage.md#independent-ses-verification) for the CLI and MCP surface.
 
 ## Placement micro-adjustment search
 
