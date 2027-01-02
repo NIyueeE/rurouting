@@ -161,7 +161,7 @@ struct Pipelines {
     finalize_copper: wgpu::ComputePipeline,
 }
 
-struct GpuContext {
+pub(crate) struct GpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -1196,6 +1196,23 @@ pub(crate) fn build_maps_for_test(
     )
 }
 
+/// Returns the shared GPU context for obstacle-map rasterization or for the
+/// opt-in GPU search path. The context is created on first use and reused for
+/// the lifetime of the process.
+pub(crate) fn search_context(options: &MapOptions) -> Result<Arc<GpuContext>, String> {
+    context_for(&GpuSelection::from_options(options))
+}
+
+/// Stable cache key for the shared GPU search engine selection.
+pub(crate) fn search_context_key(options: &MapOptions) -> String {
+    let selection = GpuSelection::from_options(options);
+    format!(
+        "{:?}|{}",
+        selection.backend,
+        selection.adapter.as_deref().unwrap_or("auto")
+    )
+}
+
 fn context_for(selection: &GpuSelection) -> Result<Arc<GpuContext>, String> {
     let cache = GPU_CONTEXTS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut cache = match cache.lock() {
@@ -1208,6 +1225,23 @@ fn context_for(selection: &GpuSelection) -> Result<Arc<GpuContext>, String> {
     let result = GpuContext::init(selection).map(Arc::new);
     cache.insert(selection.clone(), result.clone());
     result
+}
+
+impl GpuContext {
+    /// Device used by the opt-in GPU search kernels.
+    pub(crate) fn search_device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    /// Queue used by the opt-in GPU search kernels.
+    pub(crate) fn search_queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// Adapter limits that constrain GPU search buffers.
+    pub(crate) fn search_limits(&self) -> &wgpu::Limits {
+        &self.limits
+    }
 }
 
 fn store_last_status(status: &GpuStatus) {

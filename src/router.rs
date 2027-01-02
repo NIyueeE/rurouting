@@ -18,6 +18,9 @@ use crate::connectivity::analyze_net;
 use crate::dfm::DfmOptions;
 use crate::drc;
 use crate::geom::{BBox, Point, Shape, point_segment_within, segments_within};
+use crate::gpu_search::{
+    AttemptOutcome, AttemptRequest, GpuMapRef, GpuSearchMode, GpuSearchRuntime, GpuSearchStats,
+};
 use crate::grid::{
     EDGE_BLOCK, GpuStatus, GridPitchReason, HARD_BLOCK, MapOptions, MapSet, ObstacleMap,
     build_grid, build_grid_with_reason, build_mapset, build_mapset_parallel, net_value,
@@ -401,9 +404,9 @@ impl RouteControl {
 }
 
 #[derive(Debug, Clone)]
-struct ViaLink {
-    definition: usize,
-    other_layers: Vec<usize>,
+pub(crate) struct ViaLink {
+    pub(crate) definition: usize,
+    pub(crate) other_layers: Vec<usize>,
 }
 
 type ViaLinks = Vec<Vec<ViaLink>>;
@@ -488,6 +491,13 @@ pub struct RouterOptions {
     pub history_band_pitches: u32,
     /// Reverse-reachability pruning budget in cells; 0 disables pruning.
     pub reachability_budget_cells: usize,
+    /// Use the opt-in GPU hybrid search for searches above the node threshold.
+    pub gpu_search_enabled: bool,
+    /// CPU A* node threshold before a search may switch to the GPU field.
+    pub gpu_search_min_nodes: u64,
+    /// GPU search hand-off strategy: `prune` (default, exact CPU path) or
+    /// `path` extraction (experimental, tie order can differ from CPU).
+    pub gpu_search_mode: GpuSearchMode,
     /// Weighted via penalty used by the optimizer, in grid pitches.
     pub optimizer_via_penalty_pitches: u32,
     /// Optimizer reroutes routes longer than this percent over direct length.
@@ -573,6 +583,9 @@ impl Default for RouterOptions {
             history_step: 10,
             history_band_pitches: 8,
             reachability_budget_cells: 100_000,
+            gpu_search_enabled: false,
+            gpu_search_min_nodes: crate::gpu_search::DEFAULT_GPU_SEARCH_MIN_NODES,
+            gpu_search_mode: GpuSearchMode::Prune,
             optimizer_via_penalty_pitches: 10,
             optimizer_detour_threshold_percent: 50.0,
             optimizer_no_via_retry: true,
@@ -650,6 +663,8 @@ pub struct RouteStats {
     pub gpu_maps: usize,
     /// GPU adapter details and fallback reason.
     pub gpu_status: GpuStatus,
+    /// Structured opt-in GPU hybrid search counters.
+    pub gpu_search: GpuSearchStats,
     /// Finer-grid refinement levels that improved the routing result.
     pub grid_refinements: u32,
     /// Finer-grid refinement levels actually attempted.
@@ -909,6 +924,8 @@ struct ParallelWorkers {
     threads: usize,
     control: Option<RouteControl>,
     angle_restriction: AngleRestriction,
+    gpu: Option<Arc<GpuSearchRuntime>>,
+    gpu_mode: GpuSearchMode,
 }
 
 impl ParallelWorkers {
@@ -916,6 +933,8 @@ impl ParallelWorkers {
         threads: usize,
         control: Option<RouteControl>,
         angle_restriction: AngleRestriction,
+        gpu: Option<Arc<GpuSearchRuntime>>,
+        gpu_mode: GpuSearchMode,
     ) -> Option<Self> {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
@@ -928,6 +947,8 @@ impl ParallelWorkers {
             threads,
             control,
             angle_restriction,
+            gpu,
+            gpu_mode,
         })
     }
 
@@ -943,6 +964,9 @@ impl ParallelWorkers {
         searcher.nodes = 0;
         searcher.control.clone_from(&self.control);
         searcher.angle_restriction = self.angle_restriction;
+        searcher.gpu.clone_from(&self.gpu);
+        searcher.gpu_map = None;
+        searcher.gpu_mode = self.gpu_mode;
         searcher
     }
 
@@ -1008,6 +1032,7 @@ struct RetryTotals {
     attempts: u32,
     skipped: u32,
     sequential_retries: u32,
+    gpu_search: GpuSearchStats,
 }
 
 impl RetryTotals {
@@ -1018,6 +1043,7 @@ impl RetryTotals {
             gpu_maps: result.stats.gpu_maps,
             style_traces: result.stats.style_traces,
             rounds: result.stats.negotiation_rounds,
+            gpu_search: result.stats.gpu_search.clone(),
             ..Self::default()
         }
     }
@@ -1028,6 +1054,7 @@ impl RetryTotals {
         self.gpu_maps = self.gpu_maps.saturating_add(result.stats.gpu_maps);
         self.style_traces = self.style_traces.saturating_add(result.stats.style_traces);
         self.rounds = self.rounds.max(result.stats.negotiation_rounds);
+        self.gpu_search.merge(&result.stats.gpu_search);
     }
 
     fn finish(&self, best: &mut RoutingResult, status: RouteStatus) {
@@ -1036,6 +1063,7 @@ impl RetryTotals {
         best.stats.gpu_maps = self.gpu_maps;
         best.stats.style_traces = self.style_traces;
         best.stats.negotiation_rounds = self.rounds;
+        best.stats.gpu_search = self.gpu_search.clone();
         best.stats.grid_refinements = self.accepted;
         best.stats.grid_refinement_attempts = self.attempts;
         best.stats.grid_refinement_skipped = self.skipped;
@@ -1557,6 +1585,7 @@ fn stopped_before_maps(
                     .then(|| "routing stopped before GPU obstacle-map construction".to_string()),
                 ..GpuStatus::default()
             },
+            gpu_search: crate::gpu_search::disabled_stats(&options.map, options.gpu_search_enabled),
             grid_refinements: 0,
             grid_refinement_attempts: 0,
             grid_refinement_skipped: 0,
@@ -1611,8 +1640,21 @@ fn route_board_once(
     let via_links = build_via_links(board);
     let planes_by_net = plane_indices_by_net(board);
     let threads = effective_threads(options).min(connections.len().max(1));
+    let gpu_search = crate::gpu_search::runtime_for(
+        &options.map,
+        options.gpu_search_enabled,
+        options.gpu_search_min_nodes,
+    );
     let workers = (threads > 1)
-        .then(|| ParallelWorkers::new(threads, Some(control.clone()), options.angle_restriction))
+        .then(|| {
+            ParallelWorkers::new(
+                threads,
+                Some(control.clone()),
+                options.angle_restriction,
+                gpu_search.clone(),
+                options.gpu_search_mode,
+            )
+        })
         .flatten();
     control.report(
         RoutePhase::Grid,
@@ -1635,6 +1677,8 @@ fn route_board_once(
     };
     let mut pending_maps = initial_maps;
     let mut searcher = Searcher::new(grid, board.layers.len().max(1));
+    searcher.gpu.clone_from(&gpu_search);
+    searcher.gpu_mode = options.gpu_search_mode;
     searcher.max_steps = options.max_steps;
     searcher.via_cost = options.via_cost;
     searcher.foreign_penalty = options.foreign_net_penalty;
@@ -1974,6 +2018,10 @@ fn route_board_once(
         grid_pitch_reason,
         gpu_maps,
         gpu_status,
+        gpu_search: gpu_search.as_ref().map_or_else(
+            || crate::gpu_search::disabled_stats(&options.map, options.gpu_search_enabled),
+            |runtime| runtime.snapshot(),
+        ),
         grid_refinements: 0,
         grid_refinement_attempts: 0,
         grid_refinement_skipped: 0,
@@ -8246,6 +8294,11 @@ fn route_connection(
         ),
     };
     let via_links = via_links_for_class(env.via_links, net.class);
+    searcher.gpu_map = Some(GpuMapRef {
+        snapshot_id: env.maps.snapshot_id,
+        snapshot_version: env.maps.snapshot_version,
+        class: net.class.min(env.maps.maps.len().saturating_sub(1)),
+    });
     let path = searcher.find_path(
         map,
         board,
@@ -8353,6 +8406,11 @@ fn soft_path(
         ),
     };
     let via_links = via_links_for_class(env.via_links, net.class);
+    searcher.gpu_map = Some(GpuMapRef {
+        snapshot_id: env.maps.snapshot_id,
+        snapshot_version: env.maps.snapshot_version,
+        class: net.class.min(env.maps.maps.len().saturating_sub(1)),
+    });
     let path = searcher.find_path(
         map,
         board,
@@ -8916,6 +8974,10 @@ struct Searcher {
     via_guide: Option<ViaGuide>,
     forbid_vias: bool,
     control: Option<RouteControl>,
+    gpu: Option<Arc<GpuSearchRuntime>>,
+    gpu_map: Option<GpuMapRef>,
+    gpu_mode: GpuSearchMode,
+    gpu_prune: Option<(Vec<u32>, u32)>,
 }
 
 impl Searcher {
@@ -8941,6 +9003,10 @@ impl Searcher {
             via_guide: None,
             forbid_vias: false,
             control: None,
+            gpu: None,
+            gpu_map: None,
+            gpu_mode: GpuSearchMode::Prune,
+            gpu_prune: None,
         }
     }
 
@@ -8973,6 +9039,7 @@ impl Searcher {
         }
         let mut heap = std::mem::take(&mut self.heap);
         heap.clear();
+        self.gpu_prune = None;
         let result = self.search(
             map,
             board,
@@ -8986,6 +9053,8 @@ impl Searcher {
             &mut heap,
         );
         self.heap = heap;
+        self.gpu_map = None;
+        self.gpu_prune = None;
         result
     }
 
@@ -9044,6 +9113,7 @@ impl Searcher {
             self.parent[source] = usize::MAX;
             heap.push(Reverse(u64::from(heuristic) << 32), source);
         }
+        let mut gpu_tried = false;
         while let Some((Reverse(key), state)) = heap.pop() {
             let g_cost = low_u32(key);
             let data = self.data[state];
@@ -9070,6 +9140,77 @@ impl Searcher {
             {
                 let path = self.reconstruct(state);
                 return Some(path);
+            }
+            // Hybrid policy: after `gpu_search_min_nodes` CPU A* expansions, ask
+            // the exact GPU field once. `searcher.nodes` and `search_steps`
+            // keep counting CPU pops only; GPU work is reported separately in
+            // `RouteStats::gpu_search`. On fallback the CPU loop continues with
+            // its existing heap, parent and generation state untouched.
+            if !gpu_tried
+                && let Some(runtime) = self.gpu.as_ref()
+                && let Some(map_ref) = self.gpu_map
+                && self.search_steps >= runtime.min_nodes()
+                && (self.max_steps == 0 || self.search_steps < self.max_steps)
+            {
+                gpu_tried = true;
+                if self
+                    .control
+                    .as_ref()
+                    .is_some_and(|control| control.check_stop().is_some())
+                {
+                    return None;
+                }
+                let remaining_steps = if self.max_steps == 0 {
+                    0
+                } else {
+                    self.max_steps.saturating_sub(self.search_steps)
+                };
+                let request = AttemptRequest {
+                    map_ref,
+                    map,
+                    board,
+                    net,
+                    sources,
+                    targets,
+                    target_planes,
+                    history,
+                    soft,
+                    via_links,
+                    layer_penalty: &self.layer_penalty,
+                    via_cost: self.via_cost,
+                    foreign_penalty: self.foreign_penalty,
+                    angle_restriction: self.angle_restriction,
+                    forbid_vias: self.forbid_vias,
+                    lane_guided: self.lane_guide.is_some(),
+                    via_guided: self.via_guide.is_some(),
+                    coarse_guided: false,
+                    present_congestion: false,
+                    mode: self.gpu_mode,
+                    remaining_steps,
+                    control: self.control.as_ref(),
+                };
+                match crate::gpu_search::attempt(runtime, &request) {
+                    AttemptOutcome::Found(path) => return Some(path),
+                    AttemptOutcome::Prune { dist, bound } => {
+                        self.gpu_prune = Some((dist, bound));
+                    }
+                    AttemptOutcome::NotFound => return None,
+                    AttemptOutcome::Fallback => {}
+                }
+                if self
+                    .control
+                    .as_ref()
+                    .is_some_and(|control| control.check_stop().is_some())
+                {
+                    return None;
+                }
+            }
+            // Prune-mode field: a state whose best known cost plus the exact
+            // cost-to-go exceeds the optimal bound cannot be on an optimal
+            // path. Keeping the CPU heap, heuristic and parent order preserves
+            // the CPU route; target pops stay optimal first.
+            if self.gpu_prune_prunes(state, g_cost) {
+                continue;
             }
             let (cell_x, cell_y) = self.grid.cell_xy(cell);
             let layer_base = layer * self.cells;
@@ -9152,6 +9293,9 @@ impl Searcher {
                         .saturating_add(extra)
                         .saturating_add(history_cost);
                     let next_state = layer_base + next_cell;
+                    if self.gpu_prune_prunes(next_state, next_g) {
+                        continue;
+                    }
                     let heuristic = heuristic(next_x, next_y, &target_boxes);
                     self.relax(heap, next_state, next_g, heuristic, state);
                 }
@@ -9212,6 +9356,9 @@ impl Searcher {
                             continue;
                         }
                         let next_state = other_layer * self.cells + cell;
+                        if self.gpu_prune_prunes(next_state, via_g) {
+                            continue;
+                        }
                         self.relax(heap, next_state, via_g, via_heuristic, state);
                     }
                 }
@@ -9354,6 +9501,15 @@ impl Searcher {
             let key = (u64::from(cost.saturating_add(heuristic)) << 32) | u64::from(cost);
             heap.push(Reverse(key), state);
         }
+    }
+
+    /// Returns true when the installed prune-mode field proves `state` at
+    /// `cost` cannot lie on an optimal source-to-target route.
+    fn gpu_prune_prunes(&self, state: usize, cost: u32) -> bool {
+        self.gpu_prune.as_ref().is_some_and(|(dist, bound)| {
+            dist.get(state)
+                .is_some_and(|&remaining| cost.saturating_add(remaining) > *bound)
+        })
     }
 
     fn reconstruct(&self, state: usize) -> Vec<usize> {
@@ -9503,10 +9659,10 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        AngleRestriction, Connection, ConnectionTarget, LaneGuide, LayerBias, OptimizerContext,
-        OptimizerSummary, ParallelWorkers, RipupArgs, RoundGuardCounters, RoundStats,
-        RoundStopReason, RouteControl, RouteCopper, RouteEnv, RoutePhase, RouteProgress,
-        RouteSnapshot, RouteStatus, RouterOptions, RoutingResult, Searcher,
+        AngleRestriction, Connection, ConnectionTarget, GpuSearchMode, LaneGuide, LayerBias,
+        OptimizerContext, OptimizerSummary, ParallelWorkers, RipupArgs, RoundGuardCounters,
+        RoundStats, RoundStopReason, RouteControl, RouteCopper, RouteEnv, RoutePhase,
+        RouteProgress, RouteSnapshot, RouteStatus, RouterOptions, RoutingResult, Searcher,
         WIDE_CROSSING_BUS_LINKS, adopt_best_pass, assign_bus_layer_biases, attach_source_states,
         build_connections, build_maps, build_pin_states, build_via_links,
         connection_indices_by_net, connection_priority, create_teardrops, direct_lengths,
@@ -13902,7 +14058,13 @@ mod tests {
         let threads = options.max_threads.max(1);
         let workers = (threads > 1)
             .then(|| {
-                ParallelWorkers::new(threads, Some(control.clone()), options.angle_restriction)
+                ParallelWorkers::new(
+                    threads,
+                    Some(control.clone()),
+                    options.angle_restriction,
+                    None,
+                    GpuSearchMode::Prune,
+                )
             })
             .flatten();
         let context = OptimizerContext {
@@ -14201,5 +14363,1112 @@ mod tests {
         assert_eq!(stop, Some(RouteStatus::Stopped));
         assert_eq!(summary.improved, 2);
         assert!(summary.cost_after < summary.cost_before);
+    }
+
+    // ===== Opt-in GPU hybrid search =====
+
+    #[cfg(feature = "gpu")]
+    fn gpu_build_options() -> crate::grid::MapOptions {
+        crate::grid::MapOptions {
+            pitch: Some(100),
+            gpu: false,
+            ..crate::grid::MapOptions::default()
+        }
+    }
+
+    fn gpu_runtime_options() -> crate::grid::MapOptions {
+        crate::grid::MapOptions {
+            pitch: Some(100),
+            gpu: true,
+            gpu_policy: crate::grid::GpuPolicy::Auto,
+            gpu_adapter: None,
+            ..crate::grid::MapOptions::default()
+        }
+    }
+
+    fn gpu_route_options(map: crate::grid::MapOptions) -> RouterOptions {
+        RouterOptions {
+            map,
+            optimizer: false,
+            max_threads: 1,
+            negotiation_rounds: 1,
+            max_grid_refinements: 0,
+            ..RouterOptions::default()
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn pin_state(grid: &crate::grid::Grid, layer: usize, x: i64, y: i64) -> usize {
+        let cell = grid
+            .cell_of(Point::new(x, y))
+            .unwrap_or_else(|| panic!("no grid cell at {x},{y}"));
+        layer * grid.cells() + cell
+    }
+
+    /// Mirrors the independent search options a GPU attempt must model exactly.
+    #[cfg(feature = "gpu")]
+    #[expect(
+        clippy::struct_excessive_bools,
+        reason = "the case struct mirrors independent search options one to one"
+    )]
+    struct GpuCase<'a> {
+        board: &'a Board,
+        map: &'a crate::grid::ObstacleMap,
+        class: usize,
+        sources: Vec<usize>,
+        targets: Vec<usize>,
+        target_planes: Vec<usize>,
+        history: Vec<u32>,
+        soft: bool,
+        via_links: &'a [Vec<super::ViaLink>],
+        layer_penalty: Vec<u32>,
+        via_cost: u32,
+        foreign_penalty: u32,
+        angle: AngleRestriction,
+        forbid_vias: bool,
+        lane_guided: bool,
+        via_guided: bool,
+        coarse_guided: bool,
+        present_congestion: bool,
+        mode: crate::gpu_search::GpuSearchMode,
+    }
+
+    #[cfg(feature = "gpu")]
+    impl<'a> GpuCase<'a> {
+        fn new(
+            board: &'a Board,
+            maps: &'a crate::grid::MapSet,
+            via_links: &'a [Vec<super::ViaLink>],
+            sources: Vec<usize>,
+            targets: Vec<usize>,
+        ) -> Self {
+            let class = 0;
+            Self {
+                board,
+                map: maps.for_class(class),
+                class,
+                sources,
+                targets,
+                target_planes: Vec::new(),
+                history: Vec::new(),
+                soft: false,
+                via_links,
+                layer_penalty: vec![0; board.layers.len().max(1)],
+                via_cost: 80,
+                foreign_penalty: 200,
+                angle: AngleRestriction::FortyFiveDegree,
+                forbid_vias: false,
+                lane_guided: false,
+                via_guided: false,
+                coarse_guided: false,
+                present_congestion: false,
+                mode: crate::gpu_search::GpuSearchMode::Path,
+            }
+        }
+
+        fn map_ref(&self, maps: &crate::grid::MapSet) -> crate::gpu_search::GpuMapRef {
+            crate::gpu_search::GpuMapRef {
+                snapshot_id: maps.snapshot_id,
+                snapshot_version: maps.snapshot_version,
+                class: self.class.min(maps.maps.len().saturating_sub(1)),
+            }
+        }
+
+        fn request(
+            &self,
+            map_ref: crate::gpu_search::GpuMapRef,
+        ) -> crate::gpu_search::AttemptRequest<'_> {
+            crate::gpu_search::AttemptRequest {
+                map_ref,
+                map: self.map,
+                board: self.board,
+                net: 0,
+                sources: &self.sources,
+                targets: &self.targets,
+                target_planes: &self.target_planes,
+                history: &self.history,
+                soft: self.soft,
+                via_links: self.via_links,
+                layer_penalty: &self.layer_penalty,
+                via_cost: self.via_cost,
+                foreign_penalty: self.foreign_penalty,
+                angle_restriction: self.angle,
+                forbid_vias: self.forbid_vias,
+                lane_guided: self.lane_guided,
+                via_guided: self.via_guided,
+                coarse_guided: self.coarse_guided,
+                present_congestion: self.present_congestion,
+                mode: self.mode,
+                remaining_steps: 0,
+                control: None,
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn cpu_search_case(case: &GpuCase<'_>) -> Option<Vec<usize>> {
+        let layers = case.board.layers.len().max(1);
+        let mut searcher = Searcher::new(case.map.grid, layers);
+        searcher.max_steps = 10_000_000;
+        searcher.via_cost = case.via_cost;
+        searcher.foreign_penalty = case.foreign_penalty;
+        searcher.layer_penalty = case.layer_penalty.clone();
+        searcher.angle_restriction = case.angle;
+        searcher.forbid_vias = case.forbid_vias;
+        searcher.find_path(
+            case.map,
+            case.board,
+            0,
+            &case.sources,
+            &case.targets,
+            &case.target_planes,
+            &case.history,
+            case.soft,
+            case.via_links,
+        )
+    }
+
+    /// Runs CPU and GPU searches for one case and asserts exact cost, validity
+    /// and optimality parity. Returns `None` when no GPU adapter is available.
+    #[cfg(feature = "gpu")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "path and prune parity share setup and field consistency checks"
+    )]
+    fn run_gpu_parity(
+        case: &GpuCase<'_>,
+        maps: &crate::grid::MapSet,
+    ) -> Option<crate::gpu_search::GpuSearchStats> {
+        let map_ref = case.map_ref(maps);
+        let cpu_path = cpu_search_case(case);
+        let request = case.request(map_ref);
+        let cpu_cost = cpu_path.as_ref().map(|path| {
+            crate::gpu_search::path_cost(&request, path)
+                .unwrap_or_else(|| panic!("CPU path failed forward cost validation"))
+        });
+        let runtime = crate::gpu_search::runtime_for(&gpu_runtime_options(), true, 0)
+            .unwrap_or_else(|| panic!("GPU search runtime missing under the gpu feature"));
+        let outcome = crate::gpu_search::attempt(&runtime, &request);
+        let stats = runtime.snapshot();
+        if stats.fallbacks > 0
+            && stats.reasons.keys().all(|reason| {
+                matches!(reason.as_str(), "device_unavailable" | "engine_init_failed")
+            })
+        {
+            eprintln!("GPU adapter unavailable; skipping search parity assertion");
+            return None;
+        }
+        match outcome {
+            crate::gpu_search::AttemptOutcome::Found(path) => {
+                let gpu_cost = crate::gpu_search::path_cost(&request, &path)
+                    .unwrap_or_else(|| panic!("GPU path failed forward cost validation"));
+                assert!(
+                    cpu_path.is_some(),
+                    "GPU found a path while CPU reported none"
+                );
+                assert_eq!(
+                    Some(gpu_cost),
+                    cpu_cost,
+                    "GPU path cost must equal the CPU optimal cost"
+                );
+                assert!(
+                    case.sources.contains(&path[0]),
+                    "GPU path must start at a source state"
+                );
+                assert!(
+                    case.targets.contains(&path[path.len().saturating_sub(1)]),
+                    "GPU path must end at a target state"
+                );
+                assert_eq!(stats.fields, 1);
+                assert_eq!(stats.fallbacks, 0);
+                assert_eq!(stats.routes, 1);
+            }
+            crate::gpu_search::AttemptOutcome::NotFound => {
+                assert!(
+                    cpu_path.is_none(),
+                    "GPU reported unreachable while CPU found a path"
+                );
+                assert_eq!(stats.fields, 1);
+                assert_eq!(stats.fallbacks, 0);
+            }
+            crate::gpu_search::AttemptOutcome::Fallback => {
+                panic!("unexpected GPU search fallback: {:?}", stats.reasons);
+            }
+            crate::gpu_search::AttemptOutcome::Prune { .. } => {
+                panic!("path-mode request must not return a prune field");
+            }
+        }
+        // Prune mode must expose the same optimal bound and a cost-to-go field
+        // consistent with the CPU path.
+        let mut prune_request = case.request(map_ref);
+        prune_request.mode = crate::gpu_search::GpuSearchMode::Prune;
+        let prune_runtime = crate::gpu_search::runtime_for(&gpu_runtime_options(), true, 0)
+            .unwrap_or_else(|| panic!("GPU search runtime missing under the gpu feature"));
+        let prune_outcome = crate::gpu_search::attempt(&prune_runtime, &prune_request);
+        let prune_stats = prune_runtime.snapshot();
+        match prune_outcome {
+            crate::gpu_search::AttemptOutcome::Prune { dist, bound } => {
+                assert_eq!(
+                    Some(bound),
+                    cpu_cost,
+                    "prune bound must equal the CPU optimal cost"
+                );
+                assert_eq!(
+                    dist.len(),
+                    case.board.layers.len().max(1) * case.map.grid.cells(),
+                    "prune field must cover every state"
+                );
+                let min_source = case
+                    .sources
+                    .iter()
+                    .filter_map(|source| dist.get(*source).copied())
+                    .min();
+                assert_eq!(
+                    min_source,
+                    Some(bound),
+                    "prune bound must be the minimum source cost-to-go"
+                );
+                for &target in &case.targets {
+                    assert_eq!(
+                        dist.get(target).copied(),
+                        Some(0),
+                        "target states must be seeded at zero"
+                    );
+                }
+                let Some(cpu_path) = cpu_path.as_ref() else {
+                    panic!("prune bound requires a CPU path");
+                };
+                for &state in cpu_path {
+                    let remaining = dist.get(state).copied().unwrap_or(u32::MAX);
+                    assert!(
+                        remaining <= bound,
+                        "CPU path state {state} has cost-to-go {remaining} above bound {bound}"
+                    );
+                }
+                assert_eq!(prune_stats.fields, 1);
+                assert_eq!(prune_stats.pruned, 1);
+                assert_eq!(prune_stats.routes, 0);
+                assert_eq!(prune_stats.fallbacks, 0);
+            }
+            crate::gpu_search::AttemptOutcome::Found(path) => {
+                assert_eq!(
+                    path.len(),
+                    1,
+                    "only a source/target overlap is a direct path"
+                );
+                assert_eq!(
+                    crate::gpu_search::path_cost(&prune_request, &path),
+                    cpu_cost,
+                    "prune overlap path must match the CPU cost"
+                );
+            }
+            crate::gpu_search::AttemptOutcome::NotFound => {
+                assert!(
+                    cpu_cost.is_none(),
+                    "prune field reported unreachable while CPU found a path"
+                );
+                assert_eq!(prune_stats.fields, 1);
+                assert_eq!(prune_stats.routes, 0);
+            }
+            crate::gpu_search::AttemptOutcome::Fallback => {
+                panic!("unexpected prune-mode fallback: {:?}", prune_stats.reasons);
+            }
+        }
+        Some(stats)
+    }
+
+    #[cfg(feature = "gpu")]
+    fn expect_gpu_fallback(
+        runtime: &crate::gpu_search::GpuSearchRuntime,
+        case: &GpuCase<'_>,
+        maps: &crate::grid::MapSet,
+        expected: &str,
+    ) {
+        let request = case.request(case.map_ref(maps));
+        let outcome = crate::gpu_search::attempt(runtime, &request);
+        assert!(
+            matches!(outcome, crate::gpu_search::AttemptOutcome::Fallback),
+            "{expected} must fall back to CPU"
+        );
+        let stats = runtime.snapshot();
+        assert!(
+            stats.reasons.contains_key(expected),
+            "missing fallback reason {expected}: {:?}",
+            stats.reasons
+        );
+    }
+
+    fn detour_board() -> Board {
+        let mut board = two_pin_board();
+        board.keepouts.push(Keepout {
+            name: String::new(),
+            layers: vec![0],
+            shape: Shape::Polygon {
+                points: vec![
+                    Point::new(9_000, 3_000),
+                    Point::new(11_000, 3_000),
+                    Point::new(11_000, 7_000),
+                    Point::new(9_000, 7_000),
+                ],
+            },
+        });
+        board
+    }
+
+    #[cfg(feature = "gpu")]
+    fn via_board(target_layer: usize, with_keepout: bool) -> Board {
+        let mut board = two_pin_board();
+        board.layers.push(Layer {
+            name: "B.Cu".to_string(),
+            signal: true,
+        });
+        board.pads[1].layer = target_layer;
+        board.vias = vec![ViaDef {
+            name: "Via[0-1]".to_string(),
+            shapes: vec![
+                (
+                    0,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 300,
+                    },
+                ),
+                (
+                    1,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 300,
+                    },
+                ),
+            ],
+            radius: 300,
+            drill: None,
+        }];
+        if with_keepout {
+            board.keepouts.push(Keepout {
+                name: String::new(),
+                layers: vec![0],
+                shape: Shape::Polygon {
+                    points: vec![
+                        Point::new(9_000, 3_000),
+                        Point::new(11_000, 3_000),
+                        Point::new(11_000, 7_000),
+                        Point::new(9_000, 7_000),
+                    ],
+                },
+            });
+        }
+        board
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_matches_cpu_on_straight_board() {
+        let board = two_pin_board();
+        let maps = build_maps(&board, &gpu_build_options(), None, &DfmOptions::default());
+        let links = build_via_links(&board);
+        let links = super::via_links_for_class(&links, 0);
+        let s = pin_state(&maps.grid, 0, 3_000, 5_000);
+        let t = pin_state(&maps.grid, 0, 17_000, 5_000);
+        let case = GpuCase::new(&board, &maps, links, vec![s], vec![t]);
+        let _ = run_gpu_parity(&case, &maps);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_matches_cpu_on_detour_and_ninety_degree() {
+        let board = detour_board();
+        let maps = build_maps(&board, &gpu_build_options(), None, &DfmOptions::default());
+        let links = build_via_links(&board);
+        let links = super::via_links_for_class(&links, 0);
+        let s = pin_state(&maps.grid, 0, 3_000, 5_000);
+        let t = pin_state(&maps.grid, 0, 17_000, 5_000);
+        for angle in [
+            AngleRestriction::FortyFiveDegree,
+            AngleRestriction::NinetyDegree,
+        ] {
+            let mut case = GpuCase::new(&board, &maps, links, vec![s], vec![t]);
+            case.angle = angle;
+            let _ = run_gpu_parity(&case, &maps);
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_matches_cpu_on_via_board_and_forbid_vias() {
+        let board = via_board(1, false);
+        let maps = build_maps(&board, &gpu_build_options(), None, &DfmOptions::default());
+        let links = build_via_links(&board);
+        let links = super::via_links_for_class(&links, 0);
+        let cells = maps.grid.cells();
+        let s = pin_state(&maps.grid, 0, 3_000, 5_000);
+        let t = pin_state(&maps.grid, 1, 17_000, 5_000);
+        let case = GpuCase::new(&board, &maps, links, vec![s], vec![t]);
+        let _ = run_gpu_parity(&case, &maps);
+        let cpu = cpu_search_case(&case).unwrap_or_else(|| panic!("CPU via path missing"));
+        assert!(
+            cpu.windows(2)
+                .any(|pair| pair[0] / cells != pair[1] / cells),
+            "a layer change needs a via"
+        );
+        let mut forbid = GpuCase::new(&board, &maps, links, vec![s], vec![t]);
+        forbid.forbid_vias = true;
+        let _ = run_gpu_parity(&forbid, &maps);
+        assert!(cpu_search_case(&forbid).is_none());
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_matches_cpu_with_layer_penalty_and_history() {
+        let board = via_board(0, true);
+        let maps = build_maps(&board, &gpu_build_options(), None, &DfmOptions::default());
+        let links = build_via_links(&board);
+        let links = super::via_links_for_class(&links, 0);
+        let cells = maps.grid.cells();
+        let s = pin_state(&maps.grid, 0, 3_000, 5_000);
+        let t = pin_state(&maps.grid, 0, 17_000, 5_000);
+        let mut case = GpuCase::new(&board, &maps, links, vec![s], vec![t]);
+        case.layer_penalty = vec![400, 0];
+        let _ = run_gpu_parity(&case, &maps);
+        let cpu = cpu_search_case(&case).unwrap_or_else(|| panic!("CPU layer-bias path missing"));
+        assert!(
+            cpu.iter().any(|state| state / cells == 1),
+            "layer penalty should push the path onto the back layer"
+        );
+        let mut history = vec![0_u32; cells];
+        for (cell, value) in history.iter_mut().enumerate() {
+            let center = maps.grid.center(cell);
+            if (4_000..=6_000).contains(&center.y) {
+                *value = 200;
+            }
+        }
+        case.layer_penalty = vec![0, 0];
+        case.history = history;
+        let _ = run_gpu_parity(&case, &maps);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_matches_cpu_in_soft_mode() {
+        let mut board = two_pin_board();
+        board.nets.push(Net {
+            name: "OTHER".to_string(),
+            class: 0,
+            pins: Vec::new(),
+            fromto: Vec::new(),
+        });
+        board.classes[0].nets.push(1);
+        board.traces.push(Trace {
+            net: 1,
+            layer: 0,
+            width: 300,
+            points: vec![Point::new(10_000, 2_000), Point::new(10_000, 8_000)],
+            protected: false,
+        });
+        let maps = build_maps(&board, &gpu_build_options(), None, &DfmOptions::default());
+        let links = build_via_links(&board);
+        let links = super::via_links_for_class(&links, 0);
+        let s = pin_state(&maps.grid, 0, 3_000, 5_000);
+        let t = pin_state(&maps.grid, 0, 17_000, 5_000);
+        let mut case = GpuCase::new(&board, &maps, links, vec![s], vec![t]);
+        case.soft = true;
+        let _ = run_gpu_parity(&case, &maps);
+        let cpu = cpu_search_case(&case).unwrap_or_else(|| panic!("CPU soft path missing"));
+        let request = case.request(case.map_ref(&maps));
+        assert!(
+            crate::gpu_search::path_cost(&request, &cpu).is_some(),
+            "soft path must validate"
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_early_stop_matches_cpu_with_many_targets() {
+        let board = two_pin_board();
+        let maps = build_maps(&board, &gpu_build_options(), None, &DfmOptions::default());
+        let links = build_via_links(&board);
+        let links = super::via_links_for_class(&links, 0);
+        let grid = maps.grid;
+        let s = pin_state(&grid, 0, 3_000, 5_000);
+        let map = maps.for_class(0);
+        let target_cell = grid
+            .cell_of(Point::new(17_000, 5_000))
+            .unwrap_or_else(|| panic!("target cell"));
+        let (tx, ty) = grid.cell_xy(target_cell);
+        let mut targets = Vec::new();
+        for dy in -3_i64..=3 {
+            for dx in -3_i64..=3 {
+                let nx = i64::try_from(tx).unwrap_or(0) + dx;
+                let ny = i64::try_from(ty).unwrap_or(0) + dy;
+                let Ok(nx) = usize::try_from(nx) else {
+                    continue;
+                };
+                let Ok(ny) = usize::try_from(ny) else {
+                    continue;
+                };
+                if nx >= grid.width || ny >= grid.height {
+                    continue;
+                }
+                let cell = ny * grid.width + nx;
+                if map.trace_passable(0, cell, 0) {
+                    targets.push(cell);
+                }
+            }
+        }
+        assert!(targets.len() > 4, "expected several passable target states");
+        let case = GpuCase::new(&board, &maps, links, vec![s], targets);
+        let _ = run_gpu_parity(&case, &maps);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_path_is_deterministic_across_runs() {
+        let board = detour_board();
+        let maps = build_maps(&board, &gpu_build_options(), None, &DfmOptions::default());
+        let links = build_via_links(&board);
+        let links = super::via_links_for_class(&links, 0);
+        let s = pin_state(&maps.grid, 0, 3_000, 5_000);
+        let t = pin_state(&maps.grid, 0, 17_000, 5_000);
+        let case = GpuCase::new(&board, &maps, links, vec![s], vec![t]);
+        let runtime = crate::gpu_search::runtime_for(&gpu_runtime_options(), true, 0)
+            .unwrap_or_else(|| panic!("GPU search runtime missing"));
+        let request = case.request(case.map_ref(&maps));
+        let first = crate::gpu_search::attempt(&runtime, &request);
+        let second = crate::gpu_search::attempt(&runtime, &request);
+        match (first, second) {
+            (
+                crate::gpu_search::AttemptOutcome::Found(a),
+                crate::gpu_search::AttemptOutcome::Found(b),
+            ) => assert_eq!(a, b, "GPU field paths must be deterministic"),
+            (
+                crate::gpu_search::AttemptOutcome::Fallback,
+                crate::gpu_search::AttemptOutcome::Fallback,
+            ) => eprintln!("GPU adapter unavailable; skipping determinism assertion"),
+            _ => panic!("repeated GPU attempts must agree"),
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_soft_matches_cpu_with_blocked_source() {
+        let board = two_pin_board();
+        let mut maps = build_maps(&board, &gpu_build_options(), None, &DfmOptions::default());
+        let links = build_via_links(&board);
+        let links = super::via_links_for_class(&links, 0);
+        let cells = maps.grid.cells();
+        let s = pin_state(&maps.grid, 0, 3_000, 5_000);
+        let t = pin_state(&maps.grid, 0, 17_000, 5_000);
+        // Soft searches start from unfiltered pin cells; a HARD/EDGE-blocked
+        // source cell must still be reachable in the reverse field.
+        maps.maps[0].blocked[s % cells] = crate::grid::HARD_BLOCK;
+        let mut case = GpuCase::new(&board, &maps, links, vec![s], vec![t]);
+        case.soft = true;
+        let cpu = cpu_search_case(&case);
+        assert!(
+            cpu.is_some(),
+            "CPU soft search should start from a blocked source cell"
+        );
+        let _ = run_gpu_parity(&case, &maps);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_handles_multi_source_multi_target_and_overlap() {
+        let board = two_pin_board();
+        let maps = build_maps(&board, &gpu_build_options(), None, &DfmOptions::default());
+        let links = build_via_links(&board);
+        let links = super::via_links_for_class(&links, 0);
+        let s = pin_state(&maps.grid, 0, 3_000, 5_000);
+        let t = pin_state(&maps.grid, 0, 17_000, 5_000);
+        let alt_source = pin_state(&maps.grid, 0, 3_000, 12_000);
+        let alt_target = pin_state(&maps.grid, 0, 12_000, 5_000);
+        let case = GpuCase::new(
+            &board,
+            &maps,
+            links,
+            vec![s, alt_source],
+            vec![t, alt_target],
+        );
+        let _ = run_gpu_parity(&case, &maps);
+        // Overlap: a source that is also a target is the zero-cost path [state].
+        let overlap = GpuCase::new(&board, &maps, links, vec![s], vec![s]);
+        let runtime = crate::gpu_search::runtime_for(&gpu_runtime_options(), true, 0)
+            .unwrap_or_else(|| panic!("GPU search runtime missing"));
+        let request = overlap.request(overlap.map_ref(&maps));
+        match crate::gpu_search::attempt(&runtime, &request) {
+            crate::gpu_search::AttemptOutcome::Found(path) => {
+                assert_eq!(path, vec![s]);
+                assert_eq!(crate::gpu_search::path_cost(&request, &path), Some(0));
+            }
+            crate::gpu_search::AttemptOutcome::Fallback => {
+                eprintln!("GPU adapter unavailable; skipping overlap assertion");
+            }
+            crate::gpu_search::AttemptOutcome::NotFound => {
+                panic!("source/target overlap must be found")
+            }
+            crate::gpu_search::AttemptOutcome::Prune { .. } => {
+                panic!("overlap must use the direct path shortcut")
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_ignores_out_of_range_states() {
+        let board = two_pin_board();
+        let maps = build_maps(&board, &gpu_build_options(), None, &DfmOptions::default());
+        let links = build_via_links(&board);
+        let links = super::via_links_for_class(&links, 0);
+        let s = pin_state(&maps.grid, 0, 3_000, 5_000);
+        let t = pin_state(&maps.grid, 0, 17_000, 5_000);
+        let runtime = crate::gpu_search::runtime_for(&gpu_runtime_options(), true, 0)
+            .unwrap_or_else(|| panic!("GPU search runtime missing"));
+        let valid = GpuCase::new(&board, &maps, links, vec![s], vec![t]);
+        let padded = GpuCase::new(
+            &board,
+            &maps,
+            links,
+            vec![s, usize::MAX - 1],
+            vec![t, usize::MAX - 2],
+        );
+        let valid_request = valid.request(valid.map_ref(&maps));
+        let padded_request = padded.request(padded.map_ref(&maps));
+        let valid_outcome = crate::gpu_search::attempt(&runtime, &valid_request);
+        let padded_outcome = crate::gpu_search::attempt(&runtime, &padded_request);
+        match (valid_outcome, padded_outcome) {
+            (
+                crate::gpu_search::AttemptOutcome::Found(a),
+                crate::gpu_search::AttemptOutcome::Found(b),
+            ) => assert_eq!(a, b),
+            (
+                crate::gpu_search::AttemptOutcome::Fallback,
+                crate::gpu_search::AttemptOutcome::Fallback,
+            ) => eprintln!("GPU adapter unavailable; skipping out-of-range assertion"),
+            _ => panic!("out-of-range states must be filtered consistently"),
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_falls_back_for_unsupported_mode_flags() {
+        let board = detour_board();
+        let maps = build_maps(&board, &gpu_build_options(), None, &DfmOptions::default());
+        let links = build_via_links(&board);
+        let links = super::via_links_for_class(&links, 0);
+        let s = pin_state(&maps.grid, 0, 3_000, 5_000);
+        let t = pin_state(&maps.grid, 0, 17_000, 5_000);
+        let runtime = crate::gpu_search::runtime_for(&gpu_runtime_options(), true, 0)
+            .unwrap_or_else(|| panic!("GPU search runtime missing"));
+        let mut case = GpuCase::new(&board, &maps, links, vec![s], vec![t]);
+        case.via_cost = 0;
+        expect_gpu_fallback(&runtime, &case, &maps, "zero_cost_via");
+        case.via_cost = 80;
+        case.target_planes = vec![0];
+        expect_gpu_fallback(&runtime, &case, &maps, "plane_targets");
+        case.target_planes.clear();
+        case.lane_guided = true;
+        expect_gpu_fallback(&runtime, &case, &maps, "lane_guide");
+        case.lane_guided = false;
+        case.via_guided = true;
+        expect_gpu_fallback(&runtime, &case, &maps, "via_guide");
+        case.via_guided = false;
+        case.coarse_guided = true;
+        expect_gpu_fallback(&runtime, &case, &maps, "coarse_guidance");
+        case.coarse_guided = false;
+        case.present_congestion = true;
+        expect_gpu_fallback(&runtime, &case, &maps, "present_congestion");
+        let stats = runtime.snapshot();
+        assert_eq!(stats.searches, 6);
+        assert_eq!(stats.fallbacks, 6);
+        assert_eq!(stats.fields, 0);
+        assert_eq!(stats.routes, 0);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_falls_back_when_adapter_is_missing() {
+        let board = two_pin_board();
+        let maps = build_maps(&board, &gpu_build_options(), None, &DfmOptions::default());
+        let links = build_via_links(&board);
+        let links = super::via_links_for_class(&links, 0);
+        let s = pin_state(&maps.grid, 0, 3_000, 5_000);
+        let t = pin_state(&maps.grid, 0, 17_000, 5_000);
+        let case = GpuCase::new(&board, &maps, links, vec![s], vec![t]);
+        let mut options = gpu_runtime_options();
+        options.gpu_adapter = Some("rurouting-no-such-adapter-xyz".to_string());
+        let runtime = crate::gpu_search::runtime_for(&options, true, 0)
+            .unwrap_or_else(|| panic!("GPU search runtime missing"));
+        let request = case.request(case.map_ref(&maps));
+        let outcome = crate::gpu_search::attempt(&runtime, &request);
+        assert!(matches!(
+            outcome,
+            crate::gpu_search::AttemptOutcome::Fallback
+        ));
+        let stats = runtime.snapshot();
+        assert_eq!(stats.searches, 1);
+        assert_eq!(stats.fallbacks, 1);
+        assert_eq!(stats.fields, 0);
+        assert!(
+            stats.reasons.contains_key("device_unavailable"),
+            "reasons: {:?}",
+            stats.reasons
+        );
+        assert!(cpu_search_case(&case).is_some());
+    }
+
+    #[test]
+    fn gpu_search_prune_field_is_in_memory_estimate() {
+        let board = two_pin_board();
+        let mut prune = gpu_route_options(gpu_runtime_options());
+        prune.gpu_search_enabled = true;
+        let mut path = prune.clone();
+        path.gpu_search_mode = crate::gpu_search::GpuSearchMode::Path;
+        let prune_estimate = crate::engine::estimate_routing_memory_breakdown(&board, &prune, 4);
+        let path_estimate = crate::engine::estimate_routing_memory_breakdown(&board, &path, 4);
+        let grid = crate::grid::build_grid(&board, &prune.map);
+        let Ok(states) = u64::try_from(grid.cells() * board.layers.len().max(1)) else {
+            panic!("state count must fit in u64");
+        };
+        assert_eq!(
+            prune_estimate.gpu_search_bytes - path_estimate.gpu_search_bytes,
+            4 * states * 4,
+            "prune mode adds 4 bytes per state for each of four workers"
+        );
+        let mut off = prune.clone();
+        off.gpu_search_enabled = false;
+        assert_eq!(
+            crate::engine::estimate_routing_memory_breakdown(&board, &off, 4).gpu_search_bytes,
+            0
+        );
+    }
+
+    #[test]
+    fn gpu_search_is_off_by_default() {
+        let board = two_pin_board();
+        let options = gpu_route_options(gpu_runtime_options());
+        let result = route_board(&board, &options);
+        assert_eq!(result.stats.routed, 1);
+        assert!(!result.stats.gpu_search.enabled);
+        assert_eq!(result.stats.gpu_search.searches, 0);
+        assert!(result.stats.gpu_search.reasons.is_empty());
+        assert_eq!(
+            result.stats.gpu_search,
+            crate::gpu_search::GpuSearchStats::default()
+        );
+    }
+
+    #[test]
+    fn gpu_search_requested_without_gpu_reports_disabled_reason() {
+        let board = two_pin_board();
+        let options = RouterOptions {
+            gpu_search_enabled: true,
+            gpu_search_min_nodes: 0,
+            ..gpu_route_options(crate::grid::MapOptions {
+                pitch: Some(100),
+                gpu: false,
+                ..crate::grid::MapOptions::default()
+            })
+        };
+        let result = route_board(&board, &options);
+        assert_eq!(result.stats.routed, 1);
+        assert!(!result.stats.gpu_search.enabled);
+        assert_eq!(result.stats.gpu_search.searches, 0);
+        let expected = if cfg!(feature = "gpu") {
+            "gpu_disabled"
+        } else {
+            "gpu_feature_missing"
+        };
+        assert!(
+            result.stats.gpu_search.reasons.contains_key(expected),
+            "reasons: {:?}",
+            result.stats.gpu_search.reasons
+        );
+    }
+
+    #[test]
+    fn gpu_search_flag_on_matches_flag_off_routing_and_is_deterministic() {
+        let board = detour_board();
+        let baseline_options = gpu_route_options(crate::grid::MapOptions {
+            pitch: Some(100),
+            gpu: false,
+            ..crate::grid::MapOptions::default()
+        });
+        let baseline = route_board(&board, &baseline_options);
+        let options = RouterOptions {
+            gpu_search_enabled: true,
+            gpu_search_min_nodes: 0,
+            ..gpu_route_options(gpu_runtime_options())
+        };
+        let first = route_board(&board, &options);
+        let second = route_board(&board, &options);
+        assert_eq!(first.status, RouteStatus::Completed);
+        assert_eq!(first.stats.routed, baseline.stats.routed);
+        assert_eq!(
+            first.traces, second.traces,
+            "GPU routes must be deterministic"
+        );
+        assert_eq!(first.vias, second.vias, "GPU vias must be deterministic");
+        if first.stats.gpu_search.fields > 0 {
+            assert!(
+                first.stats.gpu_search.pruned >= 1,
+                "prune mode must hand at least one bound to CPU A*"
+            );
+            assert_eq!(first.stats.gpu_search.routes, 0);
+            assert!(
+                first.stats.gpu_search.uploads >= 1,
+                "a first GPU search must upload the map snapshot"
+            );
+            assert_eq!(
+                first.traces, baseline.traces,
+                "prune mode must keep the CPU route"
+            );
+            assert_eq!(first.vias, baseline.vias, "prune mode must keep CPU vias");
+            assert!(
+                first.stats.nodes <= baseline.stats.nodes,
+                "prune mode must not expand more CPU nodes than CPU A*"
+            );
+            // `ms` is wall-clock and therefore diagnostic only; the deterministic
+            // counters and reasons must match across runs.
+            assert_eq!(
+                (
+                    first.stats.gpu_search.searches,
+                    first.stats.gpu_search.fields,
+                    first.stats.gpu_search.routes,
+                    first.stats.gpu_search.uploads,
+                    first.stats.gpu_search.fallbacks,
+                    &first.stats.gpu_search.reasons,
+                ),
+                (
+                    second.stats.gpu_search.searches,
+                    second.stats.gpu_search.fields,
+                    second.stats.gpu_search.routes,
+                    second.stats.gpu_search.uploads,
+                    second.stats.gpu_search.fallbacks,
+                    &second.stats.gpu_search.reasons,
+                ),
+                "repeat runs must report the same deterministic counters"
+            );
+        } else {
+            assert_eq!(
+                first.stats.nodes, baseline.stats.nodes,
+                "CPU fallback must reproduce the CPU search exactly"
+            );
+            assert_eq!(first.traces, baseline.traces);
+            assert!(
+                !first.stats.gpu_search.reasons.is_empty(),
+                "fallback must record a reason"
+            );
+        }
+        let report = crate::drc::check_board_with_options(
+            &board,
+            &first.traces,
+            &first.vias,
+            0,
+            &DfmOptions::default(),
+        );
+        assert!(report.is_clean(), "violations: {:?}", report.violations);
+    }
+
+    #[test]
+    fn gpu_search_via_cost_zero_falls_back_to_cpu() {
+        let board = two_pin_board();
+        let baseline_options = RouterOptions {
+            via_cost: 0,
+            ..gpu_route_options(crate::grid::MapOptions {
+                pitch: Some(100),
+                gpu: false,
+                ..crate::grid::MapOptions::default()
+            })
+        };
+        let baseline = route_board(&board, &baseline_options);
+        let options = RouterOptions {
+            gpu_search_enabled: true,
+            gpu_search_min_nodes: 0,
+            via_cost: 0,
+            ..gpu_route_options(gpu_runtime_options())
+        };
+        let result = route_board(&board, &options);
+        assert_eq!(result.stats.routed, baseline.stats.routed);
+        assert_eq!(result.stats.nodes, baseline.stats.nodes);
+        assert_eq!(result.traces, baseline.traces);
+        if cfg!(feature = "gpu") {
+            assert_eq!(result.stats.gpu_search.fields, 0);
+            assert!(
+                result
+                    .stats
+                    .gpu_search
+                    .reasons
+                    .contains_key("zero_cost_via"),
+                "reasons: {:?}",
+                result.stats.gpu_search.reasons
+            );
+        } else {
+            assert!(
+                result
+                    .stats
+                    .gpu_search
+                    .reasons
+                    .contains_key("gpu_feature_missing")
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_search_routes_multi_pin_attachments_like_cpu() {
+        let mut board = two_pin_board();
+        let third = PinKey {
+            component: "U3".to_string(),
+            pin: "1".to_string(),
+        };
+        board.pads.push(Pad {
+            net: Some(0),
+            pin: third.clone(),
+            layer: 0,
+            is_smd: true,
+            shape: Shape::Circle {
+                center: Point::new(17_000, 12_000),
+                radius: 500,
+            },
+        });
+        board.nets[0].pins.push(third);
+        let baseline_options = gpu_route_options(crate::grid::MapOptions {
+            pitch: Some(100),
+            gpu: false,
+            ..crate::grid::MapOptions::default()
+        });
+        let baseline = route_board(&board, &baseline_options);
+        let options = RouterOptions {
+            gpu_search_enabled: true,
+            gpu_search_min_nodes: 0,
+            ..gpu_route_options(gpu_runtime_options())
+        };
+        let result = route_board(&board, &options);
+        assert_eq!(result.stats.routed, baseline.stats.routed);
+        assert_eq!(result.stats.routed, 2, "a three-pad net needs two links");
+        let report = crate::drc::check_board_with_options(
+            &board,
+            &result.traces,
+            &result.vias,
+            0,
+            &DfmOptions::default(),
+        );
+        assert!(report.is_clean(), "violations: {:?}", report.violations);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_prune_matches_cpu_routing() {
+        let cases = [
+            (two_pin_board(), AngleRestriction::FortyFiveDegree),
+            (detour_board(), AngleRestriction::FortyFiveDegree),
+            (detour_board(), AngleRestriction::NinetyDegree),
+            (via_board(1, false), AngleRestriction::FortyFiveDegree),
+        ];
+        for (board, angle) in cases {
+            let mut baseline_options = gpu_route_options(crate::grid::MapOptions {
+                pitch: Some(100),
+                gpu: false,
+                ..crate::grid::MapOptions::default()
+            });
+            baseline_options.angle_restriction = angle;
+            let baseline = route_board(&board, &baseline_options);
+            let mut options = gpu_route_options(gpu_runtime_options());
+            options.gpu_search_enabled = true;
+            options.gpu_search_min_nodes = 0;
+            options.angle_restriction = angle;
+            let result = route_board(&board, &options);
+            assert_eq!(result.status, RouteStatus::Completed);
+            assert_eq!(result.stats.routed, baseline.stats.routed);
+            assert_eq!(
+                result.traces, baseline.traces,
+                "prune mode must preserve the CPU route"
+            );
+            assert_eq!(
+                result.vias, baseline.vias,
+                "prune mode must preserve the CPU vias"
+            );
+            assert!(result.stats.nodes <= baseline.stats.nodes);
+            let report = crate::drc::check_board_with_options(
+                &board,
+                &result.traces,
+                &result.vias,
+                0,
+                &DfmOptions::default(),
+            );
+            assert!(report.is_clean(), "violations: {:?}", report.violations);
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_prune_unreachable_matches_cpu() {
+        let mut board = two_pin_board();
+        board.keepouts.push(Keepout {
+            name: String::new(),
+            layers: vec![0],
+            shape: Shape::Polygon {
+                points: vec![
+                    Point::new(9_000, -1_000),
+                    Point::new(11_000, -1_000),
+                    Point::new(11_000, 21_000),
+                    Point::new(9_000, 21_000),
+                ],
+            },
+        });
+        let baseline_options = gpu_route_options(crate::grid::MapOptions {
+            pitch: Some(100),
+            gpu: false,
+            ..crate::grid::MapOptions::default()
+        });
+        let baseline = route_board(&board, &baseline_options);
+        let mut options = gpu_route_options(gpu_runtime_options());
+        options.gpu_search_enabled = true;
+        options.gpu_search_min_nodes = 0;
+        let result = route_board(&board, &options);
+        assert_eq!(result.stats.routed, baseline.stats.routed);
+        assert_eq!(result.stats.routed, 0);
+        assert_eq!(result.traces, baseline.traces);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_search_path_mode_is_deterministic_and_clean() {
+        let board = detour_board();
+        let baseline_options = gpu_route_options(crate::grid::MapOptions {
+            pitch: Some(100),
+            gpu: false,
+            ..crate::grid::MapOptions::default()
+        });
+        let baseline = route_board(&board, &baseline_options);
+        let mut options = gpu_route_options(gpu_runtime_options());
+        options.gpu_search_enabled = true;
+        options.gpu_search_min_nodes = 0;
+        options.gpu_search_mode = crate::gpu_search::GpuSearchMode::Path;
+        let first = route_board(&board, &options);
+        let second = route_board(&board, &options);
+        assert_eq!(first.status, RouteStatus::Completed);
+        assert_eq!(first.stats.routed, baseline.stats.routed);
+        assert_eq!(
+            first.traces, second.traces,
+            "path mode must be deterministic"
+        );
+        assert_eq!(first.vias, second.vias, "path mode must be deterministic");
+        if first.stats.gpu_search.fields > 0 {
+            assert!(first.stats.gpu_search.routes >= 1);
+            assert!(first.stats.gpu_search.uploads >= 1);
+        } else {
+            assert!(
+                !first.stats.gpu_search.reasons.is_empty(),
+                "fallback must record a reason"
+            );
+        }
+        let report = crate::drc::check_board_with_options(
+            &board,
+            &first.traces,
+            &first.vias,
+            0,
+            &DfmOptions::default(),
+        );
+        assert!(report.is_clean(), "violations: {:?}", report.violations);
     }
 }

@@ -113,6 +113,12 @@ pub struct RouteConfig {
     pub gpu_auto_min_elements: u32,
     /// Upper bound of the auto-policy element window in layer-cells.
     pub gpu_auto_max_elements: u32,
+    /// Use the opt-in GPU hybrid search when built with the gpu feature.
+    pub gpu_search_enabled: bool,
+    /// CPU A* node threshold before a search may switch to the GPU field.
+    pub gpu_search_min_nodes: u64,
+    /// GPU hybrid search mode: `prune` (default) or `path`.
+    pub gpu_search_mode: String,
     /// Copper-to-edge clearance in micrometres.
     pub copper_to_edge_um: f64,
     /// Treat planes as obstacles for foreign nets.
@@ -227,6 +233,9 @@ impl Default for RouteConfig {
             gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
             gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
             gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+            gpu_search_enabled: false,
+            gpu_search_min_nodes: crate::gpu_search::DEFAULT_GPU_SEARCH_MIN_NODES,
+            gpu_search_mode: "prune".to_string(),
             copper_to_edge_um: DEFAULT_COPPER_TO_EDGE_UM,
             plane_as_obstacle: false,
             optimizer: true,
@@ -378,6 +387,7 @@ impl RouteConfig {
             return Err("gpu_max_tiles must be at least 1".to_string());
         }
         crate::grid::GpuPolicy::parse(&self.gpu_policy)?;
+        crate::gpu_search::GpuSearchMode::parse(&self.gpu_search_mode)?;
         if self.gpu_auto_max_elements == 0 {
             return Err("gpu_auto_max_elements must be at least 1".to_string());
         }
@@ -508,6 +518,10 @@ impl RouteConfig {
             history_step: self.history_step,
             history_band_pitches: self.history_band_pitches,
             reachability_budget_cells: self.reachability_budget_cells,
+            gpu_search_enabled: self.gpu_search_enabled,
+            gpu_search_min_nodes: self.gpu_search_min_nodes,
+            gpu_search_mode: crate::gpu_search::GpuSearchMode::parse(&self.gpu_search_mode)
+                .unwrap_or_default(),
             optimizer_via_penalty_pitches: self.optimizer_via_penalty_pitches,
             optimizer_detour_threshold_percent: self.optimizer_detour_threshold_percent,
             optimizer_no_via_retry: self.optimizer_no_via_retry,
@@ -985,6 +999,8 @@ pub struct RoutingMemoryEstimate {
     pub history_bytes: u64,
     /// Per-worker search buffers.
     pub searcher_bytes: u64,
+    /// Device buffers held by the opt-in GPU hybrid search (0 when disabled).
+    pub gpu_search_bytes: u64,
     /// Fixed overhead.
     pub fixed_bytes: u64,
     /// Rounded-up total in MiB.
@@ -1012,10 +1028,41 @@ pub fn estimate_routing_memory_breakdown(
         .saturating_mul(layers)
         .saturating_mul(cells)
         .saturating_mul(16);
+    let gpu_search_bytes = if options.gpu_search_enabled
+        && options.map.gpu
+        && options.map.effective_gpu_policy() != crate::grid::GpuPolicy::Off
+    {
+        // Work buffers (dist: 4 bytes/state, two frontiers: 2 * 2 words each)
+        // plus up to three class map snapshots, the history buffer and a small
+        // auxiliary/metadata margin (aux, counters and round counters).
+        let work = layers.saturating_mul(cells).saturating_mul(20);
+        let class_maps = classes
+            .min(3)
+            .saturating_mul(layers)
+            .saturating_mul(cells)
+            .saturating_mul(8);
+        // In prune mode each active worker's Searcher retains the prune field
+        // (4 bytes per state) until its search finishes; path mode does not.
+        let prune_field = if options.gpu_search_mode == crate::gpu_search::GpuSearchMode::Prune {
+            workers
+                .saturating_mul(layers)
+                .saturating_mul(cells)
+                .saturating_mul(4)
+        } else {
+            0
+        };
+        work.saturating_add(class_maps)
+            .saturating_add(prune_field)
+            .saturating_add(history_bytes)
+            .saturating_add(4 * 1024 * 1024)
+    } else {
+        0
+    };
     let fixed_bytes = 16 * 1024 * 1024_u64;
     let total_bytes = map_bytes
         .saturating_add(history_bytes)
         .saturating_add(searcher_bytes)
+        .saturating_add(gpu_search_bytes)
         .saturating_add(fixed_bytes);
     let total_mb = total_bytes
         .saturating_add((1024 * 1024) - 1)
@@ -1024,6 +1071,7 @@ pub fn estimate_routing_memory_breakdown(
         map_bytes,
         history_bytes,
         searcher_bytes,
+        gpu_search_bytes,
         fixed_bytes,
         total_mb,
     }

@@ -72,8 +72,8 @@ Route behavior:
 - stagnation_round_limit defaults to 2 consecutive non-improving negotiation rounds; 0 disables that early stop so negotiation_rounds and time_budget_ms bound the run.
 - max_passes=0 removes the pass ceiling; max_ripups and the pass_no_*_limit guards bound each round, and routing.rounds reports end_routed, best_routed and stopped_by. keep_best_pass retains the best pass state for the optimizer.
 - Cost-model, optimizer, adaptive-grid, refinement, fanout/teardrop and octilinear policies are options (for example via_cost, foreign_net_penalty, history_step, history_band_pitches, reachability_budget_cells, optimizer_via_penalty_pitches, optimizer_detour_threshold_percent, adaptive_grid_pitch_divisor, grid_refinement_factor, fanout_max_distance_cells, teardrop_width_ratio and octilinear_max_iterations); requested_options and effective_options echo them.
-- GPU policy is explicit through gpu_enabled, gpu_policy (auto/always/off), gpu_min_builds, gpu_auto_min_elements, gpu_auto_max_elements, gpu_adapter, gpu_backend, gpu_max_elements and gpu_max_tiles. The default auto policy keeps early map builds on the CPU and attempts the GPU only for later rebuilds inside the size window; gpu_policy=always attempts every eligible build and gpu_policy=off or gpu_enabled=false never uses the GPU. effective_options.gpu_fallback_reason, gpu_policy_reason, gpu_policy_skips and diagnostics explain CPU use, and /health reports the last actual GPU adapter/backend plus retained_jobs, max_retained_jobs and config-size limits.
-- The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. The optimizer runs only on completed routes; a partial or stopped snapshot reports optimizer_skipped_partial instead of implying optimization. GPU obstacle-map rasterization is auto-policed when built with the gpu feature: the first gpu_min_builds (default 8) map builds of a route stay on the CPU, and later rebuilds use the GPU only when the map is inside the gpu_auto_min_elements..gpu_auto_max_elements window and within gpu_max_elements/gpu_max_tiles. CPU is the fallback; GPU accelerates obstacle maps only.
+- GPU policy is explicit through gpu_enabled, gpu_policy (auto/always/off), gpu_min_builds, gpu_auto_min_elements, gpu_auto_max_elements, gpu_adapter, gpu_backend, gpu_max_elements and gpu_max_tiles. Opt-in GPU hybrid search is controlled by gpu_search_enabled (default false), gpu_search_min_nodes (default 400000) and gpu_search_mode (prune default or path experimental): CPU A* runs up to the threshold, then an exact GPU reverse cost-to-go field prunes the continuing CPU A* (prune keeps the exact CPU path) or extracts the path (path; tie order can differ); unsupported modes fall back to CPU. routing.gpu_search reports attempts, routes, uploads, fallbacks, ms and reasons, and routing.nodes counts CPU pops only. The default auto policy keeps early map builds on the CPU and attempts the GPU only for later rebuilds inside the size window; gpu_policy=always attempts every eligible build and gpu_policy=off or gpu_enabled=false never uses the GPU. effective_options.gpu_fallback_reason, gpu_policy_reason, gpu_policy_skips and diagnostics explain CPU use, and /health reports the last actual GPU adapter/backend plus retained_jobs, max_retained_jobs and config-size limits.
+- The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. The optimizer runs only on completed routes; a partial or stopped snapshot reports optimizer_skipped_partial instead of implying optimization. GPU obstacle-map rasterization is auto-policed when built with the gpu feature: the first gpu_min_builds (default 8) map builds of a route stay on the CPU, and later rebuilds use the GPU only when the map is inside the gpu_auto_min_elements..gpu_auto_max_elements window and within gpu_max_elements/gpu_max_tiles. CPU is the fallback; GPU accelerates obstacle maps, and the opt-in gpu_search_enabled path accelerates long A* searches (default off).
 - angle_restriction defaults to 45_degree for newly routed copper; 90_degree and any_angle are explicit overrides. The rule is enforced while constructing and optimizing routes, not only in a post-pass. Fixed input traces outside the selected angle appear in fixed_non_octilinear_copper and are never rewritten; connections left unrouted under a non-any-angle rule report angle_restriction_unrouted.
 - Via DFM defaults are via_in_pad=false, via_touching_pad=false, hole_to_hole_clearance_um=250 and hole_clearance_um=250. DSN inputs can map drills with via_drills_um or default_via_drill_um; KiCad project net classes supply via_drill without extra mapping. Missing drill data reports via_drill_unknown and effective_options.via_dfm_checked=false instead of silently treating uncheckable holes as clean. via_dfm_fixed_copper defaults to warn: via DFM findings that exist entirely in fixed input copper are reported in drc.fixed_input_violations and do not block success, while new-copper findings stay in drc.violations; error and ignore are explicit alternatives. The drc tool returns input diagnostics, fixed_copper conversion counts and DRC effective_options (including via_dfm_checked).
 - time_budget_ms is a cooperative wall-clock budget; when it expires route returns status partial with the best complete snapshot. graceful stop returns status partial with stop_reason=user_stop and writes the configured outputs; hard cancel remains no-output. memory_budget_mb is a soft admission/preflight budget.
@@ -3767,6 +3767,20 @@ fn routing_options_schema() -> Value {
             "minimum": 1,
             "description": "Upper bound of the auto-policy GPU window in layer-cells (default 20000000; capped by gpu_max_elements)."
         },
+        "gpu_search_enabled": {
+            "type": "boolean",
+            "description": "Opt-in hybrid search: run CPU A* up to gpu_search_min_nodes, then use an exact GPU reverse cost-to-go field on the shared wgpu device (default false; requires the gpu feature and gpu_enabled)."
+        },
+        "gpu_search_min_nodes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "CPU A* node threshold before a search may switch to the GPU field (default 400000)."
+        },
+        "gpu_search_mode": {
+            "type": "string",
+            "enum": ["prune", "path"],
+            "description": "GPU hybrid search mode: prune continues CPU A* with the exact GPU field bound and preserves the CPU path (default); path extracts the route from the field (experimental; tie order can differ from CPU)."
+        },
         "octilinear_style_enabled": {
             "type": "boolean",
             "description": "Rewrite final traces into clearance-checked octilinear segments (default false)."
@@ -4152,7 +4166,7 @@ fn route_output_schema() -> Value {
                     "fanout_candidates", "fanout_skipped", "teardrops",
                     "teardrops_skipped", "negotiation_rounds", "negotiation_stopped",
                     "grid_pitch", "grid_pitch_reason", "grid_width", "grid_height", "gpu_maps",
-                    "grid_refinements", "grid_refinement_attempts",
+                    "gpu_search", "grid_refinements", "grid_refinement_attempts",
                     "grid_refinement_skipped", "sequential_retry_attempts",
                     "style_traces", "rounds"
                 ],
@@ -4184,6 +4198,28 @@ fn route_output_schema() -> Value {
                     "grid_width": {"type": "integer"},
                     "grid_height": {"type": "integer"},
                     "gpu_maps": {"type": "integer"},
+                    "gpu_search": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                            "enabled", "searches", "fields", "pruned", "routes", "uploads",
+                            "fallbacks", "ms", "reasons"
+                        ],
+                        "properties": {
+                            "enabled": {"type": "boolean"},
+                            "searches": {"type": "integer"},
+                            "fields": {"type": "integer"},
+                            "pruned": {"type": "integer"},
+                            "routes": {"type": "integer"},
+                            "uploads": {"type": "integer"},
+                            "fallbacks": {"type": "integer"},
+                            "ms": {"type": "integer"},
+                            "reasons": {
+                                "type": "object",
+                                "additionalProperties": {"type": "integer"}
+                            }
+                        }
+                    },
                     "grid_refinements": {"type": "integer"},
                     "grid_refinement_attempts": {"type": "integer"},
                     "grid_refinement_skipped": {"type": "integer"},
@@ -5678,6 +5714,15 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_u32(args, "gpu_auto_max_elements")? {
         config.gpu_auto_max_elements = value;
     }
+    if let Some(value) = arg_bool(args, "gpu_search_enabled")? {
+        config.gpu_search_enabled = value;
+    }
+    if let Some(value) = arg_u64(args, "gpu_search_min_nodes")? {
+        config.gpu_search_min_nodes = value;
+    }
+    if let Some(value) = arg_str(args, "gpu_search_mode") {
+        config.gpu_search_mode = value.to_string();
+    }
     if let Some(value) = arg_bool(args, "octilinear_style_enabled")? {
         config.octilinear_style = value;
     }
@@ -5971,6 +6016,9 @@ fn requested_options_json(
         "gpu_min_builds": config.gpu_min_builds,
         "gpu_auto_min_elements": config.gpu_auto_min_elements,
         "gpu_auto_max_elements": config.gpu_auto_max_elements,
+        "gpu_search_enabled": config.gpu_search_enabled,
+        "gpu_search_min_nodes": config.gpu_search_min_nodes,
+        "gpu_search_mode": config.gpu_search_mode,
         "octilinear_style_enabled": config.octilinear_style,
         "octilinear_max_iterations": config.octilinear_max_iterations,
         "angle_restriction": config.angle_restriction,
@@ -6105,6 +6153,9 @@ fn effective_options_json(
         "gpu_min_builds": config.gpu_min_builds,
         "gpu_auto_min_elements": config.gpu_auto_min_elements,
         "gpu_auto_max_elements": config.gpu_auto_max_elements,
+        "gpu_search_enabled": routing.stats.gpu_search.enabled,
+        "gpu_search_min_nodes": config.gpu_search_min_nodes,
+        "gpu_search_mode": config.gpu_search_mode,
         "gpu_used": routing.stats.gpu_status.used,
         "gpu_attempted": routing.stats.gpu_status.attempted,
         "gpu_selected_adapter": routing.stats.gpu_status.adapter,
@@ -6147,6 +6198,7 @@ fn effective_options_json(
                 "maps": estimate.map_bytes,
                 "history": estimate.history_bytes,
                 "worker_search": estimate.searcher_bytes,
+                "gpu_search": estimate.gpu_search_bytes,
                 "fixed": estimate.fixed_bytes,
             })
         }),
@@ -6533,11 +6585,12 @@ fn run_route_with_prepared_inner(
             code: "memory_budget_soft".to_string(),
             severity: "info".to_string(),
             message: format!(
-                "memory_budget_mb is a soft admission and preflight budget, not an OS hard limit; estimate {} MiB = maps {} B + history {} B + worker search {} B + fixed {} B",
+                "memory_budget_mb is a soft admission and preflight budget, not an OS hard limit; estimate {} MiB = maps {} B + history {} B + worker search {} B + gpu search {} B + fixed {} B",
                 estimate.total_mb,
                 estimate.map_bytes,
                 estimate.history_bytes,
                 estimate.searcher_bytes,
+                estimate.gpu_search_bytes,
                 estimate.fixed_bytes
             ),
         });
@@ -7081,6 +7134,7 @@ fn run_route_with_prepared_inner(
             "grid_height": routing_stats.grid_height,
             "grid_pitch_reason": routing_stats.grid_pitch_reason.as_str(),
             "gpu_maps": routing_stats.gpu_maps,
+            "gpu_search": routing_stats.gpu_search.to_json(),
             "grid_refinements": routing_stats.grid_refinements,
             "grid_refinement_attempts": routing_stats.grid_refinement_attempts,
             "grid_refinement_skipped": routing_stats.grid_refinement_skipped,
@@ -7218,6 +7272,7 @@ fn interrupted_summary(
             "grid_height": 0,
             "grid_pitch_reason": "adaptive",
             "gpu_maps": 0,
+            "gpu_search": crate::gpu_search::GpuSearchStats::default().to_json(),
             "grid_refinements": 0,
             "grid_refinement_attempts": 0,
             "grid_refinement_skipped": 0,
@@ -8649,7 +8704,7 @@ mod tests {
             .pointer("/effective_options/memory_estimate_bytes")
             .and_then(Value::as_object)
             .ok_or_else(|| "missing memory_estimate_bytes".to_string())?;
-        for field in ["maps", "history", "worker_search", "fixed"] {
+        for field in ["maps", "history", "worker_search", "gpu_search", "fixed"] {
             assert!(
                 breakdown.get(field).and_then(Value::as_u64).is_some(),
                 "missing memory breakdown field {field}"
@@ -12998,6 +13053,123 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&artifact_root);
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one test covers route options, fallback reporting and schema validation"
+    )]
+    fn route_reports_gpu_search_options_and_stats() -> Result<(), String> {
+        let result = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "gpu_search_enabled": true,
+                "gpu_search_min_nodes": 12_345,
+                "gpu_search_mode": "path",
+                "optimizer_enabled": false,
+            }),
+        )?;
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        assert_eq!(
+            structured.pointer("/requested_options/gpu_search_enabled"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            structured
+                .pointer("/requested_options/gpu_search_min_nodes")
+                .and_then(Value::as_u64),
+            Some(12_345)
+        );
+        assert_eq!(
+            structured.pointer("/effective_options/gpu_search_enabled"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            structured
+                .pointer("/effective_options/gpu_search_min_nodes")
+                .and_then(Value::as_u64),
+            Some(12_345)
+        );
+        assert_eq!(
+            structured.pointer("/requested_options/gpu_search_mode"),
+            Some(&json!("path"))
+        );
+        assert_eq!(
+            structured.pointer("/effective_options/gpu_search_mode"),
+            Some(&json!("path"))
+        );
+        let search = structured
+            .pointer("/routing/gpu_search")
+            .ok_or_else(|| "missing routing.gpu_search".to_string())?;
+        assert_eq!(search.get("enabled").and_then(Value::as_bool), Some(false));
+        assert_eq!(search.get("searches").and_then(Value::as_u64), Some(0));
+        let reasons = search
+            .get("reasons")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "gpu_search.reasons must be an object".to_string())?;
+        let expected = if cfg!(feature = "gpu") {
+            "gpu_disabled"
+        } else {
+            "gpu_feature_missing"
+        };
+        assert!(
+            reasons.contains_key(expected),
+            "expected {expected} in {reasons:?}"
+        );
+        assert_eq!(
+            structured
+                .pointer("/routing/routed")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        // Opt-in with the GPU enabled but an impossible adapter records a
+        // structured fallback while the CPU search still routes the board.
+        let fallback = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "gpu_adapter": "rurouting-no-such-adapter-mcp",
+                "gpu_search_enabled": true,
+                "gpu_search_min_nodes": 0,
+                "optimizer_enabled": false,
+            }),
+        )?;
+        let structured = fallback
+            .get("structuredContent")
+            .ok_or_else(|| "missing fallback structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        assert_eq!(
+            structured
+                .pointer("/routing/routed")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        let search = structured
+            .pointer("/routing/gpu_search")
+            .ok_or_else(|| "missing fallback gpu_search".to_string())?;
+        if cfg!(feature = "gpu") {
+            assert_eq!(search.get("enabled").and_then(Value::as_bool), Some(true));
+            assert_eq!(search.get("searches").and_then(Value::as_u64), Some(1));
+            assert_eq!(search.get("fallbacks").and_then(Value::as_u64), Some(1));
+            assert_eq!(search.get("fields").and_then(Value::as_u64), Some(0));
+            let reasons = search
+                .get("reasons")
+                .and_then(Value::as_object)
+                .ok_or_else(|| "fallback reasons must be an object".to_string())?;
+            assert!(
+                reasons.contains_key("device_unavailable"),
+                "expected device_unavailable in {reasons:?}"
+            );
+        }
         Ok(())
     }
 }

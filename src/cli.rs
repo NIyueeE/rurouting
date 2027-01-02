@@ -90,6 +90,9 @@ struct Cli {
     gpu_min_builds: Option<u32>,
     gpu_auto_min_elements: Option<u32>,
     gpu_auto_max_elements: Option<u32>,
+    gpu_search_enabled: Option<bool>,
+    gpu_search_min_nodes: Option<u64>,
+    gpu_search_mode: Option<String>,
     octilinear_style: Option<bool>,
     checkpoint_on_best: Option<bool>,
     checkpoint_interval_ms: Option<u64>,
@@ -309,6 +312,11 @@ pub fn run(args: &[String]) -> ExitCode {
         gpu_auto_max_elements: cli
             .gpu_auto_max_elements
             .unwrap_or(crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS),
+        gpu_search_enabled: cli.gpu_search_enabled.unwrap_or(false),
+        gpu_search_min_nodes: cli
+            .gpu_search_min_nodes
+            .unwrap_or(crate::gpu_search::DEFAULT_GPU_SEARCH_MIN_NODES),
+        gpu_search_mode: cli.gpu_search_mode.unwrap_or_else(|| "prune".to_string()),
         octilinear_style: cli.octilinear_style.unwrap_or(false),
         checkpoint_on_best: cli.checkpoint_on_best.unwrap_or(false),
         checkpoint_interval_ms: cli.checkpoint_interval_ms.unwrap_or(0),
@@ -580,6 +588,35 @@ pub fn run(args: &[String]) -> ExitCode {
         let neckdown = router::reduced_width_trace_count(&board, &result.traces);
         if neckdown > 0 {
             println!("neckdown: {neckdown} trace(s) keep a reduced pad-escape width");
+        }
+        if stats.gpu_search.enabled
+            || stats.gpu_search.searches > 0
+            || !stats.gpu_search.reasons.is_empty()
+        {
+            let reasons = if stats.gpu_search.reasons.is_empty() {
+                String::new()
+            } else {
+                let list: Vec<String> = stats
+                    .gpu_search
+                    .reasons
+                    .iter()
+                    .map(|(reason, count)| format!("{reason}:{count}"))
+                    .collect();
+                format!(" [{}]", list.join(", "))
+            };
+            println!(
+                "gpu search: enabled={}, mode={}, {} attempt(s), {} field(s), {} prune(s), {} path(s), {} upload(s), {} fallback(s), {} ms{}",
+                stats.gpu_search.enabled,
+                router_options.gpu_search_mode.as_str(),
+                stats.gpu_search.searches,
+                stats.gpu_search.fields,
+                stats.gpu_search.pruned,
+                stats.gpu_search.routes,
+                stats.gpu_search.uploads,
+                stats.gpu_search.fallbacks,
+                stats.gpu_search.ms,
+                reasons
+            );
         }
         if stats.gpu_maps > 0 {
             println!("gpu: {} obstacle map(s) rasterized", stats.gpu_maps);
@@ -1164,6 +1201,17 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     cli.gpu_auto_max_elements =
                         Some(parse_u32(&take_value(args, &mut index, inline, name)?)?);
                 }
+                "router.gpu.search_enabled" => {
+                    cli.gpu_search_enabled =
+                        Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.gpu.search_min_nodes" => {
+                    cli.gpu_search_min_nodes =
+                        Some(parse_u64(&take_value(args, &mut index, inline, name)?)?);
+                }
+                "router.gpu.search_mode" => {
+                    cli.gpu_search_mode = Some(take_value(args, &mut index, inline, name)?);
+                }
                 "router.octilinear_style.enabled" => {
                     cli.octilinear_style =
                         Some(parse_bool(&take_value(args, &mut index, inline, name)?)?);
@@ -1575,6 +1623,9 @@ OPTIONS:
   --router.gpu.backend <auto|vulkan|dx12>   GPU backend selection (default auto)
   --router.gpu.max_elements <n>             maximum GPU layer-cells (default 40000000)
   --router.gpu.max_tiles <n>                maximum GPU work tiles per rasterization (default 4000000)
+  --router.gpu.search_enabled <true|false>  opt-in hybrid search: CPU A* up to search_min_nodes, then an exact GPU reverse field (default false; requires the gpu feature and gpu enabled)
+  --router.gpu.search_min_nodes <n>         CPU A* node threshold before the GPU field may take over (default 400000)
+  --router.gpu.search_mode <prune|path>     GPU search mode: prune continues CPU A* with the exact CPU path (default); path extracts a path from the field (experimental, tie order can differ)
   --gui.enabled=false         accepted; the GUI is not supported
   --api_server.enabled=false  accepted; the API server is not supported
   --mcp_server.enabled=false  accepted; start the server with 'rurouting mcp'

@@ -525,12 +525,124 @@ reports the last actual GPU attempt or failure plus
 `retained_jobs`/`max_retained_jobs` and config-size limits. The signed
 ±2^29 board-unit range remains a fixed safety invariant.
 
-Only base map rasterization runs on the GPU; A*, rip-up/reroute, optimization,
-DRC and SES writing remain exact CPU code. The feature needs no CUDA toolkit;
+By default only base map rasterization runs on the GPU; A*, rip-up/reroute,
+optimization, DRC and SES writing remain exact CPU code. The opt-in GPU hybrid
+search below moves only the A* cost-field computation to the GPU while keeping the
+CPU search as the exact fallback and validator. The feature needs no CUDA toolkit;
 one adapter is selected per route and work is not split across multiple GPUs.
 It is compile-checked for
 `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-musl`; runtime validation
 used Linux Vulkan on the RTX 2060 host.
+
+## GPU hybrid search
+
+GPU hybrid search is an opt-in Stage 2 path for expensive A* searches; CPU A*
+remains the default and the only fallback. Enable it with
+`--router.gpu.search_enabled true` (MCP `gpu_search_enabled: true`) in a build
+with the `gpu` feature and GPU map rasterization enabled (`gpu_enabled=true`, a
+policy other than `off`); the option defaults to off and flag-off routing is
+unchanged. A search first runs normal CPU A* and can switch to the GPU field
+once it has expanded `gpu_search_min_nodes` nodes (default 400000). The
+threshold counts CPU pops, so short searches, and failed searches that
+reachability pruning already decides on the CPU, finish without touching the
+GPU or initializing `wgpu` search resources. The first attempt pays one-time
+engine and shader initialization, so on small boards the default threshold can
+be slower than CPU A*; `gpu_search_min_nodes` (0 exercises small boards and
+tests) tunes when searches offload. `--router.gpu.search_mode` (MCP
+`gpu_search_mode`) selects `prune` (default) or `path` (experimental).
+
+### Prune mode (default)
+
+`src/gpu_search.rs` computes an exact reverse cost-to-go field of the search
+graph on the same `wgpu` device used for obstacle-map rasterization
+(`src/gpu_search.wgsl`). The field models the CPU graph's hard/soft
+passability, 10/14 step costs, the 45/90-degree diagonal rule and corner-cut
+rule, via links, layer penalty, history cost, foreign-net penalty and
+`forbid_vias`, and the exact source and target sets (including attach sources
+and blocked sources in soft mode). The hand-off returns the field plus the
+optimal cost bound `C = min dist[source]`; when the target component is
+exhausted without reaching any source, the bound is unreachable and the
+hand-off returns `NotFound`, which matches CPU A* failing the search. The
+continuing CPU A* keeps its heap, octile heuristic, parent pointers and
+relaxation order, and prunes any pop or relaxation with
+`g + dist[state] > C` (an unreached state is pruned). Every state on an
+optimal path has `g + dist <= C`, so pruning never removes an optimal route,
+and because tie order is the CPU's, the resulting route matches the unpruned
+CPU search. This removes the tie-break-driven route changes of path
+extraction. The bound is host-checked against the read-back field before
+pruning; a mismatch or readback failure falls back to CPU A*. A global step or
+time budget still bounds the pruned CPU A*; pruning can finish within
+`max_steps` where unpruned CPU A* would run out of steps because it enqueues
+fewer states, so `max_steps`-limited flag-on and flag-off routes can differ
+at the boundary.
+
+### Path mode (experimental)
+
+`gpu_search_mode=path` extracts a complete path from the field in a fixed
+direction/via order and re-validates every transition against the CPU rules
+(`path_cost`) before accepting it. The path is optimal for that search, but
+the fixed tie order can differ from CPU A*; measured paired runs changed
+negotiation passes and route cost (see
+[benchmarks](benchmarks.md#opt-in-gpu-hybrid-search)).
+
+Every unsupported or inconclusive case falls back to the CPU A* loop, which
+keeps its heap and state and continues normally: plane targets
+(`plane_targets`), lane and via guides (`lane_guide`, `via_guide`), coarse
+G-Cell guidance (`coarse_guidance`), PathFinder present-congestion costs
+(`present_congestion`), zero-cost vias (`zero_cost_via`), empty or oversized
+grids (`empty_grid`, `too_large` above 16M layer-cells, `too_many_layers`
+above 31), shape mismatches (`map_shape`, `history_shape`), missing or
+unsupported devices (`device_unavailable`, `engine_init_failed`), a frontier
+overflow (`overflow`), a field that does not converge (`unresolved`), a cost
+that reaches the saturation sentinel (`cost_overflow`), exceeded GPU work
+budget (`budget`), a path or bound that fails validation (`path_invalid`),
+device/readback failures (`device_error`) and cancellation (`cancelled`).
+Each search records its first fallback reason once in `gpu_search.reasons`; a
+search that falls back and later succeeds on the CPU still reports `fallbacks`
+and that reason. When GPU search is requested but effectively disabled,
+`enabled` is false and `reasons` explains why: `gpu_feature_missing` (built
+without `gpu`), `gpu_disabled` (`gpu_enabled=false`), `gpu_policy_off` or
+`gpu_search_disabled`.
+
+`routing.gpu_search` reports `enabled`, `searches`, `fields`, `pruned`,
+`routes`, `uploads`, `fallbacks`, `ms` and per-reason `reasons` counts.
+`fields` counts completed exact fields (a route bound in prune mode, an
+extracted path or proven unreachable in path mode); `pruned` counts prune-mode
+hand-offs whose bound was given to CPU A* (a hand-off count: the search can
+still end without a route under a step or time budget); `routes` counts paths
+returned by path extraction or an overlap shortcut; `uploads` counts map
+snapshot and history uploads. `routing.nodes` and `search_steps` still count
+CPU pops only (pruned pops are counted before the prune check), so GPU field
+work appears in `gpu_search`, not `nodes`. `max_steps` caps CPU pops; GPU work
+is separately bounded by four times the remaining CPU step budget
+(`remaining_steps * 4` frontier entries), because a frontier entry and a CPU
+pop are different units. Exceeding it falls back with reason `budget`, and CPU
+A* continues with its original remaining step budget. The CLI prints one
+`gpu search: enabled=..., mode=..., N attempt(s), F field(s), P prune(s),
+R path(s), U upload(s), B fallback(s), T ms reasons [...]` line when GPU
+search is enabled or has attempts or reasons.
+
+The search engine is process-wide per device selection (`backend` +
+`adapter`), created lazily on the first GPU attempt and reused by later
+attempts, refinement levels and sequential retries. It keeps the compiled
+pipelines, a cache of up to three class map snapshots keyed by `MapSet`
+snapshot id/version, and work buffers sized for the largest state space seen
+(up to 16M layer-cells, resident for the process). A GPU attempt holds the
+engine mutex while it dispatches and reads back the field, so concurrent
+workers and concurrent routes on one server serialize their GPU fields; CPU
+A* before and after the attempt is not blocked. Map-snapshot and history
+uploads are counted in `uploads` and skipped while the snapshot id/version and
+history values are unchanged; `MapSet::clone` (repair, trial and soft-retry
+maps) assigns a new snapshot id, so those maps re-upload.
+`memory_estimate_bytes` includes a `gpu_search` breakdown for the work
+buffers, up to three class map snapshots, history, the prune field held per
+active worker in prune mode (4 bytes per layer-cell per worker) and an
+auxiliary margin when GPU search is enabled and the GPU stays eligible; it is
+a preflight estimate, not an enforced limit, and excludes one-time
+pipeline/shader memory. `gpu_search.ms` is wall-clock time in GPU attempts; it
+includes one-time engine initialization and shader compilation on the first
+attempt and any wait on the engine mutex, so it is diagnostic rather than
+deterministic work.
 
 ## Design-rule checking
 

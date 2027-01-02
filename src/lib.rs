@@ -18,6 +18,7 @@ mod engine;
 mod geom;
 #[cfg(feature = "gpu")]
 mod gpu;
+mod gpu_search;
 mod grid;
 mod intent;
 mod kicad;

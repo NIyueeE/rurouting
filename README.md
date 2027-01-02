@@ -72,7 +72,11 @@ D3-B* 10/10, D3-C* 10/10; fixed parts never moved).
 - GPU obstacle-map rasterization is available through the `gpu` Cargo feature
   and uses an auto map policy by default: early map builds stay on the CPU and
   the GPU is attempted only for later rebuilds in the size window, with
-  automatic CPU fallback when no supported adapter is available.
+  automatic CPU fallback when no supported adapter is available. An opt-in GPU hybrid search
+  (`--router.gpu.search_enabled`) can also compute exact A* cost-to-go fields
+  for long searches after a CPU prefix; the default `prune` mode keeps the CPU
+  path, `path` extraction is experimental, and CPU is the fallback. It is off
+  by default.
 - Route policy is configurable through the CLI, MCP and `rurouting-job/1`:
   round/pass guards, cost model, optimizer, adaptive grid/refinement, fanout
   and teardrop geometry, angle restriction, via DFM and drill mapping,
