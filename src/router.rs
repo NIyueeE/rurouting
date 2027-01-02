@@ -6862,8 +6862,33 @@ fn coarse_connection_views(connections: &[Connection]) -> Vec<crate::gcell::Gcel
                 ConnectionTarget::Plane => crate::gcell::GcellTarget::Plane,
             },
             bus: connection.bus_group.is_some() || connection.layer_bias != LayerBias::None,
+            bus_crossing: connection.bus_crossing,
         })
         .collect()
+}
+
+/// Shared structural G-Cell gate for the router and portfolio auto policy.
+///
+/// The portfolio auto policy calls this before launching the gcell variant;
+/// G-Cell calls the same predicate internally as defense in depth.
+#[allow(dead_code)]
+///
+/// `fine_cells` is the fine obstacle-map grid area, `connections` the route
+/// connection count and `bus_crossing_links` the number of links crossing a
+/// dense component bus. Returns the skip reason when G-Cell would not plan.
+#[must_use]
+pub(crate) fn gcell_auto_gate(
+    fine_cells: usize,
+    connections: usize,
+    bus_crossing_links: usize,
+    options: &RouterOptions,
+) -> Option<&'static str> {
+    crate::gcell::gate_reason(
+        u64::try_from(fine_cells).unwrap_or(u64::MAX),
+        connections,
+        bus_crossing_links,
+        &options.gcell,
+    )
 }
 
 fn build_connections(
@@ -8367,7 +8392,7 @@ struct AttachSources {
 /// last-mile repair, and attach sources in the main rounds can stop the window
 /// repair from closing the last links (0496). Selected by the dense-bus model,
 /// not by board identity.
-const WIDE_CROSSING_BUS_LINKS: usize = 8;
+pub(crate) const WIDE_CROSSING_BUS_LINKS: usize = 8;
 
 /// Returns true when the board has a structured crossing dense-bus group.
 ///
@@ -16211,11 +16236,34 @@ mod tests {
             },
             gcell: crate::gcell::GcellOptions {
                 enabled,
+                min_connections: 0,
                 ..crate::gcell::GcellOptions::default()
             },
             max_threads: 1,
             ..RouterOptions::default()
         }
+    }
+
+    #[test]
+    fn gcell_structural_gate_skips_small_boards_identically() {
+        let board = two_pin_board();
+        let plain = route_board(&board, &gcell_test_options(false));
+        let mut gated = gcell_test_options(true);
+        gated.gcell.min_connections = crate::gcell::DEFAULT_GCELL_MIN_CONNECTIONS;
+        let result = route_board(&board, &gated);
+        assert_eq!(result.traces, plain.traces);
+        assert_eq!(result.vias, plain.vias);
+        assert_eq!(result.stats.nodes, plain.stats.nodes);
+        let stats = result
+            .stats
+            .gcell
+            .as_ref()
+            .unwrap_or_else(|| panic!("gated gcell stats"));
+        assert_eq!(
+            stats.skipped_reason.as_deref(),
+            Some("small board with few connections")
+        );
+        assert_eq!(stats.corridor_connections, 0);
     }
 
     #[test]

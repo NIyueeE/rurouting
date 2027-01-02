@@ -98,6 +98,18 @@ pub struct GcellOptions {
     /// Number of negotiation rounds that apply coarse corridors; 0 applies
     /// them in every round.
     pub max_guided_rounds: u32,
+    /// Skip planning on boards with a wide crossing dense bus (>= 8 crossing
+    /// links), where the existing lane planner owns routing.
+    pub gate_wide_bus: bool,
+    /// Connection count below which the small-board gate may skip planning;
+    /// 0 disables the gate.
+    pub min_connections: u64,
+    /// Fine-grid cell count below which the small-board gate may skip
+    /// planning; 0 disables the gate.
+    pub min_grid_cells: u64,
+    /// Maximum coarse negotiation iterations that still emit guides; 0
+    /// disables the cost gate.
+    pub max_plan_iterations: u32,
 }
 
 impl Default for GcellOptions {
@@ -122,6 +134,10 @@ impl Default for GcellOptions {
             layer_agnostic: false,
             guide_bus_links: true,
             max_guided_rounds: 0,
+            gate_wide_bus: true,
+            min_connections: DEFAULT_GCELL_MIN_CONNECTIONS,
+            min_grid_cells: DEFAULT_GCELL_MIN_GRID_CELLS,
+            max_plan_iterations: DEFAULT_GCELL_MAX_PLAN_ITERATIONS,
         }
     }
 }
@@ -206,6 +222,8 @@ pub(crate) struct GcellConnectionView {
     /// True for dense-bus and layer-biased links whose layer choice is owned
     /// by the existing dense-bus planner.
     pub bus: bool,
+    /// True for links that cross a dense component bus.
+    pub bus_crossing: bool,
 }
 
 /// Fine-grid to coarse-grid mapping shared by all guides of one plan.
@@ -397,6 +415,67 @@ struct NegotiationOutcome {
 
 type CoarseHeap = BinaryHeap<Reverse<(u64, u64, u64, u32)>>;
 
+/// Default small-board gate: connections below this count and a fine grid
+/// below [`DEFAULT_GCELL_MIN_GRID_CELLS`] skip coarse guidance. Easy boards
+/// are routed faster and more predictably without corridors; large boards
+/// with few connections (for example a sparse but hard board) still plan.
+pub(crate) const DEFAULT_GCELL_MIN_CONNECTIONS: u64 = 24;
+/// Default small-board gate fine-grid cell threshold.
+pub(crate) const DEFAULT_GCELL_MIN_GRID_CELLS: u64 = 3_000_000;
+/// Default cost gate: guides are dropped when coarse negotiation needs more
+/// iterations than this or does not converge.
+pub(crate) const DEFAULT_GCELL_MAX_PLAN_ITERATIONS: u32 = 2;
+
+/// Returns why the structural G-Cell gates skip a board, if any.
+///
+/// `fine_cells` is the fine obstacle-map grid area, `connections` the routed
+/// connection count and `bus_crossing_links` the number of links crossing a
+/// dense component bus. The portfolio auto policy calls this same predicate
+/// so structural safety decisions have one source of truth.
+#[must_use]
+pub(crate) fn gate_reason(
+    fine_cells: u64,
+    connections: usize,
+    bus_crossing_links: usize,
+    options: &GcellOptions,
+) -> Option<&'static str> {
+    if options.gate_wide_bus && bus_crossing_links >= crate::router::WIDE_CROSSING_BUS_LINKS {
+        return Some("wide crossing dense bus");
+    }
+    let connections = u64::try_from(connections).unwrap_or(u64::MAX);
+    if connections < options.min_connections && fine_cells < options.min_grid_cells {
+        return Some("small board with few connections");
+    }
+    None
+}
+
+/// Returns why the post-negotiation cost gate drops a plan, if any.
+///
+/// Slow or unconverged coarse negotiation is a signal that corridors are
+/// fighting existing congestion and would push extra passes into the detailed
+/// router; dropping the guides keeps that route baseline-identical.
+#[must_use]
+pub(crate) fn cost_gate_reason(
+    iterations: u32,
+    converged: bool,
+    budget_exhausted: bool,
+    options: &GcellOptions,
+) -> Option<&'static str> {
+    if options.max_plan_iterations == 0 {
+        return None;
+    }
+    if budget_exhausted {
+        return Some("coarse expansion budget exhausted");
+    }
+    if !converged {
+        return Some("coarse plan did not converge");
+    }
+    if iterations > options.max_plan_iterations {
+        return Some("coarse plan needed more iterations than the gate allows");
+    }
+    None
+}
+
 /// Plans soft coarse corridors for all connections of one routing attempt.
 ///
 /// The planner never fails the routing attempt: when the coarse grid cannot be
@@ -431,6 +510,15 @@ pub(crate) fn plan_gcell(
         return GcellPlan { guides, stats };
     }
     let fine = maps.grid;
+    let fine_cells = u64::try_from(fine.cells()).unwrap_or(u64::MAX);
+    let bus_crossing_links = connections
+        .iter()
+        .filter(|connection| connection.bus_crossing)
+        .count();
+    if let Some(reason) = gate_reason(fine_cells, connections.len(), bus_crossing_links, options) {
+        stats.skipped_reason = Some(reason.to_string());
+        return GcellPlan { guides, stats };
+    }
     let Some(class_plan) = class_plan(board, connections, fine.pitch.max(1)) else {
         stats.skipped_reason = Some("no connections".to_string());
         return GcellPlan { guides, stats };
@@ -515,6 +603,22 @@ pub(crate) fn plan_gcell(
         via_adjacency: &via_adjacency,
     };
     let outcome = negotiate(&search_context, &mapped_board.mapped, order, control);
+    if let Some(reason) = cost_gate_reason(
+        outcome.iterations,
+        outcome.converged,
+        outcome.budget_exhausted,
+        options,
+    ) {
+        stats.iterations = outcome.iterations;
+        stats.converged = outcome.converged;
+        stats.total_overflow = outcome.total_overflow;
+        stats.overflow_resources = outcome.overflow_resources;
+        stats.unrouted_connections = outcome.unrouted;
+        stats.budget_exhausted = outcome.budget_exhausted;
+        stats.base_cost = outcome.base_cost;
+        stats.skipped_reason = Some(reason.to_string());
+        return GcellPlan { guides, stats };
+    }
     let (off_penalty, near_penalty) =
         entry_penalties(pitch, fine.pitch.max(1), options.off_penalty_factor);
     let guide_build = build_guides(
@@ -1619,7 +1723,8 @@ mod tests {
     use super::{
         CoarseBox, GcellConnectionView, GcellOptions, GcellTarget, MappingContext, build_mapping,
         class_plan, coarse_grid, coarse_pin_states, coarse_pitch, coarse_plane_states,
-        entry_penalties, estimate_capacity, map_board, plan_gcell, resource_index,
+        cost_gate_reason, entry_penalties, estimate_capacity, gate_reason, map_board, plan_gcell,
+        resource_index,
     };
     use crate::geom::{Point, Shape};
     use crate::grid::{Grid, MapOptions, board_bbox, build_grid, build_mapset};
@@ -1742,6 +1847,7 @@ mod tests {
             from: pin("U1", "1"),
             to: GcellTarget::Pin(pin("U2", "1")),
             bus: false,
+            bus_crossing: false,
         }]
     }
 
@@ -1769,6 +1875,58 @@ mod tests {
             states.dedup();
         }
         result
+    }
+
+    #[test]
+    fn structural_gates_skip_wide_bus_and_small_boards() {
+        let options = GcellOptions::default();
+        assert_eq!(
+            gate_reason(4_000_000, 100, 8, &options),
+            Some("wide crossing dense bus")
+        );
+        assert_eq!(gate_reason(4_000_000, 100, 7, &options), None);
+        assert_eq!(
+            gate_reason(340_000, 14, 0, &options),
+            Some("small board with few connections")
+        );
+        // A sparse connection list on a large board (0083-like) still plans.
+        assert_eq!(gate_reason(3_930_000, 17, 0, &options), None);
+        // A small board above the connection threshold (0003-like) still plans.
+        assert_eq!(gate_reason(320_000, 32, 0, &options), None);
+        let disabled = GcellOptions {
+            gate_wide_bus: false,
+            min_connections: 0,
+            ..options
+        };
+        assert_eq!(gate_reason(340_000, 14, 9, &disabled), None);
+    }
+
+    #[test]
+    fn cost_gate_drops_guides_when_plan_is_slow_or_unconverged() {
+        let options = GcellOptions::default();
+        assert_eq!(cost_gate_reason(2, true, false, &options), None);
+        assert_eq!(
+            cost_gate_reason(3, true, false, &options),
+            Some("coarse plan needed more iterations than the gate allows")
+        );
+        assert_eq!(
+            cost_gate_reason(1, false, false, &options),
+            Some("coarse plan did not converge")
+        );
+        assert_eq!(
+            cost_gate_reason(1, true, true, &options),
+            Some("coarse expansion budget exhausted")
+        );
+        // A plan within the gate but unconverged is still dropped.
+        assert_eq!(
+            cost_gate_reason(1, false, true, &options),
+            Some("coarse expansion budget exhausted")
+        );
+        let disabled = GcellOptions {
+            max_plan_iterations: 0,
+            ..options
+        };
+        assert_eq!(cost_gate_reason(9, false, true, &disabled), None);
     }
 
     #[test]
@@ -1944,6 +2102,7 @@ mod tests {
             from: first.clone(),
             to: GcellTarget::Plane,
             bus: false,
+            bus_crossing: false,
         }];
         let Some(plan) = class_plan(&board, &views, fine.pitch) else {
             panic!("class plan");
@@ -2007,6 +2166,7 @@ mod tests {
         let order = vec![0];
         let options = GcellOptions {
             enabled: true,
+            min_connections: 0,
             ..GcellOptions::default()
         };
         let control = RouteControl::unlimited();
@@ -2134,18 +2294,21 @@ mod tests {
                 from: pin("U1", "1"),
                 to: GcellTarget::Pin(pin("U2", "1")),
                 bus: false,
+                bus_crossing: false,
             },
             GcellConnectionView {
                 net: 1,
                 from: third,
                 to: GcellTarget::Pin(fourth),
                 bus: false,
+                bus_crossing: false,
             },
         ];
         let planes = HashMap::new();
         let order = vec![0, 1];
         let options = GcellOptions {
             enabled: true,
+            min_connections: 0,
             ..GcellOptions::default()
         };
         let result = plan_gcell(
@@ -2195,6 +2358,7 @@ mod tests {
             from: first,
             to: GcellTarget::Pin(second),
             bus: false,
+            bus_crossing: false,
         }];
         let Some(plan) = class_plan(&board, &views, fine.pitch) else {
             panic!("class plan");
@@ -2231,6 +2395,7 @@ mod tests {
             &[0],
             &GcellOptions {
                 enabled: true,
+                min_connections: 0,
                 ..GcellOptions::default()
             },
             &RouteControl::unlimited(),
@@ -2312,6 +2477,7 @@ mod tests {
             &[0],
             &GcellOptions {
                 enabled: true,
+                min_connections: 0,
                 ..GcellOptions::default()
             },
             &RouteControl::unlimited(),
@@ -2340,6 +2506,7 @@ mod tests {
             &[0],
             &GcellOptions {
                 enabled: true,
+                min_connections: 0,
                 max_expansions: 1,
                 ..GcellOptions::default()
             },
@@ -2363,6 +2530,7 @@ mod tests {
         bus_views[0].bus = true;
         let disabled = GcellOptions {
             enabled: true,
+            min_connections: 0,
             ..GcellOptions::default()
         };
         let short = plan_gcell(
@@ -2405,6 +2573,7 @@ mod tests {
             &[0],
             &GcellOptions {
                 enabled: true,
+                min_connections: 0,
                 layer_agnostic: true,
                 ..GcellOptions::default()
             },
