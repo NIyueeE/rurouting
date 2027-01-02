@@ -1917,6 +1917,44 @@ mod tests {
         }
     }
 
+    fn unprotected_fixed_board() -> Board {
+        let dsn = r"(pcb unprotected_fixed
+          (resolution um 10)
+          (unit um)
+          (structure
+            (layer F.Cu (type signal) (property (index 0)))
+            (layer B.Cu (type signal) (property (index 1)))
+            (boundary (rect pcb 0 0 20000 10000))
+            (via pvia)
+            (rule (width 250) (clearance 200))
+          )
+          (placement
+            (component Pad
+              (place U1 3000 3000 front 0)
+              (place U2 15000 3000 front 0)
+              (place U3 3000 7000 front 0)
+              (place U4 15000 7000 front 0)
+            )
+          )
+          (library
+            (image Pad (pin Pad 1 0 0))
+            (padstack Pad (shape (circle F.Cu 800)) (attach off))
+            (padstack pvia (shape (circle F.Cu 1200)) (shape (circle B.Cu 1200)) (attach off))
+          )
+          (network
+            (net PWR (pins U1-1 U2-1))
+            (net SIG (pins U3-1 U4-1))
+            (class default PWR SIG (rule (width 250) (clearance 200)) (circuit (use_via pvia)))
+          )
+          (wiring
+            (wire (path F.Cu 250 3000 3000 9000 3000) (net PWR))
+            (via pvia 9000 7000 (net PWR))
+          )
+        )";
+        crate::dsn::parse_dsn(dsn, "unprotected_fixed")
+            .unwrap_or_else(|error| panic!("parse: {error}"))
+    }
+
     fn mismatch_codes(json: &serde_json::Value) -> Vec<&str> {
         json["mismatches"].as_array().map_or_default(|entries| {
             entries
@@ -2101,6 +2139,89 @@ mod tests {
         assert_eq!(json["copper"]["fixed_wires_match"], false);
         assert_eq!(json["copper"]["routed_wires"], 1);
         assert_eq!(json["drc"]["agreement"], true);
+    }
+
+    #[test]
+    fn unprotected_fixed_copper_is_classified_once() {
+        let config = route_config();
+        let original = unprotected_fixed_board();
+        assert_eq!(original.traces.len(), 1);
+        assert!(!original.traces[0].protected);
+        assert_eq!(original.placed_vias.len(), 1);
+        assert!(!original.placed_vias[0].protected);
+        let routed = route(original.clone(), &config, "unprotected_fixed");
+        assert!(
+            !routed.ses.contains("(type protect)"),
+            "unprotected fixed copper must not gain a protect marker: {}",
+            routed.ses
+        );
+        let verification = verify_routed(&original, &config, "unprotected_fixed", &routed);
+        assert!(verification.verified(), "{}", verification.to_json());
+        let json = verification.to_json();
+        assert_eq!(json["copper"]["fixed_wires_expected"], 1);
+        assert_eq!(json["copper"]["fixed_wires_matched"], 1);
+        assert_eq!(json["copper"]["fixed_vias_expected"], 1);
+        assert_eq!(json["copper"]["fixed_vias_matched"], 1);
+        assert_eq!(json["copper"]["fixed_wires_match"], true);
+        assert_eq!(json["copper"]["fixed_vias_match"], true);
+        assert_eq!(
+            json["drc"]["counts"]["ses"]["items_checked"],
+            json["drc"]["counts"]["in_memory"]["items_checked"]
+        );
+        assert_eq!(json["drc"]["agreement"], true);
+    }
+
+    #[test]
+    fn identical_fixed_and_routed_copper_is_classified_deterministically() {
+        let config = route_config();
+        let original = unprotected_fixed_board();
+        let traces = original.traces.clone();
+        let vias = original.placed_vias.clone();
+        let options = config.to_router_options(&original);
+        let mut report = check_board_with_options(
+            &original,
+            &traces,
+            &vias,
+            options.map.copper_to_edge,
+            &options.dfm,
+        );
+        report.scope_ignored_classes_with_intent(
+            &original,
+            &options.ignore_net_classes,
+            &options.routing_intent,
+        );
+        let ses = write_ses(&original, &traces, &vias, "duplicate_geometry");
+        let expected = ExpectedRoute {
+            board: &original,
+            traces: &traces,
+            vias: &vias,
+            report: &report,
+        };
+        let verification = verify_ses(
+            &original,
+            "duplicate_geometry",
+            &config,
+            &ses,
+            Some(&expected),
+        )
+        .unwrap_or_else(|error| panic!("verify: {error}"));
+        assert!(verification.verified(), "{}", verification.to_json());
+        let json = verification.to_json();
+        assert_eq!(json["copper"]["fixed_wires_expected"], 1);
+        assert_eq!(json["copper"]["fixed_wires_matched"], 1);
+        assert_eq!(json["copper"]["routed_wires"], 1);
+        assert_eq!(json["copper"]["expected_routed_wires"], 1);
+        assert_eq!(json["copper"]["routed_wires_match"], true);
+        assert_eq!(json["copper"]["fixed_vias_expected"], 1);
+        assert_eq!(json["copper"]["fixed_vias_matched"], 1);
+        assert_eq!(json["copper"]["routed_vias"], 1);
+        assert_eq!(json["copper"]["expected_routed_vias"], 1);
+        assert_eq!(json["copper"]["routed_vias_match"], true);
+        assert_eq!(json["drc"]["agreement"], true);
+        assert_eq!(
+            json["drc"]["counts"]["ses"]["items_checked"],
+            json["drc"]["counts"]["in_memory"]["items_checked"]
+        );
     }
 
     #[test]
