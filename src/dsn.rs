@@ -144,6 +144,7 @@ struct RawDsn {
     clearance_rules: Vec<RawClearanceRule>,
     class_pair_rules: Vec<RawClassPair>,
     flip_style_rotate_first: bool,
+    plane_windows_skipped: usize,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -412,7 +413,15 @@ fn parse_plane(parts: &[Sexp], scale: i64, raw: &mut RawDsn) -> Result<(), Strin
         return Ok(());
     };
     for shape_scope in parts.iter().skip(2) {
-        if shape_scope.list().is_none() {
+        let Some(inner) = shape_scope.list() else {
+            continue;
+        };
+        // Specctra plane `window` scopes describe cutouts inside a plane
+        // polygon. The model represents planes as solid polygons, so the
+        // cutouts are skipped and reported once per document instead of
+        // failing the whole design.
+        if inner.first().and_then(Sexp::atom) == Some("window") {
+            raw.plane_windows_skipped = raw.plane_windows_skipped.saturating_add(1);
             continue;
         }
         let info = parse_shape_scope(shape_scope, scale)?;
@@ -1241,6 +1250,15 @@ fn build_board(
         diagnostics.push(Diagnostic::warning(
             "invalid_outline_dropped",
             format!("dropped {invalid_outlines} degenerate board outline(s)"),
+        ));
+    }
+    if raw.plane_windows_skipped > 0 {
+        diagnostics.push(Diagnostic::warning(
+            "plane_window_skipped",
+            format!(
+                "skipped {} plane window cutout scope(s); planes are treated as solid polygons",
+                raw.plane_windows_skipped
+            ),
         ));
     }
     Ok((

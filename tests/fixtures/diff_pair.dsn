@@ -1,0 +1,58 @@
+(pcb "diff_pair.dsn"
+  (parser
+    (string_quote ")
+    (space_in_quoted_tokens on)
+    (host_cad "rurouting-fixture")
+    (host_version "1.0")
+  )
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu (type signal) (property (index 0)))
+    (layer In1.Cu (type signal) (property (index 1)))
+    (layer In2.Cu (type signal) (property (index 2)))
+    (layer B.Cu (type signal) (property (index 3)))
+    (boundary (path pcb 0 0 0 22000 0 22000 -14000 0 -14000 0 0))
+    (via "Via[0-3]_600:300_um")
+    (rule
+      (width 150)
+      (clearance 200)
+      (clearance 50 (type smd_smd))
+    )
+  )
+  (placement
+    (component SMD_2
+      (place J1 3000 -5000 front 0 (PN SMD_2))
+      (place J2 18000 -5000 front 0 (PN SMD_2))
+      (place J3 17000 -8000 front 0 (PN SMD_2))
+    )
+  )
+  (library
+    (image SMD_2
+      (outline (path signal 120 -500 500 500 500))
+      (pin Round[T]Pad_800_um 1 0 0)
+      (pin Round[T]Pad_800_um 2 0 -2540)
+    )
+    (padstack Round[T]Pad_800_um
+      (shape (circle F.Cu 800))
+      (attach off)
+    )
+    (padstack "Via[0-3]_600:300_um"
+      (shape (circle F.Cu 600))
+      (shape (circle In1.Cu 600))
+      (shape (circle In2.Cu 600))
+      (shape (circle B.Cu 600))
+      (attach off)
+    )
+  )
+  (network
+    (net TXP (pins J1-1 J2-1))
+    (net TXN (pins J1-2 J3-1))
+    (net CLK (pins J2-2 J3-2))
+    (class kicad_default TXP TXN CLK
+      (circuit (use_via "Via[0-3]_600:300_um"))
+      (rule (width 150) (clearance 200))
+    )
+  )
+  (wiring)
+)

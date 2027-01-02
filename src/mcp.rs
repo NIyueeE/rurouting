@@ -75,6 +75,7 @@ Route behavior:
 - Cost-model, optimizer, adaptive-grid, refinement, fanout/teardrop and octilinear policies are options (for example via_cost, foreign_net_penalty, history_step, history_band_pitches, present_congestion, present_congestion_weight, present_congestion_history_step, reachability_budget_cells, optimizer_via_penalty_pitches, optimizer_detour_threshold_percent, adaptive_grid_pitch_divisor, grid_refinement_factor, fanout_max_distance_cells, teardrop_width_ratio and octilinear_max_iterations); requested_options and effective_options echo them.
 - GPU policy is explicit through gpu_enabled, gpu_policy (auto/always/off), gpu_min_builds, gpu_auto_min_elements, gpu_auto_max_elements, gpu_adapter, gpu_backend, gpu_max_elements and gpu_max_tiles. Opt-in GPU hybrid search is controlled by gpu_search_enabled (default false), gpu_search_min_nodes (default 400000) and gpu_search_mode (prune default or path experimental): CPU A* runs up to the threshold, then an exact GPU reverse cost-to-go field prunes the continuing CPU A* (prune keeps the exact CPU path) or extracts the path (path; tie order can differ); unsupported modes fall back to CPU. routing.gpu_search reports attempts, routes, uploads, fallbacks, ms and reasons, and routing.nodes counts CPU pops only. The default auto policy keeps early map builds on the CPU and attempts the GPU only for later rebuilds inside the size window; gpu_policy=always attempts every eligible build and gpu_policy=off or gpu_enabled=false never uses the GPU. effective_options.gpu_fallback_reason, gpu_policy_reason, gpu_policy_skips and diagnostics explain CPU use, and /health reports the last actual GPU adapter/backend plus retained_jobs, max_retained_jobs and config-size limits.
 - Coarse G-Cell corridor guidance is opt-in and disabled by default. RouterOptions.gcell / MCP gcell_* arguments control the adaptive coarse grid (gcell_pitch_um, gcell_target_cells, gcell_max_cells), coarse PathFinder negotiation (gcell_max_iterations, gcell_present_weight, gcell_history_weight, gcell_via_cost, gcell_bend_cost, gcell_capacity_scale_permille, gcell_max_expansions, gcell_max_expansions_per_connection), corridor handoff (gcell_corridor_dilation, gcell_off_penalty_factor, gcell_min_corridor_cells, gcell_layer_agnostic, gcell_guide_bus_links), repair/stage gating (gcell_repair_guidance, gcell_max_guided_rounds) and structural/cost gates (gcell_gate_wide_bus, gcell_min_connections, gcell_min_grid_cells, gcell_max_plan_iterations). The structural gates skip planning (SES/DRC stay baseline, routing.gcell.skipped_reason reports why) on wide crossing dense buses (>= 8 crossing links) and on small boards with few connections (below both gcell_min_connections and gcell_min_grid_cells); the cost gate drops guides when coarse negotiation exceeds gcell_max_plan_iterations, does not converge or exhausts its expansion budget. The planner emits one soft corridor per mapped connection; the detailed A* charges a finite per-coarse-cell-entry penalty and never changes passability, angle rules, via slots or DRC. With gcell_enabled=false the planner is not called and SES/DRC/statistics are identical to a build without G-Cell apart from additive routing.gcell:null and gcell_* option fields. routing.gcell reports grid, capacity, mapped/corridor/skipped counts, iterations, overflow, convergence, budget state and emitted penalties.
+- Geometry-based BGA escape is controlled by bga_escape (auto/on/off, default off; opt-in) and bga_escape_min_pads (default 16): auto detects BGA-like single-layer SMD pad arrays purely from pad geometry (never names), processes outer-ring pads first and places radial-outward stub+via escapes through the existing via/clearance/DFM maps; components that are not BGA-like and boards without detected arrays are unchanged. routing.bga_escape reports the detected arrays, candidate/via/skip counts (null when the stage did not run). Explicit differential-pair metadata is supplied only through rurouting-diff-pairs/1 (diff_pairs inline object/JSON or diff_pairs_file; never inferred from net names): {schema, pairs:[{name?, a, b, gap?, width?, target_skew?}]} in micrometres. Pair-aware routing (diff_pair_routing auto/on/off, default auto) applies the pair trace width (`<= class width and >= board default width`), requires gap `<= pairwise class clearance`, orders the leader `a` before the follower `b`, guides the follower with a soft distance-band cost derived from the leader's routed copper (never changing hard legality), and reports exact post-route minimum gap and coupling; diff_pair_meander (auto/on/off, default auto) equalizes the shorter net with 45-degree meanders validated by the exact clearance and board-edge rules. routing.diff_pairs reports per-pair length, skew before/after, target, exact gap, coupling ratio and meander status (null when no metadata). Coupled dual-net negotiation and arbitrary multi-pin pair coupling are not implemented; pair members stay ordinary single-net A* routes with the soft guide and width/gap policy.
 - The optimizer is enabled by default; fanout, teardrops and octilinear cleanup are disabled by default. The optimizer runs only on completed routes; a partial or stopped snapshot reports optimizer_skipped_partial instead of implying optimization. GPU obstacle-map rasterization is auto-policed when built with the gpu feature: the first gpu_min_builds (default 8) map builds of a route stay on the CPU, and later rebuilds use the GPU only when the map is inside the gpu_auto_min_elements..gpu_auto_max_elements window and within gpu_max_elements/gpu_max_tiles. CPU is the fallback; GPU accelerates obstacle maps, and the opt-in gpu_search_enabled path accelerates long A* searches (default off).
 - angle_restriction defaults to 45_degree for newly routed copper; 90_degree and any_angle are explicit overrides. The rule is enforced while constructing and optimizing routes, not only in a post-pass. Fixed input traces outside the selected angle appear in fixed_non_octilinear_copper and are never rewritten; connections left unrouted under a non-any-angle rule report angle_restriction_unrouted.
 - Via DFM defaults are via_in_pad=false, via_touching_pad=false, hole_to_hole_clearance_um=250 and hole_clearance_um=250. DSN inputs can map drills with via_drills_um or default_via_drill_um; KiCad project net classes supply via_drill without extra mapping. Missing drill data reports via_drill_unknown and effective_options.via_dfm_checked=false instead of silently treating uncheckable holes as clean. via_dfm_fixed_copper defaults to warn: via DFM findings that exist entirely in fixed input copper are reported in drc.fixed_input_violations and do not block success, while new-copper findings stay in drc.violations; error and ignore are explicit alternatives. The drc tool returns input diagnostics, fixed_copper conversion counts and DRC effective_options (including via_dfm_checked).
@@ -3146,7 +3147,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "route",
             "title": "Route PCB",
-            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Optional router-guided placement micro-adjustment (placement_enabled=true) nudges movable components within placement_radius_um while keeping DSN/KiCad-locked and placement_fixed_components immovable; candidates are judged by real routing, the result includes a placement report and moved components, and placement_report_output/adjusted_dsn_output/adjusted_pcb_output write the report and adjusted design copies. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. A supplied routing-intent.json (easyeda-routing-intent/1) or inline routing_intent declares pourNets and fixedObstacleNets: those nets are excluded from routing targets, routing.unrouted and failed connections, but their copper remains a physical obstacle in the map and real DRC (even when their class is also in ignore_net_classes); __ROUTING_NO_NET_OBSTACLES__ is always a fixed no-connect obstacle. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Results include pin_escape (connections with no passable pin cell on the returned grid, plus unreachable_pin_refs and an optional pad_escape preview), routing.reachable_connections/routing.unreachable_connections and reason_codes that separate route_unreachable_connections, route_fixed_input_drc and route_new_copper_drc; DRC entries carry pad component/pin references, class/class2 net-class names and new_copper/fixed-input plus same-footprint/placement-fixable counts. pad_escape_width_um sets an absolute local pad-escape neckdown width; unset keeps the 90% class-width neckdown. Routing, placement, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint, GPU policy and G-Cell options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names. Coarse G-Cell guidance is opt-in (gcell_enabled=false by default) and reports its optional statistics in routing.gcell (null when disabled). Portfolio racing defaults to the auto policy (portfolio_enabled=true): the baseline always runs first, the G-Cell variant runs only when structural baseline evidence says the board is hard and safe, and the champion keeps the best deterministic score; routing.portfolio is null when portfolio_enabled=false. SES verification is on by default (verify_ses=auto): after routing it re-reads the serialized SES and runs the independent verifier (fresh design reload, SES reparse, exact DRC) against the in-memory route, returning ses_verification and failing success on mismatch; ses_verification_output writes the report. verify_ses=true/always forces verification when no route output is requested; verify_ses=false/never disables it and leaves routing and SES output unchanged. Verification never changes emitted SES bytes.",
+            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Optional router-guided placement micro-adjustment (placement_enabled=true) nudges movable components within placement_radius_um while keeping DSN/KiCad-locked and placement_fixed_components immovable; candidates are judged by real routing, the result includes a placement report and moved components, and placement_report_output/adjusted_dsn_output/adjusted_pcb_output write the report and adjusted design copies. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. A supplied routing-intent.json (easyeda-routing-intent/1) or inline routing_intent declares pourNets and fixedObstacleNets: those nets are excluded from routing targets, routing.unrouted and failed connections, but their copper remains a physical obstacle in the map and real DRC (even when their class is also in ignore_net_classes); __ROUTING_NO_NET_OBSTACLES__ is always a fixed no-connect obstacle. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Results include pin_escape (connections with no passable pin cell on the returned grid, plus unreachable_pin_refs and an optional pad_escape preview), routing.reachable_connections/routing.unreachable_connections and reason_codes that separate route_unreachable_connections, route_fixed_input_drc and route_new_copper_drc; DRC entries carry pad component/pin references, class/class2 net-class names and new_copper/fixed-input plus same-footprint/placement-fixable counts. pad_escape_width_um sets an absolute local pad-escape neckdown width; unset keeps the 90% class-width neckdown. Routing, placement, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint, GPU policy and G-Cell options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names. Coarse G-Cell guidance is opt-in (gcell_enabled=false by default) and reports its optional statistics in routing.gcell (null when disabled). Portfolio racing defaults to the auto policy (portfolio_enabled=true): the baseline always runs first, the G-Cell variant runs only when structural baseline evidence says the board is hard and safe, and the champion keeps the best deterministic score; routing.portfolio is null when portfolio_enabled=false. SES verification is on by default (verify_ses=auto): after routing it re-reads the serialized SES and runs the independent verifier (fresh design reload, SES reparse, exact DRC) against the in-memory route, returning ses_verification and failing success on mismatch; ses_verification_output writes the report. verify_ses=true/always forces verification when no route output is requested; verify_ses=false/never disables it and leaves routing and SES output unchanged. Verification never changes emitted SES bytes. bga_escape (auto/on/off, default off) runs a geometry-only BGA escape/fanout planner for detected BGA-like pad arrays (outer-ring-first radial outward stub+vias through the exact via/clearance/DFM maps) and reports routing.bga_escape; diff_pairs/diff_pairs_file supply explicit rurouting-diff-pairs/1 metadata (no net-name inference) with diff_pair_routing and diff_pair_meander (auto/on/off) controlling pair width/leader-first/follower coupling guide and the shorter-net meander equalization, reported in routing.diff_pairs with skew, exact gap and coupling metrics.",
             "inputSchema": route_input_schema(),
             "outputSchema": route_output_schema(),
             "annotations": {
@@ -3810,6 +3811,35 @@ fn routing_options_schema() -> Value {
             "type": "integer",
             "minimum": 0,
             "description": "Maximum fanout ring distance in grid cells (default 16)."
+        },
+        "bga_escape": {
+            "type": "string",
+            "enum": ["auto", "on", "off"],
+            "description": "Geometry-based BGA escape/fanout policy: auto detects BGA-like single-layer SMD pad arrays and escapes only those components; on forces the radial escape for every component with at least bga_escape_min_pads pads on one layer; off disables the stage (default off; opt-in)."
+        },
+        "bga_escape_min_pads": {
+            "type": "integer",
+            "minimum": 2,
+            "description": "Minimum single-layer SMD pads for a BGA-like pad array (default 16)."
+        },
+        "diff_pairs": {
+            "type": ["object", "string"],
+            "description": "Explicit rurouting-diff-pairs/1 metadata: {schema, pairs:[{name?, a, b, gap?, width?, target_skew?}]} with values in micrometres; inline object or JSON text. Pair membership is never inferred from net names. Cannot be combined with diff_pairs_file."
+        },
+        "diff_pairs_file": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Path to a rurouting-diff-pairs/1 JSON file; relative paths in a job_config resolve from the job file directory."
+        },
+        "diff_pair_routing": {
+            "type": "string",
+            "enum": ["auto", "on", "off"],
+            "description": "Pair-aware routing policy when explicit metadata is present (pair trace width, leader-first ordering, follower distance-band coupling guide and exact gap reporting): auto enables with metadata, on requires metadata, off disables (default auto)."
+        },
+        "diff_pair_meander": {
+            "type": "string",
+            "enum": ["auto", "on", "off"],
+            "description": "Shorter-net length equalization post-pass (45-degree meander validated by exact clearance and board-edge rules, with skew reporting): auto enables with metadata, on requires metadata, off disables (default auto)."
         },
         "teardrops_enabled": {
             "type": "boolean",
@@ -4703,6 +4733,80 @@ fn gcell_stats_json(stats: Option<&crate::gcell::GcellStats>) -> Value {
     })
 }
 
+fn bga_escape_stats_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mode", "arrays", "components", "candidates", "vias", "skipped"],
+        "properties": {
+            "mode": {"type": "string", "enum": ["auto", "on", "off"]},
+            "arrays": {"type": "integer"},
+            "components": {"type": "array", "items": {"type": "string"}},
+            "candidates": {"type": "integer"},
+            "vias": {"type": "integer"},
+            "skipped": {"type": "integer"},
+        },
+    })
+}
+
+fn diff_pair_report_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["routing_mode", "meander_mode", "declared", "error", "pairs"],
+        "properties": {
+            "routing_mode": {"type": "string", "enum": ["auto", "on", "off"]},
+            "meander_mode": {"type": "string", "enum": ["auto", "on", "off"]},
+            "declared": {"type": "boolean"},
+            "error": {"type": ["string", "null"]},
+            "pairs": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                        "name", "a", "b", "width_um", "declared_gap_um",
+                        "class_clearance_um", "gap_um", "pitch_um", "target_skew_um",
+                        "length_a_um", "length_b_um", "skew_before_um", "skew_after_um",
+                        "skew_ok", "min_gap_um", "gap_ok", "coupling_ratio",
+                        "meander_status", "meander_bumps", "meander_added_um",
+                        "meander_rejected"
+                    ],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "a": {"type": "string"},
+                        "b": {"type": "string"},
+                        "width_um": {"type": ["number", "null"]},
+                        "declared_gap_um": {"type": ["number", "null"]},
+                        "class_clearance_um": {"type": "number"},
+                        "gap_um": {"type": "number"},
+                        "pitch_um": {"type": "number"},
+                        "target_skew_um": {"type": "number"},
+                        "length_a_um": {"type": "number"},
+                        "length_b_um": {"type": "number"},
+                        "skew_before_um": {"type": "number"},
+                        "skew_after_um": {"type": "number"},
+                        "skew_ok": {"type": "boolean"},
+                        "min_gap_um": {"type": ["number", "null"]},
+                        "gap_ok": {"type": "boolean"},
+                        "coupling_ratio": {"type": "number"},
+                        "meander_status": {
+                            "type": "string",
+                            "enum": [
+                                "disabled", "already_within_target", "equalized",
+                                "best_effort", "infeasible", "missing_copper"
+                            ]
+                        },
+                        "meander_bumps": {"type": "integer"},
+                        "meander_added_um": {"type": "number"},
+                        "meander_rejected": {"type": "integer"},
+                    },
+                },
+            },
+        },
+    })
+}
+
 fn gcell_stats_schema() -> Value {
     let object = json!({
         "type": "object",
@@ -4797,7 +4901,8 @@ fn route_output_schema() -> Value {
                     "grid_pitch", "grid_pitch_reason", "grid_width", "grid_height", "gpu_maps",
                     "gpu_search", "grid_refinements", "grid_refinement_attempts",
                     "grid_refinement_skipped", "sequential_retry_attempts",
-                    "style_traces", "rounds", "portfolio", "gcell"
+                    "style_traces", "rounds", "portfolio", "gcell",
+                    "bga_escape", "diff_pairs"
                 ],
                 "properties": {
                     "connections": {"type": "integer"},
@@ -4901,6 +5006,18 @@ fn route_output_schema() -> Value {
                         ],
                     },
                     "gcell": gcell_stats_schema(),
+                    "bga_escape": {
+                        "oneOf": [
+                            {"type": "null"},
+                            bga_escape_stats_schema(),
+                        ],
+                    },
+                    "diff_pairs": {
+                        "oneOf": [
+                            {"type": "null"},
+                            diff_pair_report_schema(),
+                        ],
+                    },
                 },
             },
             "unrouted": {
@@ -6348,6 +6465,46 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_u32(args, "fanout_max_distance_cells")? {
         config.fanout_max_distance_cells = value;
     }
+    if let Some(value) = arg_str(args, "bga_escape") {
+        if crate::bga::BgaEscapeMode::parse(value).is_none() {
+            return Err("bga_escape must be auto, on or off".to_string());
+        }
+        config.bga_escape = value.to_string();
+    }
+    if let Some(value) = arg_u32(args, "bga_escape_min_pads")? {
+        config.bga_escape_min_pads =
+            usize::try_from(value).map_err(|_| "bga_escape_min_pads too large")?;
+    }
+    if let Some(value) = args.get("diff_pairs").filter(|value| !value.is_null()) {
+        config.diff_pairs = if value.is_object() {
+            crate::diff_pair::DiffPairs::parse_value(value, "diff_pairs argument")?
+        } else if let Some(text) = value.as_str() {
+            crate::diff_pair::DiffPairs::parse_str(text, "diff_pairs argument")?
+        } else {
+            return Err("'diff_pairs' must be an object or a JSON string".to_string());
+        };
+    }
+    if let Some(path) = arg_str(args, "diff_pairs_file").filter(|path| !path.is_empty()) {
+        if config.diff_pairs.is_declared() {
+            return Err("diff_pairs and diff_pairs_file are mutually exclusive".to_string());
+        }
+        let text = fs::read_to_string(path)
+            .map_err(|error| format!("cannot read diff_pairs_file {path}: {error}"))?;
+        config.diff_pairs =
+            crate::diff_pair::DiffPairs::parse_str(&text, &format!("diff_pairs_file {path}"))?;
+    }
+    if let Some(value) = arg_str(args, "diff_pair_routing") {
+        if crate::diff_pair::DiffPairMode::parse(value).is_none() {
+            return Err("diff_pair_routing must be auto, on or off".to_string());
+        }
+        config.diff_pair_routing = value.to_string();
+    }
+    if let Some(value) = arg_str(args, "diff_pair_meander") {
+        if crate::diff_pair::DiffPairMode::parse(value).is_none() {
+            return Err("diff_pair_meander must be auto, on or off".to_string());
+        }
+        config.diff_pair_meander = value.to_string();
+    }
     if let Some(value) = arg_bool(args, "teardrops_enabled")? {
         config.teardrops = value;
     }
@@ -6649,6 +6806,7 @@ fn load_job_config(path: &str) -> Result<Value, String> {
                 | "adjusted_dsn_output"
                 | "adjusted_pcb_output"
                 | "fixed_copper_map"
+                | "diff_pairs_file"
                 | "ses_verification_output"
                 | "manifest_output"
         ) {
@@ -6792,6 +6950,11 @@ fn requested_options_json(
         "fanout_min_pins": config.fanout_min_pins,
         "fanout_min_distance_cells": config.fanout_min_distance_cells,
         "fanout_max_distance_cells": config.fanout_max_distance_cells,
+        "bga_escape": config.bga_escape,
+        "bga_escape_min_pads": config.bga_escape_min_pads,
+        "diff_pairs": config.diff_pairs.to_json(),
+        "diff_pair_routing": config.diff_pair_routing,
+        "diff_pair_meander": config.diff_pair_meander,
         "teardrops_enabled": config.teardrops,
         "teardrop_width_ratio": config.teardrop_width_ratio,
         "teardrop_length_ratio": config.teardrop_length_ratio,
@@ -6967,6 +7130,11 @@ fn effective_options_json(
         "fanout_min_pins": config.fanout_min_pins,
         "fanout_min_distance_cells": config.fanout_min_distance_cells,
         "fanout_max_distance_cells": config.fanout_max_distance_cells,
+        "bga_escape": config.bga_escape,
+        "bga_escape_min_pads": config.bga_escape_min_pads,
+        "diff_pairs": config.diff_pairs.to_json(),
+        "diff_pair_routing": config.diff_pair_routing,
+        "diff_pair_meander": config.diff_pair_meander,
         "teardrops_enabled": config.teardrops,
         "teardrop_width_ratio": config.teardrop_width_ratio,
         "teardrop_length_ratio": config.teardrop_length_ratio,
@@ -7211,6 +7379,7 @@ fn run_route_with_prepared_inner(
     } = load_design(args, &config.fixed_copper_nets)?;
     config.routing_intent = routing_intent;
     requested_config.routing_intent = config.routing_intent.clone();
+    config.validate_diff_pairs_for_board(&board)?;
     let include_session = arg_bool(args, "include_session")?.unwrap_or(false);
     let output = arg_str(args, "output");
     let drc_output = arg_str(args, "drc_output");
@@ -7643,6 +7812,56 @@ fn run_route_with_prepared_inner(
                 portfolio.auto_skip_reason.as_deref().unwrap_or("none"),
             ),
         });
+    }
+    if let Some(bga) = &routing.stats.bga_escape {
+        diagnostics.push(Diagnostic {
+            code: "bga_escape_summary".to_string(),
+            severity: "info".to_string(),
+            message: format!(
+                "bga_escape mode {} ran on {} detected/forced array(s) ({}), placing {} via(s) from {} candidate(s) and skipping {}",
+                bga.mode,
+                bga.arrays,
+                bga.components.join(", "),
+                bga.vias,
+                bga.candidates,
+                bga.skipped,
+            ),
+        });
+    }
+    if let Some(diff_pairs) = &routing.stats.diff_pairs {
+        if let Some(error) = &diff_pairs.error {
+            diagnostics.push(Diagnostic {
+                code: "diff_pairs_metadata_error".to_string(),
+                severity: "error".to_string(),
+                message: format!("differential-pair metadata was not applied: {error}"),
+            });
+        }
+        for pair in &diff_pairs.pairs {
+            diagnostics.push(Diagnostic {
+                code: "diff_pair_summary".to_string(),
+                severity: "info".to_string(),
+                message: format!(
+                    "diff_pair {} ({} -> {}): length {:.3}/{:.3} um, skew {:.3} -> {:.3} um (target {:.3} um, ok {}), min gap {} um (required {:.3} um, ok {}), coupling {:.1}%, meander {} with {} bump(s) and {} rejected candidate(s)",
+                    pair.name,
+                    pair.a,
+                    pair.b,
+                    pair.length_a_um,
+                    pair.length_b_um,
+                    pair.skew_before_um,
+                    pair.skew_after_um,
+                    pair.target_skew_um,
+                    pair.skew_ok,
+                    pair.min_gap_um
+                        .map_or_else(|| "n/a".to_string(), |gap| format!("{gap:.3}")),
+                    pair.gap_um,
+                    pair.gap_ok,
+                    pair.coupling_ratio * 100.0,
+                    pair.meander_status.as_str(),
+                    pair.meander_bumps,
+                    pair.meander_rejected,
+                ),
+            });
+        }
     }
     if effective_config.optimizer && effective_config.optimizer_passes > 0 {
         if routing.status == RouteStatus::Completed {
@@ -8171,6 +8390,14 @@ fn run_route_with_prepared_inner(
                 .as_ref()
                 .map(crate::portfolio::PortfolioStats::to_json),
             "gcell": gcell_stats_json(routing_stats.gcell.as_ref()),
+            "bga_escape": routing_stats
+                .bga_escape
+                .as_ref()
+                .map(crate::bga::BgaEscapeStats::to_json),
+            "diff_pairs": routing_stats
+                .diff_pairs
+                .as_ref()
+                .map(crate::diff_pair::DiffPairReport::to_json),
             "rounds": routing_stats
                 .rounds
                 .iter()
@@ -15390,6 +15617,298 @@ mod tests {
                 .pointer("/properties/ses_verification_output")
                 .is_some()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bga_escape_and_diff_pair_options_are_published_in_schemas() -> Result<(), String> {
+        let route = tool_definition("route")?;
+        for property in [
+            "bga_escape",
+            "bga_escape_min_pads",
+            "diff_pairs",
+            "diff_pairs_file",
+            "diff_pair_routing",
+            "diff_pair_meander",
+        ] {
+            assert!(
+                route
+                    .pointer(&format!("/inputSchema/properties/{property}"))
+                    .is_some(),
+                "route input schema missing {property}"
+            );
+        }
+        for property in ["bga_escape", "diff_pairs"] {
+            assert!(
+                route
+                    .pointer(&format!(
+                        "/outputSchema/properties/routing/properties/{property}"
+                    ))
+                    .is_some(),
+                "route output schema missing routing.{property}"
+            );
+        }
+        let job_schema = super::job_file_schema();
+        for property in [
+            "bga_escape",
+            "bga_escape_min_pads",
+            "diff_pairs",
+            "diff_pairs_file",
+            "diff_pair_routing",
+            "diff_pair_meander",
+        ] {
+            assert!(
+                job_schema
+                    .pointer(&format!("/properties/{property}"))
+                    .is_some(),
+                "job schema missing {property}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn route_bga_escape_reports_detected_array_and_can_be_disabled() -> Result<(), String> {
+        let result = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("bga_escape.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "max_grid_refinements": 0,
+                "negotiation_rounds": 1,
+                "bga_escape": "auto",
+            }),
+        )?;
+        assert_ne!(result.get("isError"), Some(&json!(true)), "{result}");
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        assert_eq!(
+            structured.pointer("/routing/bga_escape/mode"),
+            Some(&json!("auto"))
+        );
+        assert_eq!(
+            structured.pointer("/routing/bga_escape/arrays"),
+            Some(&json!(1))
+        );
+        assert_eq!(
+            structured.pointer("/routing/bga_escape/components"),
+            Some(&json!(["U1"]))
+        );
+        assert_eq!(
+            structured.pointer("/routing/bga_escape/vias"),
+            Some(&json!(16))
+        );
+        assert_eq!(
+            structured.pointer("/routing/bga_escape/candidates"),
+            Some(&json!(16))
+        );
+        assert_eq!(
+            structured.pointer("/routing/bga_escape/skipped"),
+            Some(&json!(0))
+        );
+        assert_eq!(structured.pointer("/success"), Some(&json!(true)));
+        assert!(
+            structured
+                .pointer("/diagnostics")
+                .and_then(Value::as_array)
+                .is_some_and(|items| items
+                    .iter()
+                    .any(|item| item["code"] == "bga_escape_summary")),
+            "{structured}"
+        );
+
+        let off = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("bga_escape.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "max_grid_refinements": 0,
+                "negotiation_rounds": 1,
+                "bga_escape": "off",
+            }),
+        )?;
+        assert_ne!(off.get("isError"), Some(&json!(true)), "{off}");
+        let off_structured = off
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), off_structured, "route")?;
+        assert_eq!(
+            off_structured.pointer("/routing/bga_escape"),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            off_structured.pointer("/routing/fanout_vias"),
+            Some(&json!(0))
+        );
+
+        let bad = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("bga_escape.dsn"),
+                "bga_escape": "sometimes",
+            }),
+        );
+        assert!(
+            bad.is_err(),
+            "invalid bga_escape enum must be rejected: {bad:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture exercises inline/file metadata, no-metadata null output and validation errors"
+    )]
+    fn route_diff_pair_metadata_reports_skew_gap_and_meander() -> Result<(), String> {
+        let metadata = json!({
+            "schema": "rurouting-diff-pairs/1",
+            "pairs": [{"name": "TX", "a": "TXP", "b": "TXN", "gap": 200, "width": 150, "target_skew": 50}],
+        });
+        for pair_input in [
+            json!({"diff_pairs": metadata.clone()}),
+            json!({"diff_pairs_file": fixture("diff_pair.json")}),
+        ] {
+            let mut arguments = json!({
+                "design": fixture("diff_pair.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "max_grid_refinements": 0,
+            });
+            if let (Some(target), Some(extra)) = (arguments.as_object_mut(), pair_input.as_object())
+            {
+                for (key, value) in extra {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            let result = call_tool_result("route", &arguments)?;
+            assert_ne!(result.get("isError"), Some(&json!(true)), "{result}");
+            let structured = result
+                .get("structuredContent")
+                .ok_or_else(|| "missing structuredContent".to_string())?;
+            validate_schema(&route_output_schema(), structured, "route")?;
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/declared"),
+                Some(&json!(true))
+            );
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/pairs/0/name"),
+                Some(&json!("TX"))
+            );
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/pairs/0/a"),
+                Some(&json!("TXP"))
+            );
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/pairs/0/b"),
+                Some(&json!("TXN"))
+            );
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/pairs/0/width_um"),
+                Some(&json!(150.0))
+            );
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/pairs/0/gap_um"),
+                Some(&json!(200.0))
+            );
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/pairs/0/target_skew_um"),
+                Some(&json!(50.0))
+            );
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/pairs/0/skew_ok"),
+                Some(&json!(true))
+            );
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/pairs/0/gap_ok"),
+                Some(&json!(true))
+            );
+            assert_eq!(
+                structured.pointer("/routing/diff_pairs/pairs/0/meander_status"),
+                Some(&json!("equalized"))
+            );
+            assert!(
+                structured
+                    .pointer("/routing/diff_pairs/pairs/0/skew_after_um")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|skew| skew <= 50.001),
+                "{structured}"
+            );
+            assert!(
+                structured
+                    .pointer("/routing/diff_pairs/pairs/0/min_gap_um")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|gap| gap >= 199.9),
+                "{structured}"
+            );
+            assert!(
+                structured
+                    .pointer("/routing/diff_pairs/pairs/0/coupling_ratio")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|ratio| ratio > 0.3),
+                "{structured}"
+            );
+            assert_eq!(structured.pointer("/success"), Some(&json!(true)));
+            assert_eq!(
+                structured.pointer("/drc/violations"),
+                Some(&json!([])),
+                "{structured}"
+            );
+        }
+
+        // Without metadata the pair stage stays inactive and reports null.
+        let plain = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("diff_pair.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "max_grid_refinements": 0,
+            }),
+        )?;
+        let plain_structured = plain
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), plain_structured, "route")?;
+        assert_eq!(
+            plain_structured.pointer("/routing/diff_pairs"),
+            Some(&Value::Null)
+        );
+
+        // Validation errors surface before routing.
+        for (extra, needle) in [
+            (
+                json!({"diff_pair_routing": "on"}),
+                "requires explicit diff-pair metadata",
+            ),
+            (
+                json!({"diff_pairs": {"schema": "rurouting-diff-pairs/1", "pairs": [{"a": "TXP", "b": "TXN", "gap": 500}]}}),
+                "exceeds the pairwise class clearance",
+            ),
+            (
+                json!({"diff_pairs": metadata, "diff_pairs_file": fixture("diff_pair.json")}),
+                "mutually exclusive",
+            ),
+        ] {
+            let mut arguments = json!({"design": fixture("diff_pair.dsn")});
+            if let (Some(target), Some(extra_map)) = (arguments.as_object_mut(), extra.as_object())
+            {
+                for (key, value) in extra_map {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            let error = call_tool_result("route", &arguments)?;
+            assert_eq!(error.get("isError"), Some(&json!(true)), "{error}");
+            let text = error
+                .pointer("/content/0/text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            assert!(text.contains(needle), "expected {needle:?} in {error}");
+        }
         Ok(())
     }
 }

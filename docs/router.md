@@ -26,7 +26,10 @@ For installation, input formats, the CLI and the MCP server, see
 4. `src/router.rs` decomposes nets into two-pin connections and routes them
    with A*, including vias, rip-up and path straightening; the opt-in driver
    in `src/portfolio.rs` can race a fixed list of option variants sequentially
-   around that pipeline.
+   around that pipeline. `src/bga.rs` detects BGA-like SMD pad lattices from
+   pad geometry for the escape/fanout stage, and `src/diff_pair.rs` parses
+   explicit `rurouting-diff-pairs/1` metadata, validates it against the board,
+   measures pair gap/coupling and runs the legal meander equalization pass.
 5. `src/placement.rs` optionally refines the existing placement with
    router-guided small moves before the final route.
 6. `src/drc.rs` checks clearances with a sweep line over each layer.
@@ -442,7 +445,82 @@ With `--router.fanout.enabled`, SMD pads of components with at least
 first free ring cell; `fanout_min_distance_cells` and
 `fanout_max_distance_cells` bound that window (defaults 2 and 16).
 `fanout_candidates` and `fanout_skipped` report considered and skipped pads.
-With
+
+**BGA escape/fanout.** `--router.bga_escape <auto|on|off>` (default `off`,
+opt-in)
+runs a geometry-only escape planner before the round loop. `src/bga.rs`
+groups single-layer SMD pads by component and accepts a group only when the
+pads form a regular lattice: at least `bga_escape_min_pads` pads (default
+16), at least three rows and three columns whose gaps are uniform integer
+multiples of a common square-ish pitch (x/y pitch within 1.5x), at least one
+interior pad (so two-row packages and perimeter-only QFN rings are rejected),
+at least 25% lattice occupancy and at most a 20% gap deviation; component,
+image and net names are never inspected. Each detected array carries its row
+and column pitches, centre and per-pad ring index (0 = outermost). `on` forces
+the planner for every dense single-layer pad group without the regularity
+checks; `off` disables it.
+
+The planner processes arrays in component order and pads by
+`(ring, angle, pin)`, so outer-ring pads are served first and each ring sweeps
+radially. For a pad, the via offset window is `fanout_min_distance_cells` ..
+`max(fanout_max_distance_cells, 1.5 array pitches + 2 cells)` (so an
+outer-ring via can clear a nearby keepout band), sorted by
+cosine alignment with the radial outward direction and then by distance, so
+outer vias land outside the array and inner vias fill the nearest open
+interstitial dog-bone sites. A candidate is accepted only after the selected
+via definition spans the pad layer and another signal layer, `via_passable`
+succeeds on every via layer, the angle policy allows the stub and
+`line_clear` confirms the pad-layer stub against the exact class map. Each
+accepted trace and via is added to the maps immediately, so later pads and the
+main router see the committed escape copper; DFM via-in-pad, pad-touching and
+hole-spacing blocks are already rasterized in those maps. Generic `fanout`
+skips every pad of a detected array so the two stages never double-escape a
+pad. `routing.bga_escape` (and the CLI `bga_escape:` line) reports the mode,
+array count, component references, candidates, vias and skipped pads; it is
+null when the stage did not run. The stage is a local per-pad escape/fanout
+plan: it does not assign signals to layers, plan a joint via field and lane
+scheme, or reorder the main connector routing beyond the existing dense-first
+ordering.
+
+**Differential pairs.** `src/diff_pair.rs` parses explicit
+`rurouting-diff-pairs/1` metadata (never inferred from net names; see
+[Usage](usage.md#differential-pair-metadata)) and resolves it against the
+board before routing. Width may narrow the pair traces (keeping obstacle maps
+conservative) but must stay between the board default width and each net class
+width; the declared gap may not exceed the pairwise class clearance, so the
+ordinary exact clearance map remains the hard legality gate. Pair members are
+assigned their pair trace width and, when routing is enabled, a coupling link
+with the pair's target centre spacing `(width_a + width_b) / 2 + gap`.
+
+Leader `a` connections sort before follower `b` connections, and
+`next_distinct_batch` keeps a leader and its follower out of the same
+speculative parallel batch. When the follower is routed, the leader's already
+committed traces form a plan-view `LaneGuide` with `offset` equal to the pair
+centre spacing and weight `DIFF_PAIR_GUIDE_WEIGHT` (4): the follower is free
+on the grid row at the target distance and pays 4 step-cost units per grid
+pitch it deviates, subtracted from no legality rule. Dense-bus lane/via guides
+take precedence; an unrouted leader simply leaves the follower unguided. The
+guide is not used in pin-only window/dense-bus repairs, and no exact gap check
+rejects candidates inside the A*: the exact map enforces clearance, and the
+post-route report measures the realized geometry.
+
+After the optimizer and octilinear cleanup, the meander post-pass runs on the
+shorter net when the initial length skew exceeds `target_skew` (0 means as
+close as the geometry allows; a zero target accepts one board unit). It scans
+up to four traces and six longest axis/45-degree segments per trace, tries
+increasing bump amplitudes with 45-degree legs (90-degree legs under
+`--angle_restriction 90_degree`) and candidate counts, and validates every
+candidate polyline against the exact clearance engine
+(`drc::shape_is_clear`), the board-edge clearance and outline containment,
+capping exact checks at 240 candidates. A legal candidate with residual skew
+at or below the target is accepted; otherwise the best residual bump is kept
+and reported as `best_effort`, and no legal geometry reports `infeasible`.
+`routing.diff_pairs` reports per pair: declared width/gap, class clearance,
+effective gap, target pitch, lengths, skew before/after, target and
+`skew_ok`, exact same-layer minimum edge gap and `gap_ok`, coupling ratio
+(sampled pair length within a 2-pitch band of the partner), meander status,
+bumps, added length and rejected candidates. The fields are null when no pair
+metadata is supplied. With
 `--router.teardrops.enabled`, routed trace endpoints touching a same-net pad
 receive a widened stub whose width and length are trace width times
 `teardrop_width_ratio` and `teardrop_length_ratio` (defaults 2 and 2), with
@@ -1168,9 +1246,20 @@ legalization in VLSI, adapted to PCB clearances and a KiCad-native flow.
 ## Limitations
 
 - No geometric push-and-shove: conflicts are resolved by rip-up/reroute and
-  the optimizer re-routes or straightens candidates. Fanout uses a heuristic
-  ring search rather than full BGA escape logic, and teardrops are widened
-  straight stubs rather than tapered polygons.
+  the optimizer re-routes or straightens candidates. Generic `fanout` uses a
+  heuristic ring search; the optional geometry-based `bga_escape` stage adds
+  radial outer-ring-first per-pad escape/fanout for detected BGA-like arrays,
+  but there is still no joint BGA via-field/layer-assignment planner and no
+  non-axis-aligned (rotated) array detection. Teardrops are widened straight
+  stubs rather than tapered polygons.
+- Differential pairs are not routed as one simultaneous coupled object. With
+  explicit `rurouting-diff-pairs/1` metadata, pair width, leader-first
+  ordering and a soft follower distance-band guide are enforced on top of the
+  ordinary single-net A*, and the shorter net is equalized by a DRC-checked
+  meander post-pass; the declared gap may not exceed the pairwise class
+  clearance, the declared width may not exceed the class widths, and
+  multi-pin or strongly asymmetric pairs may end with residual skew or a low
+  coupling ratio that the report exposes rather than hides.
 - No routing from an initial `.ses` session; `.ses` is accepted only as
   verification input. The verifier shares the exact `src/drc.rs` geometry
   engine and does not implement a second DRC. It expects `library_out` to match

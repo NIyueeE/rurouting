@@ -2450,3 +2450,223 @@ fn portfolio_auto_policy_gates_gcell_and_parses_policy_values() -> Result<(), Bo
     let _ = std::fs::remove_file(&always_path);
     Ok(())
 }
+
+#[test]
+fn diff_pair_metadata_couples_routes_equalizes_skew_and_stays_clean() -> Result<(), Box<dyn Error>>
+{
+    let ses_path = temp_path("diff-pair", "ses");
+    let drc_path = temp_path("diff-pair", "json");
+    let output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("diff_pair.dsn"))
+        .arg("-do")
+        .arg(&ses_path)
+        .arg("-drc")
+        .arg(&drc_path)
+        .arg("--diff_pairs")
+        .arg(fixture("diff_pair.json"))
+        .arg("--router.autorouter.max_grid_refinements")
+        .arg("0")
+        .arg("--router.gpu.enabled")
+        .arg("false")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("diff_pair TX: TXP -> TXN"), "{stdout}");
+    assert!(stdout.contains("(target 50.000 um, ok true)"), "{stdout}");
+    assert!(stdout.contains("gap 200.000 um (min "), "{stdout}");
+    assert!(stdout.contains("ok true), coupling"), "{stdout}");
+    assert!(stdout.contains("meander equalized"), "{stdout}");
+    let ses = std::fs::read_to_string(&ses_path)?;
+    assert!(ses.contains("(net TXP"), "{ses}");
+    assert!(ses.contains("(net TXN"), "{ses}");
+    let drc = std::fs::read_to_string(&drc_path)?;
+    let value: serde_json::Value = serde_json::from_str(&drc)?;
+    assert!(
+        value["violations"].as_array().is_some_and(Vec::is_empty),
+        "routed pair must be DRC clean: {value}"
+    );
+
+    // Meander off keeps the natural skew: the pair is still coupled and clean,
+    // but the target is missed and the report says so.
+    let off_ses = temp_path("diff-pair-off", "ses");
+    let off_output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("diff_pair.dsn"))
+        .arg("-do")
+        .arg(&off_ses)
+        .arg("--diff_pairs")
+        .arg(fixture("diff_pair.json"))
+        .arg("--router.diff_pair_meander")
+        .arg("off")
+        .arg("--router.autorouter.max_grid_refinements")
+        .arg("0")
+        .arg("--router.gpu.enabled")
+        .arg("false")
+        .output()?;
+    let off_stdout = String::from_utf8_lossy(&off_output.stdout);
+    assert!(off_output.status.success(), "{off_stdout}");
+    assert!(
+        off_stdout.contains("(target 50.000 um, ok false)"),
+        "{off_stdout}"
+    );
+    assert!(off_stdout.contains("meander disabled"), "{off_stdout}");
+
+    let _ = std::fs::remove_file(&ses_path);
+    let _ = std::fs::remove_file(&drc_path);
+    let _ = std::fs::remove_file(&off_ses);
+    Ok(())
+}
+
+#[test]
+fn diff_pair_metadata_errors_are_rejected_before_routing() -> Result<(), Box<dyn Error>> {
+    // A declared gap above the pairwise class clearance cannot be enforced by
+    // the exact map, so it is rejected instead of being silently violated.
+    let gap_output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("diff_pair.dsn"))
+        .arg("-do")
+        .arg(temp_path("diff-pair-gap", "ses"))
+        .arg("--diff_pairs")
+        .arg(r#"{"schema":"rurouting-diff-pairs/1","pairs":[{"a":"TXP","b":"TXN","gap":500}]}"#)
+        .output()?;
+    assert_eq!(gap_output.status.code(), Some(2));
+    let gap_stderr = String::from_utf8_lossy(&gap_output.stderr);
+    assert!(
+        gap_stderr.contains("exceeds the pairwise class clearance"),
+        "{gap_stderr}"
+    );
+
+    // Forced modes need metadata.
+    let on_output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("diff_pair.dsn"))
+        .arg("-do")
+        .arg(temp_path("diff-pair-on", "ses"))
+        .arg("--router.diff_pair_routing")
+        .arg("on")
+        .output()?;
+    assert_eq!(on_output.status.code(), Some(2));
+    let on_stderr = String::from_utf8_lossy(&on_output.stderr);
+    assert!(
+        on_stderr.contains("requires explicit diff-pair metadata"),
+        "{on_stderr}"
+    );
+
+    // Inline JSON and a metadata file are mutually exclusive and malformed
+    // metadata is a user error.
+    let mutex_output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("diff_pair.dsn"))
+        .arg("-do")
+        .arg(temp_path("diff-pair-mutex", "ses"))
+        .arg("--diff_pairs")
+        .arg(fixture("diff_pair.json"))
+        .arg("--diff_pairs_file")
+        .arg(fixture("diff_pair.json"))
+        .output()?;
+    assert_eq!(mutex_output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&mutex_output.stderr).contains("mutually exclusive"),
+        "{}",
+        String::from_utf8_lossy(&mutex_output.stderr)
+    );
+    let bad_output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("diff_pair.dsn"))
+        .arg("-do")
+        .arg(temp_path("diff-pair-bad", "ses"))
+        .arg("--diff_pairs")
+        .arg(r#"{"schema":"rurouting-diff-pairs/1","pairs":[{"a":"TXP","b":"TXP"}]}"#)
+        .output()?;
+    assert_eq!(bad_output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_output.stderr).contains("must be different nets"),
+        "{}",
+        String::from_utf8_lossy(&bad_output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn bga_escape_runs_geometric_stage_and_can_be_disabled() -> Result<(), Box<dyn Error>> {
+    let ses_path = temp_path("bga-escape", "ses");
+    let drc_path = temp_path("bga-escape", "json");
+    let output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("bga_escape.dsn"))
+        .arg("-do")
+        .arg(&ses_path)
+        .arg("-drc")
+        .arg(&drc_path)
+        .arg("--router.gpu.enabled")
+        .arg("false")
+        .arg("--router.autorouter.max_grid_refinements")
+        .arg("0")
+        .arg("--router.autorouter.negotiation_rounds")
+        .arg("1")
+        .arg("--router.bga_escape")
+        .arg("auto")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains(
+            "bga_escape: mode auto, 1 array(s), 16 via(s) from 16 candidate(s), 0 skipped"
+        ),
+        "{stdout}"
+    );
+    let drc = std::fs::read_to_string(&drc_path)?;
+    let value: serde_json::Value = serde_json::from_str(&drc)?;
+    assert!(
+        value["violations"].as_array().is_some_and(Vec::is_empty),
+        "BGA escape copper must be DRC clean: {value}"
+    );
+
+    let off_ses = temp_path("bga-escape-off", "ses");
+    let off_output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("bga_escape.dsn"))
+        .arg("-do")
+        .arg(&off_ses)
+        .arg("--router.bga_escape")
+        .arg("off")
+        .arg("--router.gpu.enabled")
+        .arg("false")
+        .arg("--router.autorouter.max_grid_refinements")
+        .arg("0")
+        .arg("--router.autorouter.negotiation_rounds")
+        .arg("1")
+        .output()?;
+    let off_stdout = String::from_utf8_lossy(&off_output.stdout);
+    assert!(off_output.status.success(), "{off_stdout}");
+    assert!(!off_stdout.contains("bga_escape:"), "{off_stdout}");
+
+    let bad_output = Command::new(binary())
+        .arg("-de")
+        .arg(fixture("bga_escape.dsn"))
+        .arg("-do")
+        .arg(temp_path("bga-escape-bad", "ses"))
+        .arg("--router.bga_escape")
+        .arg("sometimes")
+        .output()?;
+    assert_eq!(bad_output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_output.stderr).contains("must be auto, on or off"),
+        "{}",
+        String::from_utf8_lossy(&bad_output.stderr)
+    );
+
+    let _ = std::fs::remove_file(&ses_path);
+    let _ = std::fs::remove_file(&drc_path);
+    let _ = std::fs::remove_file(&off_ses);
+    Ok(())
+}

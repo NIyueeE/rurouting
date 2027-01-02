@@ -161,6 +161,16 @@ pub struct RouteConfig {
     pub fanout: bool,
     /// Minimum unique pins for a component to receive fanout vias.
     pub fanout_min_pins: usize,
+    /// Geometry-based BGA escape/fanout policy: `auto`, `on` or `off`.
+    pub bga_escape: String,
+    /// Minimum single-layer SMD pads for a BGA-like pad array.
+    pub bga_escape_min_pads: usize,
+    /// Explicit differential-pair metadata document.
+    pub diff_pairs: crate::diff_pair::DiffPairs,
+    /// Pair-aware routing policy: `auto`, `on` or `off`.
+    pub diff_pair_routing: String,
+    /// Shorter-net length equalization policy: `auto`, `on` or `off`.
+    pub diff_pair_meander: String,
     /// Add widened teardrop trace segments at pad-to-trace junctions.
     pub teardrops: bool,
     /// Negotiated-congestion rounds after the first pass (1 = off).
@@ -332,6 +342,11 @@ impl Default for RouteConfig {
             routing_intent: crate::intent::RoutingIntent::default(),
             fanout: false,
             fanout_min_pins: 12,
+            bga_escape: "off".to_string(),
+            bga_escape_min_pads: crate::bga::DEFAULT_BGA_MIN_PADS,
+            diff_pairs: crate::diff_pair::DiffPairs::default(),
+            diff_pair_routing: "auto".to_string(),
+            diff_pair_meander: "auto".to_string(),
             teardrops: false,
             negotiation_rounds: 4,
             stagnation_round_limit: 2,
@@ -459,6 +474,18 @@ impl RouteConfig {
             return Err(
                 "fanout_max_distance_cells must not be below fanout_min_distance_cells".to_string(),
             );
+        }
+        if crate::bga::BgaEscapeMode::parse(&self.bga_escape).is_none() {
+            return Err("bga_escape must be auto, on or off".to_string());
+        }
+        if self.bga_escape_min_pads < 2 {
+            return Err("bga_escape_min_pads must be at least 2".to_string());
+        }
+        if crate::diff_pair::DiffPairMode::parse(&self.diff_pair_routing).is_none() {
+            return Err("diff_pair_routing must be auto, on or off".to_string());
+        }
+        if crate::diff_pair::DiffPairMode::parse(&self.diff_pair_meander).is_none() {
+            return Err("diff_pair_meander must be auto, on or off".to_string());
         }
         for (name, value) in [
             ("teardrop_width_ratio", self.teardrop_width_ratio),
@@ -647,6 +674,21 @@ impl RouteConfig {
         )
     }
 
+    /// Validates differential-pair metadata against a loaded board.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error for an `on` mode without metadata, an
+    /// unknown net, a duplicated net, an unsupported pair width or a gap above
+    /// the pairwise class clearance.
+    pub fn validate_diff_pairs_for_board(&self, board: &Board) -> Result<(), String> {
+        let routing = crate::diff_pair::DiffPairMode::parse(&self.diff_pair_routing)
+            .ok_or_else(|| "diff_pair_routing must be auto, on or off".to_string())?;
+        let meander = crate::diff_pair::DiffPairMode::parse(&self.diff_pair_meander)
+            .ok_or_else(|| "diff_pair_meander must be auto, on or off".to_string())?;
+        crate::diff_pair::resolve(board, &self.diff_pairs, routing, meander).map(|_| ())
+    }
+
     /// Converts the configuration to board-unit router options.
     #[expect(
         clippy::too_many_lines,
@@ -707,6 +749,13 @@ impl RouteConfig {
             max_threads: self.max_threads,
             fanout: self.fanout,
             fanout_min_pins: self.fanout_min_pins,
+            bga_escape: crate::bga::BgaEscapeMode::parse(&self.bga_escape).unwrap_or_default(),
+            bga_escape_min_pads: self.bga_escape_min_pads,
+            diff_pairs: self.diff_pairs.clone(),
+            diff_pair_routing: crate::diff_pair::DiffPairMode::parse(&self.diff_pair_routing)
+                .unwrap_or_default(),
+            diff_pair_meander: crate::diff_pair::DiffPairMode::parse(&self.diff_pair_meander)
+                .unwrap_or_default(),
             teardrops: self.teardrops,
             negotiation_rounds: self.negotiation_rounds,
             stagnation_round_limit: self.stagnation_round_limit,

@@ -1119,6 +1119,8 @@ Route defaults are unchanged by the agent layer:
 | `via_dfm_fixed_copper` | `warn` |
 | `optimizer_enabled` | `true` |
 | `fanout_enabled` | `false` |
+| `bga_escape`, `bga_escape_min_pads` | `off` (opt-in), `16` |
+| `diff_pair_routing`, `diff_pair_meander` | `auto` (only with explicit `rurouting-diff-pairs/1` metadata) |
 | `teardrops_enabled` | `false` |
 | `octilinear_style_enabled` | `false` |
 | `placement_enabled` | `false` |
@@ -1133,7 +1135,33 @@ Route defaults are unchanged by the agent layer:
 `review.drc_summary.via_dfm_checked` and
 `drc.effective_options.via_dfm_checked` are false until drills are mapped.
 Supplying `via_drills_um`, `default_via_drill_um` or KiCad project/net-class
-drills clears that warning. Fixed input copper is reported but never rewritten. Agent
+drills clears that warning. Fixed input copper is reported but never rewritten.
+
+BGA escape and differential pairs:
+
+- `bga_escape=auto` (opt-in; default `off`) is a geometry-only stage: when a component's single-layer
+  SMD pads form a regular lattice with interior pads, the router escapes those
+  pads outer-ring-first with radial-outward stub+vias and reports the result in
+  `routing.bga_escape` (null when the stage did not run). Boards without such
+  geometry are unchanged; `on` forces the planner on dense pad groups and
+  `off` disables it. The stage does not infer component roles from names and
+  is not a joint BGA layer/lane escape planner.
+- Differential-pair membership is never inferred from net names. Pass an
+  explicit `rurouting-diff-pairs/1` document through `diff_pairs` or
+  `diff_pairs_file` (or `--diff_pairs`/`--diff_pairs_file` on the CLI) with
+  `pairs: [{name?, a, b, gap?, width?, target_skew?}]` in micrometres. If a
+  caller asks for differential-pair routing without metadata, ask for the pair
+  list and constraints instead of guessing from names. `diff_pair_routing`
+  and `diff_pair_meander` (both `auto`) apply pair width, leader-first
+  ordering, a soft follower guide and shorter-net meander equalization when
+  metadata is present; `routing.diff_pairs` reports length, skew before/after,
+  target, exact minimum gap, coupling ratio and meander status per pair (null
+  without metadata). Report residual skew or low coupling honestly; the nets
+  are not routed as one simultaneous coupled object, and a declared gap above
+  the pairwise class clearance or a pair width outside the class/default width
+  bounds is rejected before routing.
+
+Agent
 guidance defaults are: inspect and run layout feedback before routing; use
 `layout_score` to decide whether external layout rework is worthwhile; pass
 reviewed options unchanged; request explicit outputs; bound long routes with a
@@ -1164,8 +1192,11 @@ Limitations:
   external layout improvement, can still finish with unrouted connections;
   `layout_score` is an estimate, not a promise. A high static-risk score does
   not imply failure: the 0.4.0 default benchmark routes `0496` at 83/83, so
-  treat the score as triage rather than a verdict. Full BGA escape/fanout and
-  every dense pad field are not solved by the guidance; see
+  treat the score as triage rather than a verdict. Geometry-based BGA
+  escape/fanout covers detected BGA-like pad arrays, but joint BGA layer/lane
+  planning and every dense pad field are not solved by the guidance;
+  differential pairs need explicit metadata and are coupled softly with a
+  meander post-pass, not routed as one simultaneous object; see
   [Router limitations](router.md#limitations).
 - **Router DRC is not manufacturing sign-off.** Confirm output with the
   downstream KiCad or fabrication workflow. Missing drill data, absent
