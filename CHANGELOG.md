@@ -46,6 +46,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/performance-notes.md`; a pre-merge D3-B run was 10/10 field-identical,
   and full 247/D* validation is deferred to the post-merge validation run.
 
+- Portfolio auto-gating and default-on racing. `--router.portfolio.enabled`
+  accepts `true|false|auto` and defaults to true with the auto policy
+  (`--router.portfolio.auto`, default true): the baseline always runs first and
+  the G-Cell variant runs only when structural baseline evidence (connections,
+  pads, fine-grid area, passes, dense-bus crossing links) says the board is
+  hard and safe, so A* node counts reduced by GPU search pruning do not change
+  the decision. The structural part calls the shared `gcell_auto_gate`
+  predicate; auto skips wide crossing dense-bus boards, easy/small boards
+  (unless baseline needed at least 15 passes, which lifts only the candidate's
+  `min_connections`/`min_grid_cells` small-board thresholds while keeping the
+  wide-bus and coarse-plan cost gates), over-worked medium boards,
+  high-pin-count boards (at
+  least 250 pads), boards with more than 100 connections and excessive-pass
+  large boards. `routing.portfolio` adds `variants_skipped`, `auto_mode` and
+  `auto_skip_reason`; options echo `portfolio_auto` and `portfolio_policy`
+  (`off`/`auto`/`always`); CLI stats print skips and the auto reason. Full-base
+  evidence: always mode changed D2 weighted-cost winners but raised KiCad
+  wirelength 1.1% and time 56%, while auto leaves D2 on baseline; auto keeps
+  G-Cell wins on hard boards (`0083`, `0048`, `0050`, `0051`, `0003`, `0005`,
+  `0010`, `0400`, `0423`, `0473`) and skips the costly regressions (`0004`,
+  `0008`, `0520`, `0546`, `0571`, `0599`, `0626`, `0496`).
 - Opt-in coarse G-Cell corridor guidance (experimental, default off). A new
   `src/gcell.rs` planner builds an adaptive 0.5/1.0 mm coarse grid from the
   board bbox, estimates conservative per-layer capacity from the initial fine
@@ -285,6 +306,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   budget, upload reuse).
 ### Changed
 
+- Portfolio racing is now on by default with the auto policy;
+  `--router.portfolio.enabled=false` (or MCP `portfolio_enabled: false`)
+  restores the previous single-route path and unchanged output. An explicit
+  `enabled=true` keeps the default auto policy, and `portfolio_auto=false`
+  selects always mode.
 - SES verification now defaults to `auto` for routed runs (`--verify_ses
   auto|true|false`, MCP `verify_ses: "auto"|true|false`; `true`/`false` remain
   aliases for `always`/`never`). Every routed run re-reads the serialized SES,

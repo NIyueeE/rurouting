@@ -432,30 +432,55 @@ as a change to the output objective.
 
 ## Portfolio racing keeps the baseline fallback
 
-`--router.portfolio.enabled` turns the opt-in G-Cell experiment into a
-deterministic two-candidate race: the baseline runs the configured options
-with G-Cell guidance disabled, the `gcell` candidate enables it, and the
-champion is chosen by `(routed descending, repair_recovered ascending,
-route_cost ascending, variant_index ascending)`, never by wall time. Both
-candidates run the full single-route pipeline (retry, refinement, neckdown,
-optimizer) and the baseline always runs first, so a completed baseline is the
-fallback every other variant must beat; only completed variants are eligible.
-On the 15 validation boards in
-[Benchmarks](benchmarks.md#portfolio-racing-validation-opt-in) the race was
-clean everywhere, kept the baseline on 8 boards and selected G-Cell on 7,
-and the baseline/G-Cell cost ordering matched the rule on every board.
+`--router.portfolio.enabled` (default true) runs a deterministic race over the
+configured variant list. With the default auto policy the baseline runs the
+configured options with G-Cell guidance disabled, and the `gcell` candidate is
+launched only when structural baseline evidence says the board is hard and
+safe; the champion is chosen by `(routed descending, repair_recovered
+ascending, route_cost ascending, variant_index ascending)`, never by wall time.
+Both candidates run the full single-route pipeline (retry, refinement,
+neckdown, optimizer) and the baseline always runs first, so a completed
+baseline is the fallback every other variant must beat; only completed
+variants are eligible. On the [auto validation
+slice](benchmarks.md#portfolio-auto-policy-full-base-evidence) the race was
+clean everywhere: 10/10 D3-B, the first four D3-C boards and the five-board
+D3-A hard subset, with baseline kept on `0448` and `0049`; a 28-board D2
+sample skipped G-Cell on every board and emitted SES byte-identical to the
+flag-off baseline.
+
+The auto gate is deliberately structural: reported A* node counts fall when
+GPU hybrid search prunes expansions without changing routes, so the decision
+uses connections, pads, fine-grid area, passes and dense-bus crossing links.
+Auto skips D2 entirely (128 boards where always mode raised mean KiCad
+wirelength 1.1% and wall time 56% while weighted cost improved on 89 boards),
+over-worked medium boards (`0004`, `0008`), wide many-connection boards
+(`0546`, `0571`, `0599`, `0626`), high-pin-count boards (`0520`, 265 pads) and
+excessive-pass large boards (`0496`, 38 passes on 3.96M cells). A small board
+with at least 15 baseline passes is not easy; auto lifts only the G-Cell
+small-board gate for that candidate while keeping the wide-bus and coarse-plan
+cost gates, which recovers `0048` (-5.85% weighted cost), `0050` (-1.19%) and
+`0051` (-16.20%, 21.0 -> 11.8 s) while the winner rule keeps baseline on
+`0049` (+13.27% G-Cell candidate). `0024` (11 passes, +17 s, no gain) stays
+skipped.
 
 The selection objective is the router's weighted cost, not Euclidean
 wirelength: `route_cost` is Manhattan trace length plus a grid-pitch-scaled
 via penalty, the same quantity the optimizer minimizes. That is why a G-Cell
-win can show fewer vias with slightly higher KiCad wirelength (D2
-`board_00090`: 4 vs 6 vias, 397.553 vs 387.969 mm) or a small wirelength gain
-at the cost of more vias (hard `0599`: 1518.750 vs 1529.214 mm, 131 vs 107
-vias). The race is sequential, so its wall time is roughly the sum of both
-candidates: the four-board hard slice took 153.4 s versus 56.6 s for main,
-with `0599` at 63.6 s versus 13.0 s because the G-Cell candidate needed six
-passes and 95.9M A* nodes. The option is off by default because that extra
-work and the variable G-Cell outcome are not free wins.
+win can show a wirelength gain at the cost of more vias or fewer vias with
+slightly higher wirelength: D3-B `0005` cuts weighted cost 10.27% (227.2 ->
+201.8 mm) while raising vias 10 -> 13, `0010` cuts vias 13 -> 5 with only
+2.37 mm less wirelength, and always-mode D2 wins often traded wirelength
+(mean +1.1%) for fewer vias (-6.3%). `route_cost` assumes every variant uses
+the same base grid pitch.
+
+Auto keeps the extra work bounded: on full D3-B the race averaged 7.60 s
+versus 6.72 s for flag-off (+13%) while always mode averaged 12.79 s (+90%);
+on D3-C, always mode averaged 43.38 s versus 10.57 s (+310%) because `0520`
+and `0599` took 44 s and 238 s, while auto selects only `0400`, `0423`, `0448`
+and `0473`. The D3-A hard subset adds the G-Cell candidate on `0048`, `0049`,
+`0050`, `0051` and `0083` (for example `0083` adds its 27.6 s G-Cell route to
+the 34.0 s baseline), and `0496` is never rerun. The full auto 246-board run
+and refreshed D* rows run after merge.
 
 The D3-B `0003_sensorboard_DiffIR` case is the reason the documentation keeps
 a caveat: before G-Cell's optimizer single-cell guard, the G-Cell candidate
@@ -465,11 +490,11 @@ though baseline was clean. The guard rejects single-cell optimizer candidates
 and the re-run returned 0003 clean at 191.670 mm. Selection still uses only
 the router's reported `routed`, `repair_recovered` and `route_cost` and does
 not rerun connectivity or DRC on the SES; enabled runs should keep post-route
-verification, and such defects belong in the variant's routing code. `0496`
-was not re-run as a portfolio race because each variant takes 10+ minutes and
-its G-Cell candidate is not a reliable cost winner; the baseline fallback
-still bounds the rule's downside by construction.
-
+verification, and such defects belong in the variant's routing code. Auto is
+the default because it keeps the hard-board wins with bounded extra work and
+keeps the baseline fallback on regressions; always mode remains available via
+`portfolio_auto=false`, and G-Cell remains opt-in as a standalone planner
+because its ungated outcomes are mixed.
 ## The measurement boundary
 
 The local comparison is not an official PCBWorld Engine leaderboard run.

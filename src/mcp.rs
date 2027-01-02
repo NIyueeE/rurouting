@@ -3146,7 +3146,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "route",
             "title": "Route PCB",
-            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Optional router-guided placement micro-adjustment (placement_enabled=true) nudges movable components within placement_radius_um while keeping DSN/KiCad-locked and placement_fixed_components immovable; candidates are judged by real routing, the result includes a placement report and moved components, and placement_report_output/adjusted_dsn_output/adjusted_pcb_output write the report and adjusted design copies. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. A supplied routing-intent.json (easyeda-routing-intent/1) or inline routing_intent declares pourNets and fixedObstacleNets: those nets are excluded from routing targets, routing.unrouted and failed connections, but their copper remains a physical obstacle in the map and real DRC (even when their class is also in ignore_net_classes); __ROUTING_NO_NET_OBSTACLES__ is always a fixed no-connect obstacle. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Results include pin_escape (connections with no passable pin cell on the returned grid, plus unreachable_pin_refs and an optional pad_escape preview), routing.reachable_connections/routing.unreachable_connections and reason_codes that separate route_unreachable_connections, route_fixed_input_drc and route_new_copper_drc; DRC entries carry pad component/pin references, class/class2 net-class names and new_copper/fixed-input plus same-footprint/placement-fixable counts. pad_escape_width_um sets an absolute local pad-escape neckdown width; unset keeps the 90% class-width neckdown. Routing, placement, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint, GPU policy and G-Cell options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names. Coarse G-Cell guidance is opt-in (gcell_enabled=false by default) and reports its optional statistics in routing.gcell (null when disabled). Opt-in portfolio racing (portfolio_enabled=false by default) races the ordered baseline/G-Cell variants sequentially and reports routing.portfolio (null when disabled). SES verification is on by default (verify_ses=auto): after routing it re-reads the serialized SES and runs the independent verifier (fresh design reload, SES reparse, exact DRC) against the in-memory route, returning ses_verification and failing success on mismatch; ses_verification_output writes the report. verify_ses=true/always forces verification when no route output is requested; verify_ses=false/never disables it and leaves routing and SES output unchanged. Verification never changes emitted SES bytes.",
+            "description": "Route a Specctra DSN or KiCad JSON design, or a rurouting-job/1 config. Synchronous and long-running; writes SES/DRC only when output/drc_output are supplied, and can checkpoint the live best snapshot from inside routing passes. Optional router-guided placement micro-adjustment (placement_enabled=true) nudges movable components within placement_radius_um while keeping DSN/KiCad-locked and placement_fixed_components immovable; candidates are judged by real routing, the result includes a placement report and moved components, and placement_report_output/adjusted_dsn_output/adjusted_pcb_output write the report and adjusted design copies. Success requires status=completed, routing.unrouted empty and drc.violations empty; fixed-input via DFM findings are reported separately in drc.fixed_input_violations under via_dfm_fixed_copper and do not block success. A supplied routing-intent.json (easyeda-routing-intent/1) or inline routing_intent declares pourNets and fixedObstacleNets: those nets are excluded from routing targets, routing.unrouted and failed connections, but their copper remains a physical obstacle in the map and real DRC (even when their class is also in ignore_net_classes); __ROUTING_NO_NET_OBSTACLES__ is always a fixed no-connect obstacle. Partial/stopped/cancelled results return the best snapshot, requested/effective options and diagnostics. Routing enforces the angle restriction and via DFM constraints (via-in-pad, pad touching, hole spacing) by default, with fixed input copper and unknown drills reported separately. fixed_copper_nets or fixed_copper_map converts mapped width-bearing keepout paths and named net-less wire/via entries into protected net-owned copper and reports per-net counts in diagnostics and the fixed_copper result. Octilinear cleanup applies to serialized partial snapshots; the optimizer stays completed-only and partial snapshots report optimizer_skipped_partial. HTTP async jobs add /stop, /cancel and checkpoint status. Results include pin_escape (connections with no passable pin cell on the returned grid, plus unreachable_pin_refs and an optional pad_escape preview), routing.reachable_connections/routing.unreachable_connections and reason_codes that separate route_unreachable_connections, route_fixed_input_drc and route_new_copper_drc; DRC entries carry pad component/pin references, class/class2 net-class names and new_copper/fixed-input plus same-footprint/placement-fixable counts. pad_escape_width_um sets an absolute local pad-escape neckdown width; unset keeps the 90% class-width neckdown. Routing, placement, round/pass guards, cost-model, optimizer, adaptive-grid, refinement, fanout, teardrop, octilinear, angle, DFM, fixed-copper, checkpoint, GPU policy and G-Cell options are documented in the input schema and echoed in requested/effective options; rurouting-job/1 files share the same names. Coarse G-Cell guidance is opt-in (gcell_enabled=false by default) and reports its optional statistics in routing.gcell (null when disabled). Portfolio racing defaults to the auto policy (portfolio_enabled=true): the baseline always runs first, the G-Cell variant runs only when structural baseline evidence says the board is hard and safe, and the champion keeps the best deterministic score; routing.portfolio is null when portfolio_enabled=false. SES verification is on by default (verify_ses=auto): after routing it re-reads the serialized SES and runs the independent verifier (fresh design reload, SES reparse, exact DRC) against the in-memory route, returning ses_verification and failing success on mismatch; ses_verification_output writes the report. verify_ses=true/always forces verification when no route output is requested; verify_ses=false/never disables it and leaves routing and SES output unchanged. Verification never changes emitted SES bytes.",
             "inputSchema": route_input_schema(),
             "outputSchema": route_output_schema(),
             "annotations": {
@@ -3969,8 +3969,15 @@ fn routing_options_schema() -> Value {
             "description": "Optional separate live-best DRC path; defaults to drc_output."
         },
         "portfolio_enabled": {
+            "oneOf": [
+                {"type": "boolean"},
+                {"type": "string", "enum": ["auto"]},
+            ],
+            "description": "Portfolio racing: true/'auto' = baseline first then gated G-Cell, false = off (default true with auto policy; see effective_options.portfolio_policy). Champion is chosen by (routed, repair_recovered, route_cost, variant_index), never wall time."
+        },
+        "portfolio_auto": {
             "type": "boolean",
-            "description": "Race deterministic router-option variants sequentially and keep the champion by (routed, repair_recovered, route_cost, variant_index) (default false)."
+            "description": "Auto-gate the G-Cell variant when portfolio racing is enabled: baseline always runs first; G-Cell runs only when structural baseline evidence (connections, pads, grid area, passes, dense-bus crossings) says the board is hard and structurally safe (skips wide crossing dense-bus, easy/small, over-worked and high-pin-count boards). Default true; false races every selected variant. portfolio_enabled='auto' sets this true."
         },
         "portfolio_variants": {
             "type": "array",
@@ -4592,6 +4599,7 @@ fn portfolio_stats_schema() -> Value {
         "additionalProperties": false,
         "required": [
             "variants_configured", "variants_truncated", "variants_run",
+            "variants_skipped", "auto_mode", "auto_skip_reason",
             "winner", "winner_index", "champion_completed", "stop_reason",
             "total_elapsed_ms", "total_nodes", "total_gpu_maps",
             "total_gpu_search_searches", "total_gpu_search_fields",
@@ -4602,6 +4610,9 @@ fn portfolio_stats_schema() -> Value {
             "variants_configured": {"type": "integer"},
             "variants_truncated": {"type": "boolean"},
             "variants_run": {"type": "integer"},
+            "variants_skipped": {"type": "integer"},
+            "auto_mode": {"type": "boolean"},
+            "auto_skip_reason": {"type": ["string", "null"]},
             "winner": {"type": "string"},
             "winner_index": {"type": "integer"},
             "champion_completed": {"type": "boolean"},
@@ -6544,8 +6555,27 @@ fn config_from_args(args: &Value) -> Result<RouteConfig, String> {
     if let Some(value) = arg_u64(args, "placement_time_budget_ms")? {
         config.placement.time_budget_ms = value;
     }
-    if let Some(value) = arg_bool(args, "portfolio_enabled")? {
-        config.portfolio_enabled = value;
+    match args.get("portfolio_enabled") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(value)) => {
+            config.portfolio_enabled = *value;
+            if !*value {
+                config.portfolio_auto = false;
+            }
+        }
+        Some(Value::String(value)) if value.eq_ignore_ascii_case("auto") => {
+            config.portfolio_enabled = true;
+            config.portfolio_auto = true;
+        }
+        Some(_) => {
+            return Err("'portfolio_enabled' must be a boolean or \"auto\"".to_string());
+        }
+    }
+    if let Some(value) = arg_bool(args, "portfolio_auto")? {
+        if value && !config.portfolio_enabled {
+            return Err("'portfolio_auto' requires portfolio racing to be enabled".to_string());
+        }
+        config.portfolio_auto = value;
     }
     if let Some(value) = arg_string_list(args, "portfolio_variants")? {
         config.portfolio_variants = value;
@@ -6816,6 +6846,8 @@ fn requested_options_json(
         "checkpoint_output": config.checkpoint_output,
         "checkpoint_drc_output": config.checkpoint_drc_output,
         "portfolio_enabled": config.portfolio_enabled,
+        "portfolio_auto": config.portfolio_auto,
+        "portfolio_policy": crate::portfolio::policy_name(config.portfolio_enabled, config.portfolio_auto),
         "portfolio_variants": config.portfolio_variants,
         "portfolio_max_variants": config.portfolio_max_variants,
         "gcell_enabled": config.gcell_enabled,
@@ -7030,6 +7062,8 @@ fn effective_options_json(
         "checkpoint_output": config.checkpoint_output,
         "checkpoint_drc_output": config.checkpoint_drc_output,
         "portfolio_enabled": config.portfolio_enabled,
+        "portfolio_auto": config.portfolio_auto,
+        "portfolio_policy": crate::portfolio::policy_name(config.portfolio_enabled, config.portfolio_auto),
         "portfolio_variants": config.portfolio_variants,
         "portfolio_max_variants": config.portfolio_max_variants,
         "portfolio_selected_variants": if config.portfolio_enabled {
@@ -7579,10 +7613,12 @@ fn run_route_with_prepared_inner(
             code: "portfolio_summary".to_string(),
             severity: "info".to_string(),
             message: format!(
-                "portfolio ran {}/{} selected variant(s) (truncated {}) in {} ms with {} A* node(s) total; winner {} (index {}, completed {}) with {}/{} routed and route cost {}; race stop {}",
+                "portfolio ran {}/{} selected variant(s), skipped {}, truncated {}, auto {} in {} ms with {} A* node(s) total; winner {} (index {}, completed {}) with {}/{} routed and route cost {}; race stop {}; auto skip {}",
                 portfolio.variants_run,
                 portfolio.variants_configured,
+                portfolio.variants_skipped,
                 portfolio.variants_truncated,
+                portfolio.auto_mode,
                 portfolio.total_elapsed_ms,
                 portfolio.total_nodes,
                 portfolio.winner,
@@ -7604,6 +7640,7 @@ fn run_route_with_prepared_inner(
                     .find(|variant| variant.index == portfolio.winner_index)
                     .map_or(0, |variant| variant.route_cost),
                 portfolio.stop_reason.as_deref().unwrap_or("none"),
+                portfolio.auto_skip_reason.as_deref().unwrap_or("none"),
             ),
         });
     }
@@ -9845,6 +9882,7 @@ mod tests {
                 "max_threads": 1,
                 "gpu_enabled": false,
                 "portfolio_enabled": true,
+                "portfolio_auto": false,
                 "portfolio_variants": ["baseline", "gcell"],
                 "portfolio_max_variants": 2,
             }),
@@ -9873,12 +9911,23 @@ mod tests {
             structured.pointer("/effective_options/portfolio_selected_variants"),
             Some(&json!(["baseline", "gcell"]))
         );
+        assert_eq!(
+            structured.pointer("/requested_options/portfolio_auto"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            structured.pointer("/effective_options/portfolio_policy"),
+            Some(&json!("always"))
+        );
         let portfolio = structured
             .pointer("/routing/portfolio")
             .and_then(Value::as_object)
             .ok_or_else(|| "missing routing.portfolio".to_string())?;
         assert_eq!(portfolio.get("variants_configured"), Some(&json!(2)));
         assert_eq!(portfolio.get("variants_run"), Some(&json!(2)));
+        assert_eq!(portfolio.get("variants_skipped"), Some(&json!(0)));
+        assert_eq!(portfolio.get("auto_mode"), Some(&json!(false)));
+        assert_eq!(portfolio.get("auto_skip_reason"), Some(&Value::Null));
         assert_eq!(portfolio.get("variants_truncated"), Some(&json!(false)));
         assert_eq!(portfolio.get("champion_completed"), Some(&json!(true)));
         assert_eq!(portfolio.get("stop_reason"), Some(&Value::Null));
@@ -9913,6 +9962,57 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn route_portfolio_auto_gates_gcell_and_echoes_policy() -> Result<(), String> {
+        let result = call_tool_result(
+            "route",
+            &json!({
+                "design": fixture("two_pin.dsn"),
+                "max_threads": 1,
+                "gpu_enabled": false,
+                "portfolio_enabled": "auto",
+                "portfolio_variants": ["baseline", "gcell"],
+                "portfolio_max_variants": 2,
+            }),
+        )?;
+        let structured = result
+            .get("structuredContent")
+            .ok_or_else(|| "missing structuredContent".to_string())?;
+        validate_schema(&route_output_schema(), structured, "route")?;
+        assert_eq!(
+            structured.pointer("/requested_options/portfolio_enabled"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            structured.pointer("/requested_options/portfolio_auto"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            structured.pointer("/effective_options/portfolio_policy"),
+            Some(&json!("auto"))
+        );
+        let portfolio = structured
+            .pointer("/routing/portfolio")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "missing routing.portfolio".to_string())?;
+        assert_eq!(portfolio.get("auto_mode"), Some(&json!(true)));
+        assert_eq!(portfolio.get("variants_configured"), Some(&json!(2)));
+        assert_eq!(portfolio.get("variants_run"), Some(&json!(1)));
+        assert_eq!(portfolio.get("variants_skipped"), Some(&json!(1)));
+        assert_eq!(
+            portfolio.get("auto_skip_reason"),
+            Some(&json!("small board with few connections"))
+        );
+        assert_eq!(portfolio.get("winner"), Some(&json!("baseline")));
+        let variants = portfolio
+            .get("variants")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing portfolio variants".to_string())?;
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants[0].get("name"), Some(&json!("baseline")));
+        Ok(())
+    }
+
     fn normalized_routing(mut routing: Value) -> Value {
         if let Some(rounds) = routing.get_mut("rounds").and_then(Value::as_array_mut) {
             for round in rounds {
@@ -9939,6 +10039,7 @@ mod tests {
                 "max_threads": 1,
                 "gpu_enabled": false,
                 "output": off_output.to_string_lossy(),
+                "portfolio_enabled": false,
             }),
         )?;
         let on = call_tool_result(
@@ -9949,6 +10050,7 @@ mod tests {
                 "gpu_enabled": false,
                 "output": on_output.to_string_lossy(),
                 "portfolio_enabled": true,
+                "portfolio_auto": false,
                 "portfolio_variants": ["baseline"],
                 "portfolio_max_variants": 1,
             }),
@@ -10024,6 +10126,10 @@ mod tests {
                 json!({"portfolio_enabled": true, "portfolio_max_variants": 9}),
                 "between 1 and 8",
             ),
+            (
+                json!({"portfolio_enabled": false, "portfolio_auto": true}),
+                "requires portfolio racing to be enabled",
+            ),
         ] {
             let mut request =
                 json!({"design": fixture("two_pin.dsn"), "max_threads": 1, "gpu_enabled": false});
@@ -10052,6 +10158,7 @@ mod tests {
                 "max_threads": 1,
                 "gpu_enabled": false,
                 "memory_budget_mb": 256,
+                "portfolio_enabled": false,
             }),
         )?;
         let race = call_tool_result(
@@ -14694,6 +14801,7 @@ mod tests {
                 "gcell_enabled": true,
                 "gcell_pitch_um": 500.0,
                 "gcell_target_cells": 1_000,
+                "portfolio_enabled": false,
                 "gcell_max_cells": 10_000,
                 "gcell_max_iterations": 2,
                 "gcell_present_weight": 30,

@@ -713,15 +713,55 @@ MCP 作业预算仍然生效;最终布线被中断时回退基线。布局搜索
 封装旋转。报告记录有效选项、基线/最终指标、移动元件、每次实际布线评估的
 试验、筛选计数、位移、耗时与回退状态。
 
-## 组合竞赛(可选)
+## 组合竞赛(默认自动)
 
-`src/portfolio.rs` 实现 `--router.portfolio.enabled` 背后的可选驱动。它把一次
-普通布线包装成对固定有序 `RouterOptions` 变体列表的确定性顺序竞赛。当前注册
-表包含 `baseline`(关闭可选 G-Cell 走廊规划的当前选项)与 `gcell`(开启 G-Cell
-走廊引导的相同选项);后续 `PathFinder` 变体可通过增加枚举分支与选项变换注册。
-`--router.portfolio.variants` 选择并排序该列表且必须以 `baseline` 开头;
-`--router.portfolio.max_variants` 将其确定性地截断到 1-8 项,并把截断记录为
-`variants_truncated`。baseline 始终是索引 0,是其它变体必须击败的回退结果。
+`src/portfolio.rs` 实现 `--router.portfolio.enabled`(默认 `true`,采用 `auto`
+策略)背后的组合驱动。它把一次普通布线包装成对固定有序 `RouterOptions` 变体
+列表的确定性顺序竞赛。当前注册表包含 `baseline`(关闭可选 G-Cell 走廊规划的
+当前选项)与 `gcell`(开启 G-Cell 走廊引导的相同选项);后续 `PathFinder` 变体
+可通过增加枚举分支与选项变换注册。`--router.portfolio.variants` 选择并排序该
+列表且必须以 `baseline` 开头;`--router.portfolio.max_variants` 将其确定性
+地截断到 1-8 项,并把截断记录为 `variants_truncated`。baseline 始终是索引 0,
+是其它变体必须击败的回退结果。
+
+### 自动策略
+
+`--router.portfolio.enabled` 接受 `true`、`false` 或 `auto`;`true` 与 `auto`
+都启用竞赛,`--router.portfolio.auto <true|false>` 选择策略(默认 `true`)。
+自动策略下 baseline 始终先运行,驱动依据刻意保持结构化的基线证据决定是否启动
+后续 `gcell` 变体:连接数、焊盘数、细网格面积(`grid_width * grid_height`)、
+轮次与密集总线跨越链路数。它不使用报告的 A* 节点数,因为 GPU 混合搜索会剪枝
+搜索,并在不改变布线的情况下改变该计数;因此 GPU 搜索关闭或开启时会选中相同
+的板。
+
+当基线证据表明板子简单、不安全或代价过高时,自动策略跳过 `gcell` 变体,把首个
+原因记录在 `routing.portfolio.auto_skip_reason`,并在 `variants_skipped` 中计数:
+
+- **宽跨越密集总线**:`dense_bus_crossing_links >= 8`,与多引脚连接及共享
+  G-Cell 结构门相同的 `WIDE_CROSSING_BUS_LINKS` 阈值。
+- **连接很少的小板**:`connections < 24` 且细网格单元 `< 3,000,000`(共享
+  G-Cell 小板门),除非基线至少需要 15 轮。深度基线协商证明小板并不简单;
+  对该候选,自动策略只解除共享小板阈值(`min_connections = 0`、
+  `min_grid_cells = 0`),同时保留宽总线与粗规划代价门。
+  单轮小板保留在基线上,因为其加权代价差异属于平局打破噪声,第二条布线几乎
+  无法回本。
+- **连接数超过 100**、**焊盘数至少 250** 以及 **过度工作的中等板**
+  (`connections >= 24`、`passes >= 10`、细网格单元 `< 3,000,000`):全量基线
+  扫描显示这些板会出现大量过孔增加、额外轮次或墙钟时间翻倍,或属于高扇出板,
+  粗规划会与扇出竞争。
+- **基线轮次过多的大板**:网格至少 3,000,000 单元且 `passes >= 20`(0496
+  形态);在那里再跑一次完整布线需要数分钟,因此即使跨越计数变化,自动策略
+  也让它留在基线上。
+
+自动跳过门不会覆盖显式选择:当配置选项已启用 G-Cell(`gcell_enabled=true`)时,
+G-Cell 候选总会在 baseline 之后运行(不带竞赛的独立 G-Cell 需要
+`portfolio_enabled=false`)。
+
+启用竞赛且 `--router.portfolio.auto=false` 时为 **always** 模式:运行每个选中
+变体并按得分选出冠军。禁用竞赛(`--router.portfolio.enabled=false`)时走单次
+布线代码路径,除选项回显外输出不变。解析后的策略在
+`requested_options.portfolio_policy` 中报告(`off`、`auto` 或 `always`),
+`routing.portfolio.auto_mode` 与 `auto_skip_reason` 描述自动决策。
 
 每个变体都走与单独调用相同的单次布线路径,包括同网格顺序重试、自适应细网格
 细化、焊盘逃逸降宽与优化器。每个变体开始前会重置线程本地 GPU 建图策略状态,
@@ -876,9 +916,12 @@ KiCad 原生流程。
 - MCP HTTP 是无状态且仅返回 JSON:没有 SSE 流、会话/断点续传、服务端发起请求、
   OAuth/OIDC 或内置 TLS。远程暴露应使用 TLS 反向代理并设置
   `RURUTING_MCP_TOKEN`;协议仅支持 2025-06-18(请求其他版本时会协商到该版本)。
-- 组合竞赛是可选的顺序执行:变体不在独立核心上并行,因此默认双变体竞赛约
-  使布线工作量翻倍,且同一时刻只有一套障碍图/搜索池。选择只使用布通连接、
-  修复恢复数与加权布线代价(不含 DRC 项),`route_cost` 假设共享基准网格间距,
-  且进度/检查点回调只由冠军发出(仅一次最终快照,而非竞赛期间的实时最佳)。
-  选择假设各变体的布线器报告结果物理连通且 DRC 干净;它不会对导出的 SES 重跑
-  连通性或 DRC。当前注册表提供 `baseline` 与 `gcell`。
+- 组合竞赛默认为自动模式且顺序执行:变体不在独立核心上并行,同一时刻只有一套
+  障碍图/搜索池。自动策略在 baseline 之后决定是否运行 G-Cell,只在结构上困难
+  的板上运行;但未被跳过的选中变体都会执行完整布线,因此 always 模式
+  (`portfolio.auto=false`)会使每块板的工作量翻倍,预检内存也为每个选中变体
+  预留一个保留结果。选择只使用布通连接、修复恢复数与加权布线代价(不含 DRC 项),
+  `route_cost` 假设共享基准网格间距,且进度/检查点回调只由冠军发出(仅一次
+  最终快照,而非竞赛期间的实时最佳)。选择假设各变体的布线器报告结果物理连通
+  且 DRC 干净;它不会对导出的 SES 重跑连通性或 DRC。当前注册表提供 `baseline`
+  与 `gcell`;PathFinder 与 copper-attach 候选因实测结果混合或退化而未注册。

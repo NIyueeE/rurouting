@@ -589,10 +589,12 @@ and manage route-only jobs. `POST /layout-feedback` returns the
   comparison and adds `ses_verification`; `success` then also requires
   verification to pass. `verify_ses=false`/`never` disables it;
   `verify_ses=true`/`always` keeps it explicit.
-  Route also accepts the opt-in portfolio fields `portfolio_enabled`,
-  `portfolio_variants` and `portfolio_max_variants`; see
-  [Usage](usage.md#execution-lifecycle) and
-  [Router architecture](router.md#portfolio-racing-opt-in).
+  Route also accepts the portfolio fields `portfolio_enabled`, `portfolio_auto`,
+  `portfolio_variants` and `portfolio_max_variants`. Racing is on by default in
+  auto mode: the baseline runs first and G-Cell runs only on structurally hard
+  boards, so routing output stays baseline-equivalent when G-Cell does not
+  strictly win; see [Usage](usage.md#execution-lifecycle) and
+  [Router architecture](router.md#portfolio-racing-auto-by-default).
   For long runs, `job_submit` accepts the same arguments asynchronously.
 - `drc`: the existing DRC tool. It checks an input board (or a design with
   fixed-copper mapping) without routing, accepts `ignore_net_classes` to move
@@ -1052,8 +1054,10 @@ and the manifest itself are never listed as their own artifacts.
   terminates the process, and the last valid checkpoint remains usable.
 - **Memory budget.** `memory_budget_mb` is a deterministic admission and
   grid/search preflight budget, not an OS hard limit.
-   With portfolio racing enabled, the estimate reserves one retained champion
-   result per extra selected variant, not extra map or search buffers.
+   With portfolio racing enabled (the default auto policy), the estimate
+   reserves one retained champion result per extra selected variant, not extra
+   map or search buffers; skips are decided after the baseline, so the reserve
+   is sized from selected variants.
 - **Checkpoints.** For long runs, `checkpoint_on_best`,
   `checkpoint_interval_ms`, `checkpoint_drc`, `checkpoint_output` and
   `checkpoint_drc_output` persist the live global-best snapshot atomically
