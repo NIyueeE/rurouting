@@ -34,6 +34,31 @@ unreleased state after v0.4.0; the dense-bus/fan entries are authoritative for
 0.4.0, and earlier D3-C 9/10, 82/83, 77/83 and v0.2.5/v0.3.0 validation numbers
 record the state at the time of those changes.
 
+- Phase 2 rule-based roadmap increment integrated (2027-01-02, main
+  `580a8fd`, unreleased after v0.4.0; PRs #69-#77). Merged: multi-pin A* attach,
+  auto GPU map policy, parallel optimizer and 100k reachability, opt-in
+  PathFinder-style present congestion, independent SES round-trip DRC verifier,
+  opt-in G-Cell corridor guidance (plus the shared optimizer single-cell
+  guard), opt-in GPU hybrid search (prune default; path experimental) and
+  opt-in portfolio racing (`baseline`/`gcell`). All new stages except the
+  attach/optimizer/runtime fixes default to off; default routing, SES and DRC
+  are unchanged. Combined default validation: D2 128/128, D3-A 99/99, D3-B
+  10/10, D3-C 10/10 and `0496` 83/83 are field/SES/node-identical to the
+  post-attach combined baseline with 0 DRC/unconnected; D* 128/128, 99/99,
+  10/10, 10/10 with 245/247 rows field-identical (board_00090 +0.075 mm;
+  `0473` -8.52% WL and -6 vias; `0496` row reused after SES identity).
+  Opt-in evidence: GPU prune preserves SES/DRC on every tested board including
+  `0496` (83/83, 901.4M -> ~603M A* nodes, wall 748 -> 724-758 s under load);
+  G-Cell is mixed (`0083` -19.4% WL, `0473` -10%, `0099` +29%, `0599` 6
+  passes; D3-B 10/10) and stays opt-in/portfolio-only; present congestion is
+  experimental and regresses `0496` (79/83), so it is not recommended on
+  dense-bus boards; portfolio is clean on its 15-board validation slice and
+  picks G-Cell on 7/15 but roughly doubles work; SES verification agrees with
+  the in-memory DRC on the sample boards. Full evidence:
+  `reference/scratch/runs/finalbase_validation_report.md`,
+  `reference/scratch/runs/auditor_final_0496/`,
+  `reference/scratch/gpu_search/review/` and
+  `reference/scratch/pf_pathfinder_validation_report.md`.
 - Opt-in GPU hybrid search (Stage 2, unreleased): `feat/gpu-search-hybrid` adds
   `--router.gpu.search_enabled` / `--router.gpu.search_min_nodes` (default off /
   400000) and `--router.gpu.search_mode` (`prune` default, `path` experimental;
@@ -109,8 +134,8 @@ record the state at the time of those changes.
   `--no-default-features` test suites plus clippy are run before the PR.
 
 - Opt-in PathFinder-style present-congestion negotiation (2027-01-02; PR #72
-  merged `043de0a`; follow-up docs/validation PR from `main` `2760474`; default
-  off): `--router.autorouter.present_congestion`
+  merged `043de0a`; follow-up docs/validation PR #76 merged from `main`
+  `b978e99`; default off): `--router.autorouter.present_congestion`
   keeps an optional per-layer/per-cell routed-copper load (`Vec<u16>`, the
   trace-side clearance footprint with the same one-pitch margin as `blocked`;
   allocated only when enabled) on
@@ -658,35 +683,35 @@ that still need a home there:
 - Rule-based roadmap audit (2027-01-01, local git-ignored notes
   `reference/scratch/roadmap_audit.md` and `reference/scratch/gcell_design.md`):
   modules 1 (DSN clean, exact integer geometry, flat clearance, raster maps and
-  DRC sweep), 2-MST, detailed A*, cycle/stagnation/window repair and the exact
-  DRC engine already exist. Missing or partial: G-Cell global coarse planning
-  (design and Python probe ready: 0.5/1.0 mm grid, capacity from the fine
-  maps, deterministic PathFinder, soft per-coarse-cell corridor penalty;
-  recommended first increments are diagnostics-only, then opt-in corridor
-  guidance), full PathFinder present-congestion occupancy, copper-cell
-  mid-trace attach, push-and-shove (currently a documented non-goal), CP-SAT or
-  local exact repair, portfolio racing, and diff-pair packing/meander. The SES
-  reader and independent DSN-to-SES exact DRC verifier (module 8) are now
-  implemented opt-in (`--verify_ses`/`--ses`, MCP `route.verify_ses` and
-  `drc.ses`/`ses_text`); default routing/SES output is unchanged. Recommended
-  next order after multi-pin attach: G-Cell diagnostics/corridor first, then
-  PathFinder present congestion, then portfolio; keep every stage gated and
-  rerun 247 base + D* before defaulting. The audit has exact hook points and
-  risk notes.
+  DRC sweep), 2-MST, detailed A*, cycle/stagnation/window repair, the exact DRC
+  engine, multi-pin attach, opt-in soft/rip-up present-congestion cost, opt-in
+  G-Cell corridor guidance, opt-in portfolio racing (`baseline`/`gcell`) and
+  the opt-in SES round-trip verifier (module 8) are implemented. Still open or
+  partial: full per-resource PathFinder present occupancy with temporary
+  sharing/legalization, copper-cell mid-trace attach, push-and-shove (currently
+  a documented non-goal), CP-SAT or local exact repair, BGA escape/fanout,
+  diff-pair input/geometry and meander, oscillation detection, and broader
+  validation on harder/292-board D3-C and BGA/diff-pair fixtures. G-Cell and
+  present congestion stay opt-in/default-off because hard-board results are
+  mixed (`0496` regresses under present congestion; G-Cell regresses `0099`
+  and needs more passes on `0599`). Portfolio races baseline/G-Cell; a
+  wide-bus gate for present congestion/G-Cell, tie-safe GPU residency/batching
+  or auto policy, copper mid-trace attach, oscillation/window variants, and
+  diff-pair/BGA fixtures are the next candidates. The audit has exact hook
+  points and risk notes.
 - GPU acceleration roadmap (2027-01-01): GPU map rasterization is exact but not
-  a speedup at current sizes; optimizer A* is the hottest stage (D2 78%,
-  `0520` 93%, `0599` 73%, `0083` 48%). Exact reverse reachability (stage 1) is
-  merged. Stage 2 is designed and prototyped in
-  `reference/scratch/gpu_search_prototype.md`: an exact obstacle-aware reverse
-  field matches CPU cost on 120/120, 60/60 and 35/35 captured searches and is
-  5.5-28.6x faster on hot searches; tie-broken paths can differ, so it needs a
-  regression pass. Recommended integration is an opt-in hybrid fallback for
-  >300-500k-node searches plus batched multi-query uploads for optimizer/round
-  batches and device-resident maps; do not replace CPU A* wholesale. G-Cell
-  increment 1 (branch `feat/gcell-corridor`, commit `4b6b9ba`, opt-in
-  default-off) is not merged: `0473` WL -10.2% but 3.5x nodes, `0599`/`0626`
-  WL +10.3%/+3.6%, and with it enabled D3-B is 9/10 and `0496` worse; tune
-  layer preference/penalties or use as a portfolio variant before enabling.
+  a speedup at current sizes; optimizer A* remains the hottest stage. Stage 1
+  exact reverse reachability is merged. Stage 2 GPU hybrid search merged opt-in
+  (PR #75): default `prune` mode computes an exact reverse distance field on
+  the shared device and prunes the continuing CPU A*, preserving CPU paths;
+  `path` mode is experimental because fixed tie order changed negotiation
+  (`0599` slower with changed WL/vias; `0496` 78/83). Prune preserves
+  SES/DRC on `0473`/`0626`/`0599`/`0083`/`0496` and cuts A* nodes 25-60%
+  (`0496` 901.4M -> ~603M); present-congestion and coarse-guided searches fall
+  back to CPU. It stays off by default because of small-board initialization
+  overhead and single-engine serialization; next steps are an auto size/threshold
+  policy, batched multi-query optimizer fields and device-resident maps. G-Cell
+  merged opt-in (PR #74) and is a portfolio variant, not a default.
 - Placement search is opt-in and local; global auto-placement, side flips,
   component swaps and footprint-keepout-aware movement remain out of scope.
 - Full BGA escape/fanout and necked-width routing for dense pad fields.
@@ -698,13 +723,15 @@ that still need a home there:
   corridor factor, throughput and pressure constants only with broader route
   evidence, not by tuning on `0496`.
 - Base and D* state: v0.4.0 shipped D2 128/128, D3-A 99/99, D3-B 10/10 and
-  D3-C 10/10; the unreleased multi-pin attach refreshed all four D* placement
-  rows (D2* 128/128, D3-A* 99/99, D3-B* 10/10, D3-C* 10/10; `0496` reused from
-  0.4.0 because its routing is identical), so the earlier note that D2*/D3-A*/
-  D3-B* rows were from an older baseline is superseded. `0045` passes the hard
-  gate; KiCad may still apply a net-class floor above a class-local `smd_smd`
-  exception to fixed pads, so benchmark DRC remains the ground truth for any
-  changed result.
+  D3-C 10/10. The unreleased combined main was revalidated on all four base
+  splits and all four D* placement rows (Clean Pass 128/128, 99/99, 10/10,
+  10/10; 0 DRC/unconnected; base SES/nodes identical to the post-attach combined
+  baseline). D2* `board_00090` (+0.075 mm) and D3-C* `0473` (-8.52% WL,
+  -6 vias) differ from the earlier multi-pin attach D* rows; the `0496` row is
+  reused because its base routing and SES are byte-identical. `0045` passes the
+  hard gate; KiCad may still apply a net-class floor above a class-local
+  `smd_smd` exception to fixed pads, so benchmark DRC remains the ground truth
+  for any changed result.
 - The downstream `schema2pcb` v3 board (actual `routing-intent.json` with GND
   pour-deferred and the no-connect sentinel; 738 routable connections, 1641
   real fixed-input DRC findings and no ignored-class findings) remains

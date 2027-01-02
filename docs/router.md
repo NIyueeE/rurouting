@@ -1120,6 +1120,14 @@ legalization in VLSI, adapted to PCB clearances and a KiCad-native flow.
   DRC and SES are CPU code, planes are applied on the CPU after GPU
   rasterization, and CPU/rayon is the fallback when the feature, adapter or GPU
   limits are unavailable. There is no CUDA/OpenCL backend or multi-GPU split.
+  The opt-in GPU hybrid search (`--router.gpu.search_enabled`, default off)
+  computes an exact reverse cost-to-go field for searches above
+  `gpu_search_min_nodes`; the default `prune` mode keeps the CPU A* path and
+  tie order, while `path` extraction is experimental because its fixed tie
+  order changed negotiation on `0599`/`0496`. Small boards can pay one-time
+  engine initialization, a single engine mutex serializes concurrent GPU
+  fields, and plane targets, guides, coarse G-Cell guidance and present
+  congestion fall back to CPU.
 - Coarse G-Cell guidance is opt-in and experimental. It adds only a finite
   corridor penalty: there is no coarse layer preference, via-capacity resource,
   mixed-width demand weighting, plan cache across retries or mid-run
