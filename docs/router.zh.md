@@ -152,10 +152,22 @@ A* 源集合还会加入同一网络里已经通过已提交走线与连接 `fro
 网类仍排在普通网类之前,其后按失败次数、两引脚直接距离和序号排序。A* 步进代价包含进入单元的历史代价,因此后续布线会
 尽量避开反复争用的走廊。布线器保留布通连接数最多的一轮;连续没有提升的轮数达到
 `--router.autorouter.stagnation_round_limit` 时会提前停止(默认 2;`0`
-表示关闭该提前停止,只受轮数上限与时间预算约束)。
+表示关闭该提前停止,仍受轮数上限、时间预算与下文振荡检测约束)。
 `--router.autorouter.negotiation_rounds` 设置轮数上限(默认 4;`1` 表示
 关闭)。停滞触发时,`negotiation_stopped` 报告 `"stagnation"`、已用轮数与
-最佳布通数。`--router.autorouter.priority_net_classes` 给出
+最佳布通数。`--router.autorouter.oscillation_detection`(默认 true)会独立
+跟踪每一轮排序后的失败连接集合:当未提升轮连续重复同一失败集合,或在两个失败
+集合之间交替,且匹配次数达到
+`--router.autorouter.oscillation_round_limit`(默认 2;0 表示关闭该提前
+停止)时,协商提前结束,报告 `negotiation_stopped: "oscillation"`、结构化的
+`oscillation` 对象(`pattern` 为 `repeated` 或 `alternating`,以及
+`round`、`matches`、`failed_connections`、`rounds_without_improvement`)
+和 `negotiation_oscillated` 诊断。任何提升最佳布通数的轮都会清零匹配;停滞
+检查先于振荡检测执行,因此在默认 `stagnation_round_limit` 为 2 时仍报告
+`"stagnation"`,默认布线结果保持不变。该检测只缩短失败集合反复出现且没有
+进展的尝试(例如关闭停滞检测或把上限调高时);将 `oscillation_detection`
+设为 false 或 `oscillation_round_limit` 设为 0 可关闭。
+`--router.autorouter.priority_net_classes` 给出
 网类名列表(逗号分隔,大小写不敏感),这些网类在每一轮都先于其他网类布线。
 
 `--router.autorouter.present_congestion=true` 为精细 A* 启用可选的近似
@@ -209,7 +221,8 @@ flag-off 逐字节一致;`0496` 上开启该选项现在重现 83/83 Clean Pass 
 协商。对每条未布通连接,按与引脚走廊的距离排列异网走线,取 2 mm 内最近的
 8 条,移除后重布该窗口:先布失败的连接,其余按引脚距离排序,允许 A* 搜索
 与既有局部拆线;再次失败的连接会被提到下一窗口轮的最前面(最多 3 轮)。
-只有窗口内全部连接都布通才提交,因此不会回退最佳状态。`0496` 上该阶段
+窗口内若被提升后的排序与已尝试排序重复,该轮提前结束,因为相同排序会重复
+相同的确定性搜索。只有窗口内全部连接都布通才提交,因此不会回退最佳状态。`0496` 上该阶段
 多救回 1 条密集总线连接(81/83)。在协商轮内就已全部布通的板不会进入该修复。
 
 当协商轮与局部窗口修复之后,存在交叉密集总线的板仍有不超过两条连接未布通时,
@@ -233,6 +246,20 @@ flag-off 逐字节一致;`0496` 上开启该选项现在重现 83/83 Clean Pass 
 整板以 83/83 结束且 DRC 干净。最终布局把 `/Net-(C1-Pad1)` 直接在 QFN 下方的
 B.Cu 上走直,`/P3` 与 `/Net-(P4-Pad1)` 经左侧走廊并用过孔,`/LCD_SEG13`
 保持在深源过孔上。
+
+当上述基线配置仍无法闭合窗口时,布线器会为基线窗口修复以及(若执行过)密集
+总线修复之后仍未布通的连接尝试确定性的备用窗口配置:
+`--router.autorouter.window_repair_alternates`(默认 false,需显式开启)启用
+4 mm 内最多 12 条异网走线的更宽窗口、1 mm 内最多 6 条的更窄窗口、异网优先、长度降序与
+走廊排名排序,以及针对最多四条连接窗口、最多 12 种排序的有界精确枚举。一次
+布线尝试的所有备用试验共享 20 次确定性预算,并在各配置间公平分配;每次试验
+之间检查时间预算与取消,不引入新的求解器依赖,并通过相同的全有或全无窗口
+提交门。在 SMD demo、CONGFLOCK、Issue558 与 `bm06` 失败样例上,这些变体没有
+多救回任何连接,却增加了 A* 工作量,因此保持默认关闭;基线修复已闭合的板不
+会运行备用配置,协商轮内全部布通的板不进入任何修复。
+`routing.window_repair_recovered` 与 `routing.dense_bus_recovered` 报告救回
+的连接数,`routing.window_repair_alternate_recovered` 单列备用配置的贡献,
+`routing.window_repair_variants` 逐配置列出尝试次数与救回数。
 
 步进代价模型:正交步进为 10,对角步进为 14;过孔增加 `via_cost`(默认 80),
 软搜索穿过异网增加 `foreign_net_penalty`(默认 200),失败连接沿走廊累加

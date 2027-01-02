@@ -9,6 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Failed-set oscillation detection and opt-in alternate window repair (M5;
+  oscillation detection default on, alternates default off). The negotiation
+  round loop now tracks each round's sorted failed-connection set and stops
+  early when non-improving rounds repeat the same set or alternate between two
+  sets for `--router.autorouter.oscillation_round_limit` matches (default 2;
+  0 disables). The stop is reported as `routing.negotiation_stopped:
+  "oscillation"` with a structured `routing.oscillation` object (`pattern`
+  `repeated`/`alternating`, `round`, `matches`, `failed_connections`,
+  `rounds_without_improvement`) and a `negotiation_oscillated` diagnostic.
+  Existing stop reasons, `routing.rounds` and stagnation precedence are
+  unchanged, so default `stagnation_round_limit=2` runs keep the existing
+  `"stagnation"` stop and results; `oscillation_detection` is echoed in
+  requested/effective options. On spin configurations
+  (`stagnation_round_limit=0`, ten negotiation rounds) the SMD demo drops from
+  ten rounds/39 passes/18.5M A* nodes to three rounds/11 passes/5.1M nodes and
+  CONGFLOCK from ten rounds/40 passes/282k nodes to three rounds/12 passes/91k
+  nodes with identical routed connections and DRC. The baseline local window
+  repair now ends a window round early when the promoted order repeats an order
+  already tried, removing repeated identical deterministic searches: the SMD
+  demo drops from 7.23M to 5.12M A* nodes (4/6, 0 DRC unchanged) and CONGFLOCK
+  from 182k to 91k nodes (5/10 and the same 9 fixed-input DRC findings) with
+  identical committed copper. `--router.autorouter.window_repair_alternates`
+  (default false, opt-in) adds deterministic alternate window configurations
+  after the baseline window and dense-bus repairs leave connections open:
+  wider 4 mm/12-route and narrower 1 mm/6-route windows, foreign-first,
+  reverse-length and corridor-rank orderings, and bounded exact order
+  enumeration of at most 12 orderings for windows of at most four connections,
+  under a shared 20-trial budget divided fairly across configurations and the
+  existing all-or-nothing commit gate. Alternate variants recovered no extra
+  connections on the SMD demo, CONGFLOCK, Issue558 or bm06 while adding A*
+  nodes, so they stay out of default; `routing` now also reports
+  `window_repair_recovered`, `window_repair_alternate_recovered`,
+  `window_repair_variants` and `dense_bus_recovered`, and the CLI prints the
+  same counters. Fixture and spin evidence is in `docs/benchmarks.md` and
+  `docs/performance-notes.md`; a pre-merge D3-B run was 10/10 field-identical,
+  and full 247/D* validation is deferred to the post-merge validation run.
+
 - Opt-in coarse G-Cell corridor guidance (experimental, default off). A new
   `src/gcell.rs` planner builds an adaptive 0.5/1.0 mm coarse grid from the
   board bbox, estimates conservative per-layer capacity from the initial fine

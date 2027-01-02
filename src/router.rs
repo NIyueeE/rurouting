@@ -448,6 +448,12 @@ pub struct RouterOptions {
     /// Stop a round when the full route, pending set and rip-up budget state
     /// repeats.
     pub cycle_detection: bool,
+    /// Stop negotiation early when non-improving rounds repeat or alternate
+    /// their failed-connection set.
+    pub oscillation_detection: bool,
+    /// Consecutive repeated or alternating failed sets without improvement
+    /// that stop negotiation; 0 disables the early stop.
+    pub oscillation_round_limit: u32,
     /// Return the best pass state from a round instead of its final pass.
     pub keep_best_pass: bool,
     /// Grid construction options.
@@ -476,6 +482,9 @@ pub struct RouterOptions {
     pub negotiation_rounds: u32,
     /// Consecutive rounds without improvement that stop negotiation (0 = off).
     pub stagnation_round_limit: u32,
+    /// Try alternate window configurations after the baseline window repair
+    /// leaves connections unrouted (opt-in; off by default).
+    pub window_repair_alternates: bool,
     /// Deterministic per-search step limit (0 = unlimited).
     pub max_steps: u64,
     /// Net class names routed before other connections.
@@ -560,6 +569,8 @@ impl Default for RouterOptions {
             pass_no_ripup_limit: 1,
             pass_no_improvement_limit: 0,
             cycle_detection: true,
+            oscillation_detection: true,
+            oscillation_round_limit: 2,
             keep_best_pass: false,
             map: MapOptions {
                 pitch: None,
@@ -591,6 +602,7 @@ impl Default for RouterOptions {
             teardrops: false,
             negotiation_rounds: 4,
             stagnation_round_limit: 2,
+            window_repair_alternates: false,
             max_grid_refinements: DEFAULT_GRID_REFINEMENTS,
             pad_escape_width: None,
             via_cost: 80,
@@ -668,6 +680,10 @@ pub struct RouteStats {
     pub fanout_vias: usize,
     /// Connections recovered by the last-mile window repair.
     pub window_repair_recovered: usize,
+    /// Connections recovered by alternate window repair configurations.
+    pub window_repair_alternate_recovered: usize,
+    /// Per-configuration window repair trials and recoveries.
+    pub window_repair_variants: Vec<WindowRepairVariantStats>,
     /// Connections recovered by the structured dense-bus last-mile repair.
     pub dense_bus_recovered: usize,
     /// Fanout candidate pads considered.
@@ -697,6 +713,8 @@ pub struct RouteStats {
     pub grid_height: usize,
     /// Why the reported grid pitch was chosen.
     pub grid_pitch_reason: GridPitchReason,
+    /// Structured evidence when oscillation detection ended negotiation early.
+    pub oscillation: Option<OscillationStats>,
     /// Net-class obstacle maps rasterized on the GPU.
     pub gpu_maps: usize,
     /// GPU adapter details and fallback reason.
@@ -790,6 +808,113 @@ pub struct RoundStats {
     pub stopped_by: RoundStopReason,
     /// Round wall-clock duration in milliseconds.
     pub elapsed_ms: u64,
+}
+
+/// How non-improving negotiation rounds repeated their failed-connection set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OscillationPattern {
+    /// Consecutive rounds failed the same set of connections.
+    Repeated,
+    /// Rounds alternated between two failed-connection sets.
+    Alternating,
+}
+
+impl OscillationPattern {
+    /// Stable lower-case name used in structured results.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Repeated => "repeated",
+            Self::Alternating => "alternating",
+        }
+    }
+}
+
+/// Structured evidence for an oscillation-detected negotiation stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OscillationStats {
+    /// Repeated or alternating failed-set pattern.
+    pub pattern: OscillationPattern,
+    /// One-based round in which the pattern reached the stop threshold.
+    pub round: u32,
+    /// Consecutive pattern matches observed since the last improvement.
+    pub matches: u32,
+    /// Failed connections in the repeated set.
+    pub failed_connections: usize,
+    /// Consecutive non-improving rounds including the detected round.
+    pub rounds_without_improvement: u32,
+}
+
+/// Tracks per-round failed sets and progress for oscillation detection.
+#[derive(Debug, Default)]
+struct OscillationTracker {
+    previous: Option<Vec<usize>>,
+    previous_previous: Option<Vec<usize>>,
+    matches: u32,
+    pattern: Option<OscillationPattern>,
+    rounds_without_improvement: u32,
+}
+
+impl OscillationTracker {
+    /// Records one completed round and reports the oscillation evidence when
+    /// the configured match threshold is reached.
+    fn observe(
+        &mut self,
+        failed: &[usize],
+        improved: bool,
+        round: u32,
+        limit: u32,
+    ) -> Option<OscillationStats> {
+        if improved {
+            self.previous = Some(failed.to_vec());
+            self.previous_previous = None;
+            self.matches = 0;
+            self.pattern = None;
+            self.rounds_without_improvement = 0;
+            return None;
+        }
+        self.rounds_without_improvement = self.rounds_without_improvement.saturating_add(1);
+        let repeated = self.previous.as_deref() == Some(failed);
+        let alternating = !repeated
+            && self.previous_previous.as_deref() == Some(failed)
+            && self.previous.as_deref() != Some(failed);
+        if repeated {
+            self.matches = self.matches.saturating_add(1);
+            self.pattern = Some(OscillationPattern::Repeated);
+        } else if alternating {
+            self.matches = self.matches.saturating_add(1);
+            self.pattern = Some(OscillationPattern::Alternating);
+        } else {
+            self.matches = 0;
+            self.pattern = None;
+        }
+        self.previous_previous = self.previous.take();
+        self.previous = Some(failed.to_vec());
+        if limit > 0
+            && self.matches >= limit
+            && let Some(pattern) = self.pattern
+        {
+            return Some(OscillationStats {
+                pattern,
+                round,
+                matches: self.matches,
+                failed_connections: failed.len(),
+                rounds_without_improvement: self.rounds_without_improvement,
+            });
+        }
+        None
+    }
+}
+
+/// Trials and recoveries for one window repair configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowRepairVariantStats {
+    /// Stable configuration name.
+    pub variant: &'static str,
+    /// Window trials attempted with this configuration.
+    pub attempts: usize,
+    /// Connections recovered by this configuration.
+    pub recovered: usize,
 }
 
 /// A connection that could not be routed.
@@ -1634,6 +1759,8 @@ fn stopped_before_maps(
             optimizer_cost_after: 0,
             fanout_vias: 0,
             window_repair_recovered: 0,
+            window_repair_alternate_recovered: 0,
+            window_repair_variants: Vec::new(),
             dense_bus_recovered: 0,
             fanout_candidates: 0,
             fanout_skipped: 0,
@@ -1641,6 +1768,7 @@ fn stopped_before_maps(
             teardrops_skipped: 0,
             negotiation_rounds: 0,
             negotiation_stopped: None,
+            oscillation: None,
             present_congestion: options.map.present_congestion && !present_gated,
             present_congestion_gated: present_gated,
             present_congestion_history_cells: 0,
@@ -1880,6 +2008,8 @@ fn route_board_once(
     let mut rounds_used = 0_u32;
     let mut negotiation_stopped: Option<String> = None;
     let mut stagnant_rounds = 0_u32;
+    let mut oscillation_tracker = OscillationTracker::default();
+    let mut oscillation: Option<OscillationStats> = None;
     let mut gpu_maps = 0_usize;
     let mut present_congestion_history_cells = 0_u64;
     let mut round_stats: Vec<RoundStats> = Vec::new();
@@ -1955,7 +2085,8 @@ fn route_board_once(
             } else {
                 Vec::new()
             };
-            if best_routes.is_none() || routed > best_routed_count {
+            let improved = best_routes.is_none() || routed > best_routed_count;
+            if improved {
                 best_routed_count = routed;
                 best_routes = Some(outcome.routes);
                 best_maps = Some(outcome.maps);
@@ -1988,6 +2119,19 @@ fn route_board_once(
                 && stagnant_rounds >= options.stagnation_round_limit
             {
                 negotiation_stopped = Some("stagnation".to_string());
+                break;
+            }
+            if options.oscillation_detection
+                && options.oscillation_round_limit > 0
+                && let Some(stats) = oscillation_tracker.observe(
+                    &failed,
+                    improved,
+                    round.saturating_add(1),
+                    options.oscillation_round_limit,
+                )
+            {
+                oscillation = Some(stats);
+                negotiation_stopped = Some("oscillation".to_string());
                 break;
             }
             for &index in &failed {
@@ -2032,8 +2176,9 @@ fn route_board_once(
     }
     let mut routes = best_routes.unwrap_or_else(|| vec![None; connections.len()]);
     let mut style_maps = best_maps;
-    let unrouted_before_repair = routes.iter().filter(|route| route.is_none()).count();
     let mut window_repair_recovered = 0_usize;
+    let mut window_repair_alternate_recovered = 0_usize;
+    let mut window_repair_variants: Vec<WindowRepairVariantStats> = Vec::new();
     let mut dense_bus_recovered = 0_usize;
     if status == RouteStatus::Completed
         && routes.iter().any(Option::is_none)
@@ -2052,24 +2197,46 @@ fn route_board_once(
             history: &history,
             workers: workers.as_ref(),
         };
-        repair_unrouted_window(
+        let failed_before_window = window_repair_failed(&routes, &[]);
+        let (baseline_attempts, baseline_recovered) = repair_window_connections(
             &args,
             maps,
             &mut routes,
             &mut searcher,
             control,
             &[],
-            2_000.0,
-            8,
+            BASELINE_WINDOW_REPAIR,
+            None,
+            &failed_before_window,
         );
+        if baseline_attempts > 0 {
+            window_repair_variants.push(WindowRepairVariantStats {
+                variant: "baseline",
+                attempts: baseline_attempts,
+                recovered: baseline_recovered,
+            });
+        }
+        window_repair_recovered = baseline_recovered;
         let open_after_window = routes.iter().filter(|route| route.is_none()).count();
-        window_repair_recovered = unrouted_before_repair.saturating_sub(open_after_window);
         if open_after_window > 0
             && open_after_window <= DENSE_BUS_REPAIR_MAX_OPEN
             && repair_unrouted_dense_bus(&args, maps, &mut routes, &mut searcher, control)
         {
             dense_bus_recovered = open_after_window
                 .saturating_sub(routes.iter().filter(|route| route.is_none()).count());
+        }
+        if options.window_repair_alternates && routes.iter().any(Option::is_none) {
+            window_repair_alternate_recovered = repair_unrouted_window_alternates(
+                &args,
+                maps,
+                &mut routes,
+                &mut searcher,
+                control,
+                &[],
+                &mut window_repair_variants,
+            );
+            window_repair_recovered =
+                window_repair_recovered.saturating_add(window_repair_alternate_recovered);
         }
     }
     let optimizer_summary =
@@ -2151,6 +2318,8 @@ fn route_board_once(
         optimizer_cost_after: optimizer_summary.cost_after,
         fanout_vias: fanout_vias.len(),
         window_repair_recovered,
+        window_repair_alternate_recovered,
+        window_repair_variants,
         dense_bus_recovered,
         fanout_candidates,
         fanout_skipped,
@@ -2158,6 +2327,7 @@ fn route_board_once(
         teardrops_skipped,
         negotiation_rounds: rounds_used,
         negotiation_stopped,
+        oscillation,
         present_congestion: options.map.present_congestion,
         present_congestion_gated: present_gated,
         present_congestion_history_cells,
@@ -3863,10 +4033,6 @@ fn ranked_foreign_connections(
 /// the front of the next window round. Only a window that routes completely is
 /// committed, so the best route state is never regressed.
 #[expect(
-    clippy::too_many_lines,
-    reason = "window negotiation keeps window selection, re-routing and commit in one pass"
-)]
-#[expect(
     clippy::too_many_arguments,
     reason = "a corridor window repair threads the routing state and its search bounds"
 )]
@@ -3880,164 +4046,495 @@ fn repair_unrouted_window(
     radius_um: f64,
     max_window: usize,
 ) -> bool {
-    // A corridor window of the nearest routes, re-negotiated for up to three
-    // rounds, recovers the last blocked dense-bus links.
-    let max_rounds = 3_u32;
-    let units_per_micrometer = args.board.resolution.units_per_micrometer();
-    let radius = i64_from_f64(radius_um * units_per_micrometer);
-    let grid = maps.grid;
-    let cells = grid.cells();
-    let pin_states_center = |pin: &PinKey| -> Option<Point> {
-        let states = args.pin_states.get(pin)?;
-        pin_center_from_states(&grid, states, cells)
+    let config = WindowRepairConfig {
+        radius_um,
+        max_window,
+        max_rounds: 3,
+        order: WindowOrder::FailedFirst,
     };
-    let direct_length = |connection: &Connection| -> i64 {
-        let Some(from) = pin_states_center(&connection.from) else {
-            return i64::MAX;
-        };
-        let to = match &connection.to {
-            ConnectionTarget::Pin(pin) => pin_states_center(pin),
-            ConnectionTarget::Plane => None,
-        };
-        to.map_or(i64::MAX, |to| (from.x - to.x).abs() + (from.y - to.y).abs())
-    };
-    let protected = |index: usize| -> bool { protect.contains(&index) };
-    let failed: Vec<usize> = routes
+    let failed = window_repair_failed(routes, protect);
+    let (_, recovered) = repair_window_connections(
+        args, maps, routes, searcher, control, protect, config, None, &failed,
+    );
+    recovered > 0
+}
+
+/// Configuration of one local window repair attempt.
+#[derive(Debug, Clone, Copy)]
+struct WindowRepairConfig {
+    radius_um: f64,
+    max_window: usize,
+    max_rounds: u32,
+    order: WindowOrder,
+}
+
+/// Ordering strategy for a window repair trial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowOrder {
+    /// Failed connection first, then the rest by direct pin length.
+    FailedFirst,
+    /// Window routes by direct pin length, failed connection last.
+    ForeignFirst,
+    /// Failed connection first, then the rest by descending direct pin length.
+    ReverseLength,
+    /// Failed connection first, then the rest in corridor-rank order.
+    RankedFirst,
+    /// Bounded deterministic enumeration of window orderings.
+    Exact,
+}
+
+/// Baseline local window repair configuration.
+const BASELINE_WINDOW_REPAIR: WindowRepairConfig = WindowRepairConfig {
+    radius_um: 2_000.0,
+    max_window: 8,
+    max_rounds: 3,
+    order: WindowOrder::FailedFirst,
+};
+
+/// Alternate configurations tried after the baseline repair leaves connections open.
+const ALTERNATE_WINDOW_REPAIRS: [(&str, WindowRepairConfig); 6] = [
+    (
+        "wide",
+        WindowRepairConfig {
+            radius_um: 4_000.0,
+            max_window: 12,
+            max_rounds: 3,
+            order: WindowOrder::FailedFirst,
+        },
+    ),
+    (
+        "narrow",
+        WindowRepairConfig {
+            radius_um: 1_000.0,
+            max_window: 6,
+            max_rounds: 3,
+            order: WindowOrder::FailedFirst,
+        },
+    ),
+    (
+        "foreign_first",
+        WindowRepairConfig {
+            radius_um: 2_000.0,
+            max_window: 8,
+            max_rounds: 3,
+            order: WindowOrder::ForeignFirst,
+        },
+    ),
+    (
+        "reverse_length",
+        WindowRepairConfig {
+            radius_um: 2_000.0,
+            max_window: 8,
+            max_rounds: 3,
+            order: WindowOrder::ReverseLength,
+        },
+    ),
+    (
+        "ranked_first",
+        WindowRepairConfig {
+            radius_um: 2_000.0,
+            max_window: 8,
+            max_rounds: 3,
+            order: WindowOrder::RankedFirst,
+        },
+    ),
+    (
+        "exact_order",
+        WindowRepairConfig {
+            radius_um: 2_000.0,
+            max_window: 3,
+            max_rounds: 1,
+            order: WindowOrder::Exact,
+        },
+    ),
+];
+
+/// Window trials allowed across all alternate configurations of one repair pass.
+const WINDOW_REPAIR_ALTERNATE_BUDGET: usize = 20;
+
+/// Maximum candidate orderings enumerated by the exact-order variant.
+const WINDOW_REPAIR_EXACT_TRIALS: usize = 12;
+
+/// Failed, unprotected connection indices in connection order.
+fn window_repair_failed(routes: &[Option<RouteCopper>], protect: &[usize]) -> Vec<usize> {
+    routes
         .iter()
         .enumerate()
         .filter_map(|(index, route)| route.is_none().then_some(index))
-        .filter(|&index| !protected(index))
-        .collect();
-    let mut repaired = false;
-    for index in failed {
+        .filter(|index| !protect.contains(index))
+        .collect()
+}
+
+/// Direct pin-to-pin Manhattan length used to order a window trial.
+fn window_direct_length(args: &RipupArgs<'_>, grid: &crate::grid::Grid, index: usize) -> i64 {
+    let Some(connection) = args.connections.get(index) else {
+        return i64::MAX;
+    };
+    let cells = grid.cells();
+    let center = |pin: &PinKey| -> Option<Point> {
+        args.pin_states
+            .get(pin)
+            .and_then(|states| pin_center_from_states(grid, states, cells))
+    };
+    let Some(from) = center(&connection.from) else {
+        return i64::MAX;
+    };
+    let to = match &connection.to {
+        ConnectionTarget::Pin(pin) => center(pin),
+        ConnectionTarget::Plane => None,
+    };
+    to.map_or(i64::MAX, |to| (from.x - to.x).abs() + (from.y - to.y).abs())
+}
+
+/// Next lexicographic permutation; returns false after the last one.
+fn next_permutation(values: &mut [usize]) -> bool {
+    let Some(pivot) = (0..values.len().saturating_sub(1))
+        .rev()
+        .find(|&i| values[i] < values[i + 1])
+    else {
+        return false;
+    };
+    let Some(swap) = (pivot + 1..values.len())
+        .rev()
+        .find(|&i| values[i] > values[pivot])
+    else {
+        return false;
+    };
+    values.swap(pivot, swap);
+    values[pivot + 1..].reverse();
+    true
+}
+
+/// Candidate initial orders for one window trial. Non-exact strategies return
+/// exactly one order; the exact strategy enumerates a bounded number of
+/// permutations with failed-connection-first orders tried first.
+fn window_trial_orders(
+    order: WindowOrder,
+    window_all: &[usize],
+    index: usize,
+    direct_length: &dyn Fn(usize) -> i64,
+) -> Vec<Vec<usize>> {
+    let mut rest: Vec<usize> = window_all.iter().copied().filter(|&i| i != index).collect();
+    match order {
+        WindowOrder::FailedFirst | WindowOrder::RankedFirst => {
+            if order == WindowOrder::FailedFirst {
+                rest.sort_by_key(|&i| direct_length(i));
+            }
+            let mut ordered = Vec::with_capacity(rest.len() + 1);
+            ordered.push(index);
+            ordered.extend(rest);
+            vec![ordered]
+        }
+        WindowOrder::ForeignFirst => {
+            rest.sort_by_key(|&i| direct_length(i));
+            rest.push(index);
+            vec![rest]
+        }
+        WindowOrder::ReverseLength => {
+            rest.sort_by_key(|&i| Reverse(direct_length(i)));
+            let mut ordered = Vec::with_capacity(rest.len() + 1);
+            ordered.push(index);
+            ordered.extend(rest);
+            vec![ordered]
+        }
+        WindowOrder::Exact => {
+            rest.sort_by_key(|&i| direct_length(i));
+            let mut orders: Vec<Vec<usize>> = Vec::new();
+            loop {
+                let mut candidate = Vec::with_capacity(window_all.len());
+                candidate.push(index);
+                candidate.extend(rest.iter().copied());
+                orders.push(candidate);
+                if orders.len() >= WINDOW_REPAIR_EXACT_TRIALS || !next_permutation(&mut rest) {
+                    break;
+                }
+            }
+            let mut all = window_all.to_vec();
+            all.sort_unstable();
+            loop {
+                if orders.len() >= WINDOW_REPAIR_EXACT_TRIALS {
+                    break;
+                }
+                if all.first() != Some(&index) {
+                    orders.push(all.clone());
+                }
+                if !next_permutation(&mut all) {
+                    break;
+                }
+            }
+            orders
+        }
+    }
+}
+
+/// Runs one window trial: rebuilds the fixed map, re-routes the window in the
+/// given order, promotes failed connections to the front and repeats until the
+/// window routes or no new order is reached. Commits only a fully routed window.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one window trial keeps map setup, re-routing, promotion and commit together"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a window trial threads the routing state, window members and search bounds"
+)]
+fn run_window_trial(
+    args: &RipupArgs<'_>,
+    maps: &mut MapSet,
+    routes: &mut [Option<RouteCopper>],
+    searcher: &mut Searcher,
+    control: &RouteControl,
+    index: usize,
+    window_all: &[usize],
+    initial_order: &[usize],
+    max_rounds: u32,
+) -> bool {
+    let mut fixed_traces = args.extra_traces.to_vec();
+    let mut fixed_vias = args.extra_vias.to_vec();
+    for (i, route) in routes.iter().enumerate() {
+        if window_all.contains(&i) {
+            continue;
+        }
+        if let Some(route) = route {
+            fixed_traces.extend(route.traces.iter().cloned());
+            fixed_vias.extend(route.vias.iter().cloned());
+        }
+    }
+    let mut base_maps = build_maps(
+        args.board,
+        &args.options.map,
+        args.workers,
+        &args.options.dfm,
+    );
+    base_maps.add_copper(args.board, &fixed_traces, &fixed_vias);
+    let trial_connections: Vec<Connection> = args.connections.to_vec();
+    let trial_args = RipupArgs {
+        board: args.board,
+        options: args.options,
+        connections: &trial_connections,
+        net_connections: args.net_connections,
+        via_links: args.via_links,
+        pin_states: args.pin_states,
+        planes_by_net: args.planes_by_net,
+        extra_traces: &fixed_traces,
+        extra_vias: &fixed_vias,
+        history: args.history,
+        workers: args.workers,
+    };
+    let mut order = initial_order.to_vec();
+    let mut round_routes: Vec<Option<RouteCopper>> = vec![None; args.connections.len()];
+    let mut round_maps = base_maps.clone();
+    let mut succeeded = false;
+    let mut seen_orders: Vec<Vec<usize>> = Vec::new();
+    for _ in 0..max_rounds.max(1) {
+        if control.check_stop().is_some() {
+            break;
+        }
+        // A repeated order starts from the same fixed map with the same
+        // deterministic searches, so it can only repeat the previous failure.
+        if seen_orders.iter().any(|seen| seen == &order) {
+            break;
+        }
+        seen_orders.push(order.clone());
+        round_maps = base_maps.clone();
+        round_routes = vec![None; args.connections.len()];
+        let mut failed_this: Vec<usize> = Vec::new();
+        for &i in &order {
+            let env = RouteEnv {
+                board: args.board,
+                maps: &round_maps,
+                via_links: args.via_links,
+                pin_states: args.pin_states,
+                planes_by_net: args.planes_by_net,
+                connections: &trial_connections,
+                net_connections: args.net_connections,
+                history: args.history,
+                max_steps: args.options.max_steps,
+                via_cost: args.options.via_cost,
+                foreign_penalty: args.options.foreign_net_penalty,
+                present_weight: args.options.soft_present_weight(),
+                reachability_budget: args.options.reachability_budget_cells,
+                angle_restriction: args.options.angle_restriction,
+                coarse_guidance: args.options.gcell.repair_guidance,
+            };
+            // Last-mile window repair stays pin-only so it re-negotiates the
+            // same candidate source set as the baseline repair pass.
+            if let Some(copper) = route_connection(
+                &env,
+                searcher,
+                &trial_connections[i],
+                args.options.optimizer,
+                &AttachSources::default(),
+            ) {
+                round_maps.add_copper(args.board, &copper.traces, &copper.vias);
+                round_routes[i] = Some(copper);
+                continue;
+            }
+            let mut ripups = 0_u32;
+            if soft_retry(
+                &trial_args,
+                i,
+                &mut round_routes,
+                &mut round_maps,
+                searcher,
+                &mut ripups,
+                false,
+            ) {
+                continue;
+            }
+            failed_this.push(i);
+        }
+        if failed_this.is_empty() {
+            succeeded = true;
+            break;
+        }
+        let mut rest: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|i| !failed_this.contains(i))
+            .collect();
+        rest.sort_by_key(|&i| window_direct_length(&trial_args, &base_maps.grid, i));
+        failed_this.sort_by_key(|&i| {
+            (
+                u8::from(i != index),
+                window_direct_length(&trial_args, &base_maps.grid, i),
+            )
+        });
+        order = failed_this;
+        order.extend(rest);
+    }
+    if succeeded {
+        for &i in window_all {
+            routes[i] = round_routes[i].take();
+        }
+        *maps = round_maps;
+    }
+    succeeded
+}
+
+/// Applies one window repair configuration to the currently failed
+/// connections. Returns the number of window trials attempted and connections
+/// recovered. A deterministic budget optionally caps the trials.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a window repair configuration threads the routing state, protect list and budget"
+)]
+fn repair_window_connections(
+    args: &RipupArgs<'_>,
+    maps: &mut MapSet,
+    routes: &mut [Option<RouteCopper>],
+    searcher: &mut Searcher,
+    control: &RouteControl,
+    protect: &[usize],
+    config: WindowRepairConfig,
+    mut budget: Option<usize>,
+    failed: &[usize],
+) -> (usize, usize) {
+    let grid = maps.grid;
+    let units_per_micrometer = args.board.resolution.units_per_micrometer();
+    let radius = i64_from_f64(config.radius_um * units_per_micrometer);
+    let mut attempts = 0_usize;
+    let mut recovered = 0_usize;
+    for &index in failed {
+        if budget == Some(0) {
+            break;
+        }
         if routes.get(index).is_some_and(Option::is_some) {
             continue;
         }
         if control.check_stop().is_some() {
             break;
         }
-        let mut window = ranked_foreign_connections(args, index, routes, &maps.grid, radius);
-        window.retain(|&other| !protected(other));
-        window.truncate(max_window.max(1));
+        let mut window = ranked_foreign_connections(args, index, routes, &grid, radius);
+        window.retain(|&other| !protect.contains(&other));
+        window.truncate(config.max_window.max(1));
         if window.is_empty() {
             continue;
         }
-        let window_all: Vec<usize> = std::iter::once(index)
-            .chain(window.iter().copied())
-            .collect();
-        let mut fixed_traces = args.extra_traces.to_vec();
-        let mut fixed_vias = args.extra_vias.to_vec();
-        for (i, route) in routes.iter().enumerate() {
-            if window_all.contains(&i) {
-                continue;
-            }
-            if let Some(route) = route {
-                fixed_traces.extend(route.traces.iter().cloned());
-                fixed_vias.extend(route.vias.iter().cloned());
-            }
-        }
-        let mut base_maps = build_maps(
-            args.board,
-            &args.options.map,
-            args.workers,
-            &args.options.dfm,
-        );
-        base_maps.add_copper(args.board, &fixed_traces, &fixed_vias);
-        let trial_connections: Vec<Connection> = args.connections.to_vec();
-        let trial_args = RipupArgs {
-            board: args.board,
-            options: args.options,
-            connections: &trial_connections,
-            net_connections: args.net_connections,
-            via_links: args.via_links,
-            pin_states: args.pin_states,
-            planes_by_net: args.planes_by_net,
-            extra_traces: &fixed_traces,
-            extra_vias: &fixed_vias,
-            history: args.history,
-            workers: args.workers,
-        };
-        let mut order = window_all.clone();
-        order.sort_by_key(|&i| (u8::from(i != index), direct_length(&trial_connections[i])));
-        let mut round_routes: Vec<Option<RouteCopper>> = vec![None; args.connections.len()];
-        let mut round_maps = base_maps.clone();
-        let mut succeeded = false;
-        for _ in 0..max_rounds.max(1) {
-            if control.check_stop().is_some() {
+        let mut window_all = Vec::with_capacity(window.len() + 1);
+        window_all.push(index);
+        window_all.extend(window);
+        let direct_length = |i: usize| window_direct_length(args, &grid, i);
+        let orders = window_trial_orders(config.order, &window_all, index, &direct_length);
+        for order in orders {
+            if budget == Some(0) || control.check_stop().is_some() {
                 break;
             }
-            round_maps = base_maps.clone();
-            round_routes = vec![None; args.connections.len()];
-            let mut failed_this: Vec<usize> = Vec::new();
-            for &i in &order {
-                let env = RouteEnv {
-                    board: args.board,
-                    maps: &round_maps,
-                    via_links: args.via_links,
-                    pin_states: args.pin_states,
-                    planes_by_net: args.planes_by_net,
-                    connections: &trial_connections,
-                    net_connections: args.net_connections,
-                    history: args.history,
-                    max_steps: args.options.max_steps,
-                    via_cost: args.options.via_cost,
-                    foreign_penalty: args.options.foreign_net_penalty,
-                    present_weight: args.options.soft_present_weight(),
-                    reachability_budget: args.options.reachability_budget_cells,
-                    angle_restriction: args.options.angle_restriction,
-                    coarse_guidance: args.options.gcell.repair_guidance,
-                };
-                // Last-mile window repair stays pin-only so it re-negotiates the
-                // same candidate source set as the baseline repair pass.
-                if let Some(copper) = route_connection(
-                    &env,
-                    searcher,
-                    &trial_connections[i],
-                    args.options.optimizer,
-                    &AttachSources::default(),
-                ) {
-                    round_maps.add_copper(args.board, &copper.traces, &copper.vias);
-                    round_routes[i] = Some(copper);
-                    continue;
-                }
-                let mut ripups = 0_u32;
-                if soft_retry(
-                    &trial_args,
-                    i,
-                    &mut round_routes,
-                    &mut round_maps,
-                    searcher,
-                    &mut ripups,
-                    false,
-                ) {
-                    continue;
-                }
-                failed_this.push(i);
+            if let Some(remaining) = budget.as_mut() {
+                *remaining = remaining.saturating_sub(1);
             }
-            if failed_this.is_empty() {
-                succeeded = true;
+            attempts = attempts.saturating_add(1);
+            if run_window_trial(
+                args,
+                maps,
+                routes,
+                searcher,
+                control,
+                index,
+                &window_all,
+                &order,
+                config.max_rounds,
+            ) {
+                recovered = recovered.saturating_add(1);
                 break;
             }
-            let mut rest: Vec<usize> = order
-                .iter()
-                .copied()
-                .filter(|i| !failed_this.contains(i))
-                .collect();
-            rest.sort_by_key(|&i| direct_length(&trial_connections[i]));
-            failed_this
-                .sort_by_key(|&i| (u8::from(i != index), direct_length(&trial_connections[i])));
-            order = failed_this;
-            order.extend(rest);
-        }
-        if succeeded {
-            for &i in &window_all {
-                routes[i] = round_routes[i].take();
-            }
-            *maps = round_maps;
-            repaired = true;
         }
     }
-    repaired
+    (attempts, recovered)
+}
+
+/// Runs alternate window repair configurations over connections still open
+/// after the baseline window and dense-bus repairs. Trials are deterministic,
+/// capped by [`WINDOW_REPAIR_ALTERNATE_BUDGET`] and only commit a fully routed
+/// window.
+fn repair_unrouted_window_alternates(
+    args: &RipupArgs<'_>,
+    maps: &mut MapSet,
+    routes: &mut [Option<RouteCopper>],
+    searcher: &mut Searcher,
+    control: &RouteControl,
+    protect: &[usize],
+    variants: &mut Vec<WindowRepairVariantStats>,
+) -> usize {
+    let mut remaining_budget = WINDOW_REPAIR_ALTERNATE_BUDGET;
+    let mut remaining_variants = ALTERNATE_WINDOW_REPAIRS.len();
+    let mut total_recovered = 0_usize;
+    for (name, config) in ALTERNATE_WINDOW_REPAIRS {
+        if remaining_budget == 0 || remaining_variants == 0 {
+            break;
+        }
+        remaining_variants -= 1;
+        let failed = window_repair_failed(routes, protect);
+        if failed.is_empty() {
+            break;
+        }
+        // Give every configuration a fair share so a long window list cannot
+        // starve later orderings (and the exact enumeration gets the last
+        // remaining budget).
+        let share = (remaining_budget / (remaining_variants + 1)).max(1);
+        let variant_budget = remaining_budget.min(share);
+        let (attempts, recovered) = repair_window_connections(
+            args,
+            maps,
+            routes,
+            searcher,
+            control,
+            protect,
+            config,
+            Some(variant_budget),
+            &failed,
+        );
+        remaining_budget = remaining_budget.saturating_sub(attempts);
+        if attempts > 0 {
+            variants.push(WindowRepairVariantStats {
+                variant: name,
+                attempts,
+                recovered,
+            });
+        }
+        total_recovered = total_recovered.saturating_add(recovered);
+    }
+    total_recovered
 }
 
 /// How many connections may still be open when the structured dense-bus
@@ -10168,17 +10665,18 @@ mod tests {
 
     use super::{
         AngleRestriction, Connection, ConnectionTarget, GpuSearchMode, LaneGuide, LayerBias,
-        OptimizerContext, OptimizerSummary, ParallelWorkers, RipupArgs, RoundGuardCounters,
-        RoundStats, RoundStopReason, RouteControl, RouteCopper, RouteEnv, RoutePhase,
-        RouteProgress, RouteSnapshot, RouteStatus, RouterOptions, RoutingResult, Searcher,
-        WIDE_CROSSING_BUS_LINKS, adopt_best_pass, assign_bus_layer_biases, attach_source_states,
-        build_connections, build_maps, build_pin_states, build_via_links,
+        OptimizerContext, OptimizerSummary, OscillationPattern, ParallelWorkers, RipupArgs,
+        RoundGuardCounters, RoundStats, RoundStopReason, RouteControl, RouteCopper, RouteEnv,
+        RoutePhase, RouteProgress, RouteSnapshot, RouteStatus, RouterOptions, RoutingResult,
+        Searcher, WIDE_CROSSING_BUS_LINKS, WindowOrder, adopt_best_pass, assign_bus_layer_biases,
+        attach_source_states, build_connections, build_maps, build_pin_states, build_via_links,
         connection_indices_by_net, connection_priority, create_teardrops, direct_lengths,
         fanout_offsets, non_compliant_fixed_trace_count, octilinear, pin_center,
         plan_dense_bus_lane_guides, plan_dense_bus_via_guides, plane_indices_by_net,
-        repair_unrouted_dense_bus, repair_unrouted_window, round_guard_reason, round_state_seen,
-        route_board, route_board_with_control, route_conflicts, route_connection_with_attach,
-        route_exceeds_detour_threshold, route_state_hash, via_links_for_class,
+        repair_unrouted_dense_bus, repair_unrouted_window, repair_unrouted_window_alternates,
+        round_guard_reason, round_state_seen, route_board, route_board_with_control,
+        route_conflicts, route_connection_with_attach, route_exceeds_detour_threshold,
+        route_state_hash, via_links_for_class, window_trial_orders,
     };
     use crate::grid::{MapSet, ObstacleMap, net_value};
 
@@ -12480,12 +12978,139 @@ mod tests {
                 max_steps: 1,
                 negotiation_rounds: 4,
                 stagnation_round_limit: 0,
+                oscillation_detection: false,
                 ..RouterOptions::default()
             },
         );
         assert_eq!(result.stats.routed, 0);
         assert_eq!(result.stats.negotiation_rounds, 4);
         assert_eq!(result.stats.negotiation_stopped, None);
+    }
+
+    #[test]
+    fn oscillation_tracker_detects_repeated_and_alternating_failed_sets() {
+        let defaults = RouterOptions::default();
+        assert!(defaults.oscillation_detection);
+        assert_eq!(defaults.oscillation_round_limit, 2);
+        assert!(!defaults.window_repair_alternates);
+
+        let mut tracker = super::OscillationTracker::default();
+        assert!(tracker.observe(&[1], true, 1, 2).is_none());
+        assert!(tracker.observe(&[1], false, 2, 2).is_none());
+        let Some(repeated) = tracker.observe(&[1], false, 3, 2) else {
+            panic!("repeated pattern not detected");
+        };
+        assert_eq!(repeated.pattern, OscillationPattern::Repeated);
+        assert_eq!(repeated.round, 3);
+        assert_eq!(repeated.matches, 2);
+        assert_eq!(repeated.failed_connections, 1);
+        assert_eq!(repeated.rounds_without_improvement, 2);
+
+        let mut tracker = super::OscillationTracker::default();
+        assert!(tracker.observe(&[1], true, 1, 2).is_none());
+        assert!(tracker.observe(&[2], false, 2, 2).is_none());
+        assert!(tracker.observe(&[1], false, 3, 2).is_none());
+        let Some(alternating) = tracker.observe(&[2], false, 4, 2) else {
+            panic!("alternating pattern not detected");
+        };
+        assert_eq!(alternating.pattern, OscillationPattern::Alternating);
+        assert_eq!(alternating.round, 4);
+        assert_eq!(alternating.matches, 2);
+
+        // An improvement clears the pattern and match count.
+        let mut tracker = super::OscillationTracker::default();
+        assert!(tracker.observe(&[1], true, 1, 2).is_none());
+        assert!(tracker.observe(&[1], false, 2, 2).is_none());
+        assert!(tracker.observe(&[1], true, 3, 2).is_none());
+        assert!(tracker.observe(&[1], false, 4, 2).is_none());
+        let Some(after_reset) = tracker.observe(&[1], false, 5, 2) else {
+            panic!("repeated pattern after an improvement not detected");
+        };
+        assert_eq!(after_reset.pattern, OscillationPattern::Repeated);
+        assert_eq!(after_reset.round, 5);
+        assert_eq!(after_reset.rounds_without_improvement, 2);
+
+        // A different failed set breaks both match sequences.
+        let mut tracker = super::OscillationTracker::default();
+        assert!(tracker.observe(&[1], true, 1, 2).is_none());
+        assert!(tracker.observe(&[1], false, 2, 2).is_none());
+        assert!(tracker.observe(&[2], false, 3, 2).is_none());
+        assert!(tracker.observe(&[3], false, 4, 2).is_none());
+        assert!(tracker.observe(&[4], false, 5, 2).is_none());
+
+        // A zero limit disables the early stop.
+        let mut tracker = super::OscillationTracker::default();
+        assert!(tracker.observe(&[1], true, 1, 0).is_none());
+        assert!(tracker.observe(&[1], false, 2, 0).is_none());
+        assert!(tracker.observe(&[1], false, 3, 0).is_none());
+    }
+
+    #[test]
+    fn oscillation_detection_stops_spinning_negotiation_rounds() {
+        let board = two_pin_board();
+        let mut base = RouterOptions::default();
+        base.map.gpu = false;
+        base.map.pitch = Some(100);
+        base.map.copper_to_edge = 0;
+        base.map.present_congestion = false;
+        base.optimizer = false;
+        base.max_threads = 1;
+        base.max_steps = 1;
+        base.negotiation_rounds = 6;
+        base.stagnation_round_limit = 0;
+
+        let detected = route_board(&board, &base);
+        assert_eq!(detected.stats.negotiation_rounds, 3);
+        assert_eq!(
+            detected.stats.negotiation_stopped.as_deref(),
+            Some("oscillation")
+        );
+        let Some(oscillation) = detected.stats.oscillation.as_ref() else {
+            panic!("oscillation stats missing");
+        };
+        assert_eq!(oscillation.pattern, OscillationPattern::Repeated);
+        assert_eq!(oscillation.round, 3);
+        assert_eq!(oscillation.matches, 2);
+        assert_eq!(oscillation.failed_connections, 1);
+        assert_eq!(oscillation.rounds_without_improvement, 2);
+
+        let disabled = route_board(
+            &board,
+            &RouterOptions {
+                oscillation_detection: false,
+                ..base.clone()
+            },
+        );
+        assert_eq!(disabled.stats.negotiation_rounds, 6);
+        assert_eq!(disabled.stats.negotiation_stopped, None);
+        assert!(disabled.stats.oscillation.is_none());
+        assert_eq!(disabled.stats.routed, detected.stats.routed);
+        assert_eq!(disabled.traces, detected.traces);
+        assert_eq!(disabled.vias, detected.vias);
+
+        let unlimited = route_board(
+            &board,
+            &RouterOptions {
+                oscillation_round_limit: 0,
+                ..base.clone()
+            },
+        );
+        assert_eq!(unlimited.stats.negotiation_rounds, 6);
+        assert_eq!(unlimited.stats.negotiation_stopped, None);
+
+        let stagnant = route_board(
+            &board,
+            &RouterOptions {
+                stagnation_round_limit: 2,
+                ..base
+            },
+        );
+        assert_eq!(
+            stagnant.stats.negotiation_stopped.as_deref(),
+            Some("stagnation")
+        );
+        assert!(stagnant.stats.oscillation.is_none());
+        assert_eq!(stagnant.stats.routed, detected.stats.routed);
     }
 
     #[test]
@@ -13645,6 +14270,251 @@ mod tests {
             routes.iter().all(Option::is_some),
             "window repair must leave both connections routed"
         );
+    }
+    #[test]
+    fn window_repair_trial_orders_are_deterministic_and_bounded() {
+        let window_all = [2_usize, 0, 1, 3];
+        let direct_length = |i: usize| match i {
+            0 => 10,
+            1 => 40,
+            2 => 5,
+            3 => 20,
+            _ => i64::MAX,
+        };
+        assert_eq!(
+            window_trial_orders(WindowOrder::FailedFirst, &window_all, 2, &direct_length),
+            vec![vec![2, 0, 3, 1]]
+        );
+        assert_eq!(
+            window_trial_orders(WindowOrder::ForeignFirst, &window_all, 2, &direct_length),
+            vec![vec![0, 3, 1, 2]]
+        );
+        assert_eq!(
+            window_trial_orders(WindowOrder::ReverseLength, &window_all, 2, &direct_length),
+            vec![vec![2, 1, 3, 0]]
+        );
+        assert_eq!(
+            window_trial_orders(WindowOrder::RankedFirst, &window_all, 2, &direct_length),
+            vec![vec![2, 0, 1, 3]]
+        );
+        let exact = window_trial_orders(WindowOrder::Exact, &window_all, 2, &direct_length);
+        assert!((2..=12).contains(&exact.len()));
+        assert_eq!(exact[0], vec![2, 0, 3, 1]);
+        for order in &exact {
+            let mut sorted = order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, vec![0, 1, 2, 3]);
+        }
+        let mut unique = exact.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), exact.len());
+        assert_eq!(
+            exact,
+            window_trial_orders(WindowOrder::Exact, &window_all, 2, &direct_length)
+        );
+    }
+
+    fn window_repair_alternate_trial() -> (
+        usize,
+        Vec<super::WindowRepairVariantStats>,
+        Vec<Option<RouteCopper>>,
+        u64,
+    ) {
+        let board = window_repair_board();
+        let options = RouterOptions {
+            negotiation_rounds: 1,
+            max_grid_refinements: 0,
+            sequential_retry_enabled: false,
+            optimizer: false,
+            ..RouterOptions::default()
+        };
+        let pin_pads = board.pin_pads();
+        let connections = build_connections(&board, &pin_pads, &options);
+        assert_eq!(connections.len(), 2);
+        let via_links = build_via_links(&board);
+        let planes_by_net = plane_indices_by_net(&board);
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let pin_states = build_pin_states(&board, &pin_pads, grid, &connections);
+        let history = vec![0_u32; grid.cells()];
+        let blocking = Trace {
+            net: 1,
+            layer: 0,
+            width: 2_000,
+            points: vec![
+                Point::new(15_000, 66_000),
+                Point::new(15_000, 50_000),
+                Point::new(25_000, 50_000),
+                Point::new(25_000, 66_000),
+            ],
+            protected: false,
+        };
+        let mut maps = build_maps(&board, &options.map, None, &options.dfm);
+        maps.add_trace(&board, &blocking);
+        let mut routes: Vec<Option<RouteCopper>> = vec![
+            None,
+            Some(RouteCopper {
+                traces: vec![blocking],
+                vias: Vec::new(),
+                attach_source: None,
+            }),
+        ];
+        let net_connections = connection_indices_by_net(&connections, board.nets.len());
+        let args = RipupArgs {
+            board: &board,
+            options: &options,
+            connections: &connections,
+            net_connections: &net_connections,
+            via_links: &via_links,
+            pin_states: &pin_states,
+            planes_by_net: &planes_by_net,
+            extra_traces: &[],
+            extra_vias: &[],
+            history: &history,
+            workers: None,
+        };
+        let control = RouteControl::unlimited();
+        let mut searcher = Searcher::new(grid, board.layers.len());
+        searcher.max_steps = options.max_steps;
+        searcher.via_cost = options.via_cost;
+        searcher.foreign_penalty = options.foreign_net_penalty;
+        searcher.reachability_budget = options.reachability_budget_cells;
+        searcher.angle_restriction = options.angle_restriction;
+        searcher.control = Some(control.clone());
+        let baseline = repair_unrouted_window(
+            &args,
+            &mut maps,
+            &mut routes,
+            &mut searcher,
+            &control,
+            &[],
+            1.0,
+            8,
+        );
+        assert!(!baseline, "a 1 um window cannot see the blocking route");
+        let mut variants = Vec::new();
+        let recovered = repair_unrouted_window_alternates(
+            &args,
+            &mut maps,
+            &mut routes,
+            &mut searcher,
+            &control,
+            &[],
+            &mut variants,
+        );
+        (recovered, variants, routes, searcher.nodes)
+    }
+
+    #[test]
+    fn window_repair_alternates_recover_after_baseline_fails() {
+        let (recovered, variants, routes, nodes) = window_repair_alternate_trial();
+        assert!(
+            recovered >= 1,
+            "an alternate window configuration should recover net A"
+        );
+        assert!(routes.iter().all(Option::is_some));
+        assert!(variants.iter().any(|variant| variant.recovered > 0));
+        let attempts: usize = variants.iter().map(|variant| variant.attempts).sum();
+        assert!((1..=20).contains(&attempts));
+        assert_eq!(
+            variants
+                .iter()
+                .map(|variant| variant.recovered)
+                .sum::<usize>(),
+            recovered
+        );
+        let (again_recovered, again_variants, again_routes, again_nodes) =
+            window_repair_alternate_trial();
+        assert_eq!(again_recovered, recovered);
+        assert_eq!(again_variants, variants);
+        assert_eq!(again_routes, routes);
+        assert_eq!(again_nodes, nodes);
+    }
+
+    #[test]
+    fn window_repair_alternates_are_inert_when_baseline_recovers() {
+        let board = window_repair_board();
+        let options = RouterOptions {
+            negotiation_rounds: 1,
+            max_grid_refinements: 0,
+            sequential_retry_enabled: false,
+            optimizer: false,
+            ..RouterOptions::default()
+        };
+        let pin_pads = board.pin_pads();
+        let connections = build_connections(&board, &pin_pads, &options);
+        let via_links = build_via_links(&board);
+        let planes_by_net = plane_indices_by_net(&board);
+        let grid = crate::grid::build_grid(&board, &options.map);
+        let pin_states = build_pin_states(&board, &pin_pads, grid, &connections);
+        let history = vec![0_u32; grid.cells()];
+        let blocking = Trace {
+            net: 1,
+            layer: 0,
+            width: 2_000,
+            points: vec![
+                Point::new(15_000, 66_000),
+                Point::new(15_000, 50_000),
+                Point::new(25_000, 50_000),
+                Point::new(25_000, 66_000),
+            ],
+            protected: false,
+        };
+        let mut maps = build_maps(&board, &options.map, None, &options.dfm);
+        maps.add_trace(&board, &blocking);
+        let mut routes: Vec<Option<RouteCopper>> = vec![
+            None,
+            Some(RouteCopper {
+                traces: vec![blocking],
+                vias: Vec::new(),
+                attach_source: None,
+            }),
+        ];
+        let net_connections = connection_indices_by_net(&connections, board.nets.len());
+        let args = RipupArgs {
+            board: &board,
+            options: &options,
+            connections: &connections,
+            net_connections: &net_connections,
+            via_links: &via_links,
+            pin_states: &pin_states,
+            planes_by_net: &planes_by_net,
+            extra_traces: &[],
+            extra_vias: &[],
+            history: &history,
+            workers: None,
+        };
+        let control = RouteControl::unlimited();
+        let mut searcher = Searcher::new(grid, board.layers.len());
+        searcher.max_steps = options.max_steps;
+        searcher.via_cost = options.via_cost;
+        searcher.foreign_penalty = options.foreign_net_penalty;
+        searcher.reachability_budget = options.reachability_budget_cells;
+        searcher.angle_restriction = options.angle_restriction;
+        searcher.control = Some(control.clone());
+        assert!(repair_unrouted_window(
+            &args,
+            &mut maps,
+            &mut routes,
+            &mut searcher,
+            &control,
+            &[],
+            2_000.0,
+            8,
+        ));
+        let mut variants = Vec::new();
+        let recovered = repair_unrouted_window_alternates(
+            &args,
+            &mut maps,
+            &mut routes,
+            &mut searcher,
+            &control,
+            &[],
+            &mut variants,
+        );
+        assert_eq!(recovered, 0);
+        assert_eq!(variants, Vec::new());
+        assert!(routes.iter().all(Option::is_some));
     }
 
     fn steiner_test_options() -> RouterOptions {

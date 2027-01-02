@@ -40,6 +40,15 @@ pub struct RouteConfig {
     pub pass_no_improvement_limit: u32,
     /// Stop a round when the full route, pending and rip-up-budget state repeats.
     pub cycle_detection: bool,
+    /// Stop negotiation early when non-improving rounds repeat or alternate
+    /// their failed-connection set.
+    pub oscillation_detection: bool,
+    /// Consecutive repeated or alternating failed sets without improvement
+    /// that stop negotiation; 0 disables the early stop.
+    pub oscillation_round_limit: u32,
+    /// Try alternate window configurations after the baseline window repair
+    /// leaves connections unrouted (opt-in; off by default).
+    pub window_repair_alternates: bool,
     /// Keep and return the best pass of a round instead of its final pass.
     pub keep_best_pass: bool,
     /// SES verification policy: `auto` (default), `always` or `never`.
@@ -264,6 +273,9 @@ impl Default for RouteConfig {
             pass_no_ripup_limit: 1,
             pass_no_improvement_limit: 0,
             cycle_detection: true,
+            oscillation_detection: true,
+            oscillation_round_limit: 2,
+            window_repair_alternates: false,
             keep_best_pass: false,
             verify_ses: VerifySesMode::Auto,
             grid_pitch_um: None,
@@ -647,6 +659,8 @@ impl RouteConfig {
             pass_no_ripup_limit: self.pass_no_ripup_limit,
             pass_no_improvement_limit: self.pass_no_improvement_limit,
             cycle_detection: self.cycle_detection,
+            oscillation_detection: self.oscillation_detection,
+            oscillation_round_limit: self.oscillation_round_limit,
             keep_best_pass: self.keep_best_pass,
             map: MapOptions {
                 pitch,
@@ -686,6 +700,7 @@ impl RouteConfig {
             teardrops: self.teardrops,
             negotiation_rounds: self.negotiation_rounds,
             stagnation_round_limit: self.stagnation_round_limit,
+            window_repair_alternates: self.window_repair_alternates,
             max_grid_refinements: self.max_grid_refinements,
             pad_escape_width,
             via_cost: self.via_cost,

@@ -114,6 +114,38 @@ by 32% on `0496`, 42% on the nine non-wide-bus D3-C boards, 22% on D3-A and
 D3-B and 2% on D2; recorded wall times are in
 [Benchmarks and performance](benchmarks.md).
 
+Failed sets can also repeat or alternate across rounds. With
+`stagnation_round_limit` at its default of 2, a plateau already stops after two
+non-improving rounds; when that guard is disabled or raised, the same failed
+set can consume the whole round cap. The detector tracks the sorted
+failed-connection set after each round and counts repeated or alternating
+matches while the best routed count does not improve. On the SMD demo,
+`stagnation_round_limit=0` with ten rounds repeated the same 4/6 result for ten
+rounds (39 passes, 18.5M A* nodes); the default detector stops at round 3 (11
+passes, 5.1M nodes) with the same routed connections and DRC. CONGFLOCK
+similarly drops from ten rounds/40 passes (282k nodes) to three rounds/12
+passes (91k nodes) at 5/10 and the same nine fixed-input DRC findings. Because
+stagnation is evaluated first and a default limit of 2 fires at the same round,
+default runs keep the `"stagnation"` stop and unchanged results; the detector
+only shortens configured spin loops, and `oscillation_detection=false` restores
+all ten rounds.
+
+The local window repair can also waste work when the failed connection keeps
+failing: the promoted window order then repeats, so the remaining window rounds
+repeat identical deterministic searches. Stopping a window round on a repeated
+order leaves copper unchanged and cuts A* work on the failure fixtures: the SMD
+demo drops from 7.23M to 5.12M nodes (4/6, 0 DRC), CONGFLOCK from 182k to 91k
+nodes (5/10, same nine fixed-input findings), `bm06` from 63.45M to 49.45M
+nodes (82/89, 0 DRC) and `Issue558` from 157.07M to 153.56M nodes (94/94, 18
+passes, 0 DRC). Boards that route in the round loop or need no window attempt
+are unchanged (`SMDBreakouts` 64/64, `bm07` 86/86 and `bga_fp` 38/38 keep
+identical nodes). Alternate window configurations (wider/narrower windows,
+foreign-first, reverse-length, corridor-rank and bounded exact order enumeration)
+were evaluated as an opt-in: they recovered no additional connections on the
+SMD demo, CONGFLOCK, `bm06` or `Issue558` while adding A* nodes (for example
+19.29M vs 5.12M on the SMD demo and 73.49M vs 49.45M on `bm06`), so
+`window_repair_alternates` stays default false.
+
 ## Optimizer parallelism and GPU map policy
 
 Stage profiling on the current router showed that the post-route optimizer, not

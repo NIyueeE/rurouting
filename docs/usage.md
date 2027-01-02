@@ -284,6 +284,12 @@ rurouting profile -de <design.dsn> [options]
   (default 0 = disabled).
 - `--router.autorouter.cycle_detection <true|false>`: end a round when the
   route, pending set and remaining rip-up budget repeat (default true).
+- `--router.autorouter.oscillation_detection <true|false>`: end negotiation
+  early when non-improving rounds repeat or alternate their failed-connection
+  set (default true). See [router](router.md) for the pattern and resets.
+- `--router.autorouter.oscillation_round_limit <n>`: repeated or alternating
+  failed sets without improvement that trigger the oscillation stop (default 2;
+  0 disables the early stop).
 - `--router.autorouter.keep_best_pass <true|false>`: return and optimize the
   best pass state of each round instead of its final pass (default false).
 - `--router.autorouter.negotiation_rounds <n>`: negotiated-congestion rounds;
@@ -291,6 +297,10 @@ rurouting profile -de <design.dsn> [options]
 - `--router.autorouter.stagnation_round_limit <n>`: stop when this many
   consecutive negotiation rounds fail to improve the best routed count;
   0 disables the early stop (default 2).
+- `--router.autorouter.window_repair_alternates <true|false>`: opt-in; after
+  the baseline window repair (and dense-bus repair, when it runs) leaves
+  connections open, try deterministic alternate window configurations and
+  orderings within a fixed, fairly divided trial budget (default false).
 - `--router.autorouter.max_steps <n>`: deterministic per-search A* step limit
   (default 10000000; 0 removes the limit).
 - `--router.autorouter.via_cost <n>`: step cost added for a via; orthogonal
@@ -873,9 +883,12 @@ do not belong in the file.
   "pass_no_ripup_limit": 1,
   "pass_no_improvement_limit": 0,
   "cycle_detection": true,
+  "oscillation_detection": true,
+  "oscillation_round_limit": 2,
   "keep_best_pass": false,
   "negotiation_rounds": 4,
   "stagnation_round_limit": 2,
+  "window_repair_alternates": false,
   "max_grid_cells_per_layer": 4000000,
   "max_grid_refinements": 2,
   "max_steps": 10000000,
@@ -982,6 +995,13 @@ Negotiation also stops early after `stagnation_round_limit` consecutive rounds
 without improvement (default 2; 0 disables it); that stop is reported as
 `routing.negotiation_stopped: "stagnation"` and a `negotiation_stagnated`
 diagnostic with the rounds used and best routed count.
+Oscillation detection can stop negotiation earlier on a spinning failed set:
+`routing.negotiation_stopped: "oscillation"` carries the pattern, match count
+and failed-set size in `routing.oscillation` plus a `negotiation_oscillated`
+diagnostic. Window and dense-bus repairs report
+`routing.window_repair_recovered`, `routing.window_repair_alternate_recovered`,
+`routing.window_repair_variants` and `routing.dense_bus_recovered`; see
+[router](router.md) for the repair stages and defaults.
 
 A graceful stop is separate from cancellation. `POST /jobs/<id>/stop` sets
 `stop_requested`: a queued job leaves the queue without running, and a running

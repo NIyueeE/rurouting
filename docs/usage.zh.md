@@ -245,12 +245,20 @@ rurouting profile -de <design.dsn> [options]
   超过该轮最佳布通数时结束该轮(默认 0,关闭)。
 - `--router.autorouter.cycle_detection <true|false>`:当走线、待布集合与剩余
   拆线预算重复时结束该轮(默认 true)。
+- `--router.autorouter.oscillation_detection <true|false>`:当未提升轮重复或
+  交替同一/两个失败连接集合时提前结束协商(默认 true);模式与清零规则见
+  [router](router.zh.md)。
+- `--router.autorouter.oscillation_round_limit <n>`:未提升的重复或交替失败
+  集合达到该匹配次数时触发振荡停止(默认 2;0 表示关闭该提前停止)。
 - `--router.autorouter.keep_best_pass <true|false>`:返回并优化每轮最佳
   pass,而不是最后一个 pass(默认 false)。
 - `--router.autorouter.negotiation_rounds <n>`:协商拥塞轮数;1 表示关闭
   (默认 4)。
 - `--router.autorouter.stagnation_round_limit <n>`:连续这么多轮协商没有
   提升最佳布通数时提前停止;0 表示关闭该提前停止(默认 2)。
+- `--router.autorouter.window_repair_alternates <true|false>`:需显式开启;基线窗口修复
+  (以及运行时的密集总线修复)之后仍有未布通连接时,在固定且公平分配的试验
+  预算内尝试确定性的备用窗口配置与排序(默认 false)。
 - `--router.autorouter.max_steps <n>`:每次 A* 搜索的确定性步数上限
   (默认 10000000;0 表示不限)。
 - `--router.autorouter.via_cost <n>`:过孔步进代价;正交步进为 10,对角步进
@@ -721,9 +729,12 @@ route 参数名,未知字段和不支持的 schema 版本会被拒绝,凭据不�
   "pass_no_ripup_limit": 1,
   "pass_no_improvement_limit": 0,
   "cycle_detection": true,
+  "oscillation_detection": true,
+  "oscillation_round_limit": 2,
   "keep_best_pass": false,
   "negotiation_rounds": 4,
   "stagnation_round_limit": 2,
+  "window_repair_alternates": false,
   "max_grid_cells_per_layer": 4000000,
   "max_grid_refinements": 2,
   "max_steps": 10000000,
@@ -822,6 +833,13 @@ DRC 信息(未取消时)以及 `requested_options`/`effective_options`;请求的
 也会提前停止(默认 2;0 表示关闭),并以
 `routing.negotiation_stopped: "stagnation"` 与带已用轮数和最佳布通数的
 `negotiation_stagnated` 诊断报告。
+振荡检测可在失败集合反复出现时更早停止协商:
+`routing.negotiation_stopped: "oscillation"` 在 `routing.oscillation`
+中给出模式、匹配次数与失败集合大小,并附带 `negotiation_oscillated` 诊断。
+窗口与密集总线修复通过
+`routing.window_repair_recovered`、`routing.window_repair_alternate_recovered`、
+`routing.window_repair_variants` 与 `routing.dense_bus_recovered` 报告;
+修复阶段与默认值见 [router](router.zh.md)。
 
 优雅停止与取消不同。`POST /jobs/<id>/stop` 设置 `stop_requested`:排队作业
 直接离开队列而不运行;运行中的作业在下一个安全边界停止,保留全局最佳快照,
