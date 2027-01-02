@@ -14,8 +14,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::bga::{BgaArray, BgaEscapeMode, BgaEscapeStats, detect_bga_arrays};
 use crate::connectivity::analyze_net;
 use crate::dfm::DfmOptions;
+use crate::diff_pair::{
+    DIFF_PAIR_GUIDE_WEIGHT, DiffPairMode, DiffPairReport, DiffPairs, PairRole, ResolvedDiffPairs,
+};
 use crate::drc;
 use crate::geom::{BBox, Point, Shape, point_segment_within, segments_within};
 use crate::gpu_search::{
@@ -470,6 +474,16 @@ pub struct RouterOptions {
     pub fanout: bool,
     /// Minimum unique pins for a component to receive fanout vias.
     pub fanout_min_pins: usize,
+    /// Geometry-based BGA escape/fanout policy.
+    pub bga_escape: BgaEscapeMode,
+    /// Minimum single-layer SMD pads for a BGA-like pad array.
+    pub bga_escape_min_pads: usize,
+    /// Explicit differential-pair metadata (no net-name inference).
+    pub diff_pairs: DiffPairs,
+    /// Pair-aware routing and partner coupling guide policy.
+    pub diff_pair_routing: DiffPairMode,
+    /// Shorter-net length equalization/meander post-pass policy.
+    pub diff_pair_meander: DiffPairMode,
     /// Add widened teardrop trace segments at pad-to-trace junctions.
     pub teardrops: bool,
     /// Negotiated-congestion rounds after the first routing pass (1 = off).
@@ -588,6 +602,11 @@ impl Default for RouterOptions {
             max_threads: 0,
             fanout: false,
             fanout_min_pins: 12,
+            bga_escape: BgaEscapeMode::Off,
+            bga_escape_min_pads: crate::bga::DEFAULT_BGA_MIN_PADS,
+            diff_pairs: DiffPairs::default(),
+            diff_pair_routing: DiffPairMode::Auto,
+            diff_pair_meander: DiffPairMode::Auto,
             teardrops: false,
             negotiation_rounds: 4,
             stagnation_round_limit: 2,
@@ -716,6 +735,10 @@ pub struct RouteStats {
     pub gcell: Option<crate::gcell::GcellStats>,
     /// Portfolio race statistics when the opt-in portfolio driver ran.
     pub portfolio: Option<crate::portfolio::PortfolioStats>,
+    /// BGA escape stage statistics when detection or forcing was active.
+    pub bga_escape: Option<BgaEscapeStats>,
+    /// Differential-pair coupling and equalization report when metadata was present.
+    pub diff_pairs: Option<DiffPairReport>,
 }
 
 impl RouteStats {
@@ -1661,6 +1684,8 @@ fn stopped_before_maps(
             rounds: Vec::new(),
             gcell: None,
             portfolio: None,
+            bga_escape: None,
+            diff_pairs: None,
         },
         unrouted,
         status,
@@ -1690,6 +1715,84 @@ fn collect_route_copper(
     (traces, vias, routed_count)
 }
 
+/// Applies resolved pair metadata to the routing connections: pair trace widths
+/// for every member, and coupling links for both members when pair-aware
+/// routing is active.
+fn assign_diff_pair_links(plan: &ResolvedDiffPairs, connections: &mut [Connection]) {
+    for connection in connections {
+        connection.trace_width = plan.width_for_net(connection.net);
+        let Some((pair_index, role)) = plan.membership(connection.net) else {
+            connection.pair_link = None;
+            continue;
+        };
+        if !plan.routing_enabled {
+            connection.pair_link = None;
+            continue;
+        }
+        let Some(pair) = plan.pairs.get(pair_index) else {
+            connection.pair_link = None;
+            continue;
+        };
+        connection.pair_link = Some(PairLink {
+            partner_net: if role == PairRole::Leader {
+                pair.b
+            } else {
+                pair.a
+            },
+            pitch: pair.pitch,
+            role,
+        });
+    }
+}
+
+/// Builds the differential-pair report and runs the length-equalization
+/// post-pass when pair metadata or an explicit mode requires it. Returns
+/// `None` for a route with no pair metadata and no error, so ordinary boards
+/// keep an unchanged result shape.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the equalization report needs the board, options, plan, routes and grid pitch"
+)]
+fn diff_pair_report(
+    board: &Board,
+    options: &RouterOptions,
+    plan: &ResolvedDiffPairs,
+    error: Option<String>,
+    traces: &mut [Trace],
+    vias: &[Via],
+    grid_pitch: i64,
+    allow_meander: bool,
+) -> Option<DiffPairReport> {
+    let declared = options.diff_pairs.is_declared();
+    if !declared && error.is_none() && !plan.is_active() {
+        return None;
+    }
+    let mut report = DiffPairReport {
+        routing_mode: options.diff_pair_routing.as_str().to_string(),
+        meander_mode: options.diff_pair_meander.as_str().to_string(),
+        declared,
+        error,
+        pairs: Vec::new(),
+    };
+    let context = crate::diff_pair::MeanderContext {
+        copper_to_edge: options.map.copper_to_edge,
+        angle_restriction: options.angle_restriction,
+        grid_pitch,
+    };
+    for pair in &plan.pairs {
+        let pair_report = crate::diff_pair::equalize_pair(
+            board,
+            traces,
+            vias,
+            pair,
+            &context,
+            allow_meander && plan.meander_enabled,
+        );
+        report.pairs.push(pair_report);
+    }
+    Some(report)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the negotiation loop keeps the state machine in one place"
@@ -1701,6 +1804,16 @@ fn route_board_once(
 ) -> RoutingResult {
     let pin_pads = board.pin_pads();
     let mut connections = build_connections(board, &pin_pads, options);
+    let (diff_plan, diff_error) = match crate::diff_pair::resolve(
+        board,
+        &options.diff_pairs,
+        options.diff_pair_routing,
+        options.diff_pair_meander,
+    ) {
+        Ok(plan) => (plan, None),
+        Err(error) => (ResolvedDiffPairs::default(), Some(error)),
+    };
+    assign_diff_pair_links(&diff_plan, &mut connections);
     let net_connections = connection_indices_by_net(&connections, board.nets.len());
     if let Some(stop) = control.check_stop() {
         return stopped_before_maps(board, options, &connections, stop);
@@ -1735,15 +1848,68 @@ fn route_board_once(
         Some(connections.len()),
     );
     let (grid, grid_pitch_reason) = build_grid_with_reason(board, &options.map);
-    let (initial_maps, fanout_traces, fanout_vias, fanout_candidates, fanout_skipped) = if options
-        .fanout
-    {
-        let mut maps = build_maps(board, &options.map, workers.as_ref(), &options.dfm);
-        let (traces, vias, candidates, skipped) = create_fanout(board, &mut maps, options, control);
-        (Some(maps), traces, vias, candidates, skipped)
+    // Geometry-based BGA escape: only arrays detected from pad geometry (or
+    // every dense single-layer pad group under the forced `on` policy).
+    let bga_mode = options.bga_escape;
+    let bga_arrays = if bga_mode == BgaEscapeMode::Off {
+        Vec::new()
     } else {
-        (None, Vec::new(), Vec::new(), 0, 0)
+        detect_bga_arrays(board, bga_mode, options.bga_escape_min_pads)
     };
+    let bga_run = bga_mode != BgaEscapeMode::Off && !bga_arrays.is_empty();
+    let bga_stats_enabled = bga_run || bga_mode == BgaEscapeMode::On;
+    let (initial_maps, fanout_traces, fanout_vias, fanout_candidates, fanout_skipped, bga_escape) =
+        if options.fanout || bga_run {
+            let mut maps = build_maps(board, &options.map, workers.as_ref(), &options.dfm);
+            let mut traces = Vec::new();
+            let mut vias = Vec::new();
+            let mut candidates = 0_usize;
+            let mut skipped = 0_usize;
+            let mut escaped_pads: HashSet<usize> = HashSet::new();
+            let mut bga_stats = bga_stats_enabled.then(|| BgaEscapeStats {
+                mode: bga_mode.as_str().to_string(),
+                arrays: bga_arrays.len(),
+                components: bga_arrays
+                    .iter()
+                    .map(|array| array.component.clone())
+                    .collect(),
+                candidates: 0,
+                vias: 0,
+                skipped: 0,
+            });
+            if bga_run {
+                let (bga_traces, bga_vias, bga_candidates, bga_skipped, pads) =
+                    create_bga_escape(board, &mut maps, options, control, &bga_arrays, &diff_plan);
+                let bga_via_count = bga_vias.len();
+                traces.extend(bga_traces);
+                vias.extend(bga_vias);
+                candidates += bga_candidates;
+                skipped += bga_skipped;
+                escaped_pads = pads;
+                if let Some(stats) = bga_stats.as_mut() {
+                    stats.candidates = bga_candidates;
+                    stats.vias = bga_via_count;
+                    stats.skipped = bga_skipped;
+                }
+            }
+            if options.fanout {
+                let (fanout_traces, fanout_vias, fanout_candidates, fanout_skipped) = create_fanout(
+                    board,
+                    &mut maps,
+                    options,
+                    control,
+                    &escaped_pads,
+                    &diff_plan,
+                );
+                traces.extend(fanout_traces);
+                vias.extend(fanout_vias);
+                candidates += fanout_candidates;
+                skipped += fanout_skipped;
+            }
+            (Some(maps), traces, vias, candidates, skipped, bga_stats)
+        } else {
+            (None, Vec::new(), Vec::new(), 0, 0, None)
+        };
     let mut pending_maps = initial_maps;
     let mut searcher = Searcher::new(grid, board.layers.len().max(1));
     searcher.gpu.clone_from(&gpu_search);
@@ -1806,8 +1972,13 @@ fn route_board_once(
         };
         let dense = is_dense(&connection.from) || to_dense;
         let bus = connection.layer_bias != LayerBias::None;
+        let pair_rank = connection
+            .pair_link
+            .as_ref()
+            .map_or(0, |link| u8::from(link.role == PairRole::Follower));
         (
             u8::from(!priority_flags[index]),
+            pair_rank,
             u8::from(!bus),
             u8::from(!dense),
             direct_lengths
@@ -1999,8 +2170,13 @@ fn route_board_once(
             if !failed.is_empty() {
                 let mut next_order: Vec<usize> = (0..connections.len()).collect();
                 next_order.sort_by_key(|&index| {
+                    let pair_rank = connections[index]
+                        .pair_link
+                        .as_ref()
+                        .map_or(0, |link| u8::from(link.role == PairRole::Follower));
                     (
                         u8::from(!priority_flags[index]),
+                        pair_rank,
                         std::cmp::Reverse(fail_counts[index]),
                         std::cmp::Reverse(
                             direct_lengths.get(index).copied().flatten().unwrap_or(0),
@@ -2111,6 +2287,19 @@ fn route_board_once(
             unrouted.push(unrouted_entry(board, connection));
         }
     }
+    // Differential-pair length equalization runs after the optimizer and
+    // octilinear cleanup, so it equalizes the final copper; every meander
+    // candidate is validated by the exact clearance and board-edge rules.
+    let diff_pairs = diff_pair_report(
+        board,
+        options,
+        &diff_plan,
+        diff_error,
+        &mut traces,
+        &vias,
+        grid.pitch,
+        status != RouteStatus::Cancelled,
+    );
     let (teardrop_traces, teardrops_skipped) = if options.teardrops {
         create_teardrops(board, &traces, &vias, grid.pitch, options)
     } else {
@@ -2160,6 +2349,8 @@ fn route_board_once(
         rounds: round_stats,
         gcell: gcell_stats,
         portfolio: None,
+        bga_escape,
+        diff_pairs,
     };
     RoutingResult {
         traces,
@@ -2916,6 +3107,19 @@ struct Connection {
     via_guide: Option<ViaGuide>,
     /// Soft coarse G-Cell corridor guide from the opt-in global planner.
     coarse_guide: Option<Arc<crate::gcell::GcellGuide>>,
+    /// Explicit differential-pair trace width override from pair metadata.
+    trace_width: Option<i64>,
+    /// Differential-pair coupling link when pair-aware routing is active.
+    pair_link: Option<PairLink>,
+}
+
+/// Coupling link of one differential-pair connection: the partner net, the
+/// target centre-to-centre pitch of the distance-band guide and the net's role.
+#[derive(Debug, Clone, Copy)]
+struct PairLink {
+    partner_net: usize,
+    pitch: i64,
+    role: PairRole,
 }
 
 /// Soft lane guide for one dense-bus link: a polyline from the source-side
@@ -2925,6 +3129,10 @@ struct LaneGuide {
     points: Vec<Point>,
     layer: usize,
     weight: u32,
+    /// Target perpendicular distance from the guide in board units; dense-bus
+    /// guides use 0 (follow the polyline), differential-pair follower guides use
+    /// the pair centre-to-centre pitch so the follower runs alongside the leader.
+    offset: i64,
 }
 
 /// Soft via-slot guide for one dense-bus link: a via placed far from either
@@ -3027,13 +3235,26 @@ fn next_distinct_batch(
     limit: usize,
 ) -> Vec<usize> {
     let mut used_nets = HashSet::new();
+    // Partner nets reserved by a connection already in this batch; a leader and
+    // its follower must never be routed speculatively in parallel, because the
+    // follower's guide is derived from the leader's committed copper.
+    let mut reserved_partners = HashSet::new();
     let mut batch = Vec::with_capacity(limit.min(remaining.len()));
     let mut deferred = Vec::new();
     for index in remaining.drain(..) {
         let net = connections
             .get(index)
             .map_or(usize::MAX, |connection| connection.net);
-        if batch.len() < limit && used_nets.insert(net) {
+        let partner = connections
+            .get(index)
+            .and_then(|connection| connection.pair_link.as_ref())
+            .map(|link| link.partner_net);
+        let pair_conflict = partner.is_some_and(|partner| used_nets.contains(&partner))
+            || reserved_partners.contains(&net);
+        if batch.len() < limit && !pair_conflict && used_nets.insert(net) {
+            if let Some(partner) = partner {
+                reserved_partners.insert(partner);
+            }
             batch.push(index);
         } else {
             deferred.push(index);
@@ -3976,6 +4197,7 @@ fn repair_unrouted_window(
                     &trial_connections[i],
                     args.options.optimizer,
                     &AttachSources::default(),
+                    None,
                 ) {
                     round_maps.add_copper(args.board, &copper.traces, &copper.vias);
                     round_routes[i] = Some(copper);
@@ -4781,6 +5003,7 @@ fn plan_dense_bus_lane_guides(
             points,
             layer: pad_layer,
             weight: LANE_GUIDE_WEIGHT,
+            offset: 0,
         });
     }
     // Trunk lanes: from the source row towards the target row in source order.
@@ -4860,6 +5083,7 @@ fn plan_dense_bus_lane_guides(
                     points,
                     layer: trunk_layer,
                     weight: LANE_GUIDE_WEIGHT,
+                    offset: 0,
                 });
             };
             if let (Some((s0, tpad0)), Some(guide)) =
@@ -5047,6 +5271,7 @@ fn plan_dense_bus_lane_guides(
                 points,
                 layer: trunk_layer,
                 weight: LANE_GUIDE_WEIGHT,
+                offset: 0,
             });
         }
     }
@@ -5369,6 +5594,7 @@ fn plan_dense_bus_lane_guides(
                     points,
                     layer,
                     weight: LANE_GUIDE_WEIGHT,
+                    offset: 0,
                 });
             }
         }
@@ -5788,6 +6014,7 @@ fn route_window_connection(
         &trial_connections[index],
         args.options.optimizer,
         &AttachSources::default(),
+        None,
     ) {
         round_maps.add_copper(args.board, &copper.traces, &copper.vias);
         round_routes[index] = Some(copper);
@@ -7219,6 +7446,8 @@ fn plane_connections(
                 lane_guide: None,
                 via_guide: None,
                 coarse_guide: None,
+                trace_width: None,
+                pair_link: None,
             });
         }
     }
@@ -7253,6 +7482,8 @@ fn fromto_connections(
                 lane_guide: None,
                 via_guide: None,
                 coarse_guide: None,
+                trace_width: None,
+                pair_link: None,
             });
         }
     }
@@ -7324,6 +7555,8 @@ fn mst_connections(
             lane_guide: None,
             via_guide: None,
             coarse_guide: None,
+            trace_width: None,
+            pair_link: None,
         });
     }
     result
@@ -7507,6 +7740,8 @@ fn create_fanout(
     maps: &mut MapSet,
     options: &RouterOptions,
     control: &RouteControl,
+    skip_pads: &HashSet<usize>,
+    diff_plan: &ResolvedDiffPairs,
 ) -> (Vec<Trace>, Vec<Via>, usize, usize) {
     let minimum_pins = options.fanout_min_pins.max(2);
     let mut component_pins: HashMap<&str, HashSet<&str>> = HashMap::new();
@@ -7521,7 +7756,7 @@ fn create_fanout(
         .iter()
         .enumerate()
         .filter_map(|(index, pad)| {
-            if !pad.is_smd || pad.net.is_none() {
+            if !pad.is_smd || pad.net.is_none() || skip_pads.contains(&index) {
                 return None;
             }
             let pin_count = component_pins
@@ -7575,7 +7810,10 @@ fn create_fanout(
             continue;
         };
         let (pad_x, pad_y) = grid.cell_xy(pad_cell);
-        let width = board.class_width(class).max(1);
+        let width = diff_plan
+            .width_for_net(net)
+            .unwrap_or_else(|| board.class_width(class))
+            .max(1);
         let class_via = board.classes.get(class).and_then(|entry| entry.use_via);
         let mut via_candidates: Vec<usize> = board
             .vias
@@ -7655,6 +7893,268 @@ fn create_fanout(
     }
     let skipped = candidate_count.saturating_sub(vias.len());
     (traces, vias, candidate_count, skipped)
+}
+
+/// Via definitions usable for escaping a pad on `pad_layer` in `class`, ordered
+/// by radius then definition index for deterministic selection.
+fn fanout_via_candidates(board: &Board, class: usize, pad_layer: usize) -> Vec<usize> {
+    let class_via = board.classes.get(class).and_then(|entry| entry.use_via);
+    let mut candidates: Vec<usize> = board
+        .vias
+        .iter()
+        .enumerate()
+        .filter_map(|(via_index, definition)| {
+            if class_via.is_some_and(|selected| selected != via_index) {
+                return None;
+            }
+            let has_pad_layer = definition
+                .shapes
+                .iter()
+                .any(|(layer, _)| *layer == pad_layer);
+            let has_other_signal_layer = definition.shapes.iter().any(|(layer, _)| {
+                *layer != pad_layer && board.layers.get(*layer).is_none_or(|entry| entry.signal)
+            });
+            (definition.radius > 0 && has_pad_layer && has_other_signal_layer).then_some(via_index)
+        })
+        .collect();
+    candidates.sort_by_key(|&via_index| (board.vias[via_index].radius, via_index));
+    candidates
+}
+
+/// Geometry-based BGA escape/fanout.
+///
+/// For every detected (or forced) BGA-like array, outer-ring pads are processed
+/// first and each pad places a short stub plus a legal via in the most outward
+/// direction that the exact map allows. Vias therefore sit outside the pad
+/// field for the outer rings and in adjacent interstitial sites for inner rings,
+/// leaving the escape corridors between pads open. Every candidate is checked
+/// with `via_passable` on all via layers, the board angle policy and
+/// `line_clear` before it is committed to the maps, so subsequent pads see the
+/// copper already placed.
+///
+/// Returns the added traces and vias, candidate/skip counts, and the set of pad
+/// indices that belong to the BGA arrays (generic fanout skips them).
+#[expect(
+    clippy::too_many_lines,
+    reason = "BGA escape keeps detection ordering, radial offset ranking and exact legality checks together"
+)]
+fn create_bga_escape(
+    board: &Board,
+    maps: &mut MapSet,
+    options: &RouterOptions,
+    control: &RouteControl,
+    arrays: &[BgaArray],
+    diff_plan: &ResolvedDiffPairs,
+) -> (Vec<Trace>, Vec<Via>, usize, usize, HashSet<usize>) {
+    let grid = maps.grid;
+    let mut traces = Vec::new();
+    let mut vias = Vec::new();
+    let mut candidates = 0_usize;
+    let mut escaped_pads: HashSet<usize> = HashSet::new();
+    for array in arrays {
+        for &pad_index in &array.pads {
+            escaped_pads.insert(pad_index);
+        }
+        let pad_layer = array.layer;
+        // The escape window reaches 1.5 array pitches so an outer-ring pad can
+        // place its via beyond a nearby keepout band (for example the In1
+        // keepout that seals an inner BGA via field) instead of failing the
+        // whole ring at the generic fanout radius.
+        let escape_pitch = array.pitch_x.max(array.pitch_y).max(1);
+        let pitch_cells =
+            i64_from_f64(f64_from_i64(escape_pitch) * 1.5 / f64_from_i64(grid.pitch.max(1))).max(1);
+        let extra_cells = u32::try_from(pitch_cells.saturating_add(2)).unwrap_or(u32::MAX);
+        let max_cells = options.fanout_max_distance_cells.max(extra_cells).min(128);
+        let min_cells = options.fanout_min_distance_cells.min(max_cells);
+        let base_offsets = fanout_offsets(min_cells, max_cells);
+        // Outer-ring-first; inside one ring sweep by angle so radial escapes do
+        // not fight for the same adjacent sites.
+        let mut order: Vec<(usize, usize, i64)> = array
+            .pads
+            .iter()
+            .enumerate()
+            .filter_map(|(position, &pad_index)| {
+                let pad = board.pads.get(pad_index)?;
+                if !pad.is_smd || pad.net.is_none() || pad.layer != pad_layer {
+                    return None;
+                }
+                let center = pad.shape.report_center();
+                let angle = f64_from_i64(center.y - array.center.y)
+                    .atan2(f64_from_i64(center.x - array.center.x));
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "angle bucket fits comfortably in i64 for deterministic ordering"
+                )]
+                let bucket = (angle * 1_000.0).round() as i64;
+                Some((
+                    position,
+                    array.ring.get(position).copied().unwrap_or(0),
+                    bucket,
+                ))
+            })
+            .collect();
+        order.sort_by(|first, second| {
+            let pad_of = |position: usize| board.pads.get(array.pads[position]);
+            (
+                first.1,
+                first.2,
+                pad_of(first.0).map(|pad| pad.pin.pin.as_str()),
+                pad_of(first.0).map(|pad| pad.pin.component.as_str()),
+            )
+                .cmp(&(
+                    second.1,
+                    second.2,
+                    pad_of(second.0).map(|pad| pad.pin.pin.as_str()),
+                    pad_of(second.0).map(|pad| pad.pin.component.as_str()),
+                ))
+        });
+        let mut seen_pins: HashSet<(PinKey, usize)> = HashSet::new();
+        for (position, _, _) in order {
+            if control.check_stop().is_some() {
+                let skipped = candidates.saturating_sub(vias.len());
+                return (traces, vias, candidates, skipped, escaped_pads);
+            }
+            let Some(&pad_index) = array.pads.get(position) else {
+                continue;
+            };
+            let Some(pad) = board.pads.get(pad_index) else {
+                continue;
+            };
+            let Some(net) = pad.net else {
+                continue;
+            };
+            let Some(net_entry) = board.nets.get(net) else {
+                continue;
+            };
+            let net_name = net_entry.name.as_str();
+            let class_name = board
+                .classes
+                .get(net_entry.class)
+                .map_or("", |class| class.name.as_str());
+            if options.routing_intent.is_do_not_route(net_name)
+                || options
+                    .ignore_net_classes
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(class_name))
+            {
+                continue;
+            }
+            if !seen_pins.insert((pad.pin.clone(), pad.layer)) {
+                continue;
+            }
+            candidates += 1;
+            let class = net_entry.class;
+            let via_candidates = fanout_via_candidates(board, class, pad.layer);
+            if via_candidates.is_empty() {
+                continue;
+            }
+            let pad_center = pad.shape.report_center();
+            let Some(pad_cell) = grid.cell_of(pad_center) else {
+                continue;
+            };
+            let (pad_x, pad_y) = grid.cell_xy(pad_cell);
+            let Ok(pad_x) = i64::try_from(pad_x) else {
+                continue;
+            };
+            let Ok(pad_y) = i64::try_from(pad_y) else {
+                continue;
+            };
+            let width = diff_plan
+                .width_for_net(net)
+                .unwrap_or_else(|| board.class_width(class))
+                .max(1);
+            let outward_x = f64_from_i64(pad_center.x - array.center.x);
+            let outward_y = f64_from_i64(pad_center.y - array.center.y);
+            let outward_len = (outward_x * outward_x + outward_y * outward_y).sqrt();
+            let mut offsets = base_offsets.clone();
+            offsets.sort_by(|first, second| {
+                let alignment = |dx: i64, dy: i64| -> f64 {
+                    if outward_len <= 0.0 {
+                        return 0.0;
+                    }
+                    let ox = f64_from_i64(dx) * f64_from_i64(array.pitch_x.max(1));
+                    let oy = f64_from_i64(dy) * f64_from_i64(array.pitch_y.max(1));
+                    let length = (ox * ox + oy * oy).sqrt().max(1.0);
+                    (ox * outward_x + oy * outward_y) / outward_len / length
+                };
+                alignment(second.0, second.1)
+                    .total_cmp(&alignment(first.0, first.1))
+                    .then_with(|| {
+                        let first_dist = first.0 * first.0 + first.1 * first.1;
+                        let second_dist = second.0 * second.0 + second.1 * second.1;
+                        first_dist.cmp(&second_dist)
+                    })
+                    .then_with(|| first.1.abs().cmp(&second.1.abs()))
+                    .then_with(|| first.0.abs().cmp(&second.0.abs()))
+                    .then_with(|| first.1.cmp(&second.1))
+                    .then_with(|| first.0.cmp(&second.0))
+            });
+            let placement = (|| {
+                let map = maps.for_class(class);
+                for &via_index in &via_candidates {
+                    let definition = board.vias.get(via_index)?;
+                    for &(dx, dy) in &offsets {
+                        let cell_x = pad_x + dx;
+                        let cell_y = pad_y + dy;
+                        if cell_x < 0 || cell_y < 0 {
+                            continue;
+                        }
+                        let Ok(cell_x) = usize::try_from(cell_x) else {
+                            continue;
+                        };
+                        let Ok(cell_y) = usize::try_from(cell_y) else {
+                            continue;
+                        };
+                        if cell_x >= grid.width || cell_y >= grid.height {
+                            continue;
+                        }
+                        let cell = cell_y * grid.width + cell_x;
+                        let center = grid.center(cell);
+                        if center == pad_center {
+                            continue;
+                        }
+                        if definition
+                            .shapes
+                            .iter()
+                            .any(|(layer, _)| !map.via_passable(*layer, cell, net))
+                        {
+                            continue;
+                        }
+                        if !options.angle_restriction.allows(pad_center, center) {
+                            continue;
+                        }
+                        if !line_clear(&grid, map, pad.layer, net, pad_center, center) {
+                            continue;
+                        }
+                        return Some((via_index, center));
+                    }
+                }
+                None
+            })();
+            let Some((via_index, center)) = placement else {
+                continue;
+            };
+            let trace = Trace {
+                net,
+                layer: pad.layer,
+                width,
+                points: vec![pad_center, center],
+                protected: false,
+            };
+            let via = Via {
+                net,
+                def: via_index,
+                center,
+                protected: false,
+            };
+            maps.add_trace(board, &trace);
+            maps.add_via(board, &via);
+            traces.push(trace);
+            vias.push(via);
+        }
+    }
+    let skipped = candidates.saturating_sub(vias.len());
+    (traces, vias, candidates, skipped, escaped_pads)
 }
 
 #[expect(
@@ -8299,8 +8799,15 @@ fn lane_guide_penalty(guide: &LaneGuide, point: Point, pitch: i64) -> u32 {
     };
     // Only the single nearest grid row is free (within half a pitch); the next
     // row over already pays one deviation cell, so a lane stays on its row
-    // instead of drifting a pitch toward its neighbour.
-    let deviation_cells = i64_from_f64((distance / pitch_f + 0.5 - 1e-9).floor());
+    // instead of drifting a pitch toward its neighbour. An offset guide (a
+    // differential-pair follower) is free on the row at the target centre
+    // distance and pays for every pitch it deviates from that band.
+    let deviation = if guide.offset > 0 {
+        (distance - f64_from_i64(guide.offset)).abs()
+    } else {
+        distance
+    };
+    let deviation_cells = i64_from_f64((deviation / pitch_f + 0.5 - 1e-9).floor());
     u32::try_from(deviation_cells.max(0))
         .unwrap_or(u32::MAX)
         .saturating_mul(guide.weight)
@@ -8500,7 +9007,95 @@ fn route_connection_with_attach(
         trial_routes,
         excluded_routes,
     );
-    route_connection(env, searcher, connection, optimizer, &attach)
+    let pair_guide = diff_pair_guide(env, connection, trial_routes, excluded_routes);
+    route_connection(
+        env,
+        searcher,
+        connection,
+        optimizer,
+        &attach,
+        pair_guide.as_ref(),
+    )
+}
+
+/// Builds the soft coupling guide of a differential-pair follower from the
+/// leader's already routed copper.
+///
+/// The guide is the leader's plan-view polyline and carries the pair's target
+/// centre-to-centre pitch as its offset, so the follower is free on the row at
+/// the target distance and pays for every grid pitch it deviates. When the
+/// partner has no committed route yet the follower routes unguided and the
+/// pair still gets its width, exact clearance and length equalization.
+fn diff_pair_guide(
+    env: &RouteEnv<'_>,
+    connection: &Connection,
+    trial_routes: &[Option<RouteCopper>],
+    excluded_routes: &[usize],
+) -> Option<LaneGuide> {
+    let link = connection.pair_link.as_ref()?;
+    if link.role != PairRole::Follower {
+        return None;
+    }
+    let cells = env.maps.grid.cells();
+    let pin_point = |pin: &PinKey| -> Option<Point> {
+        let states = env.pin_states.get(pin)?;
+        pin_center_from_states(&env.maps.grid, states, cells)
+    };
+    let own_start = pin_point(&connection.from);
+    let own_end = match &connection.to {
+        ConnectionTarget::Pin(pin) => pin_point(pin),
+        ConnectionTarget::Plane => None,
+    };
+    let partner_connections = env.net_connections.get(link.partner_net)?;
+    let mut best: Option<(f64, LaneGuide)> = None;
+    for &index in partner_connections {
+        if excluded_routes.contains(&index) {
+            continue;
+        }
+        let Some(route) = trial_routes.get(index).and_then(Option::as_ref) else {
+            continue;
+        };
+        let mut points: Vec<Point> = Vec::new();
+        let mut layer = route.traces.first().map_or(0, |trace| trace.layer);
+        for trace in &route.traces {
+            layer = trace.layer;
+            for &point in &trace.points {
+                if points.last().copied() != Some(point) {
+                    points.push(point);
+                }
+            }
+        }
+        if points.len() < 2 {
+            continue;
+        }
+        let (Some(first), Some(last)) = (points.first().copied(), points.last().copied()) else {
+            continue;
+        };
+        let mut score = f64::MAX;
+        for own in [own_start, own_end].into_iter().flatten() {
+            let d0 = point_distance_f64(own, first);
+            let d1 = point_distance_f64(own, last);
+            score = score.min(d0.min(d1));
+        }
+        if best.as_ref().is_none_or(|(current, _)| score < *current) {
+            best = Some((
+                score,
+                LaneGuide {
+                    points,
+                    layer,
+                    weight: DIFF_PAIR_GUIDE_WEIGHT,
+                    offset: link.pitch,
+                },
+            ));
+        }
+    }
+    best.map(|(_, guide)| guide)
+}
+
+fn point_distance_f64(first: Point, second: Point) -> f64 {
+    let dx = f64_from_i64(first.x - second.x);
+    let dy = f64_from_i64(first.y - second.y);
+    (dx * dx + dy * dy).sqrt()
 }
 
 /// Routes a connection inside a rip-up trial. Main-round retries allow attach
@@ -8536,16 +9131,22 @@ fn route_connection_for_attempt(
             connection,
             optimizer,
             &AttachSources::default(),
+            None,
         )
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the hard search keeps source/target setup, guidance and copper checks together"
+)]
 fn route_connection(
     env: &RouteEnv<'_>,
     searcher: &mut Searcher,
     connection: &Connection,
     optimizer: bool,
     attach: &AttachSources,
+    pair_guide: Option<&LaneGuide>,
 ) -> Option<RouteCopper> {
     searcher.via_cost = env.via_cost;
     searcher.foreign_penalty = env.foreign_penalty;
@@ -8554,6 +9155,13 @@ fn route_connection(
     searcher.present_weight = 0;
     searcher.reachability_budget = env.reachability_budget;
     apply_connection_guidance(env, connection, searcher);
+    // Dense-bus lane/via guides take precedence; the differential-pair follower
+    // guide only fills an otherwise empty soft-guide slot.
+    if searcher.lane_guide.is_none()
+        && let Some(guide) = pair_guide
+    {
+        searcher.lane_guide = Some(guide.clone());
+    }
     let board = env.board;
     let net = board.nets.get(connection.net)?;
     let map = env.maps.for_class(net.class);
@@ -8632,7 +9240,10 @@ fn route_connection(
     // knows nothing about the planned lanes, so simplifying would cut across
     // lanes that are routed later. Collinear reduction is still applied inside
     // `path_to_copper`, so the wire stays compact without leaving the lane.
-    let optimize = optimizer && connection.lane_guide.is_none() && connection.via_guide.is_none();
+    let optimize = optimizer
+        && connection.lane_guide.is_none()
+        && connection.via_guide.is_none()
+        && pair_guide.is_none();
     let mut copper = path_to_copper(
         board,
         &env.maps.grid,
@@ -8641,6 +9252,7 @@ fn route_connection(
         map,
         optimize,
         env.angle_restriction,
+        connection.trace_width,
     )?;
     copper.attach_source = if actual_source == connection.from {
         None
@@ -8857,6 +9469,10 @@ fn soft_blocking_connections(
     rip
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the copper converter needs board, grid, path, net, map, rules and width override"
+)]
 fn path_to_copper(
     board: &Board,
     grid: &crate::grid::Grid,
@@ -8865,6 +9481,7 @@ fn path_to_copper(
     map: &ObstacleMap,
     optimizer: bool,
     angle_restriction: AngleRestriction,
+    trace_width: Option<i64>,
 ) -> Option<RouteCopper> {
     let cells = grid.cells();
     let mut runs: Vec<(usize, Vec<Point>)> = Vec::new();
@@ -8898,10 +9515,12 @@ fn path_to_copper(
             runs.push((layer, vec![point]));
         }
     }
-    let width = board
-        .class_width(board.nets.get(net)?.class)
-        .max(board.default_width)
-        .max(1);
+    let width = trace_width.unwrap_or_else(|| {
+        board
+            .class_width(board.nets.get(net).map_or(0, |entry| entry.class))
+            .max(board.default_width)
+    });
+    let width = width.max(1);
     let mut traces = Vec::new();
     for (layer, points) in runs {
         let points = if optimizer {
@@ -10095,6 +10714,7 @@ fn i64_from_f64(value: f64) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use crate::bga::BgaEscapeMode;
     use crate::dfm::DfmOptions;
     use crate::geom::{Point, Shape};
     use crate::intent::{IntentNet, NO_CONNECT_OBSTACLE_NET, RoutingIntent};
@@ -10765,6 +11385,7 @@ mod tests {
                     present_congestion: false,
                 },
                 max_threads: 1,
+                bga_escape: BgaEscapeMode::Off,
                 ..RouterOptions::default()
             },
         );
@@ -10799,6 +11420,151 @@ mod tests {
         );
         assert_ne!(with.stats.fanout_vias, 0);
         assert_eq!(with.vias.len(), with.stats.fanout_vias);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture builds a 4x4 BGA pad array and checks radial escape vias"
+    )]
+    fn bga_escape_places_radial_vias_for_detected_array() -> Result<(), String> {
+        let mut board = two_pin_board();
+        board.outlines = vec![vec![
+            Point::new(0, 0),
+            Point::new(120_000, 0),
+            Point::new(120_000, 120_000),
+            Point::new(0, 120_000),
+        ]];
+        board.layers.push(Layer {
+            name: "B.Cu".to_string(),
+            signal: true,
+        });
+        board.vias.push(ViaDef {
+            name: "Via".to_string(),
+            shapes: vec![
+                (
+                    0,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 4_000,
+                    },
+                ),
+                (
+                    1,
+                    Shape::Circle {
+                        center: Point::new(0, 0),
+                        radius: 4_000,
+                    },
+                ),
+            ],
+            radius: 4_000,
+            drill: None,
+        });
+        board.pads.clear();
+        board.nets.clear();
+        for index in 0..16 {
+            let row = index / 4;
+            let column = index % 4;
+            let pin = PinKey {
+                component: "U9".to_string(),
+                pin: format!("{index}"),
+            };
+            board.pads.push(Pad {
+                net: Some(index),
+                pin: pin.clone(),
+                layer: 0,
+                is_smd: true,
+                shape: Shape::Circle {
+                    center: Point::new(
+                        20_000 + i64::try_from(column).unwrap_or(0) * 20_000,
+                        20_000 + i64::try_from(row).unwrap_or(0) * 20_000,
+                    ),
+                    radius: 4_000,
+                },
+            });
+            board.nets.push(Net {
+                name: format!("N{index}"),
+                class: 0,
+                pins: vec![pin],
+                fromto: Vec::new(),
+            });
+        }
+        board.classes[0].nets = (0..16).collect();
+        let options = RouterOptions {
+            map: crate::grid::MapOptions {
+                gpu: false,
+                pitch: Some(500),
+                copper_to_edge: 0,
+                plane_as_obstacle: false,
+                max_cells_per_layer: crate::grid::DEFAULT_MAX_CELLS_PER_LAYER,
+                adaptive_pitch_divisor: crate::grid::DEFAULT_ADAPTIVE_PITCH_DIVISOR,
+                adaptive_pitch_min_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MIN_UM,
+                adaptive_pitch_max_um: crate::grid::DEFAULT_ADAPTIVE_PITCH_MAX_UM,
+                gpu_adapter: None,
+                gpu_backend: crate::grid::GpuBackend::Auto,
+                gpu_max_elements: crate::grid::DEFAULT_GPU_MAX_ELEMENTS,
+                gpu_max_tiles: crate::grid::DEFAULT_GPU_MAX_TILES,
+                gpu_policy: crate::grid::GpuPolicy::Auto,
+                gpu_min_builds: crate::grid::DEFAULT_GPU_MIN_BUILDS,
+                gpu_auto_min_elements: crate::grid::DEFAULT_GPU_AUTO_MIN_ELEMENTS,
+                gpu_auto_max_elements: crate::grid::DEFAULT_GPU_AUTO_MAX_ELEMENTS,
+                present_congestion: false,
+            },
+            max_threads: 1,
+            fanout: false,
+            bga_escape: BgaEscapeMode::Auto,
+            ..RouterOptions::default()
+        };
+        let result = route_board(&board, &options);
+        let stats = result
+            .stats
+            .bga_escape
+            .as_ref()
+            .ok_or("missing bga escape stats")?;
+        assert_eq!(stats.mode, "auto");
+        assert_eq!(stats.arrays, 1);
+        assert_eq!(stats.components, vec!["U9".to_string()]);
+        assert_eq!(stats.candidates, 16);
+        assert_eq!(stats.vias, 16);
+        assert_eq!(stats.skipped, 0);
+        assert_eq!(result.vias.len(), 16);
+        assert_eq!(result.stats.fanout_vias, 16);
+        assert_eq!(result.traces.len(), 16);
+        // Radial outward escape: at least the four corners place their vias
+        // outside the pad-array bounding box instead of inward.
+        let outside = result.vias.iter().filter(|via| {
+            via.center.x < 20_000
+                || via.center.x > 80_000
+                || via.center.y < 20_000
+                || via.center.y > 80_000
+        });
+        assert!(
+            outside.count() >= 4,
+            "expected outer-ring vias outside the array; got {:?}",
+            result.vias
+        );
+        // Forced mode accepts dense groups and off mode never runs the stage.
+        let forced = route_board(
+            &board,
+            &RouterOptions {
+                bga_escape: BgaEscapeMode::On,
+                ..options.clone()
+            },
+        );
+        assert_eq!(
+            forced.stats.bga_escape.as_ref().map(|stats| stats.vias),
+            Some(16)
+        );
+        let disabled = route_board(
+            &board,
+            &RouterOptions {
+                bga_escape: BgaEscapeMode::Off,
+                ..options
+            },
+        );
+        assert!(disabled.stats.bga_escape.is_none());
+        assert_eq!(disabled.vias, Vec::<Via>::new());
+        Ok(())
     }
 
     #[test]
@@ -12530,6 +13296,8 @@ mod tests {
             lane_guide: None,
             via_guide: None,
             coarse_guide: None,
+            trace_width: None,
+            pair_link: None,
         };
         let priority = RouterOptions {
             priority_net_classes: vec!["power".to_string()],
@@ -12814,6 +13582,8 @@ mod tests {
             lane_guide: None,
             via_guide: None,
             coarse_guide: None,
+            trace_width: None,
+            pair_link: None,
         }
     }
 
@@ -13823,6 +14593,7 @@ mod tests {
             &harness.connections[index],
             true,
             &attach,
+            None,
         );
         assert!(
             candidate.is_none(),
@@ -13954,6 +14725,7 @@ mod tests {
             points: vec![Point::new(0, 0), Point::new(100, 0)],
             layer: 0,
             weight: 1,
+            offset: 0,
         });
         assert!(
             attach_source_states(&env, 1, &guided, &routes, &[])
@@ -16372,6 +17144,7 @@ mod tests {
             points: vec![Point::new(3_000, 5_000), Point::new(17_000, 5_000)],
             layer: 0,
             weight: 30,
+            offset: 0,
         });
         super::apply_connection_guidance(&env, &connection, &mut searcher);
         assert!(searcher.coarse.is_none(), "lane guide takes precedence");

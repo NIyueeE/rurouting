@@ -8,10 +8,12 @@
 #![recursion_limit = "512"]
 
 mod agent;
+mod bga;
 mod checkpoint;
 mod cli;
 mod connectivity;
 mod dfm;
+mod diff_pair;
 mod drc;
 mod dsn;
 mod engine;

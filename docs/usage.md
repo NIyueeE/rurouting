@@ -63,6 +63,7 @@ rurouting profile -de tests/fixtures/two_pin.dsn
 | `.kicad_pro` | minimum track/connection width, copper-to-edge clearance (including an explicit zero) and net-class `via_drill` |
 | `.kicad_pcb` | setup trace minima, zone clearance floors, copper `gr_text` keepouts and footprint/pad local clearances |
 | `routing-intent.json` | supplemental `easyeda-routing-intent/1` sidecar for pour-deferred nets and fixed physical obstacles |
+| diff-pair metadata | explicit `rurouting-diff-pairs/1` JSON supplied with `--diff_pairs`/`--diff_pairs_file`, MCP `diff_pairs`/`diff_pairs_file` or a job-file field; pair membership is never inferred from net names |
 | `.ses` | verification-only Specctra session for `--ses` / MCP `drc` `ses`/`ses_text`; not a routing input |
 
 Join supplemental files with `+` after the primary input:
@@ -81,11 +82,59 @@ only be passed to `--ses` (or MCP `drc` `ses`/`ses_text`) for independent
 verification. The `.json` reader expects the Freerouting `KiCad` JSON schema,
 not a `.kicad_pcb` file renamed to `.json`.
 
+### Differential-pair metadata
+
+Differential pairs are never inferred from net names. Pair groups come from an
+explicit `rurouting-diff-pairs/1` JSON document passed as `--diff_pairs <json|file>`
+(inline JSON starting with `{` or a file path), `--diff_pairs_file <file>`, MCP
+`diff_pairs` (object or JSON text) / `diff_pairs_file` (path), or the same
+fields in a `rurouting-job/1` file. All distances are in micrometres:
+
+```json
+{
+  "schema": "rurouting-diff-pairs/1",
+  "pairs": [
+    {"name": "TX", "a": "TXP", "b": "TXN", "gap": 200, "width": 150, "target_skew": 50}
+  ]
+}
+```
+
+`a` is the leader routed first and `b` the follower; `name`, `gap`, `width`
+and `target_skew` are optional (`name` defaults to `a/b`, `gap` to the pairwise
+class clearance, `width` to the class widths, and `target_skew` to 0 = match as
+closely as the geometry allows). Every net may appear in at most one group,
+`a` must differ from `b`, and each group may name only existing nets.
+
+The declared values are validated against the board before routing:
+`width` may narrow the pair traces below their class widths but must not
+exceed either class width or fall below the board default width (the obstacle
+maps are built from class widths and stay conservative only for narrower
+traces); `gap` must not exceed the pairwise class clearance, because the
+ordinary exact clearance map is the hard legality gate and a larger declared
+gap would otherwise be silently violated. Raise the net-class clearance when a
+wider pair gap is needed.
+
+With metadata present, `--router.diff_pair_routing <auto|on|off>` (default
+`auto`) enables the pair trace width, leader-first ordering, the follower's
+soft distance-band coupling guide derived from the leader's routed copper and
+exact post-route gap/coupling reporting; `--router.diff_pair_meander
+<auto|on|off>` (default `auto`) enables the shorter-net length equalization
+pass. `on` requires metadata; `off` disables that stage even when metadata is
+supplied. Without metadata nothing changes and `routing.diff_pairs` is null.
+Coupled dual-net negotiation is not implemented: each pair net is still routed
+by the ordinary single-net A*, so the declared gap and width are enforced and
+measured, the follower is softly guided alongside the leader, and the shorter
+net is equalized by a final meander pass, but the two nets are not routed as
+one simultaneous geometric object. Long, asymmetric or multi-pin pairs may
+therefore end with a lower coupling ratio; the per-pair report states the
+actual lengths, skew before/after, target, exact minimum gap, coupling ratio
+and meander status instead of hiding it.
+
 ### Specctra DSN
 
 | Scope | Supported |
 |-------|-----------|
-| `structure` | layers, boundary shapes (duplicate representations are normalized), via names, width/clearance rules, named keepouts including `wire_keepout`, planes; no-op `grid` scopes are skipped without warnings |
+| `structure` | layers, boundary shapes (duplicate representations are normalized), via names, width/clearance rules, named keepouts including `wire_keepout`, planes; no-op `grid` scopes are skipped without warnings; plane `window` cutout scopes are skipped with a `plane_window_skipped` warning because planes are modeled as solid polygons |
 | `placement` | components, placements, rotation, front/back, `lock_type position`, `place_control` flip style |
 | `library` | images, pins (including pin-local rotation) and image keepouts; padstacks with circle, rect, polygon and path shapes |
 | `network` | nets with pins and `fromto`, net classes with width/clearance rules and `(circuit (use_via ...))` selections |
@@ -357,6 +406,27 @@ rurouting profile -de <design.dsn> [options]
 - `--router.fanout.min_distance_cells <n>` and
   `--router.fanout.max_distance_cells <n>`: fanout ring distance bounds in grid
   cells (defaults 2 and 16).
+- `--router.bga_escape <auto|on|off>`: geometry-based BGA escape/fanout
+  (default `off`, opt-in). `auto` detects BGA-like pad arrays from pad geometry alone
+  (a component's single-layer SMD pads forming a regular row/column lattice
+  with interior pads, at least `--router.bga_escape_min_pads` pads) and escapes
+  only those components; `on` additionally forces the radial escape for any
+  component-layer group with enough SMD pads; `off` disables the stage. Escape
+  places a short stub plus a legal via per pad, outer-ring pads first in the
+  most outward direction the exact via/clearance/DFM maps allow, so outer vias
+  sit outside the array and inner vias fill adjacent interstitial sites while
+  the escape corridors stay open. Generic `fanout` skips pads already handled
+  by BGA escape.
+- `--router.bga_escape_min_pads <n>`: minimum single-layer SMD pads for a
+  BGA-like array (default 16).
+- `--diff_pairs <json|file>`, `--diff_pairs_file <file>`: explicit
+  `rurouting-diff-pairs/1` metadata; see
+  [Differential-pair metadata](#differential-pair-metadata).
+- `--router.diff_pair_routing <auto|on|off>` and
+  `--router.diff_pair_meander <auto|on|off>`: pair-aware routing (width,
+  leader-first ordering, follower guide, gap/coupling report) and shorter-net
+  meander equalization; both default to `auto`, which activates only when
+  explicit pair metadata is present.
 - `--router.teardrops.enabled <true|false>`: add widened teardrop stubs at
   pad-to-trace junctions (default false).
 - `--router.teardrops.width_ratio <n>` and
@@ -836,6 +906,8 @@ do not belong in the file.
   "optimizer_detour_threshold_percent": 50,
   "adaptive_grid_pitch_divisor": 4,
   "fanout_max_distance_cells": 16,
+  "bga_escape": "auto",
+  "bga_escape_min_pads": 16,
   "teardrop_width_ratio": 2,
   "octilinear_max_iterations": 3,
   "angle_restriction": "45_degree",
@@ -854,6 +926,8 @@ do not belong in the file.
   "gpu_search_mode": "prune",
   "optimizer_enabled": true,
   "fanout_enabled": false,
+  "diff_pair_routing": "auto",
+  "diff_pair_meander": "auto",
   "teardrops_enabled": false,
   "plane_as_obstacle": false,
   "gpu_enabled": true,
@@ -893,7 +967,10 @@ subset. `adjusted_dsn_output` and `adjusted_pcb_output` require a file-based
 `design` containing a `.dsn` and a supplemental `.kicad_pcb` respectively.
 `routing-intent.json` can be part of the `design` string or a sibling of the
 design; a `routing_intent` object in the job file is also accepted (but not
-combined with file/sibling intent).
+combined with file/sibling intent). `diff_pairs` (inline `rurouting-diff-pairs/1`
+object) or `diff_pairs_file` (path resolved from the job file directory) supply
+explicit differential-pair metadata; `bga_escape`, `bga_escape_min_pads`,
+`diff_pair_routing` and `diff_pair_meander` use the same names as on the CLI.
 
 Portfolio racing is exposed on `route` as `portfolio_enabled`,
 `portfolio_variants` and `portfolio_max_variants` (job files use the same
@@ -1108,7 +1185,7 @@ sequential race keeps one map set and search buffer pool live, so `maps`,
 whose estimate exceeds its effective `memory_budget_mb`; lower
 `portfolio_max_variants` or raise the budget to admit it. Diagnostics
 
-include bounded `optimizer_summary`, `fanout_summary` and `teardrop_summary`
+include bounded `optimizer_summary`, `fanout_summary`, `bga_escape_summary`, `diff_pair_summary` and `teardrop_summary`
 entries with candidate, improved and skipped counts, plus
 `grid_refinement_summary`, `grid_pitch_selected` and `sequential_retry` when
 those automatic paths run. Partial snapshots also report
@@ -1426,10 +1503,25 @@ without routing. GPU rasterization uses the auto map policy by default in the
 default build and covers obstacle maps only; an opt-in GPU hybrid search can
 take over long A* searches, and CPU is the fallback.
 
+Geometry-based BGA escape/fanout is available for detected BGA-like pad arrays
+(`--router.bga_escape auto`, opt-in because fixture evidence shows mixed
+results; default `off`): pad arrays are detected from pad
+geometry only, escaped outer-ring-first with radial-outward stub+via
+placements checked through the exact via, clearance and DFM maps, and reported
+in `routing.bga_escape`. It is a local per-pad escape/fanout stage, not a
+joint plane/layer escape router across the whole array, and it does not infer
+BGA-like parts from component or image names. Explicit differential-pair
+metadata (`rurouting-diff-pairs/1`) enables pair trace width, leader-first
+ordering, a soft follower coupling guide, exact post-route gap/coupling
+reporting and a shorter-net meander equalization pass; coupled dual-net
+negotiation and widening a pair beyond its net-class clearance or width are not
+supported. Both stages are no-ops without BGA geometry or pair metadata.
+
 Not implemented: a native GUI, a general-purpose REST API, schematic
 generation, text-to-PCB or netlist synthesis, geometric push-and-shove, global
 automatic placement, side flips or component swaps, routing from an initial
-`.ses` session, full `KiCad` thermal, antipad and zone topology, and full BGA
-escape routing. An `.ses` file is accepted only as verification input. The
-agent product is DSN routing only. The detailed algorithmic limits are in
-[Router limitations](router.md#limitations).
+`.ses` session, full `KiCad` thermal, antipad and zone topology, plane window
+cutouts (treated as solid planes), full joint BGA escape/layer planning, and
+coupled dual-net differential-pair negotiation. An `.ses` file is accepted
+only as verification input. The agent product is DSN routing only. The detailed
+algorithmic limits are in [Router limitations](router.md#limitations).

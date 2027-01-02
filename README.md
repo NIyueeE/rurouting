@@ -97,6 +97,14 @@ D3-B* 10/10, D3-C* 10/10; fixed parts never moved).
   and teardrop geometry, angle restriction, via DFM and drill mapping,
   octilinear cleanup, GPU policy/adapter/backend/limits, and server
   job-retention limits, with structured diagnostics.
+- Geometry-based BGA escape/fanout (`--router.bga_escape`, opt-in, default `off`)
+  detects BGA-like single-layer SMD pad arrays from pad geometry alone and
+  escapes them outer-ring-first with radial-outward stub+vias. Explicit
+  `rurouting-diff-pairs/1` metadata (`--diff_pairs` or MCP
+  `diff_pairs`/`diff_pairs_file`; pair membership is never inferred from net
+  names) enables pair trace width, leader-first ordering, a soft follower
+  coupling guide and a shorter-net meander equalization pass, with per-pair
+  skew, exact gap and coupling reporting in `routing.diff_pairs`.
 - Optional router-guided placement micro-adjustment refines the existing
   placement with bounded small moves (translations by default, rotations
   opt-in). It is an engine R&D option, not part of the agent workflow. Locked

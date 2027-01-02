@@ -922,6 +922,8 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
 | `via_dfm_fixed_copper` | `warn` |
 | `optimizer_enabled` | `true` |
 | `fanout_enabled` | `false` |
+| `bga_escape`、`bga_escape_min_pads` | `off`(需显式开启)、`16` |
+| `diff_pair_routing`、`diff_pair_meander` | `auto`(仅存在显式 `rurouting-diff-pairs/1` 元数据时) |
 | `teardrops_enabled` | `false` |
 | `octilinear_style_enabled` | `false` |
 | `placement_enabled` | `false` |
@@ -935,7 +937,27 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
 `via_drill_unknown`);在映射钻孔前,`review.drc_summary.via_dfm_checked` 与
 `drc.effective_options.via_dfm_checked` 为 false。提供 `via_drills_um`、
 `default_via_drill_um` 或 KiCad 工程/网类钻孔数据即可消除该警告。固定输入
-铜只报告、不重写。代理指导的默认做法:先 inspect 与布局反馈再布线;用
+铜只报告、不重写。
+
+BGA 逃逸与差分对:
+
+- `bga_escape=auto`(需显式开启;默认 `off`)是仅基于几何的阶段:当某元件的单层 SMD 焊盘构成带内部
+  焊盘的规则晶格时,布线器按外环优先、径向向外放置短引线与过孔,并在
+  `routing.bga_escape` 中报告结果(阶段未运行时为 null)。不存在此类几何的板
+  行为不变;`on` 对密集焊盘组强制启用该规划器,`off` 禁用它。该阶段不从名称
+  推断元件角色,也不是联合 BGA 层/通道逃逸规划器。
+- 差分对配对关系绝不从网络名推断。通过 `diff_pairs` 或 `diff_pairs_file`
+  (CLI 为 `--diff_pairs`/`--diff_pairs_file`)传入显式 `rurouting-diff-pairs/1`
+  文档,格式为 `pairs: [{name?, a, b, gap?, width?, target_skew?}]`,单位微米。
+  如果调用方要求差分对布线却没有提供元数据,应索要配对清单与约束,而不是根据
+  网络名猜测。`diff_pair_routing` 与 `diff_pair_meander`(均为 `auto`)在
+  存在元数据时应用差分对线宽、先导优先排序、跟随网络软引导与较短网络蛇形
+  等长;`routing.diff_pairs` 逐对报告长度、等长前后 skew、目标、精确最小间距、
+  耦合比例与蛇形状态(无元数据时为 null)。应如实报告残留 skew 或低耦合比例:
+  两个网络不是作为一个同步耦合整体布线,且声明间距超过两网之间网类间距、或
+  差分对线宽超出网类/板级默认线宽范围时会在布线前被拒绝。
+
+代理指导的默认做法:先 inspect 与布局反馈再布线;用
 `layout_score` 判断是否值得改进外部布局;原样传入评审选项;请求显式输出;用时间
 预算约束长时间路由;托管路由优先使用 MCP job 工具(非 MCP HTTP 客户端使用仅
 接受路由作业的 `/jobs`)获取进度与停止;如实报告 partial、未布通或 DRC 结果。
@@ -954,9 +976,10 @@ MCP `job_submit`、`job_status`、`job_stop` 与 `job_cancel` 返回相同快照
   连接模型,不是布线证明。
 - **不保证完成。** 即使建议改进外部布局,高细间距/逃逸风险指导后仍可能留下未
   布通连接;`layout_score` 是估计而非承诺。高静态风险并不等于必然失败:0.4.0
-  默认基准以 83/83 布通 `0496`,应把评分当作分诊而非判决。完整的 BGA 逃逸/
-  fanout 与所有密集焊盘区域并不因该指导而解决;详见
-  [布线器限制](router.zh.md#限制)。
+  默认基准以 83/83 布通 `0496`,应把评分当作分诊而非判决。基于几何的 BGA
+  逃逸/fanout 覆盖检测到的类 BGA 阵列,但联合 BGA 层/通道规划与所有密集焊盘
+  区域并不因该指导而解决;差分对需要显式元数据,只做软耦合与蛇形后处理,而不是
+  作为一个同步整体布线;详见[布线器限制](router.zh.md#限制)。
 - **路由器 DRC 不是制造签核。** 需在下游 KiCad 或制造流程中确认输出。缺少钻孔
   数据、未检查封装体以及固定输入发现都会限制路由器 DRC 的结论范围。独立 SES
   校验器共享同一套精确 `src/drc.rs` 引擎,检查序列化 SES 与重新加载设计之间的
