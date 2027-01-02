@@ -818,7 +818,7 @@ route 参数名,未知字段和不支持的 schema 版本会被拒绝,凭据不�
   "optimizer_detour_threshold_percent": 50,
   "adaptive_grid_pitch_divisor": 4,
   "fanout_max_distance_cells": 16,
-  "bga_escape": "auto",
+  "bga_escape": "off",
   "bga_escape_min_pads": 16,
   "teardrop_width_ratio": 2,
   "octilinear_max_iterations": 3,

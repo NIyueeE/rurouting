@@ -2405,4 +2405,32 @@ mod tests {
         assert!(codes.contains(&"fixed_copper_map_unknown_key"), "{codes:?}");
         Ok(())
     }
+
+    #[test]
+    fn skips_plane_window_cutouts_with_a_warning() -> Result<(), String> {
+        let dsn = r"(pcb plane_window
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer TopLayer (type signal) (property (index 0)))
+    (layer BottomLayer (type power) (property (index 1)))
+    (boundary (path pcb 0 0 0 100000 0 100000 100000 0 100000 0 0))
+    (plane GND
+      (polygon BottomLayer 0 0 0 100000 0 100000 100000 0 100000 0 0)
+      (window (polygon BottomLayer 0 10000 10000 20000 10000 20000 20000 10000 20000 10000 10000)))
+  )
+  (network
+    (net GND (pins))
+    (class default GND (rule (width 250) (clearance 200))))
+  (wiring)
+)";
+        let (board, diagnostics) = parse_dsn_with_diagnostics(dsn, "plane_window")?;
+        assert_eq!(board.planes.len(), 1, "solid plane polygon is kept");
+        let codes: Vec<&str> = diagnostics
+            .iter()
+            .map(|entry| entry.code.as_str())
+            .collect();
+        assert!(codes.contains(&"plane_window_skipped"), "{codes:?}");
+        Ok(())
+    }
 }
