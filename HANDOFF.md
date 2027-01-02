@@ -109,7 +109,9 @@ record the state at the time of those changes.
   (-0.20%), but vias 15.5 -> 16.1 and A* nodes +1.0%; fixtures SMD neutral,
   CONGFLOCK +4 passes/+40% nodes at same 5/10 and 9 DRC, Issue558 +1 pass/+3.1%
   nodes at same 94/94 and 0 DRC; flag-off candidate identical to main on all
-  three. Full base-247 and D* validation still pending; keep default off.
+  three fixtures, and on D3-B `0001`/`0002`/`0003`/`0005` its SES and DRC JSON
+  were byte-identical to main. Full base-247 and D* validation still pending;
+  keep default off.
   Evidence: `reference/scratch/runs/copper_d3b` and
   `reference/scratch/runs/copper_fixtures`.
 - Phase 2 rule-based roadmap increment integrated (2027-01-02, feature merges

@@ -469,7 +469,9 @@ The SMD demo is unchanged; CONGFLOCK keeps the same routed count and the same
 nine existing findings while taking four more passes and 40% more nodes;
 Issue558 keeps 94/94 and zero DRC with one more pass and 3.1% more nodes
 (119 s vs 113 s wall). A candidate binary with the flag off produced identical
-routed counts, passes, node counts and DRC on all three fixtures.
+routed counts, passes, node counts and DRC on all three fixtures; on D3-B
+`0001`, `0002`, `0003` and `0005` its SES and DRC JSON were byte-identical to
+main with the same passes and A* nodes.
 
 ### Present-congestion negotiation (opt-in)
 
